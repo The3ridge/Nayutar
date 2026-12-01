@@ -2,12 +2,12 @@
 
 **English** | [日本語](README.ja.md)
 
-Nayutar is a container orchestrator that aims to be a **full alternative to Kubernetes**. It is at an early stage: the core libraries and single-unit container execution are built and verified, while the control-plane server, scheduler and controllers are not built yet.
+Nayutar is a container orchestrator that aims to be a **full alternative to Kubernetes**. It is at an early stage: the core libraries, minimal workload/controller libraries and single-unit container execution are built and verified, while the control-plane server binary, full scheduler and cluster CLI are not built yet.
 
 > [!IMPORTANT]
-> **You cannot deploy cluster workloads with Nayutar yet.** There is no API server binary, no cluster CLI, no scheduler and no controllers.
+> **You cannot deploy cluster workloads with Nayutar yet.** There is no API server binary, no cluster CLI and no full scheduler; the workload and placement controllers exist only as Go libraries today.
 >
-> Today Nayutar is a set of Go libraries — store, tenant isolation, watch cache, node failure detection, resource model with leaf-path ownership, HTTP/2 wire layer, simulation boundaries, containerd execution and default-deny `nftables` network policy — plus `lk-node`, which runs one container unit from a local `.lkal` file. You can call the libraries from Go and run the checks that verify them. This README shows how.
+> Today Nayutar is a set of Go libraries — store, tenant isolation, watch cache, node failure detection, resource model with leaf-path ownership, HTTP/2 wire layer, simulation boundaries, containerd execution, default-deny `nftables` network policy, minimal workload kinds, a two-layer controller SDK and KRM-to-LKAL mapping — plus `lk-node`, which runs one container unit from a local `.lkal` file. You can call the libraries from Go and run the checks that verify them. This README shows how.
 
 ## Contents
 
@@ -278,17 +278,20 @@ These are Go libraries with tests, plus `lk-node` for running a single container
 | Reference checks | Checks each new reference (and optional Cedar policy) when it is written, in the same transaction as the object and its back-reference index. | [`core/resource/refs`](core/resource/refs), [`core/resource/refcedar`](core/resource/refcedar) |
 | Leaf-path ownership | Stores per-leaf ownership in a compact trie under `/t/<tenant>/own/...` and updates object, ownership and back-references in one CAS transaction (`apply`, `prune`, `adopt`, `release`, `explain`). | [`core/resource/ownership`](core/resource/ownership), [`core/resource`](core/resource) |
 | HTTP/2 wire layer | Serves and watches resources, patches and ownership subresources over HTTP/2 (`h2` and prior-knowledge `h2c`) in single-line LKAL-JSON, with a Go client. | [`core/wire`](core/wire) |
-| Node container execution | Drives containerd v2.3 directly without CRI or `PodSandbox`, chaining Linux `netns` and CNI plugins with LIFO teardown on failure. | [`core/node`](core/node), [`cmd/lk-node`](cmd/lk-node) |
+| Node container execution | Drives containerd v2.3 (the LTS line) directly without CRI or `PodSandbox`, chaining Linux `netns` and CNI plugins with LIFO teardown on failure. | [`core/node`](core/node), [`cmd/lk-node`](cmd/lk-node) |
 | Default-deny network policy | Isolates tenants on per-tenant Linux bridges (`nbr-*`) without `br_netfilter`, requires mutual egress/ingress allow rules across tenants, and applies `nftables` rulesets (with source, bridge-family and host-input guards) atomically via `nft -f -`. | [`core/netpol`](core/netpol) |
 | Simulation boundaries | Routes clock, network, disk and randomness through `core/sim` interfaces (enforced by an AST check) and replays multi-subsystem fault scenarios on a deterministic event queue. | [`core/sim`](core/sim), [`core/sim/clustersim`](core/sim/clustersim) |
+| Workload kinds | Defines minimal LKAL v0.2 schemas for `workload`, `unit`, `secret` and `configmap`, separates owner and placement subtrees, and projects units to node definitions. | [`core/work`](core/work) |
+| Controller SDK | Provides pure two-layer reconciliation cores (`workload` and `placement`), fail-closed `InScope` read/write scoping and CAS-only retry on conflict. | [`core/controller`](core/controller) |
+| KRM ↔ LKAL mapping | Pure bidirectional conversion between five Kubernetes v1.37 KRM kinds and Nayutar envelopes, rejecting silent loss in strict mode and recording dropped fields in oracle mode. | [`core/k8smap`](core/k8smap) |
 
 Not built yet:
 
 - **API server binary, authentication and cluster CLI.** `core/wire` provides the HTTP/2 handler and client library, and `lk-node` reads a local `.lkal` file, but there is no control-plane server binary, client authentication, `/x/` schema storage or CLI yet.
-- **Cross-tenant `Export` and `Binding`** with `identityHash` verification, and controller read scoping.
-- **Scheduler, workload kinds and controllers** (and end-state reachability proofs), plus connecting `lk-node` to the control plane.
+- **Cross-tenant `Export` and `Binding`** with `identityHash` verification (intra-tenant reference-checked reads exist in `core/controller`; cross-tenant binding checks remain an extension point).
+- **Full scheduler, runnable control-plane wiring and verified Kubernetes differential oracle.** `core/work` and `core/controller` provide minimal workload/placement libraries and `core/k8sdiff` holds an unverified 32-scenario skeleton against Kubernetes v1.37, while resource-aware scheduling, real-cluster oracle verification ([ADR 0048](docs/ADR/0048-withdraw-the-realized-status-of-the-kubernetes-differential-oracle-until-every-scenario-passes-on-a-real-cluster.md)), ESR proofs under CAS conflicts and stale caches ([ADR 0046](docs/ADR/0046-correct-the-esr-and-core-claims-of-adr-0039-to-the-model-actually-proved-and-fix-the-conditions-for-strengthening-it.md)) and connecting `lk-node` to a control plane are not built yet.
 - **Node storage (`CSI Node`), multi-container shared `netns` and multi-node routing.**
-- **YAML import** for Helm charts, Kubernetes manifests and Compose files.
+- **YAML import CLI** for Helm charts, Kubernetes manifests and Compose files (`core/k8smap` maps plain JSON KRM trees for five kinds, not YAML files).
 
 ## How Nayutar is verified
 
@@ -296,14 +299,16 @@ One developer builds Nayutar together with AI coding agents. One person cannot r
 
 | Check | What it does | Scope today |
 | --- | --- | --- |
-| **Lean 4 proofs** | Models of the core state machines live in [`spec/`](spec), with theorems about them. | 88 theorems |
-| **Differential random testing** | Runs random operations on the Go code and the Lean model, and compares every step. | 12 suites, 1,000 cases each by default |
-| **Linearizability and fault injection** | Checks operation histories on a real 3-member etcd cluster while members are killed, the majority is lost, or the network is partitioned. | Store, watch cache, liveness registry, resource objects, HTTP/2 wire layer |
-| **Deterministic simulation** | Replays multi-fault scenarios through `core/sim` on a seeded event queue and checks 100-run trace-hash determinism. | Cluster integration (`clustersim`), node liveness (`livesim`), node lifecycle (`nodesim`) |
-| **Kernel and runtime integration** | Runs real `containerd` v2.3 + `runc`, Linux `netns`, CNI bridges and `nftables` rulesets (including spoofing, intra-bridge L2 and host-input guards) on Linux in CI. | Node runtime (`containerd`), network policy (`nftables`) |
-| **Kubernetes as an oracle** | Compares behaviour with Kubernetes v1.37. | Planned |
+| **Lean 4 proofs** | Models of the core state machines live in [`spec/`](spec), with theorems about them. `lake comparator` checks that each proof proves the theorem as stated, using only the standard axioms. | 102 theorems: ownership 16; envelope, patch and network policy 10 each; liveness, ordered sets, node lifecycle and ESR (post-fault atomic sequential model) 9 each; references 8; KRM mapping 5; watch cache 4; framework fixture 3 |
+| **Differential random testing** | Runs random operations on the Go code and the Lean model, and compares every step. | 14 suites, 1,000 cases each on pull requests and 10,000 on pushes to `main` (with 4-shard parallel etcd `store` DRT) |
+| **Linearizability and fault injection** | Checks operation histories with Porcupine, in memory on every `go test` and on a real 3-member etcd cluster while members are killed, the majority is lost, or the network is partitioned. | Store, watch cache |
+| **Contract tests on etcd** | Runs the same tests that pass in memory against a real 3-member etcd cluster, without faults. | Liveness registry, resource objects, HTTP/2 wire layer |
+| **Deterministic simulation** | Replays multi-fault scenarios through `core/sim` on a seeded event queue and checks 100-run trace-hash determinism, with and without the race detector. | Cluster integration (`clustersim`, including two-layer controllers), node liveness (`livesim`), node lifecycle (`nodesim`) |
+| **Kernel and runtime integration** | Runs real `containerd` + `runc`, Linux `netns`, CNI bridges and `nftables` rulesets (including spoofing, intra-bridge L2 and host-input guards) on Linux in CI. | Node runtime (`containerd` 2.3 LTS), network policy (23 `nftables` tests) |
+| **Known-vulnerability scan** | Runs `govulncheck` on the module and its tests, including the `drt`, `etcd`, `containerd`, `nftables` and `k8sdiff` build tags, and fails on vulnerabilities the code can reach. | Every change |
+| **Kubernetes as an oracle** | Compares behaviour with Kubernetes v1.37. | Skeleton in `core/k8sdiff` (32 scenarios) and `k8s-diff.yml`; unverified on a real cluster ([ADR 0048](docs/ADR/0048-withdraw-the-realized-status-of-the-kubernetes-differential-oracle-until-every-scenario-passes-on-a-real-cluster.md)) |
 
-Agents may write proofs but not theorem statements. Hooks in [`scripts/agent-harness/`](scripts/agent-harness) stop an agent from editing the statements or other protected files.
+Agents may write proofs but not theorem statements or any Lean model transitively imported by `Statements/`. Hooks in [`scripts/agent-harness/`](scripts/agent-harness) (with a parity-tested Go binary in [`cmd/nayutar-harness`](cmd/nayutar-harness)) stop an agent from editing protected files, and [`cmd/check-protected-theorems`](cmd/check-protected-theorems) verifies the protected closure against Lean's own import resolver ([ADR 0042](docs/ADR/0042-protect-lean-product-models-transitively-imported-by-statements-to-close-adr-0021-review-trigger-4.md), [ADR 0049](docs/ADR/0049-derive-the-protected-model-closure-from-lean-import-resolution-and-fail-closed-on-unparsed-headers.md)). On GitHub, [`CODEOWNERS`](.github/CODEOWNERS) assigns the specifications, the workflows and the guards to the maintainer, and the CI, Lean and DRT workflows run on every pull request and every push to `main`. [`core/ci_test.go`](core/ci_test.go) fails if one of these three workflows gains a path or event filter, a branch other than `main`, or an `if:` key. [ADR 0021](docs/ADR/0021-guard-the-trust-root-of-the-theorem-statements-on-the-server-and-run-the-lean-and-drt-workflows-on-every-change.md) counts this server-side guard only once a ruleset on `main` requires these checks, and that setting lives outside the repository.
 
 ## Roadmap
 
@@ -318,13 +323,32 @@ Work is organised by verification gates, not by releases.
 
 The node counts are initial targets and may change.
 
+### Where G0 stands
+
+[ADR 0018](docs/ADR/0018-define-the-g0-verification-gate-pass-criteria.md) lists what G0 requires. The table shows what exists for each requirement today. It does not claim that the gate or any requirement is met.
+
+| Requirement | Today |
+| --- | --- |
+| Differential tests against Kubernetes v1.37 on kind: 30 or more scenarios with no false positives | 32-scenario skeleton in `core/k8sdiff` and `k8s-diff.yml`; unverified on a real cluster ([ADR 0048](docs/ADR/0048-withdraw-the-realized-status-of-the-kubernetes-differential-oracle-until-every-scenario-passes-on-a-real-cluster.md)) |
+| Lean–Go DRT for the store and watch: 1,000 cases | The `store` and `watchcache` suites run in CI |
+| Lean–Go DRT for ownership CAS: 1,000 cases | The `ownership` suite runs in CI |
+| Four watch invariants proved in Lean | Proved: no loss, no duplicates, order preserved, monotone bookmarks |
+| A proof of the ownership CAS protocol model | 16 protected theorems on the CAS plan and protocol |
+| End-state reachability (ESR) proved on an abstract state machine in Lean | 9 protected theorems in `Nayutar.Esr` on a post-fault atomic sequential model; ESR under CAS conflicts and stale caches is not yet proved ([ADR 0046](docs/ADR/0046-correct-the-esr-and-core-claims-of-adr-0039-to-the-model-actually-proved-and-fix-the-conditions-for-strengthening-it.md)) |
+| DRT volume in CI: 1,000 cases per pull request, 10,000 after merge | In place |
+| A deterministic simulator (no numeric criterion) | `core/sim` with `clustersim`, `livesim` and `nodesim` |
+
 ## Repository layout
 
 ```text
-cmd/                    dev-etcd launcher, lk-node unit runner, protected-theorem checker
+.github/                CI workflows, CODEOWNERS, Dependabot
+cmd/                    dev-etcd launcher, lk-node unit runner, protected-theorem checker, Go agent harness
 config/                 Development environment declared in LKAL
 core/
-  drt/                  Differential random tests between Go and Lean
+  controller/           Controller SDK: pure reconciliation cores, InScope scoping, CAS-only retry
+  drt/                  Differential random tests between Go and Lean (including sharded etcd DRT)
+  k8sdiff/              Kubernetes v1.37 differential oracle skeleton (unverified on a real cluster)
+  k8smap/               Bidirectional Kubernetes v1.37 KRM ↔ LKAL path mapping
   liveness/             Node liveness: detector, registry, simulator
   netpol/               Default-deny network policy compiler, LKAL schemas, nftables enforcer
   node/                 Direct containerd v2.3 runner, Linux netns, CNI chaining, simulator
@@ -332,8 +356,11 @@ core/
   sim/                  Simulation boundaries (Clock, Net, Disk, Rand), event queue, clustersim
   store/                Store contract, memstore, etcdstore, keyspace, tenant, watchcache
   wire/                 HTTP/2 LKAL-JSON handler and client
+  work/                 Minimal workload kinds (workload, unit, secret, configmap) and node bridge
 docs/ADR/               Decision records (in Japanese)
+internal/agentharness/  Go policy engine and hook adapter for nayutar-harness
 scripts/agent-harness/  Guard hooks for coding agents
+scripts/tests/          Tests for the guards and the comparator's rejections
 spec/                   Lean 4 models, theorem statements and proofs
 ```
 

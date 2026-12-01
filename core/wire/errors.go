@@ -33,6 +33,7 @@ const (
 	KindMethodNotAllowed     ErrorKind = "methodNotAllowed"
 	KindNotAcceptable        ErrorKind = "notAcceptable"
 	KindConflict             ErrorKind = "conflict"
+	KindCasConflict          ErrorKind = "casConflict"
 	KindGone                 ErrorKind = "gone"
 	KindTooLarge             ErrorKind = "tooLarge"
 	KindUnsupportedMediaType ErrorKind = "unsupportedMediaType"
@@ -53,6 +54,7 @@ var (
 	ErrMethodNotAllowed     = errors.New("wire: methodNotAllowed")
 	ErrNotAcceptable        = errors.New("wire: notAcceptable")
 	ErrConflict             = errors.New("wire: conflict")
+	ErrCasConflict          = errors.New("wire: casConflict")
 	ErrGone                 = errors.New("wire: gone")
 	ErrTooLarge             = errors.New("wire: tooLarge")
 	ErrUnsupportedMediaType = errors.New("wire: unsupportedMediaType")
@@ -85,6 +87,8 @@ func (k ErrorKind) sentinel() error {
 		return ErrNotAcceptable
 	case KindConflict:
 		return ErrConflict
+	case KindCasConflict:
+		return ErrCasConflict
 	case KindGone:
 		return ErrGone
 	case KindTooLarge:
@@ -196,6 +200,16 @@ func (e *Error) Unwrap() error {
 		return nil
 	}
 	return e.Kind.sentinel()
+}
+
+// IsCasConflict reports whether err represents a transient CAS revision conflict
+// (KindCasConflict without a kisage ownership error code).
+func IsCasConflict(err error) bool {
+	var we *Error
+	if errors.As(err, &we) {
+		return we.Kind == KindCasConflict && we.Code == ""
+	}
+	return errors.Is(err, ErrCasConflict)
 }
 
 func errorToRecord(e *Error) (lkal.Record, error) {
@@ -558,8 +572,12 @@ func mapBackendError(err error) *Error {
 				Message: nonEmpty(pe.Detail, "malformed patch"),
 			}
 		case patch.Conflict:
+			kind := KindConflict
+			if resource.IsTransientCASConflict(pe) {
+				kind = KindCasConflict
+			}
 			return &Error{
-				Kind:    KindConflict,
+				Kind:    kind,
 				Status:  http.StatusConflict,
 				Path:    pe.Path,
 				Message: nonEmpty(pe.Detail, "patch conflict"),
@@ -600,8 +618,12 @@ func mapBackendError(err error) *Error {
 				Message: nonEmpty(ee.Detail, "malformed resource envelope"),
 			}
 		case envelope.ErrConflict:
+			kind := KindConflict
+			if resource.IsTransientCASConflict(ee) {
+				kind = KindCasConflict
+			}
 			return &Error{
-				Kind:    KindConflict,
+				Kind:    kind,
 				Status:  http.StatusConflict,
 				Path:    ee.Path,
 				Message: nonEmpty(ee.Detail, "conflict"),

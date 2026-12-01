@@ -1,0 +1,120 @@
+name: Kubernetes v1.37 Differential Oracle
+
+on:
+  push:
+    branches:
+      - main
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  k8s-diff:
+    name: Kubernetes v1.37 Differential Oracle
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: "1.27.3"
+          cache: true
+
+      - name: Vet tagged differential test package
+        run: go vet -tags k8sdiff ./core/k8sdiff/...
+
+      - name: Raise host inotify limits for kind
+        run: sudo sysctl -w fs.inotify.max_user_watches=524288 fs.inotify.max_user_instances=512
+
+      - name: Install kind v0.33.0 with SHA-256 verification
+        env:
+          KIND_VERSION: "v0.33.0"
+          KIND_SHA256: "aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d"
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "${RUNNER_TEMP}/kind" \
+            "https://github.com/kubernetes-sigs/kind/releases/download/${KIND_VERSION}/kind-linux-amd64"
+          printf '%s  %s\n' "${KIND_SHA256}" "${RUNNER_TEMP}/kind" | sha256sum --check --strict
+          chmod +x "${RUNNER_TEMP}/kind"
+          sudo install -m 0755 "${RUNNER_TEMP}/kind" /usr/local/bin/kind
+          kind version
+
+      - name: Create single-node kind cluster (Kubernetes v1.37.0)
+        env:
+          KIND_NODE_IMAGE: "kindest/node:v1.37.0@sha256:a1ed56cfb0e7b93589bdf97c8cd566405a265939e3620fc4f5de89adff580ae5"
+          BUSYBOX_IMAGE: "registry.k8s.io/e2e-test-images/busybox:1.37.0-2@sha256:690925c6f3493b235eb590113f8c481564dcd4f1962cf7d5b321f185980721ef"
+        run: |
+          set -euo pipefail
+          cat > "${RUNNER_TEMP}/kind-config.yaml" <<'EOF'
+          kind: Cluster
+          apiVersion: kind.x-k8s.io/v1alpha4
+          nodes:
+            - role: control-plane
+              kubeadmConfigPatches:
+                - |
+                  apiVersion: kubeadm.k8s.io/v1beta4
+                  kind: ClusterConfiguration
+                  apiServer:
+                    extraArgs:
+                      - name: "etcd-compaction-interval"
+                        value: "5s"
+                      - name: "watch-cache-sizes"
+                        value: "secrets#0"
+          EOF
+          kind create cluster \
+            --name nayutar-k8sdiff \
+            --image "${KIND_NODE_IMAGE}" \
+            --config "${RUNNER_TEMP}/kind-config.yaml" \
+            --kubeconfig "${RUNNER_TEMP}/kubeconfig" \
+            --wait 120s
+          docker exec nayutar-k8sdiff-control-plane crictl pull "${BUSYBOX_IMAGE}"
+
+      - name: Install kube-network-policies and KWOK v0.8.0 with SHA-256 verification
+        env:
+          KUBECONFIG: "${{ runner.temp }}/kubeconfig"
+          KWOK_VERSION: "v0.8.0"
+          KWOK_SHA256: "a4c16e6431e382dcb5c1903139344b7a68652f16a6460337fe17a678a426f405"
+          KWOK_STAGE_FAST_SHA256: "2f28d95564ec43056c0873f7a25ac7d2a5bba4c8496c72f8b3ee73fd4f54ee24"
+          KNP_VERSION: "v1.1.3"
+          KNP_SHA256: "a40594785fce33ded02582117f3b78123af53c62f3b73d514f62c5541974984a"
+        run: |
+          set -euo pipefail
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "${RUNNER_TEMP}/kube-network-policies.yaml" \
+            "https://raw.githubusercontent.com/kubernetes-sigs/kube-network-policies/${KNP_VERSION}/install.yaml"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "${RUNNER_TEMP}/kwok.yaml" \
+            "https://github.com/kubernetes-sigs/kwok/releases/download/${KWOK_VERSION}/kwok.yaml"
+          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+            -o "${RUNNER_TEMP}/stage-fast.yaml" \
+            "https://github.com/kubernetes-sigs/kwok/releases/download/${KWOK_VERSION}/stage-fast.yaml"
+          {
+            printf '%s  %s\n' "${KNP_SHA256}" "${RUNNER_TEMP}/kube-network-policies.yaml"
+            printf '%s  %s\n' "${KWOK_SHA256}" "${RUNNER_TEMP}/kwok.yaml"
+            printf '%s  %s\n' "${KWOK_STAGE_FAST_SHA256}" "${RUNNER_TEMP}/stage-fast.yaml"
+          } | sha256sum --check --strict
+          kubectl apply -f "${RUNNER_TEMP}/kube-network-policies.yaml"
+          kubectl apply -f "${RUNNER_TEMP}/kwok.yaml"
+          kubectl apply -f "${RUNNER_TEMP}/stage-fast.yaml"
+          kubectl -n kube-system rollout status daemonset/kube-network-policies --timeout=120s
+          kubectl -n kube-system rollout status deployment/kwok-controller --timeout=120s
+
+      - name: Run Kubernetes v1.37 differential oracle suite
+        env:
+          NAYUTAR_K8S_KUBECONFIG: "${{ runner.temp }}/kubeconfig"
+          NAYUTAR_K8S_BUSYBOX_IMAGE: "registry.k8s.io/e2e-test-images/busybox:1.37.0-2@sha256:690925c6f3493b235eb590113f8c481564dcd4f1962cf7d5b321f185980721ef"
+        run: go test -count=1 -v -timeout 12m -tags k8sdiff ./core/k8sdiff/...

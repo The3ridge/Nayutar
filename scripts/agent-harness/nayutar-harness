@@ -1,0 +1,44 @@
+#!/bin/sh
+# Runs the Go agent harness, building it first when its sources are newer than
+# the binary. A hook must always get a JSON reply and exit status 0, so every
+# failure here prints the fail-closed reply for the event.
+set -u
+
+event=''
+[ "${1:-}" = agy-hook ] && event="${2:-}"
+
+fail() {
+	printf 'nayutar-harness: %s\n' "$1" >&2
+	case "$event" in
+	post-edit) printf '{}\n' ;;
+	session-start) printf '{"injectSteps":[{"systemMessage":{"systemMessage":"agent_harness_selfcheck_FAILED: %s"}}]}\n' "$1" ;;
+	*) printf '{"decision":"deny","reason":"BLOCKED: %s"}\n' "$1" ;;
+	esac
+	exit 0
+}
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P) || fail 'the harness launcher could not find the repository, so the hook fails closed'
+bin="$root/scripts/agent-harness/.bin/nayutar-harness"
+
+stale() {
+	[ -x "$bin" ] || return 0
+	newer=$(find "$root/go.mod" "$root/cmd/nayutar-harness" "$root/internal/agentharness" "$root"/core/*.go -newer "$bin" 2>/dev/null)
+	[ -n "$newer" ]
+}
+
+if stale; then
+	tmp="$bin.$$"
+	if mkdir -p "${bin%/*}" && (cd "$root" && go build -o "$tmp" ./cmd/nayutar-harness) >&2 && mv -f "$tmp" "$bin"; then
+		:
+	else
+		rm -f "$tmp"
+		fail 'the harness binary could not be built, so the hook fails closed'
+	fi
+fi
+
+if out=$("$bin" --root "$root" "$@"); then
+	printf '%s\n' "$out"
+else
+	fail 'the harness binary failed, so the hook fails closed'
+fi
+exit 0

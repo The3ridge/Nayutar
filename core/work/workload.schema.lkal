@@ -1,0 +1,144 @@
+@lkal "0.1"
+
+lkal-schema = "0.2"
+id = "nayutar:work.nayutar/workload/0.1"
+version = "0.1.0"
+doc = "Resource kind schema for work.nayutar/workload."
+
+def "mount" {
+  type = .record
+  field "source" {
+    type = .string
+    required = true
+    min-length = 1
+  }
+  field "destination" {
+    type = .string
+    required = true
+    min-length = 1
+  }
+  field "type" {
+    type = .string
+    default = "bind"
+    min-length = 1
+  }
+  field "options" {
+    type = .list
+    items {
+      type = .string
+      min-length = 1
+    }
+  }
+}
+
+def "container-template" {
+  type = .record
+  field "image" {
+    type = .string
+    required = true
+    min-length = 1
+  }
+  field "command" {
+    type = .list
+    items { type = .string }
+  }
+  field "args" {
+    type = .list
+    items { type = .string }
+  }
+  field "env" {
+    type = .map
+    key {
+      min-length = 1
+      pattern = "[A-Za-z_][A-Za-z0-9_]*"
+    }
+    value { type = .string }
+  }
+  field "mounts" {
+    type = .map
+    unique-by = ["destination"]
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[A-Za-z0-9._-]+"
+    }
+    value { use = &def/mount }
+  }
+  field "workingDir" {
+    type = .string
+    min-length = 1
+  }
+  field "restart" {
+    type = .enum
+    default = .onFailure
+    values = [.never, .onFailure, .always]
+  }
+  field "stopGraceMs" {
+    type = .int
+    default = 10000
+    min = 0
+    max = 3600000
+  }
+  field "backoffBaseMs" {
+    type = .int
+    default = 1000
+    min = 1
+    max = 3600000
+  }
+  field "backoffMaxMs" {
+    type = .int
+    default = 300000
+    min = 1
+    max = 86400000
+  }
+  field "backoffResetMs" {
+    type = .int
+    default = 60000
+    min = 0
+    max = 86400000
+  }
+}
+
+root {
+  field "spec" {
+    type = .record
+    required = true
+    field "replicas" {
+      type = .int
+      required = true
+      min = 0
+      max = 1000
+    }
+    field "template" {
+      required = true
+      use = &def/container-template
+    }
+    field "refs" {
+      type = .map
+      key {
+        min-length = 1
+        max-length = 253
+        pattern = "[A-Za-z0-9._-]+"
+      }
+      value {
+        type = .ref
+        targets = [&secret, &configmap]
+      }
+    }
+  }
+  field "status" {
+    type = .record
+    field "desiredUnits" {
+      type = .int
+      min = 0
+    }
+    field "currentUnits" {
+      type = .int
+      min = 0
+    }
+    field "readyUnits" {
+      type = .int
+      min = 0
+    }
+  }
+}

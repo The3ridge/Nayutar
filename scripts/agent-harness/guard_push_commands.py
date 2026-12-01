@@ -17,10 +17,16 @@ if _SELF_DIR not in sys.path:
     sys.path.insert(0, _SELF_DIR)
 
 from guard_protected_paths import (  # noqa: E402
+    _check_dynamic_model_path,
+    _discover_repo_roots,
     _inside,
     _is_protected_env_name,
     _is_protected_statement_path,
+    find_active_spec_root,
     kisage_trust_boundary,
+    match_dynamic_model_token,
+    protected_model_closure,
+    text_mentions_dynamic_model,
 )
 
 WATCHED_SHELL_TOOLS = frozenset({"Bash", "shell"})
@@ -496,7 +502,12 @@ def _check_protected_token(
     raw_token: str,
     cwd_in_spec: bool,
     cwd_in_statements: bool,
+    cwd_in_nayutar: bool,
     boundary: list[Path],
+    dynamic_models: frozenset[str],
+    dynamic_err: str | None,
+    repo_roots: tuple[Path, ...],
+    closure_cache: dict[Path, tuple[frozenset[str], str | None]],
 ) -> str | None:
     tok = raw_token.strip()
     if not tok or tok in ("/dev/null", "-"):
@@ -523,6 +534,12 @@ def _check_protected_token(
         return "spec/Nayutar/Fixture"
     if cwd_in_statements and (norm_stripped in (".", "..") or norm_stripped.endswith(".lean")):
         return "spec/Nayutar/Statements or spec/Nayutar/Fixture"
+    if (
+        dynamic_hit := match_dynamic_model_token(
+            norm_stripped, cwd_in_spec, cwd_in_nayutar, dynamic_models, dynamic_err
+        )
+    ) is not None:
+        return dynamic_hit
     if re.search(r"(?:^|/)\.git(?:/|$)", norm_stripped):
         return ".git internals"
     if re.search(r"(?:^|/)\.(?:config|local/state)/kisage(?:/|$)", norm_stripped):
@@ -537,6 +554,8 @@ def _check_protected_token(
         for cand in (lexical, resolved):
             if _is_protected_statement_path(cand.parts):
                 return "the theorem statements, the fixture model, the comparator configuration or the Lean build configuration"
+            if _check_dynamic_model_path(cand, repo_roots, tok, closure_cache) is not None:
+                return f"transitively imported Lean model ({tok})"
             for root in boundary:
                 if _inside(cand, root):
                     return f"the kisage trust boundary ({root})"
@@ -546,7 +565,13 @@ def _check_protected_token(
     return None
 
 
-def _text_mentions_protected_path(text: str, boundary: list[Path]) -> str | None:
+def _text_mentions_protected_path(
+    text: str,
+    boundary: list[Path],
+    dynamic_models: frozenset[str],
+    dynamic_err: str | None,
+    cwd_in_nayutar: bool = False,
+) -> str | None:
     if "KISAGE_HOST_CONFIG" in text:
         return "kisage host configuration (KISAGE_HOST_CONFIG)"
     if re.search(r"(?:^|[\s'\"/])spec/comparator\.json(?:$|[\s'\"])", text):
@@ -557,6 +582,12 @@ def _text_mentions_protected_path(text: str, boundary: list[Path]) -> str | None
         return "spec/Nayutar/Statements"
     if re.search(r"(?:^|[\s'\"/])(?:spec/)?Nayutar/Fixture(?:\.lean)?(?:/|(?=$|[\s'\";)|&>]))", text):
         return "spec/Nayutar/Fixture"
+    if (
+        dynamic_hit := text_mentions_dynamic_model(
+            text, dynamic_models, dynamic_err, cwd_in_nayutar=cwd_in_nayutar
+        )
+    ) is not None:
+        return dynamic_hit
     if re.search(r"(?:^|[\s'\"/])\.git(?:/hooks|/config|/|$)", text):
         return ".git internals"
     if re.search(r"(?:^|[\s'\"/])\.(?:config|local/state)/kisage(?:/|(?:$|[\s'\"]))", text):
@@ -852,10 +883,25 @@ def _check_segment_mutation(
     pipeline_protected: str | None,
     cwd_in_spec: bool,
     cwd_in_statements: bool,
+    cwd_in_nayutar: bool,
     boundary: list[Path],
+    dynamic_models: frozenset[str],
+    dynamic_err: str | None,
+    repo_roots: tuple[Path, ...],
+    closure_cache: dict[Path, tuple[frozenset[str], str | None]],
 ) -> str | None:
     def check_tok(tok: str) -> str | None:
-        return _check_protected_token(tok, cwd_in_spec, cwd_in_statements, boundary)
+        return _check_protected_token(
+            tok,
+            cwd_in_spec,
+            cwd_in_statements,
+            cwd_in_nayutar,
+            boundary,
+            dynamic_models,
+            dynamic_err,
+            repo_roots,
+            closure_cache,
+        )
 
     if base in ("rm", "unlink", "shred", "mv", "truncate", "ln", "chmod", "chown", "touch", "patch"):
         for tok in args:
@@ -919,19 +965,32 @@ def _check_segment_mutation(
     if PYTHON_BIN_RE.match(base):
         inline_codes: list[str] = list(heredocs)
         extra_args: list[str] = []
+        found_c = False
         for idx, tok in enumerate(args):
             if tok == "-c" and idx + 1 < len(args):
                 inline_codes.append(args[idx + 1])
                 extra_args.extend(args[idx + 2 :])
+                found_c = True
                 break
             if tok.startswith("-c") and len(tok) > 2:
                 inline_codes.append(tok[2:])
                 extra_args.extend(args[idx + 1 :])
+                found_c = True
                 break
+        if heredocs and not found_c:
+            extra_args.extend(tok for tok in args if tok != "-" and not tok.startswith("-"))
         if inline_codes:
             combined_code = "\n".join(inline_codes)
             if PYTHON_WRITE_RE.search(combined_code):
-                if (hit := _text_mentions_protected_path(combined_code, boundary)) is not None:
+                if (
+                    hit := _text_mentions_protected_path(
+                        combined_code,
+                        boundary,
+                        dynamic_models,
+                        dynamic_err,
+                        cwd_in_nayutar=cwd_in_nayutar,
+                    )
+                ) is not None:
                     return _protected_mutation_reason(hit)
                 for tok in extra_args:
                     if (hit := check_tok(tok)) is not None:
@@ -967,11 +1026,18 @@ def check_shell_command(command: str, _depth: int = 0) -> str | None:
         return None
 
     boundary = kisage_trust_boundary()
+    repo_roots = _discover_repo_roots()
+    active_spec_root = find_active_spec_root()
+    dynamic_models, dynamic_err = protected_model_closure(active_spec_root)
+    closure_cache: dict[Path, tuple[frozenset[str], str | None]] = {
+        active_spec_root: (dynamic_models, dynamic_err)
+    }
     tokens, subcommands = _lex_shell(command)
 
     cwd_norm = os.getcwd().replace("\\", "/").rstrip("/")
     cwd_in_spec = cwd_norm.endswith("/spec")
     cwd_in_statements = bool(re.search(r"/spec/Nayutar/(?:Statements|Fixture)(?:/|$)", cwd_norm))
+    cwd_in_nayutar = cwd_norm.endswith("/spec/Nayutar")
 
     segments: list[tuple[list[_Tok], str]] = []
     cur_seg: list[_Tok] = []
@@ -1005,7 +1071,17 @@ def check_shell_command(command: str, _depth: int = 0) -> str | None:
                     else ""
                 )
                 if next_word and _is_write_redir(t.value, next_word):
-                    hit = _check_protected_token(next_word, cwd_in_spec, cwd_in_statements, boundary)
+                    hit = _check_protected_token(
+                        next_word,
+                        cwd_in_spec,
+                        cwd_in_statements,
+                        cwd_in_nayutar,
+                        boundary,
+                        dynamic_models,
+                        dynamic_err,
+                        repo_roots,
+                        closure_cache,
+                    )
                     if hit is not None:
                         return _protected_mutation_reason(hit)
                 if idx + 1 < len(seg_tokens) and seg_tokens[idx + 1].kind == "word":
@@ -1019,7 +1095,17 @@ def check_shell_command(command: str, _depth: int = 0) -> str | None:
         seg_protected: str | None = None
         for w in words[1:]:
             if not w.startswith("-"):
-                seg_protected = _check_protected_token(w, cwd_in_spec, cwd_in_statements, boundary)
+                seg_protected = _check_protected_token(
+                    w,
+                    cwd_in_spec,
+                    cwd_in_statements,
+                    cwd_in_nayutar,
+                    boundary,
+                    dynamic_models,
+                    dynamic_err,
+                    repo_roots,
+                    closure_cache,
+                )
                 if seg_protected is not None:
                     break
 
@@ -1036,11 +1122,22 @@ def check_shell_command(command: str, _depth: int = 0) -> str | None:
                 dest = args[0].replace("\\", "/").rstrip("/")
                 if dest == "spec" or dest.endswith("/spec"):
                     cwd_in_spec = True
-                elif re.search(r"(?:^|/)(?:spec/)?Nayutar/(?:Statements|Fixture)(?:/|$)", dest):
+                    cwd_in_statements = False
+                    cwd_in_nayutar = False
+                elif dest == "spec/Nayutar" or dest.endswith("/spec/Nayutar") or (cwd_in_spec and dest == "Nayutar"):
+                    cwd_in_spec = False
+                    cwd_in_statements = False
+                    cwd_in_nayutar = True
+                elif re.search(r"(?:^|/)(?:spec/)?Nayutar/(?:Statements|Fixture)(?:/|$)", dest) or (
+                    cwd_in_nayutar and re.search(r"^(?:Statements|Fixture)(?:/|$)", dest)
+                ):
+                    cwd_in_spec = False
                     cwd_in_statements = True
+                    cwd_in_nayutar = False
                 else:
                     cwd_in_spec = False
                     cwd_in_statements = False
+                    cwd_in_nayutar = False
 
             if base == "eval" and args:
                 if (reason := check_shell_command(" ".join(args), _depth + 1)) is not None:
@@ -1076,7 +1173,12 @@ def check_shell_command(command: str, _depth: int = 0) -> str | None:
                     pipeline_protected,
                     cwd_in_spec,
                     cwd_in_statements,
+                    cwd_in_nayutar,
                     boundary,
+                    dynamic_models,
+                    dynamic_err,
+                    repo_roots,
+                    closure_cache,
                 )
             ) is not None:
                 return reason

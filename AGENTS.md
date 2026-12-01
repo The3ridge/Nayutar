@@ -25,8 +25,15 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
   - 葉パス所有権（`core/resource/ownership` と `Objects`・`core/wire` の単一 CAS `Txn` 更新）：ADR 0013 → ADR 0030
   - containerd v2.3 の直接駆動と CNI・netns 管理（`core/node` と `cmd/lk-node`）：ADR 0014 → ADR 0031（CSI Node は後続 ADR）
   - シミュレーション境界の 4 インターフェースと決定論的イベントキュー（`core/sim` と `core/sim/clustersim`）：ADR 0015 → ADR 0032
-  - 既定拒否の `nftables` ネットワークポリシーとテナント別ブリッジ（`core/netpol` と `core/node`）：ADR 0016 → ADR 0033（G2 での `cilium/ebpf` 比較は後続 ADR）。実データプレーンの穴（送信元の詐称・同一ブリッジ内の L2 転送・ホスト宛の通信・設定の組み合わせ）を塞ぐ補強は ADR 0034（ガードとブリッジ族の写像は Lean モデルの外にあり、実カーネルの試験で確かめる）
-- Export と `Binding`、CSI Node、ESR の証明、Kubernetes との差分試験は後続 ADR の範囲であり、まだ実装していない。
+  - 既定拒否の `nftables` ネットワークポリシーとテナント別ブリッジ（`core/netpol` と `core/node`）：ADR 0016 → ADR 0033（G2 での `cilium/ebpf` 比較は後続 ADR）。実データプレーンの穴を塞ぐ補強は ADR 0034
+  - 最小ワークロード種別（`core/work`：`workload`・`unit`・`secret`・`configmap`）：ADR 0037
+  - コントローラ SDK（`core/controller`：Welder の `InScope` と CAS 限定 RoC・`core/wire` の `KindCasConflict`）：ADR 0038
+  - Lean 4 時相核・2 層コントローラ ESR / CORE モデルと DRT（`spec/Nayutar/Temporal.lean`・`Esr.lean`・`Proofs/Esr.lean`・`esr` DRT）：ADR 0039。故障停止後の原子的な逐次モデルでの ESR。CAS 版競合と古いキャッシュの下での ESR は未証明（ADR 0046）
+  - KRM ↔ LKAL パス写像変換と Lean モデル・DRT（`core/k8smap`・`K8sMap.lean`・`k8smap` DRT）：ADR 0040・ADR 0047
+  - `Statements/` 推移的 import 閉包の保護同期（`core/theoremguard.go`・ハーネス）：ADR 0042・ADR 0049
+  - CI 重複排除・並列化（`core/drt/etcddrt` 等）とテスト専用キャッシュ：ADR 0043・ADR 0044
+- K8s v1.37 差分オラクル（`core/k8sdiff`・`k8s-diff.yml`、ADR 0041・0045）は骨格のみで、実クラスタでは未検証（ADR 0048）。
+- Export と `Binding`、CSI Node、フルスケジューラ、YAML 取り込み CLI は後続 ADR の範囲であり、まだ実装していない。
 - コードを書き始める前に、その決定を ADR として起票する。
 
 ## 領域ごとの指示
@@ -45,6 +52,10 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
 | ノードのコンテナ実行 | `core/node/AGENTS.md` | 純粋ライフサイクル核、containerd v2.3・netns・CNI、`nodesim`、`cmd/lk-node` |
 | シミュレーション基盤 | `core/sim/AGENTS.md` | `Clock`・`Net`・`Disk`・`Rand`、決定論 PRNG、離散イベントキュー、`clustersim` |
 | ネットワークポリシー | `core/netpol/AGENTS.md` | 純粋ポリシー核、テナント別ブリッジ、`nft -f -` 原子置換、Lean モデル |
+| ワークロード種別 | `core/work/AGENTS.md` | `workload`/`unit`/`secret`/`configmap` スキーマ、部分木分離、ノード橋渡し |
+| コントローラ SDK | `core/controller/AGENTS.md` | 純粋調整核、`InScope` rely-guarantee、CAS 限定 RoC、`KindCasConflict` |
+| KRM ↔ LKAL 変換 | `core/k8smap/AGENTS.md` | K8s v1.37 KRM 5 種 ↔ LKAL 封筒の純粋変換、Lean モデル・DRT |
+| K8s 差分オラクル | `core/k8sdiff/AGENTS.md` | `kind`+`kwok` 32 シナリオ、`EQUIV`/`DIVERGE-SPEC`、生 Watch、未検証骨格 |
 | 開発環境の宣言と kisage | `config/AGENTS.md` | `config/dev.lkal`、開発用 etcd、kisage の使い方と信頼境界 |
 | エージェントハーネス | `scripts/agent-harness/AGENTS.md` | ガードが止めるものの一覧、編集後の検査、自己検査 |
 
@@ -61,7 +72,7 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
 
 ## ハーネスが止めるもの
 
-例外の無い約束は、文章ではなくフックで強制している（Claude Code は `.claude/settings.json`、Codex は `.codex/hooks.json`。本体は `scripts/agent-harness/`）。止められたら、迂回せずにユーザーに渡す（TUI の折り返し改行混入を防ぐため、長大な 1 行コマンドや複数スニペットは避け、リポジトリ外の scratch スクリプト＋65 文字以内の冪等な実行ワンライナー 1 本にして提示する）。
+例外の無い約束は、文章ではなくフックで強制している（Claude Code は `.claude/settings.json`、Codex は `.codex/hooks.json`、agy は `.agents/hooks.json`。本体は `scripts/agent-harness/`）。止められたら、迂回せずにユーザーに渡す（TUI の折り返し改行混入を防ぐため、長大な 1 行コマンドや複数スニペットは避け、リポジトリ外の scratch スクリプト＋65 文字以内の冪等な実行ワンライナー 1 本にして提示する）。
 
 - **ユーザーが所有するファイルは編集しない。** 定理の主張（`spec/Nayutar/Statements.lean`、`spec/Nayutar/Statements/`、`spec/comparator.json`）、主張が import するフィクスチャ（`spec/Nayutar/Fixture.lean`、`spec/Nayutar/Fixture/`）、Lean のビルド設定（`spec/lakefile.toml`、`spec/lakefile.lean`、`spec/lake-manifest.json`、`spec/lean-toolchain`）、kisage の信頼境界、`.env` や鍵、`.git/` の内部、許可された以外の `.yaml` / `.yml`。
 - **`git push`、PR の作成・マージ、ワークフローの実行・再実行・キャンセルは、ユーザーに実行してもらう。** フックと署名の回避（`--no-verify` など）、`lake comparator --inadvisably-no-sandbox`、`lake update` も拒否する。
@@ -119,3 +130,4 @@ python3 scripts/tests/test-agent-harness.py && python3 scripts/agent-harness/har
 ## スキル
 
 - 設計案を ADR と突き合わせて詰めるときは `grill-with-docs`、Web で一次資料を調べるときは `web-researcher` を使う（Codex には `.agents/skills/` から見える）。
+- 修正・実装・調査・レビューは `nayutar-mode` の playbook に従う。

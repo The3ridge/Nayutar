@@ -89,7 +89,21 @@
     "Nayutar.Netpol.external_transit_always_dropped",
     "Nayutar.Netpol.chain_names_disjoint",
     "Nayutar.Netpol.compiled_nft_matches_evaluate",
-    "Nayutar.Netpol.compile_order_independent"
+    "Nayutar.Netpol.compile_order_independent",
+    "Nayutar.Esr.temporal_wf1",
+    "Nayutar.Esr.temporal_leadsTo_nat_rank",
+    "Nayutar.Esr.temporal_core_composition",
+    "Nayutar.Esr.workload_guarantee",
+    "Nayutar.Esr.workload_core_esr",
+    "Nayutar.Esr.placement_guarantee",
+    "Nayutar.Esr.placement_core_esr",
+    "Nayutar.Esr.two_layer_composed_core_esr",
+    "Nayutar.Esr.spec_is_realizable",
+    "Nayutar.K8sMap.k8smap_roundtrip_canonical",
+    "Nayutar.K8sMap.k8smap_fromKRM_well_formed",
+    "Nayutar.K8sMap.k8smap_fromKRM_accounts_for_every_leaf",
+    "Nayutar.K8sMap.k8smap_tenant_no_leak",
+    "Nayutar.K8sMap.k8smap_deterministic"
   ],
   "permitted_axioms": [
     "propext",
