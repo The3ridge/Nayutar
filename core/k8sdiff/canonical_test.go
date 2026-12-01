@@ -504,6 +504,39 @@ func TestTCPProbeClassifierADR0075(t *testing.T) {
 	}
 }
 
+func TestProjectNodeFailureOutcomeADR0061(t *testing.T) {
+	s31 := ProjectNodeFailureOutcome(NodeFailureOutcome{
+		FailedNodeNoLive: true,
+		HealthyNodeLive:  1,
+		Replacements:     0,
+		EvictionObserved: false,
+	})
+	s32 := ProjectNodeFailureOutcome(NodeFailureOutcome{
+		FailedNodeNoLive: true,
+		HealthyNodeLive:  1,
+		Replacements:     1,
+		EvictionObserved: true,
+	})
+	if err := CompareEquiv("S31-proj", s31, s31); err != nil {
+		t.Fatalf("CompareEquiv(S31 identical): %v", err)
+	}
+	if err := CompareEquiv("S32-proj", s32, s32); err != nil {
+		t.Fatalf("CompareEquiv(S32 identical): %v", err)
+	}
+	if err := CompareEquiv("S31-vs-S32", s31, s32); err == nil || !strings.Contains(err.Error(), "replacements") || !strings.Contains(err.Error(), "evictionObserved") {
+		t.Fatalf("CompareEquiv(S31 vs S32) = %v, want replacements and evictionObserved mismatch", err)
+	}
+	churn := ProjectNodeFailureOutcome(NodeFailureOutcome{
+		FailedNodeNoLive: true,
+		HealthyNodeLive:  1,
+		Replacements:     4,
+		EvictionObserved: true,
+	})
+	if err := CompareEquiv("S32-churn", s32, churn); err == nil || !strings.Contains(err.Error(), "replacements") {
+		t.Fatalf("CompareEquiv(S32 vs churn) = %v, want replacements mismatch", err)
+	}
+}
+
 func TestEventuallyAndConsistentlyWithFakeClock(t *testing.T) {
 	t.Run("Eventually converges on FakeClock", func(t *testing.T) {
 		clk := sim.NewFakeClock(time.Time{})
