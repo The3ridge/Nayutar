@@ -3303,7 +3303,7 @@ func TestK8sDiff_S28_NoPolicyDefaultAllowVsDefaultDeny_DivergeSpec(t *testing.T)
 func newKWOKNode(t *testing.T, k8s *K8sClient, prefix string) string {
 	t.Helper()
 	name := newIsolatedName(prefix)
-	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 20*time.Second)
+	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 30*time.Second)
 	defer cancel()
 	if err := k8s.CreateKWOKNode(ctx, name); err != nil {
 		t.Fatalf("create KWOK node %s: %v", name, err)
@@ -3311,8 +3311,14 @@ func newKWOKNode(t *testing.T, k8s *K8sClient, prefix string) string {
 	t.Cleanup(func() {
 		cctx, ccancel := sim.WithTimeout(context.Background(), k8s.Clock(), 15*time.Second)
 		defer ccancel()
-		_ = k8s.DeleteNode(cctx, name)
+		_ = k8s.ClearKWOKNodeNotReady(cctx, name)
+		if err := k8s.DeleteNode(cctx, name); err != nil {
+			t.Errorf("cleanup delete KWOK node %s: %v", name, err)
+		}
 	})
+	if err := k8s.WaitKWOKNodeReady(ctx, name, 25*time.Second); err != nil {
+		t.Fatalf("wait KWOK node %s ready: %v", name, err)
+	}
 	return name
 }
 
@@ -3562,17 +3568,371 @@ func TestK8sDiff_S30_UnitLifecycleRunExitCodeAndStop(t *testing.T) {
 	}
 }
 
+const (
+	kwokQuiescenceWindow    = 5 * time.Second
+	nayutarConfirmReconcile = 3
+)
+
+func diagKWOKNodesAndPods(ctx context.Context, k8s *K8sClient, ns string, nodes []string) string {
+	dctx, cancel := sim.WithTimeout(ctx, k8s.Clock(), 10*time.Second)
+	defer cancel()
+	var parts []string
+	for _, n := range nodes {
+		obj, _, err := k8s.Get(dctx, "/api/v1/nodes/"+url.PathEscape(n))
+		if err != nil {
+			parts = append(parts, fmt.Sprintf("node[%s]=err(%v)", n, err))
+		} else {
+			parts = append(parts, fmt.Sprintf("node[%s]=(%s)", n, K8sNodeStatusSummary(obj)))
+		}
+	}
+	list, _, err := k8s.List(dctx, "/api/v1/namespaces/"+url.PathEscape(ns)+"/pods", nil)
+	if err != nil {
+		parts = append(parts, fmt.Sprintf("pods=err(%v)", err))
+	} else if items, ok := list["items"].([]any); ok {
+		for _, it := range items {
+			m, _ := it.(map[string]any)
+			parts = append(parts, K8sPodDisruptionTargetSummary(m))
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
+type k8sPodWatchObservation struct {
+	replacements     int64
+	evictionObserved bool
+}
+
+// watchK8sPodsUntilQuiet consumes a raw Pod watch stream until triggerDone returns
+// true AND the stream remains silent for quietWindow. It records replacement pod
+// UIDs (distinct UIDs != baseUID) and DisruptionTarget=True(DeletionByTaintManager)
+// MODIFIED events occurring before DELETED (ADR 0060, ADR 0061).
+func watchK8sPodsUntilQuiet(
+	ctx context.Context,
+	clock sim.Clock,
+	stream *K8sWatchStream,
+	baseUID string,
+	quietWindow time.Duration,
+	triggerDone func(ev K8sWatchEvent) bool,
+) (k8sPodWatchObservation, error) {
+	evCh := make(chan K8sWatchEvent, 32)
+	errCh := make(chan error, 1)
+	go func() {
+		defer close(evCh)
+		for {
+			ev, ok := stream.Next()
+			if !ok {
+				errCh <- stream.Err()
+				return
+			}
+			select {
+			case evCh <- ev:
+			case <-ctx.Done():
+				errCh <- ctx.Err()
+				return
+			}
+		}
+	}()
+
+	uidNorm := NewUIDNormalizer()
+	deletedUIDs := make(map[string]bool)
+	var obs k8sPodWatchObservation
+	triggered := false
+
+	var quietCh <-chan time.Time
+	var quietTimer sim.Timer
+	stopTimer := func() {
+		if quietTimer != nil {
+			quietTimer.Stop()
+			quietTimer = nil
+		}
+		quietCh = nil
+	}
+	resetTimer := func() {
+		stopTimer()
+		if tc, ok := clock.(sim.TimerClock); ok {
+			quietTimer = tc.NewTimer(quietWindow)
+			quietCh = quietTimer.C()
+		} else {
+			quietCh = clock.After(quietWindow)
+		}
+	}
+	defer stopTimer()
+
+	for {
+		select {
+		case <-ctx.Done():
+			return obs, ctx.Err()
+		case <-quietCh:
+			return obs, nil
+		case ev, ok := <-evCh:
+			if !ok {
+				serr := <-errCh
+				if serr != nil {
+					return obs, serr
+				}
+				return obs, errors.New("k8sdiff: pod watch closed before quiescence")
+			}
+			if ev.Type == "BOOKMARK" {
+				continue
+			}
+			uid := K8sMetaString(ev.Object, "uid")
+			if uid != "" && uid != baseUID {
+				uidNorm.Normalize(uid)
+			}
+			switch ev.Type {
+			case "MODIFIED":
+				if !deletedUIDs[uid] {
+					dtStatus, dtReason := K8sConditionStatusAndReason(ev.Object, "DisruptionTarget")
+					if dtStatus == "True" && dtReason == "DeletionByTaintManager" {
+						obs.evictionObserved = true
+					}
+				}
+			case "DELETED":
+				if uid != "" {
+					deletedUIDs[uid] = true
+				}
+			}
+			obs.replacements = int64(uidNorm.Count())
+			if !triggered && triggerDone(ev) {
+				triggered = true
+			}
+			if triggered {
+				resetTimer()
+			}
+		}
+	}
+}
+
+func countK8sLivePodsByNode(list map[string]any, failedNode, healthyNode string) (failedNoLive bool, healthyLive int64) {
+	var failedLive int64
+	if items, ok := list["items"].([]any); ok {
+		for _, it := range items {
+			m, _ := it.(map[string]any)
+			if K8sMetaString(m, "deletionTimestamp") != "" {
+				continue
+			}
+			if K8sNestedString(m, "status", "phase") != "Running" {
+				continue
+			}
+			switch K8sNestedString(m, "spec", "nodeName") {
+			case failedNode:
+				failedLive++
+			case healthyNode:
+				healthyLive++
+			}
+		}
+	}
+	return failedLive == 0, healthyLive
+}
+
+// runNayutarNodeFailureOutcome executes the Nayutar side of S31 (prePlaceOnFailed=false,
+// grantEviction=false) or S32 (prePlaceOnFailed=true, grantEviction=true) for one
+// lexicographic node ordering and projects the watch history + final unit state into
+// ADR 0061 quantities (a), (b), (d), and (e).
+func runNayutarNodeFailureOutcome(
+	t *testing.T,
+	ctx context.Context,
+	tenantName string,
+	failedNode string,
+	healthyNode string,
+	prePlaceOnFailed bool,
+	grantEviction bool,
+) NodeFailureOutcome {
+	t.Helper()
+	nh := newNayutarHarness(t, watchcache.Config{})
+	nh.registerTenant(t, tenantName)
+	nc := nh.clientFor("user:alice")
+	wlClient, plClient := nh.newControllerClients(t, tenantName)
+
+	var unitName string
+	var initialEpoch int64
+
+	if prePlaceOnFailed {
+		unitName = "evict-0"
+		if _, err := nc.Create(ctx, tenantName, work.GroupWork, work.KindWorkload, workloadEnvelope("evict", nil, 1, busyboxImage(), "", 0)); err != nil {
+			t.Fatalf("nayutar create workload (%s): %v", tenantName, err)
+		}
+		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, tenantName, "evict"); err != nil {
+			t.Fatalf("ExecuteWorkloadReconcile (%s): %v", tenantName, err)
+		}
+		initRec, err := nh.liveness.Register(ctx, failedNode, "rack-1", 100)
+		if err != nil {
+			t.Fatalf("register %s: %v", failedNode, err)
+		}
+		if _, err := nh.liveness.SetReady(ctx, initRec, 101); err != nil {
+			t.Fatalf("ready %s: %v", failedNode, err)
+		}
+		if err := controller.ExecutePlacementReconcile(ctx, plClient, tenantName, unitName); err != nil {
+			t.Fatalf("initial ExecutePlacementReconcile (%s): %v", tenantName, err)
+		}
+		altRec, err := nh.liveness.Register(ctx, healthyNode, "rack-1", 102)
+		if err != nil {
+			t.Fatalf("register %s: %v", healthyNode, err)
+		}
+		if _, err := nh.liveness.SetReady(ctx, altRec, 103); err != nil {
+			t.Fatalf("ready %s: %v", healthyNode, err)
+		}
+		initialEpoch = 1
+	} else {
+		unitName = "placed"
+		uSpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
+			Template: work.ContainerTemplate{Image: busyboxImage()},
+		})
+		if err != nil {
+			t.Fatalf("EncodeUnitSpec: %v", err)
+		}
+		unitDoc := lkal.Record{Fields: []lkal.Field{
+			{Key: "meta", Value: metaRecord(work.GroupWork, work.KindUnit, unitName, nil, "", 0)},
+			{Key: "spec", Value: uSpecRec},
+		}}
+		if _, err := nc.Create(ctx, tenantName, work.GroupWork, work.KindUnit, unitDoc); err != nil {
+			t.Fatalf("nayutar create unit (%s): %v", tenantName, err)
+		}
+		recF, err := nh.liveness.Register(ctx, failedNode, "rack-1", 100)
+		if err != nil {
+			t.Fatalf("register %s: %v", failedNode, err)
+		}
+		if _, err := nh.liveness.SetReady(ctx, recF, 101); err != nil {
+			t.Fatalf("ready %s: %v", failedNode, err)
+		}
+		recF, err = nh.liveness.Get(ctx, failedNode)
+		if err != nil {
+			t.Fatalf("get %s: %v", failedNode, err)
+		}
+		if _, err := nh.liveness.SetNotReady(ctx, recF, 102); err != nil {
+			t.Fatalf("notready %s: %v", failedNode, err)
+		}
+		recH, err := nh.liveness.Register(ctx, healthyNode, "rack-1", 100)
+		if err != nil {
+			t.Fatalf("register %s: %v", healthyNode, err)
+		}
+		if _, err := nh.liveness.SetReady(ctx, recH, 101); err != nil {
+			t.Fatalf("ready %s: %v", healthyNode, err)
+		}
+		initialEpoch = 0
+	}
+
+	// Prime the unit watch cache and open a raw watch BEFORE the departure point (ADR 0061).
+	preList, err := nc.List(ctx, tenantName, work.GroupWork, work.KindUnit, resource.ListOptions{})
+	if err != nil {
+		t.Fatalf("nayutar pre-watch list (%s): %v", tenantName, err)
+	}
+	wctx, wcancel := sim.WithTimeout(ctx, sim.RealClock(), 15*time.Second)
+	defer wcancel()
+	uStream, err := nc.Watch(wctx, tenantName, work.GroupWork, work.KindUnit, wire.WatchOptions{
+		FromRev: preList.Revision + 1,
+	})
+	if err != nil {
+		t.Fatalf("nayutar unit watch (%s): %v", tenantName, err)
+	}
+	defer func() { _ = uStream.Close() }()
+
+	if prePlaceOnFailed {
+		failedRec, err := nh.liveness.Get(ctx, failedNode)
+		if err != nil {
+			t.Fatalf("get failed node %s: %v", failedNode, err)
+		}
+		if _, err := nh.liveness.SetNotReady(ctx, failedRec, 110); err != nil {
+			t.Fatalf("SetNotReady %s: %v", failedNode, err)
+		}
+		if grantEviction {
+			failedRec, err = nh.liveness.Get(ctx, failedNode)
+			if err != nil {
+				t.Fatalf("get failed node %s (2): %v", failedNode, err)
+			}
+			out, err := nh.liveness.GrantEviction(ctx, failedRec, 112, 2)
+			if err != nil || out != liveness.Committed {
+				t.Fatalf("GrantEviction(%s) outcome=%v err=%v", failedNode, out, err)
+			}
+		}
+	}
+
+	// Run departure reconcile + K=3 confirmation reconciles (ADR 0061 Decision 5).
+	for i := 0; i < 1+nayutarConfirmReconcile; i++ {
+		if err := controller.ExecutePlacementReconcile(ctx, plClient, tenantName, unitName); err != nil {
+			t.Fatalf("ExecutePlacementReconcile[%d] (%s): %v", i, tenantName, err)
+		}
+	}
+	if wlClient.ScopeViolations() != 0 || plClient.ScopeViolations() != 0 {
+		t.Fatalf("scope violations (%s): workload=%d placement=%d", tenantName, wlClient.ScopeViolations(), plClient.ScopeViolations())
+	}
+
+	// Catch-up List advances the watch cache closed revision past the final unit write.
+	if _, err := nc.List(ctx, tenantName, work.GroupWork, work.KindUnit, resource.ListOptions{}); err != nil {
+		t.Fatalf("nayutar post-reconcile list (%s): %v", tenantName, err)
+	}
+	uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: unitName}
+	finalDoc, err := nc.Get(ctx, tenantName, uObj, 0)
+	if err != nil {
+		t.Fatalf("nayutar get final unit (%s): %v", tenantName, err)
+	}
+	_, finalRev, _, _ := nayutarMeta(finalDoc)
+
+	prevEpoch := initialEpoch
+	var replacements int64
+	evictionObserved := false
+	if finalRev > int64(preList.Revision) {
+		for {
+			ev, ok := uStream.Next()
+			if !ok {
+				t.Fatalf("nayutar unit watch ended before rev %d: %v", finalRev, uStream.Err())
+			}
+			if ev.Type == wire.EventBookmark {
+				continue
+			}
+			if ev.Type == wire.EventPut && ev.Object != nil {
+				if specRec, ok := recRecord(*ev.Object, "spec"); ok {
+					if uSpec, err := work.DecodeUnitSpec(specRec); err == nil && uSpec.Placement != nil {
+						curEpoch := uSpec.Placement.Epoch
+						if prevEpoch > 0 && curEpoch != prevEpoch {
+							replacements++
+						}
+						prevEpoch = curEpoch
+					}
+				}
+				if statusRec, ok := recRecord(*ev.Object, "status"); ok {
+					if uStatus, err := work.DecodeUnitStatus(statusRec); err == nil {
+						if evCond, ok := uStatus.Conditions[work.ConditionEvicted]; ok &&
+							evCond.State == "true" && evCond.Reason == "ReassignedAfterEviction" {
+							evictionObserved = true
+						}
+					}
+				}
+			}
+			if int64(ev.Revision) >= finalRev {
+				break
+			}
+		}
+	}
+
+	finalSpecRec, _ := recRecord(finalDoc, "spec")
+	finalUnitSpec, err := work.DecodeUnitSpec(finalSpecRec)
+	if err != nil {
+		t.Fatalf("DecodeUnitSpec(final %s): %v", tenantName, err)
+	}
+	var assigned string
+	if finalUnitSpec.Placement != nil {
+		assigned = finalUnitSpec.Placement.Node
+	}
+	var healthyLive int64
+	if assigned == healthyNode {
+		healthyLive = 1
+	}
+	return NodeFailureOutcome{
+		FailedNodeNoLive: assigned != failedNode,
+		HealthyNodeLive:  healthyLive,
+		Replacements:     replacements,
+		EvictionObserved: evictionObserved,
+	}
+}
+
 func TestK8sDiff_S31_KWOKFakeNodeTaintPlacement(t *testing.T) {
 	k8s := mustK8sClient(t)
-	nh := newNayutarHarness(t, watchcache.Config{})
 	ns := newIsolatedNamespace(t, k8s, "s31", nil)
-	nh.registerTenant(t, ns)
-	nc := nh.clientFor("user:alice")
-	_, plClient := nh.newControllerClients(t, ns)
-	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 45*time.Second)
+	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 75*time.Second)
 	defer cancel()
 
-	// Create 2 KWOK fake nodes; mark nodeA NotReady (unschedulable) and nodeB Ready.
+	// Create 2 KWOK fake nodes (both Running, Ready=True, no admission not-ready taint).
 	nodeA := newKWOKNode(t, k8s, "s31a")
 	nodeB := newKWOKNode(t, k8s, "s31b")
 	poolLabel := ns
@@ -3583,9 +3943,31 @@ func TestK8sDiff_S31_KWOKFakeNodeTaintPlacement(t *testing.T) {
 			t.Fatalf("label node %s: %v", n, err)
 		}
 	}
-	if err := k8s.SetKWOKNodeStatus(ctx, nodeA, "False", true); err != nil {
-		t.Fatalf("set nodeA NotReady: %v", err)
+
+	// Drive nodeA NotReady via KWOK's upstream node-not-ready chaos Stage and wait for
+	// Ready=False(nodeFailed) + kube-controller-manager's not-ready:NoSchedule taint (ADR 0060).
+	if err := k8s.MarkKWOKNodeNotReady(ctx, nodeA); err != nil {
+		t.Fatalf("mark nodeA not-ready label: %v", err)
 	}
+	if err := k8s.WaitKWOKNodeFailedWithNoSchedule(ctx, nodeA, 25*time.Second); err != nil {
+		t.Fatalf("wait nodeA failed+NoSchedule (%s): %v", diagKWOKNodesAndPods(ctx, k8s, ns, []string{nodeA, nodeB}), err)
+	}
+
+	// Open raw Pod Watch before creating the Pod (ADR 0061).
+	podsBase := "/api/v1/namespaces/" + ns + "/pods"
+	initList, _, err := k8s.List(ctx, podsBase, nil)
+	if err != nil {
+		t.Fatalf("k8s list pods: %v", err)
+	}
+	wctx, wcancel := sim.WithTimeout(ctx, k8s.Clock(), 35*time.Second)
+	defer wcancel()
+	podStream, _, err := k8s.WatchRaw(wctx, podsBase, url.Values{
+		"resourceVersion": {K8sMetaString(initList, "resourceVersion")},
+	})
+	if err != nil {
+		t.Fatalf("k8s watch pods: %v", err)
+	}
+	defer func() { _ = podStream.Close() }()
 
 	uSpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
 		Template: work.ContainerTemplate{Image: busyboxImage()},
@@ -3606,94 +3988,64 @@ func TestK8sDiff_S31_KWOKFakeNodeTaintPlacement(t *testing.T) {
 	podMap["spec"].(map[string]any)["tolerations"] = []map[string]any{
 		{"key": "kwok.x-k8s.io/node", "operator": "Exists", "effect": "NoSchedule"},
 	}
-	if _, _, err := k8s.Create(ctx, "/api/v1/namespaces/"+ns+"/pods", podMap); err != nil {
+	createdPod, _, err := k8s.Create(ctx, podsBase, podMap)
+	if err != nil {
 		t.Fatalf("k8s create pod: %v", err)
 	}
-	var kPodObj map[string]any
-	if err := Eventually(ctx, k8s.Clock(), 25*time.Second, 250*time.Millisecond, func(pctx context.Context) (bool, error) {
-		obj, _, err := k8s.Get(pctx, "/api/v1/namespaces/"+ns+"/pods/placed")
-		if err != nil {
-			return false, err
-		}
-		if K8sNestedString(obj, "spec", "nodeName") == "" {
-			return false, nil
-		}
-		kPodObj = obj
-		return true, nil
-	}); err != nil {
-		t.Fatalf("k8s wait pod scheduled: %v", err)
+	createdUID := K8sMetaString(createdPod, "uid")
+
+	// Wait until Pod is Running on any node AND watch is quiet for kwokQuiescenceWindow.
+	obs, err := watchK8sPodsUntilQuiet(wctx, k8s.Clock(), podStream, createdUID, kwokQuiescenceWindow, func(ev K8sWatchEvent) bool {
+		return K8sMetaString(ev.Object, "uid") == createdUID &&
+			K8sNestedString(ev.Object, "spec", "nodeName") != "" &&
+			K8sNestedString(ev.Object, "status", "phase") == "Running"
+	})
+	if err != nil {
+		t.Fatalf("k8s wait pod running+quiescence (%s): %v", diagKWOKNodesAndPods(ctx, k8s, ns, []string{nodeA, nodeB}), err)
 	}
-	// Project the scheduled Kubernetes Pod back into a Nayutar unit envelope via k8smap.FromKRM.
+	_ = podStream.Close()
+
+	// Verify k8smap.FromKRM projection on the scheduled Pod and read post-quiescence counts.
+	kPodObj, _, err := k8s.Get(ctx, podsBase+"/placed")
+	if err != nil {
+		t.Fatalf("k8s get placed pod: %v", err)
+	}
 	kProj := projectPodSpecViaK8sMap(t, kPodObj)
 	kSpecRec, _ := recRecord(kProj.Doc, "spec")
-	kUnitSpec, err := work.DecodeUnitSpec(kSpecRec)
-	if err != nil || kUnitSpec.Placement == nil {
+	if kUnitSpec, err := work.DecodeUnitSpec(kSpecRec); err != nil || kUnitSpec.Placement == nil {
 		t.Fatalf("DecodeUnitSpec(projected k8s pod): spec=%+v err=%v", kUnitSpec, err)
 	}
-	kAssigned := kUnitSpec.Placement.Node
+	finalList, _, err := k8s.List(ctx, podsBase, nil)
+	if err != nil {
+		t.Fatalf("k8s list final pods: %v", err)
+	}
+	kFailedNoLive, kHealthyLive := countK8sLivePodsByNode(finalList, nodeA, nodeB)
+	kRes := ProjectNodeFailureOutcome(NodeFailureOutcome{
+		FailedNodeNoLive: kFailedNoLive,
+		HealthyNodeLive:  kHealthyLive,
+		Replacements:     obs.replacements,
+		EvictionObserved: obs.evictionObserved,
+	})
 
-	// Nayutar: create work.nayutar/unit, register nodeA (NotReady) and nodeB (Ready),
-	// and execute core/controller.ExecutePlacementReconcile.
-	uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "placed"}
-	if _, err := nc.Create(ctx, ns, work.GroupWork, work.KindUnit, unitDoc); err != nil {
-		t.Fatalf("nayutar create unit: %v", err)
-	}
-	recA, err := nh.liveness.Register(ctx, nodeA, "rack-1", 100)
-	if err != nil {
-		t.Fatalf("register nodeA: %v", err)
-	}
-	if _, err := nh.liveness.SetReady(ctx, recA, 101); err != nil {
-		t.Fatalf("ready nodeA: %v", err)
-	}
-	recA, err = nh.liveness.Get(ctx, nodeA)
-	if err != nil {
-		t.Fatalf("get nodeA: %v", err)
-	}
-	if _, err := nh.liveness.SetNotReady(ctx, recA, 102); err != nil {
-		t.Fatalf("notready nodeA: %v", err)
-	}
-	recB, err := nh.liveness.Register(ctx, nodeB, "rack-1", 100)
-	if err != nil {
-		t.Fatalf("register nodeB: %v", err)
-	}
-	if _, err := nh.liveness.SetReady(ctx, recB, 101); err != nil {
-		t.Fatalf("ready nodeB: %v", err)
-	}
-	if err := controller.ExecutePlacementReconcile(ctx, plClient, ns, "placed"); err != nil {
-		t.Fatalf("ExecutePlacementReconcile: %v", err)
-	}
-	if plClient.ScopeViolations() != 0 {
-		t.Fatalf("placement controller scope violations = %d, want 0", plClient.ScopeViolations())
-	}
-	nPlacedDoc, err := nc.Get(ctx, ns, uObj, 0)
-	if err != nil {
-		t.Fatalf("nayutar get placed unit: %v", err)
-	}
-	nSpecRec, _ := recRecord(nPlacedDoc, "spec")
-	nUnitSpec, err := work.DecodeUnitSpec(nSpecRec)
-	if err != nil || nUnitSpec.Placement == nil {
-		t.Fatalf("DecodeUnitSpec(nayutar unit): spec=%+v err=%v", nUnitSpec, err)
-	}
+	// Nayutar side: run BOTH lexicographic orderings (failed-first and failed-last, ADR 0061 Decision 2).
+	nFirst := ProjectNodeFailureOutcome(runNayutarNodeFailureOutcome(t, ctx, ns+"-ff", "node-a", "node-b", false, false))
+	nLast := ProjectNodeFailureOutcome(runNayutarNodeFailureOutcome(t, ctx, ns+"-fl", "node-z", "node-b", false, false))
 
-	if err := CompareEquiv("S31",
-		CanonicalResult{Status: "placed", Object: &CanonicalObject{Name: "placed", AssignedNode: kAssigned}},
-		CanonicalResult{Status: "placed", Object: &CanonicalObject{Name: "placed", AssignedNode: nUnitSpec.Placement.Node}},
-	); err != nil {
-		t.Fatal(err)
+	if err := CompareEquiv("S31-failed-first", kRes, nFirst); err != nil {
+		t.Fatalf("%v (%s)", err, diagKWOKNodesAndPods(ctx, k8s, ns, []string{nodeA, nodeB}))
+	}
+	if err := CompareEquiv("S31-failed-last", kRes, nLast); err != nil {
+		t.Fatalf("%v (%s)", err, diagKWOKNodesAndPods(ctx, k8s, ns, []string{nodeA, nodeB}))
 	}
 }
 
 func TestK8sDiff_S32_KWOKNodeNotReadyEvictionAndReplacement(t *testing.T) {
 	k8s := mustK8sClient(t)
-	nh := newNayutarHarness(t, watchcache.Config{})
 	ns := newIsolatedNamespace(t, k8s, "s32", nil)
-	nh.registerTenant(t, ns)
-	nc := nh.clientFor("user:alice")
-	wlClient, plClient := nh.newControllerClients(t, ns)
-	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 60*time.Second)
+	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 95*time.Second)
 	defer cancel()
 
-	// Two KWOK nodes in isolated pool; ReplicaSet (replicas=1) with tolerationSeconds=2.
+	// Two KWOK nodes (both Running, Ready=True, no admission not-ready taint).
 	nodeA := newKWOKNode(t, k8s, "s32a")
 	nodeB := newKWOKNode(t, k8s, "s32b")
 	poolLabel := ns
@@ -3732,9 +4084,10 @@ func TestK8sDiff_S32_KWOKNodeNotReadyEvictionAndReplacement(t *testing.T) {
 	}
 
 	// Wait until initial Pod is Running on one of the 2 KWOK nodes.
-	var initialNode string
+	podsBase := "/api/v1/namespaces/" + ns + "/pods"
+	var initialNode, initialPodUID, watchStartRV string
 	if err := Eventually(ctx, k8s.Clock(), 25*time.Second, 250*time.Millisecond, func(pctx context.Context) (bool, error) {
-		list, _, err := k8s.List(pctx, "/api/v1/namespaces/"+ns+"/pods", url.Values{"labelSelector": {"app=s32"}})
+		list, _, err := k8s.List(pctx, podsBase, url.Values{"labelSelector": {"app=s32"}})
 		if err != nil {
 			return false, err
 		}
@@ -3744,124 +4097,74 @@ func TestK8sDiff_S32_KWOKNodeNotReadyEvictionAndReplacement(t *testing.T) {
 			if K8sNestedString(m, "status", "phase") == "Running" {
 				if n := K8sNestedString(m, "spec", "nodeName"); n != "" {
 					initialNode = n
+					initialPodUID = K8sMetaString(m, "uid")
+					watchStartRV = K8sMetaString(list, "resourceVersion")
 					return true, nil
 				}
 			}
 		}
 		return false, nil
 	}); err != nil {
-		t.Fatalf("k8s wait initial running pod: %v", err)
+		t.Fatalf("k8s wait initial running pod (%s): %v", diagKWOKNodesAndPods(ctx, k8s, ns, []string{nodeA, nodeB}), err)
+	}
+	failedNode := initialNode
+	healthyNode := nodeB
+	if failedNode == nodeB {
+		healthyNode = nodeA
 	}
 
-	// Mark the hosting node NotReady with NoExecute taint; wait for replacement pod on the healthy alternate node.
-	if err := k8s.SetKWOKNodeStatus(ctx, initialNode, "False", true); err != nil {
-		t.Fatalf("mark %s NotReady: %v", initialNode, err)
+	// Open raw Pod Watch BEFORE applying the KWOK chaos label (ADR 0060, ADR 0061).
+	wctx, wcancel := sim.WithTimeout(ctx, k8s.Clock(), 60*time.Second)
+	defer wcancel()
+	podStream, _, err := k8s.WatchRaw(wctx, podsBase, url.Values{
+		"resourceVersion": {watchStartRV},
+		"labelSelector":   {"app=s32"},
+	})
+	if err != nil {
+		t.Fatalf("k8s watch pods: %v", err)
 	}
-	var replacementNode string
-	if err := Eventually(ctx, k8s.Clock(), 35*time.Second, 300*time.Millisecond, func(pctx context.Context) (bool, error) {
-		list, _, err := k8s.List(pctx, "/api/v1/namespaces/"+ns+"/pods", url.Values{"labelSelector": {"app=s32"}})
-		if err != nil {
-			return false, err
+	defer func() { _ = podStream.Close() }()
+
+	// Drive failedNode NotReady via KWOK's upstream node-not-ready chaos Stage (ADR 0060).
+	if err := k8s.MarkKWOKNodeNotReady(ctx, failedNode); err != nil {
+		t.Fatalf("mark %s not-ready label: %v", failedNode, err)
+	}
+
+	// Wait only on non-circular conditions (ADR 0061 Decision 5):
+	// (i) old Pod observed DELETED (or deletionTimestamp set) on raw Watch, AND
+	// (ii) Pod watch stays silent for kwokQuiescenceWindow.
+	obs, err := watchK8sPodsUntilQuiet(wctx, k8s.Clock(), podStream, initialPodUID, kwokQuiescenceWindow, func(ev K8sWatchEvent) bool {
+		if K8sMetaString(ev.Object, "uid") != initialPodUID {
+			return false
 		}
-		items, _ := list["items"].([]any)
-		for _, it := range items {
-			m, _ := it.(map[string]any)
-			if K8sMetaString(m, "deletionTimestamp") != "" {
-				continue
-			}
-			n := K8sNestedString(m, "spec", "nodeName")
-			if n != "" && n != initialNode && K8sNestedString(m, "status", "phase") == "Running" {
-				replacementNode = n
-				return true, nil
-			}
-		}
-		return false, nil
-	}); err != nil {
-		t.Fatalf("k8s wait eviction & replacement away from %s: %v", initialNode, err)
+		return ev.Type == "DELETED" || K8sMetaString(ev.Object, "deletionTimestamp") != ""
+	})
+	if err != nil {
+		t.Fatalf("k8s wait eviction+quiescence away from %s (%s): %v", failedNode, diagKWOKNodesAndPods(ctx, k8s, ns, []string{failedNode, healthyNode}), err)
 	}
+	_ = podStream.Close()
 
-	// Nayutar: drive the 2-layer controllers (workload -> unit, placement -> evict & re-place)
-	// mirroring the exact same initialNode failing and replacement onto the healthy alternate node.
-	if _, err := nc.Create(ctx, ns, work.GroupWork, work.KindWorkload, workloadEnvelope("evict", nil, 1, busyboxImage(), "", 0)); err != nil {
-		t.Fatalf("nayutar create workload: %v", err)
-	}
-	if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, ns, "evict"); err != nil {
-		t.Fatalf("ExecuteWorkloadReconcile: %v", err)
-	}
-	altNode := nodeB
-	if initialNode == nodeB {
-		altNode = nodeA
-	}
-	// Register initialNode first so initial placement binds evict-0 onto initialNode (epoch=1).
-	initRec, err := nh.liveness.Register(ctx, initialNode, "rack-1", 100)
+	finalList, _, err := k8s.List(ctx, podsBase, url.Values{"labelSelector": {"app=s32"}})
 	if err != nil {
-		t.Fatalf("register %s: %v", initialNode, err)
+		t.Fatalf("k8s list final pods: %v", err)
 	}
-	if _, err := nh.liveness.SetReady(ctx, initRec, 101); err != nil {
-		t.Fatalf("ready %s: %v", initialNode, err)
-	}
-	if err := controller.ExecutePlacementReconcile(ctx, plClient, ns, "evict-0"); err != nil {
-		t.Fatalf("initial ExecutePlacementReconcile: %v", err)
-	}
-	altRec, err := nh.liveness.Register(ctx, altNode, "rack-1", 102)
-	if err != nil {
-		t.Fatalf("register %s: %v", altNode, err)
-	}
-	if _, err := nh.liveness.SetReady(ctx, altRec, 103); err != nil {
-		t.Fatalf("ready %s: %v", altNode, err)
-	}
+	kFailedNoLive, kHealthyLive := countK8sLivePodsByNode(finalList, failedNode, healthyNode)
+	kRes := ProjectNodeFailureOutcome(NodeFailureOutcome{
+		FailedNodeNoLive: kFailedNoLive,
+		HealthyNodeLive:  kHealthyLive,
+		Replacements:     obs.replacements,
+		EvictionObserved: obs.evictionObserved,
+	})
 
-	failedRec, err := nh.liveness.Get(ctx, initialNode)
-	if err != nil {
-		t.Fatalf("get failed node: %v", err)
-	}
-	if _, err := nh.liveness.SetNotReady(ctx, failedRec, 110); err != nil {
-		t.Fatalf("SetNotReady: %v", err)
-	}
-	failedRec, err = nh.liveness.Get(ctx, initialNode)
-	if err != nil {
-		t.Fatalf("get failed node 2: %v", err)
-	}
-	out, err := nh.liveness.GrantEviction(ctx, failedRec, 112, 2)
-	if err != nil || out != liveness.Committed {
-		t.Fatalf("GrantEviction outcome=%v err=%v", out, err)
-	}
-	if err := controller.ExecutePlacementReconcile(ctx, plClient, ns, "evict-0"); err != nil {
-		t.Fatalf("eviction ExecutePlacementReconcile: %v", err)
-	}
-	if wlClient.ScopeViolations() != 0 || plClient.ScopeViolations() != 0 {
-		t.Fatalf("scope violations: workload=%d placement=%d", wlClient.ScopeViolations(), plClient.ScopeViolations())
-	}
-	uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "evict-0"}
-	nUnitDoc, err := nc.Get(ctx, ns, uObj, 0)
-	if err != nil {
-		t.Fatalf("get evict-0: %v", err)
-	}
-	nSpecRec, _ := recRecord(nUnitDoc, "spec")
-	nUnitSpec, err := work.DecodeUnitSpec(nSpecRec)
-	if err != nil || nUnitSpec.Placement == nil {
-		t.Fatalf("DecodeUnitSpec(evict-0): spec=%+v err=%v", nUnitSpec, err)
-	}
-	nStatusRec, _ := recRecord(nUnitDoc, "status")
-	nUnitStatus, err := work.DecodeUnitStatus(nStatusRec)
-	if err != nil {
-		t.Fatalf("DecodeUnitStatus(evict-0): %v", err)
-	}
-	evictedCond := nUnitStatus.Conditions[work.ConditionEvicted].State == "true"
+	// Nayutar side: run BOTH lexicographic orderings (failed-first and failed-last, ADR 0061 Decision 2).
+	nFirst := ProjectNodeFailureOutcome(runNayutarNodeFailureOutcome(t, ctx, ns+"-ff", "node-a", "node-b", true, true))
+	nLast := ProjectNodeFailureOutcome(runNayutarNodeFailureOutcome(t, ctx, ns+"-fl", "node-z", "node-b", true, true))
 
-	if err := CompareEquiv("S32",
-		CanonicalResult{
-			Status: "evicted-and-replaced",
-			Flags:  map[string]bool{"evictedFromFailed": replacementNode != initialNode},
-			Object: &CanonicalObject{Name: "evict-unit", AssignedNode: replacementNode},
-		},
-		CanonicalResult{
-			Status: "evicted-and-replaced",
-			Flags:  map[string]bool{"evictedFromFailed": evictedCond && nUnitSpec.Placement.Epoch == 2 && nUnitSpec.Placement.Node != initialNode},
-			Object: &CanonicalObject{Name: "evict-unit", AssignedNode: nUnitSpec.Placement.Node},
-		},
-	); err != nil {
-		t.Fatal(err)
+	if err := CompareEquiv("S32-failed-first", kRes, nFirst); err != nil {
+		t.Fatalf("%v (%s)", err, diagKWOKNodesAndPods(ctx, k8s, ns, []string{failedNode, healthyNode}))
+	}
+	if err := CompareEquiv("S32-failed-last", kRes, nLast); err != nil {
+		t.Fatalf("%v (%s)", err, diagKWOKNodesAndPods(ctx, k8s, ns, []string{failedNode, healthyNode}))
 	}
 }
 
@@ -4027,5 +4330,21 @@ func TestK8sDiff_HarnessSelfCheck(t *testing.T) {
 	}
 	if ok, perr := badK8s.ProbeTCPFromPod(ctx, "default", "missing", "127.0.0.1", 8080); perr == nil || ok {
 		t.Fatalf("ProbeTCPFromPod(broken kubeconfig) = (%v, %v), want (false, non-nil error)", ok, perr)
+	}
+
+	// 6. Verify ADR 0061 Nayutar-side role-projected S31 and S32 outcomes in both lexicographic orderings.
+	wantS31 := NodeFailureOutcome{FailedNodeNoLive: true, HealthyNodeLive: 1, Replacements: 0, EvictionObserved: false}
+	wantS32 := NodeFailureOutcome{FailedNodeNoLive: true, HealthyNodeLive: 1, Replacements: 1, EvictionObserved: true}
+	if got := runNayutarNodeFailureOutcome(t, ctx, "sc-s31-ff", "node-a", "node-b", false, false); got != wantS31 {
+		t.Fatalf("S31 failed-first = %+v, want %+v", got, wantS31)
+	}
+	if got := runNayutarNodeFailureOutcome(t, ctx, "sc-s31-fl", "node-z", "node-b", false, false); got != wantS31 {
+		t.Fatalf("S31 failed-last = %+v, want %+v", got, wantS31)
+	}
+	if got := runNayutarNodeFailureOutcome(t, ctx, "sc-s32-ff", "node-a", "node-b", true, true); got != wantS32 {
+		t.Fatalf("S32 failed-first = %+v, want %+v", got, wantS32)
+	}
+	if got := runNayutarNodeFailureOutcome(t, ctx, "sc-s32-fl", "node-z", "node-b", true, true); got != wantS32 {
+		t.Fatalf("S32 failed-last = %+v, want %+v", got, wantS32)
 	}
 }

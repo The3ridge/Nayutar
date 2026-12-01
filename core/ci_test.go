@@ -1601,6 +1601,9 @@ func TestK8sDiffWorkflowMatchesADR0045(t *testing.T) {
 		`KWOK_VERSION: "v0.8.0"`,
 		"KWOK_SHA256: ",
 		"KWOK_STAGE_FAST_SHA256: ",
+		`KWOK_NODE_NOT_READY_SHA256: "ec9d5a1b97e99536e836b6c2df9409403ea43c49430bc0347329893d033f8977"`,
+		"156033d7df7ea0e09cea82b715fe566ea68aeeb4/kustomize/stage/node/chaos/node-not-ready.yaml",
+		`kubectl apply -f "${RUNNER_TEMP}/node-not-ready.yaml"`,
 		"KNP_SHA256: ",
 		"kube-network-policies",
 	} {

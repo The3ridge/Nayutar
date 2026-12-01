@@ -721,7 +721,13 @@ func (c *K8sClient) AssertNetworkPolicyDeniedConsistently(ctx context.Context, n
 	})
 }
 
-// CreateKWOKNode registers a fake KWOK node with the standard kwok.x-k8s.io/node=fake annotation and taint.
+// KWOKNodeNotReadyLabel selects a KWOK fake node for the upstream node-not-ready
+// chaos Stage (ADR 0060).
+const KWOKNodeNotReadyLabel = "node-not-ready.stage.kwok.x-k8s.io"
+
+// CreateKWOKNode registers a fake KWOK node with the standard kwok.x-k8s.io/node=fake
+// annotation and taint, leaving Ready/allocatable/phase initialization to KWOK's
+// node-initialize Stage (ADR 0060).
 func (c *K8sClient) CreateKWOKNode(ctx context.Context, name string) error {
 	_, _, err := c.Create(ctx, "/api/v1/nodes", map[string]any{
 		"apiVersion": "v1",
@@ -751,61 +757,184 @@ func (c *K8sClient) CreateKWOKNode(ctx context.Context, name string) error {
 			},
 		},
 	})
-	if err != nil {
-		return err
-	}
-	return c.SetKWOKNodeStatus(ctx, name, "True", false)
+	return err
 }
 
-// SetKWOKNodeStatus updates a KWOK fake node's Ready condition and optional not-ready:NoExecute taint.
-func (c *K8sClient) SetKWOKNodeStatus(ctx context.Context, name, readyStatus string, notReadyNoExecute bool) error {
-	taints := []map[string]any{
-		{
-			"effect": "NoSchedule",
-			"key":    "kwok.x-k8s.io/node",
-			"value":  "fake",
-		},
+// K8sConditionStatusAndReason returns the status and reason of condition condType.
+func K8sConditionStatusAndReason(obj map[string]any, condType string) (string, string) {
+	v, ok := K8sNested(obj, "status", "conditions")
+	if !ok {
+		return "", ""
 	}
-	if notReadyNoExecute {
-		taints = append(taints, map[string]any{
-			"effect": "NoExecute",
-			"key":    "node.kubernetes.io/not-ready",
-		})
+	list, ok := v.([]any)
+	if !ok {
+		return "", ""
 	}
-	if _, _, err := c.Patch(ctx, "/api/v1/nodes/"+url.PathEscape(name), nil, ContentTypeMergePatch, map[string]any{
-		"spec": map[string]any{
-			"taints": taints,
-		},
-	}); err != nil {
-		return err
+	for _, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		if s, _ := m["type"].(string); s == condType {
+			st, _ := m["status"].(string)
+			rs, _ := m["reason"].(string)
+			return st, rs
+		}
 	}
-	reason := "KubeletReady"
-	if readyStatus != "True" {
-		reason = "KubeletNotReady"
+	return "", ""
+}
+
+// K8sNodeHasTaint reports whether node obj carries a taint with key and effect.
+func K8sNodeHasTaint(obj map[string]any, key, effect string) bool {
+	v, ok := K8sNested(obj, "spec", "taints")
+	if !ok {
+		return false
 	}
-	_, _, err := c.Patch(ctx, "/api/v1/nodes/"+url.PathEscape(name)+"/status", nil, ContentTypeMergePatch, map[string]any{
-		"status": map[string]any{
-			"allocatable": map[string]string{
-				"cpu":    "4",
-				"memory": "8Gi",
-				"pods":   "110",
+	list, ok := v.([]any)
+	if !ok {
+		return false
+	}
+	for _, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			continue
+		}
+		k, _ := m["key"].(string)
+		eff, _ := m["effect"].(string)
+		if k == key && (effect == "" || eff == effect) {
+			return true
+		}
+	}
+	return false
+}
+
+// K8sNodeStatusSummary formats a node's phase, conditions, and taints for failure diagnostics.
+func K8sNodeStatusSummary(obj map[string]any) string {
+	if obj == nil {
+		return "node=<unavailable>"
+	}
+	phase := K8sNestedString(obj, "status", "phase")
+	var conds []string
+	if v, ok := K8sNested(obj, "status", "conditions"); ok {
+		if list, ok := v.([]any); ok {
+			for _, item := range list {
+				m, _ := item.(map[string]any)
+				typ, _ := m["type"].(string)
+				st, _ := m["status"].(string)
+				rs, _ := m["reason"].(string)
+				conds = append(conds, fmt.Sprintf("%s=%s(%s)", typ, st, rs))
+			}
+		}
+	}
+	var taints []string
+	if v, ok := K8sNested(obj, "spec", "taints"); ok {
+		if list, ok := v.([]any); ok {
+			for _, item := range list {
+				m, _ := item.(map[string]any)
+				k, _ := m["key"].(string)
+				eff, _ := m["effect"].(string)
+				taints = append(taints, fmt.Sprintf("%s:%s", k, eff))
+			}
+		}
+	}
+	return fmt.Sprintf("phase=%q conditions=[%s] taints=[%s]", phase, strings.Join(conds, ","), strings.Join(taints, ","))
+}
+
+// K8sPodDisruptionTargetSummary formats a Pod's nodeName, phase, deletionTimestamp,
+// and DisruptionTarget condition for S31/S32 failure diagnostics.
+func K8sPodDisruptionTargetSummary(obj map[string]any) string {
+	if obj == nil {
+		return "pod=<unavailable>"
+	}
+	dtStatus, dtReason := K8sConditionStatusAndReason(obj, "DisruptionTarget")
+	return fmt.Sprintf("pod=%s uid=%s node=%q phase=%q del=%q DisruptionTarget=%s(%s)",
+		K8sMetaString(obj, "name"),
+		K8sMetaString(obj, "uid"),
+		K8sNestedString(obj, "spec", "nodeName"),
+		K8sNestedString(obj, "status", "phase"),
+		K8sMetaString(obj, "deletionTimestamp"),
+		dtStatus, dtReason,
+	)
+}
+
+// WaitKWOKNodeReady waits until KWOK's node-initialize Stage marks the fake node
+// Running + Ready=True and kube-controller-manager removes the admission not-ready taint.
+func (c *K8sClient) WaitKWOKNodeReady(ctx context.Context, name string, timeout time.Duration) error {
+	var lastObj map[string]any
+	apiPath := "/api/v1/nodes/" + url.PathEscape(name)
+	err := Eventually(ctx, c.clock, timeout, defaultK8sPollInterval, func(pctx context.Context) (bool, error) {
+		obj, _, err := c.Get(pctx, apiPath)
+		if err != nil {
+			return false, err
+		}
+		lastObj = obj
+		if K8sNestedString(obj, "status", "phase") != "Running" {
+			return false, nil
+		}
+		ready, _ := K8sConditionStatusAndReason(obj, "Ready")
+		if ready != "True" {
+			return false, nil
+		}
+		if K8sNodeHasTaint(obj, "node.kubernetes.io/not-ready", "") {
+			return false, nil
+		}
+		return true, nil
+	})
+	if err != nil {
+		return fmt.Errorf("k8sdiff: wait KWOK node %s ready (%s): %w", name, K8sNodeStatusSummary(lastObj), err)
+	}
+	return nil
+}
+
+// MarkKWOKNodeNotReady applies the upstream KWOK node-not-ready chaos label so KWOK
+// holds Ready=False (reason nodeFailed) and kube-controller-manager attaches taints.
+func (c *K8sClient) MarkKWOKNodeNotReady(ctx context.Context, name string) error {
+	_, _, err := c.Patch(ctx, "/api/v1/nodes/"+url.PathEscape(name), nil, ContentTypeMergePatch, map[string]any{
+		"metadata": map[string]any{
+			"labels": map[string]any{
+				KWOKNodeNotReadyLabel: "true",
 			},
-			"capacity": map[string]string{
-				"cpu":    "4",
-				"memory": "8Gi",
-				"pods":   "110",
-			},
-			"conditions": []map[string]any{
-				{
-					"type":   "Ready",
-					"status": readyStatus,
-					"reason": reason,
-				},
-			},
-			"phase": "Running",
 		},
 	})
 	return err
+}
+
+// ClearKWOKNodeNotReady removes the KWOK node-not-ready chaos label prior to node deletion.
+func (c *K8sClient) ClearKWOKNodeNotReady(ctx context.Context, name string) error {
+	_, _, err := c.Patch(ctx, "/api/v1/nodes/"+url.PathEscape(name), nil, ContentTypeMergePatch, map[string]any{
+		"metadata": map[string]any{
+			"labels": map[string]any{
+				KWOKNodeNotReadyLabel: nil,
+			},
+		},
+	})
+	if IsK8sNotFound(err) {
+		return nil
+	}
+	return err
+}
+
+// WaitKWOKNodeFailedWithNoSchedule waits until KWOK holds Ready=False (reason nodeFailed)
+// and kube-controller-manager attaches node.kubernetes.io/not-ready:NoSchedule (ADR 0060).
+func (c *K8sClient) WaitKWOKNodeFailedWithNoSchedule(ctx context.Context, name string, timeout time.Duration) error {
+	var lastObj map[string]any
+	apiPath := "/api/v1/nodes/" + url.PathEscape(name)
+	err := Eventually(ctx, c.clock, timeout, defaultK8sPollInterval, func(pctx context.Context) (bool, error) {
+		obj, _, err := c.Get(pctx, apiPath)
+		if err != nil {
+			return false, err
+		}
+		lastObj = obj
+		ready, reason := K8sConditionStatusAndReason(obj, "Ready")
+		if ready != "False" || reason != "nodeFailed" {
+			return false, nil
+		}
+		return K8sNodeHasTaint(obj, "node.kubernetes.io/not-ready", "NoSchedule"), nil
+	})
+	if err != nil {
+		return fmt.Errorf("k8sdiff: wait KWOK node %s failed+NoSchedule (%s): %w", name, K8sNodeStatusSummary(lastObj), err)
+	}
+	return nil
 }
 
 // DeleteNode deletes a cluster-scoped Node object, ignoring 404 NotFound.

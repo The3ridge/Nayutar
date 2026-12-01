@@ -632,6 +632,30 @@ func NormalizeNayutarExpiryError(status int, kind string) CanonicalError {
 	}
 }
 
+// NodeFailureOutcome holds the role-projected node failure quantities (ADR 0061)
+// compared between Kubernetes and Nayutar in S31 and S32.
+type NodeFailureOutcome struct {
+	FailedNodeNoLive bool
+	HealthyNodeLive  int64
+	Replacements     int64
+	EvictionObserved bool
+}
+
+// ProjectNodeFailureOutcome projects role-based node failure metrics into the
+// shared CanonicalResult Flags and Counts without node-name comparison.
+func ProjectNodeFailureOutcome(o NodeFailureOutcome) CanonicalResult {
+	return CanonicalResult{
+		Flags: map[string]bool{
+			"failedNodeNoLive": o.FailedNodeNoLive,
+			"evictionObserved": o.EvictionObserved,
+		},
+		Counts: map[string]int64{
+			"healthyNodeLive": o.HealthyNodeLive,
+			"replacements":    o.Replacements,
+		},
+	}
+}
+
 func verifyWatchStream(events []StreamEvent, exp WatchOracleExpectation, excludeKey string) error {
 	type seenEventKey struct {
 		typ StreamEventType
