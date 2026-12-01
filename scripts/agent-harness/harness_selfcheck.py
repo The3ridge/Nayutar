@@ -12,6 +12,12 @@ from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
+_SELF_DIR = str(Path(__file__).resolve().parent)
+if _SELF_DIR not in sys.path:
+    sys.path.insert(0, _SELF_DIR)
+
+from guard_protected_paths import has_spec_project, protected_model_closure  # noqa: E402
+
 BAD_ENV_VARS: tuple[str, ...] = ("CLAUDE_TOOL_INPUT", "CLAUDE_FILE_PATHS")
 REPO_SCRIPT_REF_RE = re.compile(
     r"(?:\$CLAUDE_PROJECT_DIR|\$\{CLAUDE_PROJECT_DIR\}|\$\(git rev-parse --show-toplevel\))/([^\s'\"]+)"
@@ -119,28 +125,168 @@ def _matcher_matches_tool(matcher: Any, tool_name: str) -> bool:
         return pat == tool_name
 
 
-def _check_hook_file(root: Path, rel_label: str, findings: list[Finding]) -> int:
+def _normalize_edit_deny_rule(rule: str) -> str:
+    if not (rule.startswith("Edit(") and rule.endswith(")")):
+        return rule
+    pat = rule[len("Edit(") : -1].strip()
+    if pat.startswith("./"):
+        pat = pat[2:]
+    elif pat.startswith("/"):
+        pat = pat[1:]
+    return f"Edit({pat})"
+
+
+def _edit_deny_covers(deny_rules: set[str], rel_posix: str) -> bool:
+    for rule in deny_rules:
+        if not (rule.startswith("Edit(") and rule.endswith(")")):
+            continue
+        pat = rule[len("Edit(") : -1].strip()
+        if not pat:
+            continue
+        if _glob_to_regex(pat).match(rel_posix):
+            return True
+    return False
+
+
+def _split_codeowners_line(line: str) -> tuple[str, list[str]] | None:
+    stripped = line.rstrip("\r\n").strip()
+    if not stripped or stripped.startswith("#"):
+        return None
+    pat_chars: list[str] = []
+    i = 0
+    n = len(stripped)
+    while i < n:
+        ch = stripped[i]
+        if ch == "\\" and i + 1 < n and stripped[i + 1] == " ":
+            pat_chars.append(" ")
+            i += 2
+            continue
+        if ch.isspace():
+            break
+        pat_chars.append(ch)
+        i += 1
+    pattern = "".join(pat_chars)
+    if not pattern or pattern.startswith("!"):
+        return None
+    owners: list[str] = []
+    for tok in stripped[i:].split():
+        if tok.startswith("#"):
+            break
+        if tok.startswith("@") or ("@" in tok and not tok.endswith("@")):
+            owners.append(tok)
+    return pattern, owners
+
+
+def _codeowners_pattern_matches(pattern: str, rel_posix: str) -> bool:
+    dir_only = pattern.endswith("/")
+    pat = pattern[:-1] if dir_only else pattern
+    if not pat or pat == "/":
+        return False
+    anchored = pat.startswith("/") or "/" in pat
+    pat = pat.lstrip("/")
+    if not pat:
+        return False
+    core_rx = _glob_to_regex(pat).pattern[1:-1]
+    prefix = "^" if anchored else "^(?:.+/)?"
+    suffix = "/.+$" if dir_only else "$"
+    return re.match(prefix + core_rx + suffix, rel_posix) is not None
+
+
+def _parse_codeowners(text: str) -> list[tuple[str, list[str]]]:
+    rules: list[tuple[str, list[str]]] = []
+    for line in text.splitlines():
+        parsed = _split_codeowners_line(line)
+        if parsed is not None:
+            rules.append(parsed)
+    return rules
+
+
+def _codeowners_covers(rules: list[tuple[str, list[str]]], rel_posix: str) -> bool:
+    matched = False
+    last_owners: list[str] = []
+    for pattern, owners in rules:
+        if _codeowners_pattern_matches(pattern, rel_posix):
+            matched = True
+            last_owners = owners
+    return matched and bool(last_owners)
+
+
+def _check_protected_model_closure_sync(
+    root: Path,
+    claude_deny_set: set[str] | None,
+    findings: list[Finding],
+) -> None:
+    if not has_spec_project(root):
+        return
+    models, err = protected_model_closure(root)
+    if err is not None:
+        findings.append(
+            Finding(
+                "H9",
+                "spec/Nayutar/Statements.lean",
+                f"could not compute protected model closure: {err}",
+            )
+        )
+        return
+
+    sorted_models = sorted(models)
+    if claude_deny_set is not None:
+        for rel_model in sorted_models:
+            if not _edit_deny_covers(claude_deny_set, rel_model):
+                findings.append(
+                    Finding(
+                        "H9",
+                        CLAUDE_SETTINGS_REL,
+                        f"permissions.deny does not cover protected model '{rel_model}' (add 'Edit({rel_model})')",
+                    )
+                )
+
+    codeowners_rel = ".github/CODEOWNERS"
+    codeowners_path = root / codeowners_rel
+    if not codeowners_path.is_file():
+        findings.append(Finding("H9", codeowners_rel, f"{codeowners_rel} is missing"))
+        return
+    try:
+        codeowners_text = codeowners_path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError) as exc:
+        findings.append(Finding("H9", codeowners_rel, f"could not read {codeowners_rel}: {exc}"))
+        return
+    rules = _parse_codeowners(codeowners_text)
+    for rel_model in sorted_models:
+        if not _codeowners_covers(rules, rel_model):
+            findings.append(
+                Finding(
+                    "H9",
+                    codeowners_rel,
+                    f"CODEOWNERS does not cover protected model '{rel_model}'",
+                )
+            )
+
+
+def _check_hook_file(root: Path, rel_label: str, findings: list[Finding]) -> tuple[int, set[str] | None]:
     path = root / rel_label
     if not path.is_file():
         findings.append(Finding("H4", rel_label, f"{rel_label} is missing"))
-        return 0
+        return 0, None
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         findings.append(Finding("H4", rel_label, f"could not parse hook config: {exc}"))
-        return 0
+        return 0, None
     hooks_map = cfg.get("hooks") if isinstance(cfg, dict) else None
     if not isinstance(hooks_map, dict):
         findings.append(Finding("H4", rel_label, "missing 'hooks' object"))
-        return 0
+        return 0, None
 
     is_claude = rel_label == CLAUDE_SETTINGS_REL
+    deny_set: set[str] | None = None
     if is_claude:
         perms = cfg.get("permissions")
         deny = perms.get("deny") if isinstance(perms, dict) else None
         deny_set = {item for item in deny if isinstance(item, str)} if isinstance(deny, list) else set()
+        normalized_deny_set = {_normalize_edit_deny_rule(item) for item in deny_set}
         for rule in REQUIRED_CLAUDE_DENY:
-            if rule not in deny_set:
+            if rule not in normalized_deny_set:
                 findings.append(Finding("H9", rel_label, f"permissions.deny is missing '{rule}'"))
 
     total = 0
@@ -201,7 +347,7 @@ def _check_hook_file(root: Path, rel_label: str, findings: list[Finding]) -> int
                         f"no PostToolUse hook runs {script} for the {tool} tool",
                     )
                 )
-    return total
+    return total, deny_set
 
 
 def _expand_braces(pattern: str) -> list[str]:
@@ -239,7 +385,11 @@ def _expand_braces(pattern: str) -> list[str]:
 
 
 def _glob_to_regex(pattern: str) -> re.Pattern[str]:
-    pat = pattern.strip().removeprefix("./")
+    pat = pattern.strip()
+    if pat.startswith("./"):
+        pat = pat[2:]
+    elif pat.startswith("/"):
+        pat = pat[1:]
     out: list[str] = ["^"]
     i = 0
     n = len(pat)
@@ -438,9 +588,10 @@ def run_selfcheck(root: Path) -> tuple[list[Finding], dict[str, Any]]:
     findings: list[Finding] = []
     tracked_files = _git_ls_files(root)
 
-    # H1-H4: hook configs for both agents
-    claude_hooks = _check_hook_file(root, CLAUDE_SETTINGS_REL, findings)
-    codex_hooks = _check_hook_file(root, CODEX_HOOKS_REL, findings)
+    # H1-H4, H9: hook configs for both agents and protected model closure sync
+    claude_hooks, claude_deny_set = _check_hook_file(root, CLAUDE_SETTINGS_REL, findings)
+    codex_hooks, _ = _check_hook_file(root, CODEX_HOOKS_REL, findings)
+    _check_protected_model_closure_sync(root, claude_deny_set, findings)
 
     # H5: .claude/rules frontmatter paths: entries match at least one tracked file
     rules_dir = root / ".claude" / "rules"

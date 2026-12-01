@@ -12,17 +12,22 @@ cd "$root"
 proof="$root/spec/Nayutar/Proofs/Register.lean"
 backup=$(mktemp)
 bin=$(mktemp)
-cp "$proof" "$backup"
+tmpdir=$(mktemp -d)
+cp -p "$proof" "$backup"
 restore() {
-  cp "$backup" "$proof"
-  rm -f "$backup" "$bin"
+  if [[ -f "$backup" ]]; then
+    cp -p "$backup" "$proof"
+  fi
+  rm -rf "$backup" "$bin" "$tmpdir"
 }
 trap restore EXIT
 go build -o "$bin" ./cmd/check-protected-theorems
 
 mutate() {
-  cp "$backup" "$proof"
-  python3 - "$proof" "$1" <<'PY'
+  local target=$1
+  local kind=$2
+  cp -p "$backup" "$target"
+  python3 - "$target" "$kind" <<'PY'
 import pathlib, sys
 path, kind = pathlib.Path(sys.argv[1]), sys.argv[2]
 text = path.read_text()
@@ -87,8 +92,9 @@ run_captured() {
   printf '%s' "$out"
 }
 
-mutate delete
+mutate "$proof" delete
 deletion=$(run_captured 1 "$bin" -root "$root")
+cp -p "$backup" "$proof"
 want="missing protected theorem: Nayutar.Fixture.Register.step_revision_monotone in solution module Nayutar.Proofs"
 if [[ "$deletion" != "$want" ]]; then
   printf 'deletion diagnostic =\n%s\nwant =\n%s\n' "$deletion" "$want" >&2
@@ -96,10 +102,60 @@ if [[ "$deletion" != "$want" ]]; then
 fi
 printf 'deletion rejected: %s\n' "$want"
 
+# Run the three lake comparator rejection cases in a minimal 3-theorem Lake
+# project so spec/ is never mutated in place and comparator checks only the
+# Register fixture theorems rather than rebuilding the full specification.
+mkdir -p "$tmpdir/Nayutar/Fixture" "$tmpdir/Nayutar/Statements" "$tmpdir/Nayutar/Proofs"
+cp -p "$root/spec/lean-toolchain" "$tmpdir/lean-toolchain"
+cp -p "$root/spec/lakefile.toml" "$tmpdir/lakefile.toml"
+cp -p "$root/spec/lake-manifest.json" "$tmpdir/lake-manifest.json"
+cp -p "$root/spec/Nayutar/Fixture/Register.lean" "$tmpdir/Nayutar/Fixture/Register.lean"
+cp -p "$root/spec/Nayutar/Statements/Register.lean" "$tmpdir/Nayutar/Statements/Register.lean"
+cp -p "$backup" "$tmpdir/Nayutar/Proofs/Register.lean"
+
+cat >"$tmpdir/Nayutar.lean" <<'EOF'
+import Nayutar.Proofs
+EOF
+cat >"$tmpdir/Nayutar/Statements.lean" <<'EOF'
+import Nayutar.Statements.Register
+EOF
+cat >"$tmpdir/Nayutar/Proofs.lean" <<'EOF'
+import Nayutar.Proofs.Register
+EOF
+cat >"$tmpdir/comparator.json" <<'EOF'
+{
+  "challenge_module": "Nayutar.Statements",
+  "solution_module": "Nayutar.Proofs",
+  "theorem_names": [
+    "Nayutar.Fixture.Register.step_revision_monotone",
+    "Nayutar.Fixture.Register.step_rejected_unchanged",
+    "Nayutar.Fixture.Register.step_accepted_bumps"
+  ],
+  "permitted_axioms": [
+    "propext",
+    "Quot.sound",
+    "Classical.choice"
+  ]
+}
+EOF
+
+# Hardlink spec/.lake/packages (falling back to cp -a across devices) so bwrap
+# sees the dependency tree inside the temp mount without symlinks pointing
+# outside, while keeping .lake/build isolated from spec/.lake/build.
+if [[ -d "$root/spec/.lake/packages" ]]; then
+  mkdir -p "$tmpdir/.lake"
+  if ! cp -al "$root/spec/.lake/packages" "$tmpdir/.lake/packages" 2>/dev/null; then
+    rm -rf "$tmpdir/.lake/packages"
+    cp -a "$root/spec/.lake/packages" "$tmpdir/.lake/packages"
+  fi
+fi
+
+tmp_proof="$tmpdir/Nayutar/Proofs/Register.lean"
+
 reject_comparator() {
   local label=$1
   local needle=$2
-  mutate "$label"
+  mutate "$tmp_proof" "$label"
   local out
   out=$(run_captured 1 lake comparator)
   if ! grep -F -q -- "$needle" <<<"$out"; then
@@ -110,7 +166,7 @@ reject_comparator() {
 }
 
 # lake comparator's working directory is the Lake project.
-cd "$root/spec"
+cd "$tmpdir"
 reject_comparator weakened "unsolved goals"
 reject_comparator sorry "Illegal axiom detected: 'sorryAx'"
 reject_comparator axiom "Illegal axiom detected"

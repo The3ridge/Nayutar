@@ -32,7 +32,7 @@ jobs:
         uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
         with:
           go-version: "1.27.3"
-          cache: false
+          cache: true
 
       - name: Check protected theorems are declared
         run: |
@@ -40,20 +40,48 @@ jobs:
           go build -o "${RUNNER_TEMP}/check-protected-theorems" ./cmd/check-protected-theorems
           "${RUNNER_TEMP}/check-protected-theorems"
 
+      - name: Cache Lean toolchain and Lake build
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            spec/.lake
+          key: lean-spec-${{ runner.os }}-${{ hashFiles('spec/lean-toolchain', 'spec/lake-manifest.json', 'spec/lakefile.toml') }}-${{ hashFiles('spec/**/*.lean') }}
+          restore-keys: |
+            lean-spec-${{ runner.os }}-${{ hashFiles('spec/lean-toolchain', 'spec/lake-manifest.json', 'spec/lakefile.toml') }}-
+
       - name: Install Elan
         env:
           ELAN_VERSION: v4.2.4
           ELAN_SHA256: 42b94d4244e8353142c456ec0e4ca6528fd898a6c604d4059f494e706e431f63
         run: |
           set -euo pipefail
-          archive="elan-x86_64-unknown-linux-gnu.tar.gz"
-          curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
-            -o "${RUNNER_TEMP}/${archive}" \
-            "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/${archive}"
-          echo "${ELAN_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum --check --strict
-          tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}"
-          "${RUNNER_TEMP}/elan-init" -y --default-toolchain none
+          if [ ! -x "${HOME}/.elan/bin/lake" ]; then
+            archive="elan-x86_64-unknown-linux-gnu.tar.gz"
+            curl --proto '=https' --tlsv1.2 -fsSL --retry 3 \
+              -o "${RUNNER_TEMP}/${archive}" \
+              "https://github.com/leanprover/elan/releases/download/${ELAN_VERSION}/${archive}"
+            echo "${ELAN_SHA256}  ${RUNNER_TEMP}/${archive}" | sha256sum --check --strict
+            tar -xzf "${RUNNER_TEMP}/${archive}" -C "${RUNNER_TEMP}"
+            "${RUNNER_TEMP}/elan-init" -y --default-toolchain none
+          fi
           echo "${HOME}/.elan/bin" >> "${GITHUB_PATH}"
+          export PATH="${HOME}/.elan/bin:${PATH}"
+          elan --version
+          (cd spec && lake --version)
+
+      - name: Build protected theorem statements
+        working-directory: spec
+        run: |
+          set -euo pipefail
+          lake --version
+          lake build Nayutar.Statements
+
+      - name: Verify Lean import closure parity
+        working-directory: spec
+        run: |
+          set -euo pipefail
+          lake env "${RUNNER_TEMP}/check-protected-theorems" -root .. -verify-lean-deps
 
       - name: Build the Lean specification
         working-directory: spec

@@ -16,3 +16,6 @@ __pycache__/
 
 # Agent worktrees
 /.claude/worktrees/
+
+# Agent harness binary built by scripts/agent-harness/nayutar-harness
+/scripts/agent-harness/.bin/

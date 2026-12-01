@@ -8,3 +8,5 @@ import Nayutar.Proofs.Patch
 import Nayutar.Proofs.Ownership
 import Nayutar.Proofs.Node
 import Nayutar.Proofs.Netpol
+import Nayutar.Proofs.Esr
+import Nayutar.Proofs.K8sMap

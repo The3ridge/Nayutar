@@ -32,6 +32,15 @@ const BinaryEnv = "NAYUTAR_ETCD_BIN"
 
 var tokenSeq atomic.Int64
 
+// A child forked while a probe listener is open keeps that port bound until it execs.
+var forkMu sync.Mutex
+
+func startProcess(cmd *exec.Cmd) error {
+	forkMu.Lock()
+	defer forkMu.Unlock()
+	return cmd.Start()
+}
+
 type syncBuffer struct {
 	mu  sync.Mutex
 	buf bytes.Buffer
@@ -141,7 +150,7 @@ func Start() (*Cluster, error) {
 		cmd := exec.Command(c.bin, c.memberArgs(i)...)
 		cmd.Stdout = c.members[i].output
 		cmd.Stderr = c.members[i].output
-		if err := cmd.Start(); err != nil {
+		if err := startProcess(cmd); err != nil {
 			c.Stop()
 			return nil, fmt.Errorf("start %s (member %d): %w", c.bin, i, err)
 		}
@@ -336,7 +345,7 @@ func (c *Cluster) StartMember(i int) error {
 	cmd := exec.Command(c.bin, c.memberArgs(i)...)
 	cmd.Stdout = c.members[i].output
 	cmd.Stderr = c.members[i].output
-	if err := cmd.Start(); err != nil {
+	if err := startProcess(cmd); err != nil {
 		c.mu.Unlock()
 		return fmt.Errorf("start member %d: %w", i, err)
 	}
@@ -513,6 +522,8 @@ func claimPortBlock(n int) ([]string, *os.File, error) {
 }
 
 func probePortBlock(base, n int) ([]string, bool) {
+	forkMu.Lock()
+	defer forkMu.Unlock()
 	urls := make([]string, n)
 	for i := range n {
 		port := base + i

@@ -28,10 +28,24 @@
       "Edit(spec/Nayutar/Statements/**)",
       "Edit(spec/Nayutar/Fixture.lean)",
       "Edit(spec/Nayutar/Fixture/**)",
+      "Edit(spec/Nayutar/Envelope.lean)",
+      "Edit(spec/Nayutar/Keyspace.lean)",
+      "Edit(spec/Nayutar/Liveness.lean)",
+      "Edit(spec/Nayutar/Netpol.lean)",
+      "Edit(spec/Nayutar/Node.lean)",
+      "Edit(spec/Nayutar/OrderedSet.lean)",
+      "Edit(spec/Nayutar/Ownership.lean)",
+      "Edit(spec/Nayutar/Patch.lean)",
+      "Edit(spec/Nayutar/Refs.lean)",
+      "Edit(spec/Nayutar/Store.lean)",
+      "Edit(spec/Nayutar/WatchCache.lean)",
       "Edit(spec/lakefile.toml)",
       "Edit(spec/lakefile.lean)",
       "Edit(spec/lake-manifest.json)",
-      "Edit(spec/lean-toolchain)"
+      "Edit(spec/lean-toolchain)",
+      "Edit(spec/Nayutar/Temporal.lean)",
+      "Edit(spec/Nayutar/Esr.lean)",
+      "Edit(spec/Nayutar/K8sMap.lean)"
     ]
   },
   "hooks": {

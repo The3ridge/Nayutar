@@ -8,3 +8,5 @@ import Nayutar.Statements.Patch
 import Nayutar.Statements.Ownership
 import Nayutar.Statements.Node
 import Nayutar.Statements.Netpol
+import Nayutar.Statements.Esr
+import Nayutar.Statements.K8sMap

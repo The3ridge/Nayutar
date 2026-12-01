@@ -1,0 +1,84 @@
+import Nayutar.Esr
+
+set_option autoImplicit false
+
+open Nayutar.Temporal
+
+namespace Nayutar.Esr
+
+theorem temporal_wf1 {S : Type} {NextAct act : S → S → Prop} {p q : S → Prop} {tr : Trace S}
+    (hSafe : ∀ s s', NextAct s s' → p s → p s' ∨ q s')
+    (hProg : ∀ s s', NextAct s s' → act s s' → p s → q s')
+    (hEnab : ∀ s, p s → enabled act s)
+    (hNext : always (liftAction NextAct) tr)
+    (hWF : weakFairness act tr) :
+    leadsTo (liftState p) (liftState q) tr := by
+  sorry
+
+theorem temporal_leadsTo_nat_rank {S : Type} {p q : S → Prop} {r : S → Nat} {tr : Trace S}
+    (hStep : ∀ n, leadsTo (liftState (fun s => p s ∧ r s = n))
+      (liftState (fun s => q s ∨ (p s ∧ r s < n))) tr) :
+    leadsTo (liftState p) (liftState q) tr := by
+  sorry
+
+theorem temporal_core_composition {S : Type} {c1 c2 : CoreSpec S} {tr : Trace S}
+    (hSpec1 : always c1.spec tr)
+    (hSpec2 : always c2.spec tr)
+    (hStepG1 : ∀ k, (∀ j, j < k → c1.rely (suffix tr j)) → c1.guarantee (suffix tr k))
+    (hStepG2 : ∀ k, (∀ j, j < k → c2.rely (suffix tr j)) → c2.guarantee (suffix tr k))
+    (hDis12 : entails c1.guarantee c2.rely)
+    (hDis21 : entails c2.guarantee c1.rely)
+    (hCore1 : always (fun t => c1.spec t ∧ c1.rely t) tr → c1.guarantee tr ∧ c1.goal tr)
+    (hCore2 : always (fun t => c2.spec t ∧ c2.rely t) tr → c2.guarantee tr ∧ c2.goal tr) :
+    always c1.guarantee tr ∧ always c2.guarantee tr ∧ c1.goal tr ∧ c2.goal tr := by
+  sorry
+
+theorem workload_guarantee (cfg : ClusterConfig) (tr : Trace ClusterState)
+    (hInit : Init cfg (tr 0))
+    (hNext : always (liftAction (Next cfg)) tr) :
+    always (WorkloadGuarantee cfg) tr := by
+  sorry
+
+theorem workload_core_esr (cfg : ClusterConfig) (d : DesiredWorkload) (tr : Trace ClusterState)
+    (hSpec : OpenWorkloadSpec cfg tr)
+    (hRely : always (WorkloadRely cfg) tr) :
+    leadsTo (always (liftState (workloadDesiredStable cfg d)))
+      (always (liftState (workloadMatched cfg d))) tr := by
+  sorry
+
+theorem placement_guarantee (cfg : ClusterConfig) (tr : Trace ClusterState)
+    (hInit : Init cfg (tr 0))
+    (hNext : always (liftAction (Next cfg)) tr) :
+    always (PlacementGuarantee cfg) tr := by
+  sorry
+
+theorem placement_core_esr (cfg : ClusterConfig) (d : DesiredWorkload) (ns : List NodeCandidate)
+    (tr : Trace ClusterState)
+    (hSpec : OpenPlacementSpec cfg tr)
+    (hRely : always (PlacementRely cfg) tr) :
+    leadsTo (always (fun t =>
+        liftState (workloadMatched cfg d) t ∧
+        liftState (nodesStable ns) t))
+      (always (liftState (placementMatched ns))) tr := by
+  sorry
+
+theorem two_layer_composed_core_esr (cfg : ClusterConfig) (d : DesiredWorkload)
+    (ns : List NodeCandidate) (tr : Trace ClusterState)
+    (hSpec : Spec cfg tr) :
+    scopesDisjoint (workloadControllerScope [cfg.tenant]) (unitPlacementControllerScope [cfg.tenant]) = true ∧
+    always (WorkloadGuarantee cfg) tr ∧
+    always (PlacementGuarantee cfg) tr ∧
+    leadsTo
+      (always (fun t =>
+        liftState (workloadDesiredStable cfg d) t ∧
+        liftState (nodesStable ns) t))
+      (always (fun t =>
+        liftState (workloadMatched cfg d) t ∧
+        liftState (placementMatched ns) t)) tr := by
+  sorry
+
+theorem spec_is_realizable (cfg : ClusterConfig) :
+    ∃ tr : Trace ClusterState, Spec cfg tr := by
+  sorry
+
+end Nayutar.Esr

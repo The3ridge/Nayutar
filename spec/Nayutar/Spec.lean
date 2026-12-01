@@ -9,6 +9,9 @@ import Nayutar.Patch
 import Nayutar.Ownership
 import Nayutar.Node
 import Nayutar.Netpol
+import Nayutar.Temporal
+import Nayutar.Esr
+import Nayutar.K8sMap
 
 namespace Nayutar
 

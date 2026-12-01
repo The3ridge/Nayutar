@@ -36,7 +36,7 @@ def "error" {
   field "kind" {
     type = .enum
     required = true
-    values = [.badRequest, .unauthorized, .forbidden, .notFound, .methodNotAllowed, .notAcceptable, .conflict, .gone, .tooLarge, .unsupportedMediaType, .unprocessable, .observed, .refKind, .refNotFound, .pathNotFound, .internal, .unavailable]
+    values = [.badRequest, .unauthorized, .forbidden, .notFound, .methodNotAllowed, .notAcceptable, .conflict, .casConflict, .gone, .tooLarge, .unsupportedMediaType, .unprocessable, .observed, .refKind, .refNotFound, .pathNotFound, .internal, .unavailable]
   }
   field "status" {
     type = .int

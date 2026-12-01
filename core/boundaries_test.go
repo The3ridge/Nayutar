@@ -805,7 +805,7 @@ func effectViolations(p effectPolicy, fset *token.FileSet, file *ast.File) []eff
 	return out
 }
 
-var integrationTags = names("etcd", "drt", "containerd", "nftables")
+var integrationTags = names("etcd", "drt", "containerd", "nftables", "k8sdiff")
 
 func constraintTags(e constraint.Expr, into nameSet) {
 	switch x := e.(type) {
@@ -874,10 +874,12 @@ func scannedByDefaultRun(file *ast.File) bool {
 // allowed to reach the real environment directly, and only through the listed
 // finding keys.
 var productionEffectAdapters = map[string]exemption{
-	"cmd/check-protected-theorems/main.go":       {reason: "command line entry point reports on stderr and exits with a status", keys: names("os.Stderr", "os.Exit")},
+	"cmd/check-protected-theorems/main.go":       {reason: "command line entry point reports on stderr, exits with a status, and spawns lean --src-deps and python3 when -verify-lean-deps is enabled", keys: names("import:os/exec", "os.Exit", "os.Getenv", "os.Stderr", "path/filepath.Abs", "path/filepath.EvalSymlinks")},
 	"cmd/dev-etcd/main.go":                       {reason: "developer tool that spawns etcd, reads its config and writes the real filesystem", keys: names("import:os/exec", "import:os/signal", "os.Exit", "os.Getenv", "os.MkdirAll", "os.ReadFile", "os.Stderr", "os.Stdout", "os.UserHomeDir")},
 	"cmd/lk-node/main.go":                        {reason: "command line entry point: arguments, standard streams, exit status and signal handling", keys: names("import:os/signal", "os.Args", "os.Exit", "os.Stderr", "os.Stdout")},
+	"cmd/nayutar-harness/main.go":                {reason: "agent hook entry point: arguments, standard streams, exit status, the kisage host variable, read-only filesystem and symlink lookups, and running lkal and docdag", keys: names("import:os/exec", "os.Args", "os.Exit", "os.Getenv", "os.Lstat", "os.ReadFile", "os.Readlink", "os.Stat", "os.Stderr", "os.Stdin", "os.Stdout", "os.UserHomeDir")},
 	"core/drt/drt.go":                            {reason: "locates and spawns the Lean oracle process and reads its seed variables", keys: names("import:os/exec", "os.Getenv", "os.Getwd", "os.Stat", "os.UserHomeDir")},
+	"core/k8sdiff/k8sclient_k8sdiff.go":          {reason: "loads kubeconfig via kubectl/env and invokes kubectl exec against a live kind cluster", keys: names("import:os/exec", "os.Getenv", "os.ReadFile")},
 	"core/netpol/enforcer.go":                    {reason: "runs nft against the real kernel and checks the binary", keys: names("import:os/exec", "os.Stat", "path/filepath.EvalSymlinks", "syscall.Stat_t")},
 	"core/node/cni/cni.go":                       {reason: "invokes real CNI plugin binaries and resolves their paths", keys: names("import:os/exec", "os.Stat", "path/filepath.EvalSymlinks")},
 	"core/node/containerd/adapter.go":            {reason: "the containerd client opens the real containerd unix socket", keys: names("import:github.com/containerd/containerd/v2/client")},
@@ -899,6 +901,7 @@ var productionEffectAdapters = map[string]exemption{
 // realTimeTestFiles are untagged test files and test-support files allowed to
 // touch the real environment, and only through the listed finding keys.
 var realTimeTestFiles = map[string]exemption{
+	"cmd/nayutar-harness/differential_test.go":     {reason: "differential test against the Python guards: locates the repository and builds fixture trees, symlinks and fake tools under t.TempDir", keys: names("os.Getwd", "os.MkdirAll", "os.Symlink", "os.WriteFile")},
 	"config/schema_test.go":                        {reason: "reads the schema and declaration files under config", keys: names("os.ReadFile")},
 	"core/boundaries_test.go":                      {reason: "repository-structure tests walk the source tree and build a scratch tree under t.TempDir", keys: names("os.MkdirAll", "os.Stat", "os.WriteFile", "path/filepath.Glob", "path/filepath.WalkDir")},
 	"core/ci_test.go":                              {reason: "repository-structure tests read the source tree", keys: names("os.Lstat", "os.ReadFile", "path/filepath.WalkDir")},

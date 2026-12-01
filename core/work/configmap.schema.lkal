@@ -1,0 +1,22 @@
+@lkal "0.1"
+
+lkal-schema = "0.2"
+id = "nayutar:core/configmap/0.1"
+version = "0.1.0"
+doc = "Resource kind schema for core/configmap."
+
+root {
+  field "spec" {
+    type = .record
+    field "data" {
+      type = .map
+      key {
+        min-length = 1
+        max-length = 253
+        pattern = "[A-Za-z0-9._-]+"
+      }
+      value { type = .string }
+    }
+  }
+  field "status" { type = .record }
+}

@@ -26,8 +26,16 @@ SELFCHECK_SCRIPT = HARNESS_DIR / "harness_selfcheck.py"
 if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
 
+import guard_protected_paths as gpp  # noqa: E402
 import harness_selfcheck as selfcheck  # noqa: E402
 from hook_payload import HookPayloadError, parse_hook_stdin  # noqa: E402
+
+FIXED_INDIVIDUAL_MODEL_DENIES: frozenset[str] = frozenset(
+    {
+        "spec/Nayutar/Statements.lean",
+        "spec/Nayutar/Fixture.lean",
+    }
+)
 
 PASS = 0
 FAIL = 0
@@ -411,7 +419,7 @@ def test_protected_paths(tmp: pathlib.Path) -> None:
         "proofs root": claude_edit("Edit", "spec/Nayutar/Proofs.lean"),
         "drt main": claude_edit("Edit", "spec/Nayutar/Drt.lean"),
         "drt file": claude_edit("Edit", "spec/Nayutar/Drt/Store.lean"),
-        "store model": claude_edit("Edit", "spec/Nayutar/Store.lean"),
+        "unimported draft model": claude_edit("Edit", "spec/Nayutar/UnimportedDraft.lean"),
         "spec root module": claude_edit("Edit", "spec/Nayutar/Spec.lean"),
         "library root module": claude_edit("Edit", "spec/Nayutar.lean"),
         "proofs root file": claude_edit("Edit", "spec/Nayutar/Proofs.lean"),
@@ -466,6 +474,214 @@ def test_protected_paths(tmp: pathlib.Path) -> None:
     check("fails closed on malformed payload", res.returncode == 2)
     res = run_script(PROTECTED_SCRIPT, json.dumps({"tool_name": "Write", "tool_input": {}}), env=env)
     check("fails closed when a watched tool names no path", res.returncode == 2)
+
+    # Property-based checks for dynamic transitive closure protection (ADR 0049 Decision 4)
+    closure_models, closure_err = gpp.protected_model_closure(ROOT)
+    check(
+        "dynamic closure on repo succeeds and is non-empty",
+        closure_err is None and len(closure_models) > 0,
+        f"err={closure_err!r}, count={len(closure_models)}",
+    )
+    bad_entries = [
+        rel
+        for rel in sorted(closure_models)
+        if not (rel.startswith("spec/Nayutar/") and rel.endswith(".lean"))
+        or rel in ("spec/Nayutar/Statements.lean", "spec/Nayutar/Proofs.lean", "spec/Nayutar/Drt.lean")
+        or rel.startswith(("spec/Nayutar/Statements/", "spec/Nayutar/Proofs/", "spec/Nayutar/Drt/"))
+        or not (ROOT / rel).is_file()
+    ]
+    check("every dynamic closure entry is an existing non-Statements/Proofs/Drt model", not bad_entries, str(bad_entries))
+
+    repo_deny_set = set(json.loads((ROOT / ".claude/settings.json").read_text(encoding="utf-8"))["permissions"]["deny"])
+    repo_co_rules = selfcheck._parse_codeowners((ROOT / ".github/CODEOWNERS").read_text(encoding="utf-8"))
+    uncovered_deny = [rel for rel in sorted(closure_models) if not selfcheck._edit_deny_covers(repo_deny_set, rel)]
+    uncovered_co = [rel for rel in sorted(closure_models) if not selfcheck._codeowners_covers(repo_co_rules, rel)]
+    check("every closure model is covered by .claude/settings.json deny", not uncovered_deny, str(uncovered_deny))
+    check("every closure model is covered by .github/CODEOWNERS", not uncovered_co, str(uncovered_co))
+
+    stale_denies: list[str] = []
+    for rule in sorted(repo_deny_set):
+        if not (rule.startswith("Edit(") and rule.endswith(")")):
+            continue
+        pat = rule[len("Edit(") : -1].strip()
+        if pat.startswith("./"):
+            pat = pat[2:]
+        elif pat.startswith("/"):
+            pat = pat[1:]
+        if not (pat.startswith("spec/Nayutar/") and pat.endswith(".lean")):
+            continue
+        if "*" in pat or "?" in pat or pat in FIXED_INDIVIDUAL_MODEL_DENIES:
+            continue
+        if pat not in closure_models:
+            stale_denies.append(rule)
+    check(
+        "every individual Edit(spec/Nayutar/<Model>.lean) deny rule belongs to the closure",
+        not stale_denies,
+        str(stale_denies),
+    )
+
+    product_models = sorted(m for m in closure_models if not m.startswith("spec/Nayutar/Fixture/"))
+    check("dynamic closure includes product models outside Fixture/", len(product_models) > 0)
+    for rel in product_models:
+        ok, stderr = blocked(claude_edit("Edit", rel))
+        check(
+            f"blocks product model {rel}",
+            ok and "determine what the protected theorem statements mean" in stderr and "belongs to the user" in stderr,
+            stderr.strip(),
+        )
+        ok, stderr = blocked(codex_patch(rel))
+        check(f"blocks codex patch on {rel}", ok, stderr.strip())
+        ok, stderr = blocked(claude_edit("Edit", f"/x/.claude/worktrees/w/{rel}"))
+        check(f"blocks worktree edit on {rel}", ok, stderr.strip())
+
+    (sym_dir / "to_store.txt").symlink_to(ROOT / "spec" / "Nayutar" / "Store.lean")
+    ok, stderr = blocked(claude_edit("Edit", str(sym_dir / "to_store.txt")))
+    check("blocks symlink to transitively imported Store.lean", ok, stderr.strip())
+    ok, stderr = blocked(claude_edit("Edit", "Nayutar/Store.lean"), cwd=ROOT / "spec")
+    check("blocks relative Nayutar/Store.lean from spec", ok, stderr.strip())
+    ok, stderr = blocked(claude_edit("Edit", "Store.lean"), cwd=ROOT / "spec" / "Nayutar")
+    check("blocks relative Store.lean from spec/Nayutar", ok, stderr.strip())
+    ok, stderr = blocked(claude_edit("Edit", "../Store.lean"), cwd=ROOT / "spec" / "Nayutar" / "Proofs")
+    check("blocks ../Store.lean from spec/Nayutar/Proofs", ok, stderr.strip())
+
+    # Synthetic repo: valid Lean 4 module-prefixed headers, flat comments ignored, doc comment ends header
+    dyn_repo = tmp / "dyn_repo"
+    _write(
+        dyn_repo,
+        "spec/lakefile.toml",
+        'name = "nayutar"\n\n[[require]]\nname = "kisage"\n\n[[lean_lib]]\nname = "Nayutar"\n',
+    )
+    _write(
+        dyn_repo,
+        "spec/Nayutar/Statements.lean",
+        "\n".join(
+            [
+                "-- import Nayutar.IgnoredLine",
+                "/- flat comment import Nayutar.IgnoredBlock -/",
+                "module",
+                "prelude",
+                "public import Nayutar.Statements.Alpha",
+                "meta import Nayutar.Statements.Beta",
+                "/-! doc mentioning import Nayutar.IgnoredDoc -/",
+            ]
+        )
+        + "\n",
+    )
+    _write(dyn_repo, "spec/Nayutar/Statements/Alpha.lean", "module\nimport all Nayutar.Hop1\n")
+    _write(dyn_repo, "spec/Nayutar/Statements/Beta.lean", "module\npublic meta import Nayutar.«HopDirect»\n")
+    _write(dyn_repo, "spec/Nayutar/Hop1.lean", "import Kisage\nimport Nayutar.Sub.Hop2\n")
+    _write(dyn_repo, "spec/Nayutar/Sub/Hop2.lean", "import Init\nimport Std\n")
+    _write(dyn_repo, "spec/Nayutar/HopDirect.lean", "namespace Nayutar.HopDirect\nend Nayutar.HopDirect\n")
+    _write(dyn_repo, "spec/Nayutar/IgnoredLine.lean", "")
+    _write(dyn_repo, "spec/Nayutar/IgnoredBlock.lean", "")
+    _write(dyn_repo, "spec/Nayutar/IgnoredDoc.lean", "")
+    _write(dyn_repo, "spec/Nayutar/DraftModel.lean", "")
+    _write(dyn_repo, "spec/Nayutar/Proofs/Alpha.lean", "")
+    _write(dyn_repo, "spec/Nayutar/Drt/Alpha.lean", "")
+
+    for rel in ("spec/Nayutar/Hop1.lean", "spec/Nayutar/Sub/Hop2.lean", "spec/Nayutar/HopDirect.lean"):
+        ok, stderr = blocked(claude_edit("Edit", str(dyn_repo / rel)), cwd=dyn_repo)
+        check(f"blocks synthetic transitive model {rel}", ok, stderr.strip())
+    for rel in (
+        "spec/Nayutar/IgnoredLine.lean",
+        "spec/Nayutar/IgnoredBlock.lean",
+        "spec/Nayutar/IgnoredDoc.lean",
+        "spec/Nayutar/DraftModel.lean",
+        "spec/Nayutar/Proofs/Alpha.lean",
+        "spec/Nayutar/Drt/Alpha.lean",
+    ):
+        ok, stderr = blocked(claude_edit("Edit", str(dyn_repo / rel)), cwd=dyn_repo)
+        check(f"allows synthetic non-closure file {rel}", not ok, stderr.strip())
+
+    # Safe-subset header parser unit tests (ADR 0049 Decision 3 & 4)
+    parser_positive_cases = [
+        ("(a) module + public import", "module\npublic import Nayutar.HelperA\n", ["Nayutar.HelperA"]),
+        ("module + meta import", "module\nmeta import Nayutar.HelperA\n", ["Nayutar.HelperA"]),
+        ("module + import all", "module\nimport all Nayutar.HelperA\n", ["Nayutar.HelperA"]),
+        (
+            "module + prelude + public meta import all",
+            "module\nprelude\npublic meta import all Nayutar.HelperA\nnamespace Nayutar\n",
+            ["Nayutar.HelperA"],
+        ),
+        (
+            "module + public def after import",
+            "module\npublic import Nayutar.HelperA\npublic def x : Nat := 1\n",
+            ["Nayutar.HelperA"],
+        ),
+        ("doc comment ending header", "import Nayutar.HelperA\n/-! doc -/\nnamespace Nayutar\n", ["Nayutar.HelperA"]),
+        ("hash command after header", "import Nayutar.HelperA\n#check 1\n", ["Nayutar.HelperA"]),
+    ]
+    for label, src, want in parser_positive_cases:
+        try:
+            got = gpp.lean_imports(src)
+            check(f"lean_imports accepts {label}", got == want, f"got={got!r}, want={want!r}")
+        except gpp.LeanImportError as exc:
+            check(f"lean_imports accepts {label}", False, str(exc))
+
+    parser_negative_cases = [
+        ("(b) ambiguous /-/ comment", "/-/- -/\nimport Nayutar.HelperB\n-- -/\n"),
+        ("nested block comment", "/- outer /- inner -/ -/\nimport Nayutar.HelperB\n"),
+        ("(c) dot inside guillemet", "import Nayutar.«HelperC.Real»\n"),
+        ("(d) non-ASCII letter-like symbol", "import Nayutar.HelperD℘\nimport Nayutar.HiddenD\n"),
+        ("public import without module", "public import Nayutar.HelperA\n"),
+        ("meta import without module", "meta import Nayutar.HelperA\n"),
+        ("import all without module", "import all Nayutar.HelperA\n"),
+        ("doc comment before prelude", "/-! doc -/\nprelude\n"),
+        ("doc comment before import", "/-! doc -/\nimport Nayutar.HelperB\n"),
+        ("unknown post-header token", "import Nayutar.HelperA\nbogus_token\n"),
+        ("multiple modules on one import line", "import Nayutar.HelperA Nayutar.HelperB\n"),
+    ]
+    for label, src in parser_negative_cases:
+        raised = False
+        try:
+            got = gpp.lean_imports(src)
+        except gpp.LeanImportError:
+            raised = True
+            got = []
+        check(f"lean_imports rejects {label}", raised, f"unexpectedly parsed {got!r}")
+
+    # Fail-closed when Statements.lean is broken (unterminated/nested/ambiguous comment, invalid subset, missing import)
+    broken_cases = [
+        ("unterminated block comment", "/- import Nayutar.Hop1\n"),
+        ("(b) ambiguous /-/ block comment", "/-/- -/\nimport Nayutar.HelperB\n-- -/\n"),
+        ("nested block comment", "/- outer /- inner -/ -/\nimport Nayutar.HelperB\n"),
+        ("(c) dot in guillemet", "import Nayutar.«HelperC.Real»\n"),
+        ("(d) letter-like symbol", "import Nayutar.HelperD℘\n"),
+        ("public import without module", "public import Nayutar.HelperA\n"),
+        ("doc comment before prelude", "/-! doc -/\nprelude\n"),
+        ("unknown post-header token", "import Nayutar.Hop1\nbogus_token\n"),
+        ("missing local import", "import Nayutar.NonExistent\n"),
+        ("boundary violation importing Proofs", "import Nayutar.Proofs.Alpha\n"),
+        ("bare import directive", "import\nnamespace Foo\n"),
+    ]
+    for label, content in broken_cases:
+        br = tmp / f"broken_stmts_{label.replace(' ', '_')}"
+        _write(br, "spec/Nayutar/Statements.lean", content)
+        _write(br, "spec/Nayutar/Draft.lean", "")
+        _write(br, "spec/Nayutar/Proofs/P.lean", "")
+        _write(br, "spec/Nayutar/Drt/D.lean", "")
+        _write(br, "README.md", "")
+        ok, stderr = blocked(claude_edit("Edit", str(br / "spec/Nayutar/Draft.lean")), cwd=br)
+        check(f"fails closed on broken Statements.lean ({label}) for model", ok and "fails closed" in stderr, stderr.strip())
+        ok, stderr = blocked(claude_edit("Edit", str(br / "spec/Nayutar/Proofs/P.lean")), cwd=br)
+        check(f"still allows Proofs on broken Statements.lean ({label})", not ok, stderr.strip())
+        ok, stderr = blocked(claude_edit("Edit", str(br / "spec/Nayutar/Drt/D.lean")), cwd=br)
+        check(f"still allows Drt on broken Statements.lean ({label})", not ok, stderr.strip())
+        ok, stderr = blocked(claude_edit("Edit", str(br / "README.md")), cwd=br)
+        check(f"still allows README.md on broken Statements.lean ({label})", not ok, stderr.strip())
+
+    missing_stmts = tmp / "missing_stmts_repo"
+    _write(missing_stmts, "spec/comparator.json", '{"challenge_module":"Nayutar.Statements","solution_module":"Nayutar.Proofs","theorem_names":[]}')
+    _write(missing_stmts, "spec/Nayutar/Draft.lean", "")
+    ok, stderr = blocked(claude_edit("Edit", str(missing_stmts / "spec/Nayutar/Draft.lean")), cwd=missing_stmts)
+    check("fails closed when Statements.lean is missing in a spec project", ok and "fails closed" in stderr, stderr.strip())
+
+    bad_utf8 = tmp / "bad_utf8_stmts_repo"
+    (bad_utf8 / "spec" / "Nayutar").mkdir(parents=True)
+    (bad_utf8 / "spec" / "Nayutar" / "Statements.lean").write_bytes(b"\xff\xfe\xfd")
+    _write(bad_utf8, "spec/Nayutar/Draft.lean", "")
+    ok, stderr = blocked(claude_edit("Edit", str(bad_utf8 / "spec/Nayutar/Draft.lean")), cwd=bad_utf8)
+    check("fails closed when Statements.lean has invalid UTF-8", ok and "fails closed" in stderr, stderr.strip())
 
 
 def test_push_commands(tmp: pathlib.Path) -> None:
@@ -834,6 +1050,74 @@ def test_push_commands(tmp: pathlib.Path) -> None:
         "denies a shell payload without a command",
         decision(run_script(PUSH_SCRIPT, json.dumps({"tool_name": "Bash", "tool_input": {}}))) == "deny",
     )
+
+    # Dynamic transitive closure in Bash: every product model blocked across direct, $VAR, python -c, heredoc, cd
+    closure_models_bash, closure_err_bash = gpp.protected_model_closure(ROOT)
+    check("dynamic closure succeeds for bash tests", closure_err_bash is None and len(closure_models_bash) > 0)
+    for rel in sorted(m for m in closure_models_bash if not m.startswith("spec/Nayutar/Fixture/")):
+        model_name = rel.removeprefix("spec/Nayutar/")
+        for label, cmd in (
+            ("redirect", f"echo x > {rel}"),
+            ("$VAR redirect", f'echo x > "$PWD/{rel}"'),
+            ("${VAR} cp", f"cp /tmp/x ${{REPO}}/{rel}"),
+            ("python -c", f"python3 -c 'open(\"{rel}\", \"w\").write(\"x\")'"),
+            ("python heredoc", f"python3 <<'PY'\nfrom pathlib import Path\nPath('{rel}').write_text('x')\nPY\n"),
+            ("cd spec", f"(cd spec && echo x > Nayutar/{model_name})"),
+            ("cd spec/Nayutar", f"(cd spec/Nayutar && sed -i 's/a/b/' {model_name})"),
+        ):
+            res = run_script(PUSH_SCRIPT, shell(cmd))
+            check(
+                f"denies bash {label} on {rel}",
+                decision(res) == "deny" and "protected" in decision_reason(res).lower(),
+                decision_reason(res),
+            )
+
+    bash_dynamic_allowed = [
+        "echo x > spec/Nayutar/UnimportedDraft.lean",
+        'echo x > "$PWD/spec/Nayutar/UnimportedDraft.lean"',
+        'python3 -c \'open("spec/Nayutar/UnimportedDraft.lean", "w").write("x")\'',
+        "python3 <<'PY'\nfrom pathlib import Path\nPath('spec/Nayutar/UnimportedDraft.lean').write_text('x')\nPY\n",
+        "echo x > spec/Nayutar/Store.lean.bak",
+        "cat spec/Nayutar/Store.lean",
+        "rg foo spec/Nayutar/Ownership.lean",
+        'python3 -c \'print(open("spec/Nayutar/Store.lean").read())\'',
+        "sed -i 's/a/b/' spec/Nayutar/Proofs/WatchCache.lean",
+        "sed -i 's/a/b/' spec/Nayutar/Drt/Ownership.lean",
+        'python3 -c \'open("spec/Nayutar/Drt/Store.lean", "w").write("x")\'',
+        'echo x > "$PWD/spec/Nayutar/Proofs/Store.lean"',
+    ]
+    for cmd in bash_dynamic_allowed:
+        res = run_script(PUSH_SCRIPT, shell(cmd))
+        check(f"allows bash `{cmd.splitlines()[0]}`", res.returncode == 0 and decision(res) is None, res.stdout.strip())
+
+    # Fail-closed in Bash when Statements.lean is broken
+    broken_bash = tmp / "broken_bash_repo"
+    _write(broken_bash, "spec/Nayutar/Statements.lean", "/- unclosed comment\n")
+    _write(broken_bash, "spec/Nayutar/Draft.lean", "")
+    _write(broken_bash, "spec/Nayutar/Proofs/P.lean", "")
+    _write(broken_bash, "spec/Nayutar/Drt/D.lean", "")
+    for cmd in (
+        "echo x > spec/Nayutar/Draft.lean",
+        'echo x > "$PWD/spec/Nayutar/Draft.lean"',
+        'python3 -c \'open("spec/Nayutar/Draft.lean", "w").write("x")\'',
+    ):
+        res = run_script(PUSH_SCRIPT, shell(cmd), cwd=broken_bash)
+        check(
+            f"bash fails closed on broken Statements.lean for `{cmd}`",
+            decision(res) == "deny" and "protected" in decision_reason(res).lower(),
+            decision_reason(res),
+        )
+    for cmd in (
+        "echo x > spec/Nayutar/Proofs/P.lean",
+        "echo x > spec/Nayutar/Drt/D.lean",
+        'echo x > "$PWD/spec/Nayutar/Proofs/P.lean"',
+    ):
+        res = run_script(PUSH_SCRIPT, shell(cmd), cwd=broken_bash)
+        check(
+            f"bash still allows Proofs/Drt on broken Statements.lean for `{cmd}`",
+            res.returncode == 0 and decision(res) is None,
+            decision_reason(res),
+        )
 
 
 def _write(root: pathlib.Path, rel: str, text: str) -> None:
@@ -1358,6 +1642,168 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
         and "H7 AGENTS.md: AGENTS.md has 201 lines (limit is 200)" in res.stdout
         and "limit is 16384" not in res.stdout,
         res.stdout,
+    )
+
+    # H9 dynamic protected model closure sync in harness_selfcheck.py
+    sync_repo = tmp / "sync_repo"
+    for rel in (
+        ".claude/settings.json",
+        ".codex/hooks.json",
+        "CLAUDE.md",
+        ".github/CODEOWNERS",
+        "spec/lakefile.toml",
+        "scripts/agent-harness/harness_selfcheck.py",
+        "scripts/agent-harness/guard_push_commands.py",
+        "scripts/agent-harness/guard_protected_paths.py",
+        "scripts/agent-harness/post_edit_checks.py",
+    ):
+        _write(sync_repo, rel, (ROOT / rel).read_text(encoding="utf-8"))
+    _write(sync_repo, "AGENTS.md", "# Map\n")
+    _write(
+        sync_repo,
+        "spec/comparator.json",
+        '{"challenge_module":"Nayutar.Statements","solution_module":"Nayutar.Proofs","theorem_names":["Nayutar.S.ok"]}',
+    )
+    _write(sync_repo, "spec/Nayutar/Statements.lean", "import Nayutar.Statements.S\n")
+    _write(
+        sync_repo,
+        "spec/Nayutar/Statements/S.lean",
+        "import Nayutar.Fixture.Register\nimport Nayutar.Store\nnamespace Nayutar.S\ntheorem ok : True := by sorry\nend Nayutar.S\n",
+    )
+    _write(sync_repo, "spec/Nayutar/Proofs.lean", "import Nayutar.Proofs.S\n")
+    _write(
+        sync_repo,
+        "spec/Nayutar/Proofs/S.lean",
+        "namespace Nayutar.S\ntheorem ok : True := trivial\nend Nayutar.S\n",
+    )
+    _write(sync_repo, "spec/Nayutar/Fixture/Register.lean", "")
+    _write(sync_repo, "spec/Nayutar/Store.lean", "")
+    _git_add_all(sync_repo)
+
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(sync_repo)])
+    check("selfcheck passes when dynamic closure models are covered by settings.json and CODEOWNERS", res.returncode == 0, res.stdout.strip())
+
+    # Remove Store.lean deny rule from settings.json -> H9 finding
+    settings_missing = json.loads((sync_repo / ".claude/settings.json").read_text(encoding="utf-8"))
+    settings_missing["permissions"]["deny"] = [
+        r for r in settings_missing["permissions"]["deny"] if r != "Edit(spec/Nayutar/Store.lean)"
+    ]
+    _write(sync_repo, ".claude/settings.json", json.dumps(settings_missing))
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(sync_repo)])
+    check(
+        "H9 flags missing dynamic model in permissions.deny",
+        res.returncode == 1 and "does not cover protected model 'spec/Nayutar/Store.lean'" in res.stdout,
+        res.stdout.strip(),
+    )
+
+    # ** glob in permissions.deny covers dynamic model (both relative and leading-slash forms)
+    check(
+        "_glob_to_regex matches relative Edit(spec/Nayutar/Store.lean)",
+        selfcheck._edit_deny_covers({"Edit(spec/Nayutar/Store.lean)"}, "spec/Nayutar/Store.lean"),
+    )
+    check(
+        "_glob_to_regex matches repo-root anchored Edit(/spec/Nayutar/Store.lean)",
+        selfcheck._edit_deny_covers({"Edit(/spec/Nayutar/Store.lean)"}, "spec/Nayutar/Store.lean"),
+    )
+    check(
+        "_glob_to_regex matches repo-root anchored Edit(/spec/Nayutar/**)",
+        selfcheck._edit_deny_covers({"Edit(/spec/Nayutar/**)"}, "spec/Nayutar/Fixture/Register.lean"),
+    )
+    check(
+        "_glob_to_regex rejects double-slash filesystem Edit(//spec/Nayutar/Store.lean)",
+        not selfcheck._edit_deny_covers({"Edit(//spec/Nayutar/Store.lean)"}, "spec/Nayutar/Store.lean"),
+    )
+    settings_glob = json.loads((sync_repo / ".claude/settings.json").read_text(encoding="utf-8"))
+    settings_glob["permissions"]["deny"].append("Edit(spec/Nayutar/**)")
+    _write(sync_repo, ".claude/settings.json", json.dumps(settings_glob))
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(sync_repo)])
+    check("H9 accepts ** glob covering dynamic model in permissions.deny", res.returncode == 0, res.stdout.strip())
+
+    # Full migration of every Edit(spec/...) rule to Edit(/spec/...) must pass selfcheck and check-protected-theorems.
+    base_settings = json.loads((ROOT / ".claude/settings.json").read_text(encoding="utf-8"))
+    settings_slash = json.loads(json.dumps(base_settings))
+    settings_slash["permissions"]["deny"] = [
+        "Edit(/spec/" + r[len("Edit(spec/") :] if r.startswith("Edit(spec/") else r
+        for r in settings_slash["permissions"]["deny"]
+    ]
+    _write(sync_repo, ".claude/settings.json", json.dumps(settings_slash))
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(sync_repo)])
+    check(
+        "H9 accepts migrating every Edit(spec/...) rule to Edit(/spec/...) in permissions.deny",
+        res.returncode == 0,
+        res.stdout.strip(),
+    )
+    if shutil.which("go") is not None:
+        cpt_res = subprocess.run(
+            ["go", "run", "./cmd/check-protected-theorems", "-root", str(sync_repo)],
+            capture_output=True,
+            text=True,
+            cwd=ROOT,
+            check=False,
+        )
+        check(
+            "check-protected-theorems passes when every Edit(spec/...) rule is migrated to Edit(/spec/...)",
+            cpt_res.returncode == 0,
+            (cpt_res.stdout + cpt_res.stderr).strip(),
+        )
+
+    settings_dotslash = json.loads(json.dumps(base_settings))
+    settings_dotslash["permissions"]["deny"] = [
+        "Edit(./spec/" + r[len("Edit(spec/") :] if r.startswith("Edit(spec/") else r
+        for r in settings_dotslash["permissions"]["deny"]
+    ]
+    _write(sync_repo, ".claude/settings.json", json.dumps(settings_dotslash))
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(sync_repo)])
+    check(
+        "H9 accepts migrating every Edit(spec/...) rule to Edit(./spec/...) in permissions.deny",
+        res.returncode == 0,
+        res.stdout.strip(),
+    )
+
+    settings_doubleslash = json.loads(json.dumps(settings_slash))
+    settings_doubleslash["permissions"]["deny"] = [
+        "Edit(//spec/comparator.json)" if r == "Edit(/spec/comparator.json)" else r
+        for r in settings_doubleslash["permissions"]["deny"]
+    ]
+    _write(sync_repo, ".claude/settings.json", json.dumps(settings_doubleslash))
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(sync_repo)])
+    check(
+        "H9 rejects double-slash Edit(//spec/comparator.json) in REQUIRED_CLAUDE_DENY",
+        res.returncode == 1 and "permissions.deny is missing 'Edit(spec/comparator.json)'" in res.stdout,
+        res.stdout.strip(),
+    )
+
+    # Restore valid migrated settings for subsequent CODEOWNERS / Statements checks
+    _write(sync_repo, ".claude/settings.json", json.dumps(settings_slash))
+
+    # CODEOWNERS unowned override fails H9
+    _write(sync_repo, ".github/CODEOWNERS", "/spec/ @Kaikei-e\n/spec/Nayutar/Store.lean\n")
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(sync_repo)])
+    check(
+        "H9 flags unowned CODEOWNERS override for protected model",
+        res.returncode == 1 and "CODEOWNERS does not cover protected model 'spec/Nayutar/Store.lean'" in res.stdout,
+        res.stdout.strip(),
+    )
+
+    # Missing /spec/ in CODEOWNERS fails H9 for all models
+    _write(sync_repo, ".github/CODEOWNERS", "/.github/ @Kaikei-e\n")
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(sync_repo)])
+    check(
+        "H9 flags missing CODEOWNERS coverage for protected models",
+        res.returncode == 1
+        and "CODEOWNERS does not cover protected model 'spec/Nayutar/Store.lean'" in res.stdout
+        and "CODEOWNERS does not cover protected model 'spec/Nayutar/Fixture/Register.lean'" in res.stdout,
+        res.stdout.strip(),
+    )
+
+    # Broken Statements.lean fails H9
+    _write(sync_repo, ".github/CODEOWNERS", "/spec/ @Kaikei-e\n")
+    _write(sync_repo, "spec/Nayutar/Statements.lean", "/- unclosed\n")
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(sync_repo)])
+    check(
+        "H9 flags broken Statements.lean during selfcheck",
+        res.returncode == 1 and "could not compute protected model closure" in res.stdout,
+        res.stdout.strip(),
     )
 
 

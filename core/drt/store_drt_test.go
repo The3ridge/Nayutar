@@ -8,149 +8,21 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"io"
 	"math/rand/v2"
-	"strings"
 	"testing"
 	"time"
 
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
-	"github.com/Kaikei-e/Nayutar/core/store/storetest"
 )
 
-type storeCmp struct {
-	Key string `json:"key"`
-	Cmp string `json:"cmp"`
-	Mod int64  `json:"mod"`
-}
-
-type storeWrite struct {
-	Type  string `json:"type"`
-	Key   string `json:"key"`
-	Value string `json:"value"`
-}
-
-type storeOp struct {
-	Op     string
-	Key    string
-	Prefix string
-	Rev    int64
-	Limit  int
-	Cont   string
-	Cmps   []storeCmp
-	Writes []storeWrite
-	Watch  int
-}
-
-func (o storeOp) MarshalJSON() ([]byte, error) {
-	switch o.Op {
-	case "get":
-		return json.Marshal(struct {
-			Op  string `json:"op"`
-			Key string `json:"key"`
-			Rev int64  `json:"rev"`
-		}{o.Op, o.Key, o.Rev})
-	case "range":
-		return json.Marshal(struct {
-			Op     string `json:"op"`
-			Prefix string `json:"prefix"`
-			Rev    int64  `json:"rev"`
-			Limit  int    `json:"limit"`
-			Cont   string `json:"cont"`
-		}{o.Op, o.Prefix, o.Rev, o.Limit, o.Cont})
-	case "txn":
-		cmps, writes := o.Cmps, o.Writes
-		if cmps == nil {
-			cmps = []storeCmp{}
-		}
-		if writes == nil {
-			writes = []storeWrite{}
-		}
-		return json.Marshal(struct {
-			Op   string       `json:"op"`
-			Cmps []storeCmp   `json:"cmps"`
-			Ops  []storeWrite `json:"ops"`
-		}{o.Op, cmps, writes})
-	case "rev":
-		return json.Marshal(struct {
-			Op string `json:"op"`
-		}{o.Op})
-	case "compact":
-		return json.Marshal(struct {
-			Op  string `json:"op"`
-			Rev int64  `json:"rev"`
-		}{o.Op, o.Rev})
-	case "watch":
-		return json.Marshal(struct {
-			Op     string `json:"op"`
-			Prefix string `json:"prefix"`
-			Rev    int64  `json:"rev"`
-		}{o.Op, o.Prefix, o.Rev})
-	case "progress":
-		return json.Marshal(struct {
-			Op    string `json:"op"`
-			Watch int    `json:"watch"`
-		}{o.Op, o.Watch})
-	default:
-		return nil, fmt.Errorf("unknown op %q", o.Op)
-	}
-}
-
-type storeCase struct {
-	ID  int       `json:"id"`
-	Ops []storeOp `json:"ops"`
-}
-
-type storeKV struct {
-	Key   string `json:"key"`
-	Value string `json:"value"`
-	Mod   int    `json:"mod"`
-}
-
-type storeEvent struct {
-	Type  string `json:"type"`
-	Key   string `json:"key"`
-	Value string `json:"value"`
-	Rev   int    `json:"rev"`
-}
-
-type storeStep struct {
-	Err      string       `json:"err"`
-	OK       bool         `json:"ok"`
-	Rev      int          `json:"rev"`
-	KVs      []storeKV    `json:"kvs"`
-	Cont     string       `json:"cont"`
-	Events   []storeEvent `json:"events"`
-	Progress int          `json:"progress"`
-}
-
-type storeResult struct {
-	ID    int         `json:"id"`
-	Steps []storeStep `json:"steps"`
-}
-
-var (
-	storeKeys     = []string{"a", "a/1", "a/1/x", "a/2", "a/β", "b", "b/1", "α", "α/1"}
-	storePrefixes = []string{"", "a", "a/", "a/1", "a/1/", "b", "b/1", "c", "α", "α/"}
-	storeValues   = []string{"", "x", "y", "λ", "val/β"}
-	storeCmpOps   = map[string]store.CmpOp{
-		"eq": store.CmpEqual,
-		"ne": store.CmpNotEqual,
-		"lt": store.CmpLess,
-		"gt": store.CmpGreater,
-	}
-	storeCmpNames = []string{"eq", "ne", "lt", "gt"}
+type (
+	storeCase   = StoreCase
+	storeKV     = StoreKV
+	storeEvent  = StoreEvent
+	storeStep   = StoreStep
+	storeResult = StoreResult
 )
-
-const storeMaxWatches = 4
-
-type rangeChain struct {
-	prefix string
-	rev    int64
-	limit  int
-	cont   string
-}
 
 func pick[T any](rng *rand.Rand, items []T) T {
 	return items[rng.IntN(len(items))]
@@ -160,500 +32,40 @@ func chance(rng *rand.Rand, percent int) bool {
 	return rng.IntN(100) < percent
 }
 
-// generateStoreCases steers its choices with an in-memory store, so that
-// revisions and mod revisions land near the interesting boundaries. The
-// steering store only shapes the cases; it is not the oracle.
 func generateStoreCases(seed uint64, n int) []storeCase {
-	rng := rand.New(rand.NewPCG(seed, 0x51ed270b6f4a7c15))
-	ctx := context.Background()
-	cases := make([]storeCase, n)
-	for i := range n {
-		shadow := memstore.New()
-		current := func() int64 {
-			rev, err := shadow.CurrentRev(ctx)
-			if err != nil {
-				panic(err)
-			}
-			return int64(rev)
-		}
-		readRev := func() int64 {
-			if chance(rng, 40) {
-				return 0
-			}
-			return 1 + rng.Int64N(current()+2)
-		}
-		var chain *rangeChain
-		watches := 0
-		dirtyWatch := make([]bool, 0, storeMaxWatches)
-		markDirty := func() {
-			for w := range dirtyWatch {
-				dirtyWatch[w] = true
-			}
-		}
-		numOps := rng.IntN(32)
-		ops := make([]storeOp, 0, numOps)
-		for range numOps {
-			roll := rng.IntN(100)
-			if roll >= 88 && watches == 0 {
-				roll = 0
-			}
-			if roll >= 79 && roll < 88 && watches == storeMaxWatches {
-				roll = 0
-			}
-			switch {
-			case roll < 45:
-				op := storeOp{Op: "txn"}
-				for range []int{0, 0, 1, 1, 2, 2, 3, 4}[rng.IntN(8)] {
-					key := pick(rng, storeKeys)
-					var actual int64
-					if kv, _, err := shadow.Get(ctx, key, 0); err == nil {
-						actual = int64(kv.ModRev)
-					}
-					mod := actual
-					switch rng.IntN(6) {
-					case 0:
-						mod = actual + 1
-					case 1:
-						mod = max(actual-1, 0)
-					case 2:
-						mod = rng.Int64N(current() + 2)
-					}
-					if chance(rng, 1) {
-						key = ""
-					}
-					op.Cmps = append(op.Cmps, storeCmp{Key: key, Cmp: pick(rng, storeCmpNames), Mod: mod})
-				}
-				order := rng.Perm(len(storeKeys))
-				for j := range []int{0, 1, 1, 2, 2, 3, 4, 5}[rng.IntN(8)] {
-					w := storeWrite{Type: "put", Key: storeKeys[order[j]], Value: pick(rng, storeValues)}
-					if chance(rng, 35) {
-						w = storeWrite{Type: "delete", Key: w.Key}
-					}
-					op.Writes = append(op.Writes, w)
-				}
-				if len(op.Writes) >= 2 && chance(rng, 4) {
-					op.Writes[1].Key = op.Writes[0].Key
-				}
-				if len(op.Writes) >= 1 && chance(rng, 2) {
-					op.Writes[0].Key = ""
-				}
-				ops = append(ops, op)
-				_, _, _ = shadow.Txn(ctx, toCmps(op.Cmps), toOps(op.Writes))
-				markDirty()
-			case roll < 57:
-				key := pick(rng, storeKeys)
-				if chance(rng, 2) {
-					key = ""
-				}
-				ops = append(ops, storeOp{Op: "get", Key: key, Rev: readRev()})
-			case roll < 69:
-				var op storeOp
-				chained := false
-				if chain != nil && chance(rng, 60) {
-					op = storeOp{Op: "range", Prefix: chain.prefix, Rev: chain.rev, Limit: chain.limit, Cont: chain.cont}
-					chained = true
-				} else {
-					prefix := pick(rng, storePrefixes)
-					op = storeOp{Op: "range", Prefix: prefix, Rev: readRev(), Limit: pick(rng, []int{0, 0, 1, 2, 3})}
-					if chance(rng, 45) {
-						if chance(rng, 60) {
-							var matching []string
-							if prefix != "" {
-								matching = append(matching, prefix)
-							}
-							for _, k := range storeKeys {
-								if strings.HasPrefix(k, prefix) {
-									matching = append(matching, k)
-								}
-							}
-							if len(matching) > 0 {
-								op.Cont = pick(rng, matching)
-							} else {
-								op.Cont = pick(rng, storeKeys)
-							}
-						} else {
-							op.Cont = pick(rng, storeKeys)
-						}
-					}
-				}
-				ops = append(ops, op)
-				if _, rRev, nextCont, err := shadow.Range(ctx, op.Prefix, store.Rev(op.Rev), op.Limit, op.Cont); err == nil && nextCont != "" {
-					chain = &rangeChain{prefix: op.Prefix, rev: int64(rRev), limit: op.Limit, cont: nextCont}
-				} else if chained {
-					chain = nil
-				}
-			case roll < 73:
-				ops = append(ops, storeOp{Op: "rev"})
-			case roll < 79:
-				var rev int64
-				if !chance(rng, 15) {
-					rev = 1 + rng.Int64N(current()+1)
-				}
-				op := storeOp{Op: "compact", Rev: rev}
-				ops = append(ops, op)
-				_ = shadow.Compact(ctx, store.Rev(op.Rev))
-				markDirty()
-			case roll < 88:
-				op := storeOp{Op: "watch", Prefix: pick(rng, storePrefixes)}
-				if !chance(rng, 35) {
-					op.Rev = 1 + rng.Int64N(current()+2)
-				}
-				ops = append(ops, op)
-				watches++
-				dirtyWatch = append(dirtyWatch, false)
-			default:
-				idx := rng.IntN(watches)
-				if chance(rng, 75) {
-					var dirty []int
-					for w, d := range dirtyWatch {
-						if d {
-							dirty = append(dirty, w)
-						}
-					}
-					if len(dirty) > 0 {
-						idx = pick(rng, dirty)
-					}
-				}
-				dirtyWatch[idx] = false
-				ops = append(ops, storeOp{Op: "progress", Watch: idx})
-			}
-		}
-		cases[i] = storeCase{ID: i, Ops: ops}
-	}
-	return cases
-}
-
-func toCmps(cmps []storeCmp) []store.Cmp {
-	out := make([]store.Cmp, len(cmps))
-	for i, c := range cmps {
-		out[i] = store.Cmp{Key: c.Key, Op: storeCmpOps[c.Cmp], ModRev: store.Rev(c.Mod)}
-	}
-	return out
-}
-
-func toOps(writes []storeWrite) []store.Op {
-	out := make([]store.Op, len(writes))
-	for i, w := range writes {
-		if w.Type == "put" {
-			out[i] = store.Op{Type: store.OpPut, Key: w.Key, Value: []byte(w.Value)}
-		} else {
-			out[i] = store.Op{Type: store.OpDelete, Key: w.Key}
-		}
-	}
-	return out
+	rng := rand.New(rand.NewPCG(seed, StoreSeedStream))
+	return GenerateStoreCases(rng, n)
 }
 
 func encodeStoreCases(t *testing.T, cases []storeCase) [][]byte {
 	t.Helper()
-	encoded := make([][]byte, len(cases))
-	for i, tc := range cases {
-		b, err := json.Marshal(tc)
-		if err != nil {
-			t.Fatal(err)
-		}
-		encoded[i] = b
+	encoded, err := EncodeStoreCases(cases)
+	if err != nil {
+		t.Fatal(err)
 	}
 	return encoded
-}
-
-func storeErrName(err error) (string, error) {
-	switch {
-	case err == nil:
-		return "", nil
-	case errors.Is(err, store.ErrNotFound):
-		return "not_found", nil
-	case errors.Is(err, store.ErrCompacted):
-		return "compacted", nil
-	case errors.Is(err, store.ErrFutureRev):
-		return "future_rev", nil
-	case errors.Is(err, store.ErrInvalidArgument):
-		return "invalid", nil
-	default:
-		return "", err
-	}
-}
-
-func toStoreKVs(kvs []store.KV) []storeKV {
-	out := make([]storeKV, len(kvs))
-	for i, kv := range kvs {
-		out[i] = storeKV{Key: kv.Key, Value: string(kv.Value), Mod: int(kv.ModRev)}
-	}
-	return out
-}
-
-type storeWatch struct {
-	stream  store.WatchStream
-	fromRev store.Rev
-}
-
-// pollStoreWatch reports what the watch delivers up to the store revision. A
-// store answers no progress request below fromRev, and no change at or above
-// fromRev exists yet, so such a watch has nothing to report and the stream is
-// left alone; a notification it sent anyway would surface as a stale progress
-// revision in a later step.
-func pollStoreWatch(ctx context.Context, s store.Store, w storeWatch) (storeStep, error) {
-	step := storeStep{KVs: []storeKV{}, Events: []storeEvent{}}
-	current, err := s.CurrentRev(ctx)
-	if err != nil {
-		return step, err
-	}
-	if w.fromRev > current {
-		return step, nil
-	}
-	events, progress, err := storetest.Sync(ctx, s, w.stream)
-	if err != nil {
-		step.Err, err = storeErrName(err)
-		return step, err
-	}
-	for _, ev := range events {
-		out := storeEvent{Type: "put", Key: ev.Key, Value: string(ev.Value), Rev: int(ev.Rev)}
-		if ev.Type == store.EventDelete {
-			out.Type = "delete"
-		} else if ev.Type != store.EventPut {
-			return step, fmt.Errorf("unexpected event type %d", ev.Type)
-		}
-		step.Events = append(step.Events, out)
-	}
-	step.Progress = int(progress)
-	return step, nil
 }
 
 func runStoreCase(tc storeCase, s store.Store) (storeResult, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 	defer cancel()
-	res := storeResult{ID: tc.ID, Steps: make([]storeStep, 0, len(tc.Ops))}
-	var watches []storeWatch
-	for i, o := range tc.Ops {
-		step := storeStep{KVs: []storeKV{}, Events: []storeEvent{}}
-		var err error
-		switch o.Op {
-		case "get":
-			var kv store.KV
-			var rev store.Rev
-			kv, rev, err = s.Get(ctx, o.Key, store.Rev(o.Rev))
-			if err == nil {
-				step.KVs = toStoreKVs([]store.KV{kv})
-			}
-			if err == nil || errors.Is(err, store.ErrNotFound) {
-				step.Rev = int(rev)
-			}
-			step.Err, err = storeErrName(err)
-		case "range":
-			var kvs []store.KV
-			var rev store.Rev
-			var next string
-			kvs, rev, next, err = s.Range(ctx, o.Prefix, store.Rev(o.Rev), o.Limit, o.Cont)
-			if err == nil {
-				step.KVs, step.Rev, step.Cont = toStoreKVs(kvs), int(rev), next
-			}
-			step.Err, err = storeErrName(err)
-		case "txn":
-			var ok bool
-			var rev store.Rev
-			ok, rev, err = s.Txn(ctx, toCmps(o.Cmps), toOps(o.Writes))
-			if err == nil {
-				step.OK, step.Rev = ok, int(rev)
-			}
-			step.Err, err = storeErrName(err)
-		case "rev":
-			var rev store.Rev
-			rev, err = s.CurrentRev(ctx)
-			step.Rev = int(rev)
-		case "compact":
-			step.Err, err = storeErrName(s.Compact(ctx, store.Rev(o.Rev)))
-		case "watch":
-			var stream store.WatchStream
-			stream, err = s.Watch(ctx, o.Prefix, store.Rev(o.Rev))
-			if err == nil {
-				w := storeWatch{stream: stream, fromRev: store.Rev(o.Rev)}
-				watches = append(watches, w)
-				step, err = pollStoreWatch(ctx, s, w)
-			}
-		case "progress":
-			step, err = pollStoreWatch(ctx, s, watches[o.Watch])
-		default:
-			err = fmt.Errorf("unknown op %q", o.Op)
-		}
-		if err != nil {
-			return res, fmt.Errorf("step[%d] %s: %w", i, o.Op, err)
-		}
-		res.Steps = append(res.Steps, step)
-	}
-	return res, nil
+	return RunStoreCase(ctx, tc, s)
 }
 
 func decodeObject(raw json.RawMessage, keys ...string) (map[string]json.RawMessage, error) {
-	var obj map[string]json.RawMessage
-	if err := decodeStrictJSON(raw, &obj); err != nil {
-		return nil, err
-	}
-	if len(obj) != len(keys) {
-		return nil, fmt.Errorf("object must have exact keys %v: %s", keys, raw)
-	}
-	for _, key := range keys {
-		if _, ok := obj[key]; !ok {
-			return nil, fmt.Errorf("object must have exact keys %v: %s", keys, raw)
-		}
-	}
-	return obj, nil
+	return storeDecodeObject(raw, keys...)
 }
 
 func decodeString(raw json.RawMessage) (string, error) {
-	var s string
-	if err := decodeStrictJSON(raw, &s); err != nil {
-		return "", err
-	}
-	return s, nil
+	return storeDecodeString(raw)
 }
 
 func decodeStoreResult(line []byte) (storeResult, error) {
-	trimmed := bytes.TrimSpace(line)
-	dec := json.NewDecoder(bytes.NewReader(trimmed))
-	var rawTop json.RawMessage
-	if err := dec.Decode(&rawTop); err != nil {
-		return storeResult{}, err
-	}
-	var extra any
-	if err := dec.Decode(&extra); err != io.EOF {
-		return storeResult{}, fmt.Errorf("unexpected trailing data in result line: %v", err)
-	}
-	top, err := decodeObject(rawTop, "id", "steps")
-	if err != nil {
-		return storeResult{}, err
-	}
-	id, err := decodeNonNegInt(top["id"])
-	if err != nil {
-		return storeResult{}, fmt.Errorf("invalid id: %w", err)
-	}
-	var rawSteps []json.RawMessage
-	if err := decodeStrictJSON(top["steps"], &rawSteps); err != nil {
-		return storeResult{}, fmt.Errorf("invalid steps: %w", err)
-	}
-	res := storeResult{ID: id, Steps: make([]storeStep, len(rawSteps))}
-	for i, rs := range rawSteps {
-		step, err := decodeStoreStep(rs)
-		if err != nil {
-			return storeResult{}, fmt.Errorf("step[%d]: %w", i, err)
-		}
-		res.Steps[i] = step
-	}
-	return res, nil
-}
-
-func decodeStoreStep(raw json.RawMessage) (storeStep, error) {
-	obj, err := decodeObject(raw, "err", "ok", "rev", "kvs", "cont", "events", "progress")
-	if err != nil {
-		return storeStep{}, err
-	}
-	step := storeStep{KVs: []storeKV{}, Events: []storeEvent{}}
-	if step.Err, err = decodeString(obj["err"]); err != nil {
-		return storeStep{}, fmt.Errorf("err: %w", err)
-	}
-	switch step.Err {
-	case "", "not_found", "compacted", "future_rev", "invalid":
-	default:
-		return storeStep{}, fmt.Errorf("unknown err %q", step.Err)
-	}
-	if err := decodeStrictJSON(obj["ok"], &step.OK); err != nil {
-		return storeStep{}, fmt.Errorf("ok: %w", err)
-	}
-	if step.Rev, err = decodeNonNegInt(obj["rev"]); err != nil {
-		return storeStep{}, fmt.Errorf("rev: %w", err)
-	}
-	if step.Cont, err = decodeString(obj["cont"]); err != nil {
-		return storeStep{}, fmt.Errorf("cont: %w", err)
-	}
-	if step.Progress, err = decodeNonNegInt(obj["progress"]); err != nil {
-		return storeStep{}, fmt.Errorf("progress: %w", err)
-	}
-	var rawKVs, rawEvents []json.RawMessage
-	if err := decodeStrictJSON(obj["kvs"], &rawKVs); err != nil {
-		return storeStep{}, fmt.Errorf("kvs: %w", err)
-	}
-	for i, rk := range rawKVs {
-		kvObj, err := decodeObject(rk, "key", "value", "mod")
-		if err != nil {
-			return storeStep{}, fmt.Errorf("kvs[%d]: %w", i, err)
-		}
-		var kv storeKV
-		if kv.Key, err = decodeString(kvObj["key"]); err != nil {
-			return storeStep{}, fmt.Errorf("kvs[%d].key: %w", i, err)
-		}
-		if kv.Value, err = decodeString(kvObj["value"]); err != nil {
-			return storeStep{}, fmt.Errorf("kvs[%d].value: %w", i, err)
-		}
-		if kv.Mod, err = decodeNonNegInt(kvObj["mod"]); err != nil {
-			return storeStep{}, fmt.Errorf("kvs[%d].mod: %w", i, err)
-		}
-		step.KVs = append(step.KVs, kv)
-	}
-	if err := decodeStrictJSON(obj["events"], &rawEvents); err != nil {
-		return storeStep{}, fmt.Errorf("events: %w", err)
-	}
-	for i, re := range rawEvents {
-		evObj, err := decodeObject(re, "type", "key", "value", "rev")
-		if err != nil {
-			return storeStep{}, fmt.Errorf("events[%d]: %w", i, err)
-		}
-		var ev storeEvent
-		if ev.Type, err = decodeString(evObj["type"]); err != nil {
-			return storeStep{}, fmt.Errorf("events[%d].type: %w", i, err)
-		}
-		if ev.Type != "put" && ev.Type != "delete" {
-			return storeStep{}, fmt.Errorf("events[%d]: unknown type %q", i, ev.Type)
-		}
-		if ev.Key, err = decodeString(evObj["key"]); err != nil {
-			return storeStep{}, fmt.Errorf("events[%d].key: %w", i, err)
-		}
-		if ev.Value, err = decodeString(evObj["value"]); err != nil {
-			return storeStep{}, fmt.Errorf("events[%d].value: %w", i, err)
-		}
-		if ev.Rev, err = decodeNonNegInt(evObj["rev"]); err != nil {
-			return storeStep{}, fmt.Errorf("events[%d].rev: %w", i, err)
-		}
-		step.Events = append(step.Events, ev)
-	}
-	return step, nil
+	return DecodeStoreResult(line)
 }
 
 func compareStoreResult(want, got storeResult) string {
-	if want.ID != got.ID {
-		return fmt.Sprintf("id mismatch: lean=%d go=%d", want.ID, got.ID)
-	}
-	if len(want.Steps) != len(got.Steps) {
-		return fmt.Sprintf("steps len mismatch: lean=%d go=%d", len(want.Steps), len(got.Steps))
-	}
-	for i := range want.Steps {
-		w, g := want.Steps[i], got.Steps[i]
-		at := fmt.Sprintf("step[%d]", i)
-		switch {
-		case w.Err != g.Err:
-			return fmt.Sprintf("%s.err mismatch: lean=%q go=%q", at, w.Err, g.Err)
-		case w.OK != g.OK:
-			return fmt.Sprintf("%s.ok mismatch: lean=%v go=%v", at, w.OK, g.OK)
-		case w.Rev != g.Rev:
-			return fmt.Sprintf("%s.rev mismatch: lean=%d go=%d", at, w.Rev, g.Rev)
-		case w.Cont != g.Cont:
-			return fmt.Sprintf("%s.cont mismatch: lean=%q go=%q", at, w.Cont, g.Cont)
-		case w.Progress != g.Progress:
-			return fmt.Sprintf("%s.progress mismatch: lean=%d go=%d", at, w.Progress, g.Progress)
-		case len(w.KVs) != len(g.KVs):
-			return fmt.Sprintf("%s.kvs len mismatch: lean=%d go=%d", at, len(w.KVs), len(g.KVs))
-		case len(w.Events) != len(g.Events):
-			return fmt.Sprintf("%s.events len mismatch: lean=%d go=%d", at, len(w.Events), len(g.Events))
-		}
-		for j := range w.KVs {
-			if w.KVs[j] != g.KVs[j] {
-				return fmt.Sprintf("%s.kvs[%d] mismatch: lean=%+v go=%+v", at, j, w.KVs[j], g.KVs[j])
-			}
-		}
-		for j := range w.Events {
-			if w.Events[j] != g.Events[j] {
-				return fmt.Sprintf("%s.events[%d] mismatch: lean=%+v go=%+v", at, j, w.Events[j], g.Events[j])
-			}
-		}
-	}
-	return ""
+	return CompareStoreResult(want, got)
 }
 
 func cloneStoreResult(r storeResult) storeResult {
@@ -668,21 +80,9 @@ func cloneStoreResult(r storeResult) storeResult {
 
 func leanStoreResults(t *testing.T, cases []storeCase) ([][]byte, [][]byte, []storeResult) {
 	t.Helper()
-	encoded := encodeStoreCases(t, cases)
-	lines, err := RunModel("store", encoded)
+	encoded, lines, results, err := RunStoreModel(cases)
 	if err != nil {
 		t.Fatal(err)
-	}
-	if len(lines) != len(cases) {
-		t.Fatalf("RunModel returned %d lines, want %d", len(lines), len(cases))
-	}
-	results := make([]storeResult, len(lines))
-	for i, line := range lines {
-		res, err := decodeStoreResult(line)
-		if err != nil {
-			t.Fatalf("id=%d decode error: %v\ncase: %s\nlean: %s", cases[i].ID, err, encoded[i], line)
-		}
-		results[i] = res
 	}
 	return encoded, lines, results
 }

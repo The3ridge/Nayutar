@@ -411,6 +411,7 @@ func TestSchemasAndCodecs(t *testing.T) {
 		{wire.KindMethodNotAllowed, wire.ErrMethodNotAllowed, 405},
 		{wire.KindNotAcceptable, wire.ErrNotAcceptable, 406},
 		{wire.KindConflict, wire.ErrConflict, 409},
+		{wire.KindCasConflict, wire.ErrCasConflict, 409},
 		{wire.KindGone, wire.ErrGone, 410},
 		{wire.KindTooLarge, wire.ErrTooLarge, 413},
 		{wire.KindUnsupportedMediaType, wire.ErrUnsupportedMediaType, 415},
@@ -644,7 +645,7 @@ func runProtocolSuite(t *testing.T, useTLS bool) {
 		t.Fatalf("Get mismatch: got %+v, want %+v", gotDoc, created)
 	}
 
-	// Update with stale meta/revision -> 409 Conflict.
+	// Update with stale meta/revision -> 409 casConflict.
 	staleCand := rec(
 		fld("meta", rec(
 			fld("kind", lkal.String("workload")),
@@ -653,8 +654,13 @@ func runProtocolSuite(t *testing.T, useTLS bool) {
 		)),
 		fld("spec", rec(fld("replicas", lkal.Int(3)))),
 	)
-	if _, err := env.client.Update(ctx, "acme", webObj, staleCand); !errors.Is(err, wire.ErrConflict) {
-		t.Fatalf("stale Update err = %v, want ErrConflict", err)
+	if _, err := env.client.Update(ctx, "acme", webObj, staleCand); !errors.Is(err, wire.ErrCasConflict) || !wire.IsCasConflict(err) {
+		t.Fatalf("stale Update err = %v, want ErrCasConflict", err)
+	} else {
+		var we *wire.Error
+		if !errors.As(err, &we) || we.Status != http.StatusConflict || we.Kind != wire.KindCasConflict || we.Code != "" || we.Path != "meta/revision" {
+			t.Fatalf("stale Update wire error = %+v, want 409 casConflict at meta/revision without code", we)
+		}
 	}
 
 	// PUT with mismatched URL name -> 403 Forbidden.
@@ -709,12 +715,28 @@ func runProtocolSuite(t *testing.T, useTLS bool) {
 		t.Fatalf("expected swapped order [serve, init], got entries=%+v err=%v", entries, err)
 	}
 
-	// Patch: test meta/revision mismatch -> 409 Conflict.
+	// Patch: test meta/revision mismatch -> 409 casConflict.
 	if _, err := env.client.Patch(ctx, "acme", webObj, []patch.Op{
 		{Kind: patch.OpTest, Path: "meta/revision", Value: lkal.Int(rev1)},
 		{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(9)},
-	}); !errors.Is(err, wire.ErrConflict) {
-		t.Fatalf("Patch stale test err = %v, want ErrConflict", err)
+	}); !errors.Is(err, wire.ErrCasConflict) || !wire.IsCasConflict(err) {
+		t.Fatalf("Patch stale meta/revision err = %v, want ErrCasConflict", err)
+	}
+
+	// Patch: test non-revision field mismatch -> 409 conflict (NOT casConflict).
+	if _, err := env.client.Patch(ctx, "acme", webObj, []patch.Op{
+		{Kind: patch.OpTest, Path: "spec/replicas", Value: lkal.Int(999)},
+		{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(9)},
+	}); !errors.Is(err, wire.ErrConflict) || wire.IsCasConflict(err) {
+		t.Fatalf("Patch non-revision test err = %v, want non-CAS ErrConflict", err)
+	}
+
+	// PatchStatus: test meta/revision mismatch -> 409 casConflict.
+	if _, err := env.client.PatchStatus(ctx, "acme", webObj, []patch.Op{
+		{Kind: patch.OpTest, Path: "meta/revision", Value: lkal.Int(rev1)},
+		{Kind: patch.OpSet, Path: "status/readyReplicas", Value: lkal.Int(1)},
+	}); !errors.Is(err, wire.ErrCasConflict) || !wire.IsCasConflict(err) {
+		t.Fatalf("PatchStatus stale meta/revision err = %v, want ErrCasConflict", err)
 	}
 
 	// Patch: del missing path -> 422 ErrPathNotFound (RFC 5789 §2.2).
@@ -886,9 +908,9 @@ func runProtocolSuite(t *testing.T, useTLS bool) {
 	jobRev := getInt(jobMeta, "revision")
 	jobObj := keyspace.Object{Group: keyspace.CoreGroup, Kind: "workload", Name: "job"}
 
-	// Delete with wrong rev -> 409 Conflict.
-	if err := env.client.Delete(ctx, "acme", jobObj, jobRev+99); !errors.Is(err, wire.ErrConflict) {
-		t.Fatalf("Delete stale rev err = %v, want ErrConflict", err)
+	// Delete with wrong rev -> 409 casConflict.
+	if err := env.client.Delete(ctx, "acme", jobObj, jobRev+99); !errors.Is(err, wire.ErrCasConflict) || !wire.IsCasConflict(err) {
+		t.Fatalf("Delete stale rev err = %v, want ErrCasConflict", err)
 	}
 	if err := env.client.Delete(ctx, "acme", jobObj, jobRev); err != nil {
 		t.Fatalf("Delete(job): %v", err)
