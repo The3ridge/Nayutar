@@ -4,13 +4,11 @@ package k8sdiff
 
 import (
 	"context"
-	"encoding/binary"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
 	"net/http"
-	"net/netip"
 	"net/url"
 	"os"
 	"slices"
@@ -25,8 +23,6 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/k8smap"
 	"github.com/Kaikei-e/Nayutar/core/liveness"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
-	"github.com/Kaikei-e/Nayutar/core/node"
-	"github.com/Kaikei-e/Nayutar/core/node/nodesim"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
@@ -99,6 +95,9 @@ var (
 
 	diffCRDOnce sync.Once
 	diffCRDErr  error
+
+	knpReadyOnce sync.Once
+	knpReadyErr  error
 
 	scenarioCounter atomic.Uint64
 	runTag          = fmt.Sprintf("%x", sim.CryptoRand().Uint64()&0xffff)
@@ -404,6 +403,36 @@ func (nh *nayutarHarness) registerTenant(t *testing.T, name string) {
 	}
 }
 
+type statusRecordingTransport struct {
+	base       http.RoundTripper
+	lastStatus atomic.Int64
+}
+
+func (rt *statusRecordingTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	base := rt.base
+	if base == nil {
+		base = http.DefaultTransport
+	}
+	resp, err := base.RoundTrip(req)
+	if resp != nil {
+		rt.lastStatus.Store(int64(resp.StatusCode))
+	}
+	return resp, err
+}
+
+func (rt *statusRecordingTransport) CloseIdleConnections() {
+	if c, ok := rt.base.(interface{ CloseIdleConnections() }); ok {
+		c.CloseIdleConnections()
+	}
+}
+
+func attachStatusRecorder(c *wire.Client) *statusRecordingTransport {
+	hc := c.HTTPClient()
+	rt := &statusRecordingTransport{base: hc.Transport}
+	hc.Transport = rt
+	return rt
+}
+
 func (nh *nayutarHarness) clientFor(actor string) *wire.Client {
 	c := wire.NewH2CClientWithNet(nh.baseURL, nh.net)
 	c.BeforeRequest = func(r *http.Request) {
@@ -511,6 +540,23 @@ func workloadEnvelope(name string, labels map[string]string, replicas int64, ima
 	}}
 }
 
+func workloadEnvelopeAlways(name string, replicas int64, image string, uid string, rev int64) lkal.Record {
+	spec, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
+		Replicas: replicas,
+		Template: work.ContainerTemplate{
+			Image:   image,
+			Restart: "always",
+		},
+	})
+	if err != nil {
+		panic(err)
+	}
+	return lkal.Record{Fields: []lkal.Field{
+		{Key: "meta", Value: metaRecord(work.GroupWork, work.KindWorkload, name, nil, uid, rev)},
+		{Key: "spec", Value: spec},
+	}}
+}
+
 func nayutarMeta(rec lkal.Record) (uid string, rev, gen int64, labels map[string]string) {
 	m, ok := recRecord(rec, "meta")
 	if !ok {
@@ -572,18 +618,6 @@ func k8sConfigMapData(obj map[string]any) map[string]string {
 	return out
 }
 
-func k8sConfigMap(ns, name string, data map[string]string) map[string]any {
-	return map[string]any{
-		"apiVersion": "v1",
-		"kind":       "ConfigMap",
-		"metadata": map[string]any{
-			"name":      name,
-			"namespace": ns,
-		},
-		"data": data,
-	}
-}
-
 func k8sDeployment(ns, name string, replicas int64, image string, paused bool, labels map[string]string) map[string]any {
 	meta := map[string]any{
 		"name":      name,
@@ -617,20 +651,6 @@ func k8sDeployment(ns, name string, replicas int64, image string, paused bool, l
 			},
 		},
 	}
-}
-
-func mustParsePrefix(t *testing.T, cidr string) netpol.Prefix {
-	t.Helper()
-	p, err := netpol.ParsePrefix(cidr)
-	if err != nil {
-		t.Fatalf("netpol.ParsePrefix(%q): %v", cidr, err)
-	}
-	return p
-}
-
-func ipv4Lo(ip string) uint64 {
-	addr := netip.MustParseAddr(ip).As4()
-	return uint64(binary.BigEndian.Uint32(addr[:]))
 }
 
 func collectK8sStream(stream *K8sWatchStream, done <-chan struct{}, stop func(ev StreamEvent) bool) ([]StreamEvent, error) {
@@ -750,6 +770,19 @@ func k8sConfigMapViaK8sMap(t *testing.T, ns string, doc lkal.Record) map[string]
 	return krmToMap(t, res.Primary)
 }
 
+func k8sConfigMapUpdateViaK8sMap(t *testing.T, ns string, doc lkal.Record, resourceVersion string) map[string]any {
+	t.Helper()
+	obj := k8sConfigMapViaK8sMap(t, ns, doc)
+	if resourceVersion != "" {
+		meta, ok := obj["metadata"].(map[string]any)
+		if !ok {
+			t.Fatalf("k8smap configmap missing metadata map: %#v", obj)
+		}
+		meta["resourceVersion"] = resourceVersion
+	}
+	return obj
+}
+
 func k8sSecretViaK8sMap(t *testing.T, ns string, doc lkal.Record) map[string]any {
 	t.Helper()
 	res, err := k8smap.ToKRM(ns, doc)
@@ -766,18 +799,6 @@ func projectK8sViaK8sMap(t *testing.T, raw map[string]any) k8smap.FromKRMResult 
 		t.Fatalf("k8smap.FromKRM(ModeOracleProject): %v", err)
 	}
 	return res
-}
-
-func projectPodSpecViaK8sMap(t *testing.T, raw map[string]any) k8smap.FromKRMResult {
-	t.Helper()
-	stripped := make(map[string]any, len(raw))
-	for k, v := range raw {
-		if k == "status" {
-			continue
-		}
-		stripped[k] = v
-	}
-	return projectK8sViaK8sMap(t, stripped)
 }
 
 func k8sNetpolViaK8sMap(t *testing.T, ns string, doc lkal.Record) (map[string]any, map[string]any) {
@@ -825,8 +846,9 @@ func TestK8sDiff_S01_ConsistentReadAfterWrite(t *testing.T) {
 	if kProj1.Tenant != ns {
 		t.Fatalf("k8smap projected tenant %q != %q", kProj1.Tenant, ns)
 	}
-	kCreated["data"] = map[string]string{"k": "v2"}
-	kUpdated, _, err := k8s.Put(ctx, cmBase+"/cm-1", kCreated)
+	kUID1, _, _, _ := nayutarMeta(kProj1.Doc)
+	kUpdateDoc := configMapEnvelope("cm-1", nil, map[string]string{"k": "v2"}, kUID1, kRev1)
+	kUpdated, _, err := k8s.Put(ctx, cmBase+"/cm-1", k8sConfigMapViaK8sMap(t, ns, kUpdateDoc))
 	if err != nil {
 		t.Fatalf("k8s update: %v", err)
 	}
@@ -842,7 +864,6 @@ func TestK8sDiff_S01_ConsistentReadAfterWrite(t *testing.T) {
 		t.Fatalf("k8s get2: %v", err)
 	}
 	kProj2 := projectK8sViaK8sMap(t, kRead2)
-	kUID1, _, _, _ := nayutarMeta(kProj1.Doc)
 	kUID2, _, _, _ := nayutarMeta(kProj2.Doc)
 
 	// Nayutar: Create -> Get -> Update -> Get
@@ -901,17 +922,19 @@ func TestK8sDiff_S02_WatchListInitialEventsAndDelta(t *testing.T) {
 	defer cancel()
 
 	cmBase := "/api/v1/namespaces/" + ns + "/configmaps"
-	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMap(ns, "a", map[string]string{"v": "1"})); err != nil {
+	docA1 := configMapEnvelope("a", nil, map[string]string{"v": "1"}, "", 0)
+	docB1 := configMapEnvelope("b", nil, map[string]string{"v": "1"}, "", 0)
+	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMapViaK8sMap(t, ns, docA1)); err != nil {
 		t.Fatalf("k8s create a: %v", err)
 	}
-	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMap(ns, "b", map[string]string{"v": "1"})); err != nil {
+	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMapViaK8sMap(t, ns, docB1)); err != nil {
 		t.Fatalf("k8s create b: %v", err)
 	}
-	nA, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, configMapEnvelope("a", nil, map[string]string{"v": "1"}, "", 0))
+	nA, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, docA1)
 	if err != nil {
 		t.Fatalf("nayutar create a: %v", err)
 	}
-	nB, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, configMapEnvelope("b", nil, map[string]string{"v": "1"}, "", 0))
+	nB, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, docB1)
 	if err != nil {
 		t.Fatalf("nayutar create b: %v", err)
 	}
@@ -948,26 +971,27 @@ func TestK8sDiff_S02_WatchListInitialEventsAndDelta(t *testing.T) {
 	}
 
 	// Mutate identically on both: create c=1, update a=2, delete b.
-	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMap(ns, "c", map[string]string{"v": "1"})); err != nil {
+	docC1 := configMapEnvelope("c", nil, map[string]string{"v": "1"}, "", 0)
+	docA2 := configMapEnvelope("a", nil, map[string]string{"v": "2"}, "", 0)
+	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMapViaK8sMap(t, ns, docC1)); err != nil {
 		t.Fatalf("k8s create c: %v", err)
 	}
 	kA, _, err := k8s.Get(ctx, cmBase+"/a")
 	if err != nil {
 		t.Fatalf("k8s get a: %v", err)
 	}
-	kA["data"] = map[string]string{"v": "2"}
-	if _, _, err := k8s.Put(ctx, cmBase+"/a", kA); err != nil {
+	if _, _, err := k8s.Put(ctx, cmBase+"/a", k8sConfigMapUpdateViaK8sMap(t, ns, docA2, K8sMetaString(kA, "resourceVersion"))); err != nil {
 		t.Fatalf("k8s update a: %v", err)
 	}
 	if _, err := k8s.Delete(ctx, cmBase+"/b", nil); err != nil {
 		t.Fatalf("k8s delete b: %v", err)
 	}
 
-	if _, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, configMapEnvelope("c", nil, map[string]string{"v": "1"}, "", 0)); err != nil {
+	if _, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, docC1); err != nil {
 		t.Fatalf("nayutar create c: %v", err)
 	}
 	aUID, aRev, _, _ := nayutarMeta(nA)
-	if _, err := nc.Update(ctx, ns, keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "a"}, configMapEnvelope("a", nil, map[string]string{"v": "2"}, aUID, aRev)); err != nil {
+	if _, err := nc.Update(ctx, ns, keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "a"}, configMapEnvelope("a", nil, nayutarConfigMapData(docA2), aUID, aRev)); err != nil {
 		t.Fatalf("nayutar update a: %v", err)
 	}
 	_, bRev, _, _ := nayutarMeta(nB)
@@ -1054,15 +1078,22 @@ func TestK8sDiff_S03_BookmarkMonotonicity(t *testing.T) {
 		t.Fatalf("nayutar initial: %v", err)
 	}
 
-	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMap(ns, "bm-1", map[string]string{"v": "1"})); err != nil {
+	bmDoc := configMapEnvelope("bm-1", nil, map[string]string{"v": "1"}, "", 0)
+	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMapViaK8sMap(t, ns, bmDoc)); err != nil {
 		t.Fatalf("k8s create: %v", err)
 	}
-	if _, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, configMapEnvelope("bm-1", nil, map[string]string{"v": "1"}, "", 0)); err != nil {
+	if _, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, bmDoc); err != nil {
 		t.Fatalf("nayutar create: %v", err)
 	}
 
-	// Read remaining events until K8s timeoutSeconds emits end bookmark (or EOF) and Nayutar emits post-write bookmark.
-	kRest, err := collectK8sStream(kStream, kCtx.Done(), nil)
+	// Stop each stream on the first post-write BOOKMARK; K8s timeoutSeconds bounds EOF if none arrives sooner.
+	kSeenPut := false
+	kRest, err := collectK8sStream(kStream, kCtx.Done(), func(ev StreamEvent) bool {
+		if ev.Type == StreamAdded && ev.Key == "bm-1" {
+			kSeenPut = true
+		}
+		return kSeenPut && ev.Type == StreamBookmark
+	})
 	if err != nil {
 		t.Fatalf("k8s bookmark tail: %v", err)
 	}
@@ -1139,17 +1170,18 @@ func TestK8sDiff_S04_WatchUpdateDeleteOrderNoDup(t *testing.T) {
 	defer func() { _ = nStream.Close() }()
 
 	// Sequence: Create v=1 -> Update v=2 -> Update v=3 -> Delete.
-	kObj, _, err := k8s.Create(ctx, cmBase, k8sConfigMap(ns, "seq", map[string]string{"v": "1"}))
+	doc1 := configMapEnvelope("seq", nil, map[string]string{"v": "1"}, "", 0)
+	doc2 := configMapEnvelope("seq", nil, map[string]string{"v": "2"}, "", 0)
+	doc3 := configMapEnvelope("seq", nil, map[string]string{"v": "3"}, "", 0)
+	kObj, _, err := k8s.Create(ctx, cmBase, k8sConfigMapViaK8sMap(t, ns, doc1))
 	if err != nil {
 		t.Fatalf("k8s create: %v", err)
 	}
-	kObj["data"] = map[string]string{"v": "2"}
-	kObj, _, err = k8s.Put(ctx, cmBase+"/seq", kObj)
+	kObj, _, err = k8s.Put(ctx, cmBase+"/seq", k8sConfigMapUpdateViaK8sMap(t, ns, doc2, K8sMetaString(kObj, "resourceVersion")))
 	if err != nil {
 		t.Fatalf("k8s update 2: %v", err)
 	}
-	kObj["data"] = map[string]string{"v": "3"}
-	if _, _, err := k8s.Put(ctx, cmBase+"/seq", kObj); err != nil {
+	if _, _, err := k8s.Put(ctx, cmBase+"/seq", k8sConfigMapUpdateViaK8sMap(t, ns, doc3, K8sMetaString(kObj, "resourceVersion"))); err != nil {
 		t.Fatalf("k8s update 3: %v", err)
 	}
 	if _, err := k8s.Delete(ctx, cmBase+"/seq", nil); err != nil {
@@ -1157,17 +1189,17 @@ func TestK8sDiff_S04_WatchUpdateDeleteOrderNoDup(t *testing.T) {
 	}
 
 	obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "seq"}
-	nObj, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, configMapEnvelope("seq", nil, map[string]string{"v": "1"}, "", 0))
+	nObj, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, doc1)
 	if err != nil {
 		t.Fatalf("nayutar create: %v", err)
 	}
 	uid, rev, _, _ := nayutarMeta(nObj)
-	nObj, err = nc.Update(ctx, ns, obj, configMapEnvelope("seq", nil, map[string]string{"v": "2"}, uid, rev))
+	nObj, err = nc.Update(ctx, ns, obj, configMapEnvelope("seq", nil, nayutarConfigMapData(doc2), uid, rev))
 	if err != nil {
 		t.Fatalf("nayutar update 2: %v", err)
 	}
 	_, rev, _, _ = nayutarMeta(nObj)
-	nObj, err = nc.Update(ctx, ns, obj, configMapEnvelope("seq", nil, map[string]string{"v": "3"}, uid, rev))
+	nObj, err = nc.Update(ctx, ns, obj, configMapEnvelope("seq", nil, nayutarConfigMapData(doc3), uid, rev))
 	if err != nil {
 		t.Fatalf("nayutar update 3: %v", err)
 	}
@@ -1578,16 +1610,18 @@ func TestK8sDiff_S06_MultiTenantNamespaceIsolation(t *testing.T) {
 	defer cancel()
 
 	// Create same-named ConfigMap in both namespaces/tenants with distinct values.
-	if _, _, err := k8s.Create(ctx, "/api/v1/namespaces/"+nsA+"/configmaps", k8sConfigMap(nsA, "shared", map[string]string{"owner": "A"})); err != nil {
+	docA := configMapEnvelope("shared", nil, map[string]string{"owner": "A"}, "", 0)
+	docB := configMapEnvelope("shared", nil, map[string]string{"owner": "B"}, "", 0)
+	if _, _, err := k8s.Create(ctx, "/api/v1/namespaces/"+nsA+"/configmaps", k8sConfigMapViaK8sMap(t, nsA, docA)); err != nil {
 		t.Fatalf("k8s create A: %v", err)
 	}
-	if _, _, err := k8s.Create(ctx, "/api/v1/namespaces/"+nsB+"/configmaps", k8sConfigMap(nsB, "shared", map[string]string{"owner": "B"})); err != nil {
+	if _, _, err := k8s.Create(ctx, "/api/v1/namespaces/"+nsB+"/configmaps", k8sConfigMapViaK8sMap(t, nsB, docB)); err != nil {
 		t.Fatalf("k8s create B: %v", err)
 	}
-	if _, err := nc.Create(ctx, nsA, keyspace.CoreGroup, work.KindConfigMap, configMapEnvelope("shared", nil, map[string]string{"owner": "A"}, "", 0)); err != nil {
+	if _, err := nc.Create(ctx, nsA, keyspace.CoreGroup, work.KindConfigMap, docA); err != nil {
 		t.Fatalf("nayutar create A: %v", err)
 	}
-	if _, err := nc.Create(ctx, nsB, keyspace.CoreGroup, work.KindConfigMap, configMapEnvelope("shared", nil, map[string]string{"owner": "B"}, "", 0)); err != nil {
+	if _, err := nc.Create(ctx, nsB, keyspace.CoreGroup, work.KindConfigMap, docB); err != nil {
 		t.Fatalf("nayutar create B: %v", err)
 	}
 
@@ -1783,17 +1817,15 @@ func TestK8sDiff_S09_UIDImmutableAndOptimisticLockConflict(t *testing.T) {
 		t.Fatalf("k8s create: %v", err)
 	}
 	kProj1 := projectK8sViaK8sMap(t, k1)
-	kUID1, _, _, _ := nayutarMeta(kProj1.Doc)
-	kStaleRV := K8sMetaString(k1, "resourceVersion")
-	k1["data"] = map[string]string{"k": "v2"}
-	k2, _, err := k8s.Put(ctx, cmBase+"/lock", k1)
+	kUID1, kStaleRev, _, _ := nayutarMeta(kProj1.Doc)
+	kUpdateDoc := configMapEnvelope("lock", nil, map[string]string{"k": "v2"}, kUID1, kStaleRev)
+	k2, _, err := k8s.Put(ctx, cmBase+"/lock", k8sConfigMapViaK8sMap(t, ns, kUpdateDoc))
 	if err != nil {
 		t.Fatalf("k8s update: %v", err)
 	}
 	kProj2 := projectK8sViaK8sMap(t, k2)
 	kUID2, _, _, _ := nayutarMeta(kProj2.Doc)
-	staleCopy := k8sConfigMapViaK8sMap(t, ns, configMapEnvelope("lock", nil, map[string]string{"k": "stale"}, "", 0))
-	staleCopy["metadata"].(map[string]any)["resourceVersion"] = kStaleRV
+	staleCopy := k8sConfigMapViaK8sMap(t, ns, configMapEnvelope("lock", nil, map[string]string{"k": "stale"}, kUID1, kStaleRev))
 	_, kConflictCode, kConflictErr := k8s.Put(ctx, cmBase+"/lock", staleCopy)
 	if !IsK8sConflict(kConflictErr) {
 		t.Fatalf("k8s stale put expected 409 Conflict, got code=%d err=%v", kConflictCode, kConflictErr)
@@ -1892,16 +1924,18 @@ func TestK8sDiff_S11_ConditionSinceTransition(t *testing.T) {
 
 	// Kubernetes: Deployment (replicas=0) transitions Progressing True -> (label no-op) -> Unknown (paused=true).
 	depBase := "/apis/apps/v1/namespaces/" + ns + "/deployments"
-	if _, _, err := k8s.Create(ctx, depBase, k8sDeployment(ns, "cond", 0, busyboxImage(), false, nil)); err != nil {
+	createdDep, _, err := k8s.Create(ctx, depBase, k8sDeployment(ns, "cond", 0, busyboxImage(), false, nil))
+	if err != nil {
 		t.Fatalf("k8s create deployment: %v", err)
 	}
+	initGen := K8sMetaInt64(createdDep, "generation")
 	var kT1 string
 	if err := Eventually(ctx, k8s.Clock(), 15*time.Second, 200*time.Millisecond, func(pctx context.Context) (bool, error) {
 		obj, _, err := k8s.Get(pctx, depBase+"/cond")
 		if err != nil {
 			return false, err
 		}
-		if K8sConditionStatus(obj, "Progressing") != "True" {
+		if !K8sObservedGenerationSynced(obj, initGen) || K8sConditionStatus(obj, "Progressing") != "True" {
 			return false, nil
 		}
 		kT1 = K8sConditionTimestamp(obj, "Progressing")
@@ -1909,34 +1943,56 @@ func TestK8sDiff_S11_ConditionSinceTransition(t *testing.T) {
 	}); err != nil {
 		t.Fatalf("k8s wait initial Progressing=True: %v", err)
 	}
-	// Advance wall clock past 1-second RFC3339 granularity, perform label-only patch (no state change).
-	if err := waitTick(ctx, k8s.Clock(), 1200*time.Millisecond); err != nil {
-		t.Fatalf("wait tick: %v", err)
-	}
-	if _, _, err := k8s.Patch(ctx, depBase+"/cond", nil, ContentTypeMergePatch, map[string]any{
-		"metadata": map[string]any{"labels": map[string]string{"touch": "1"}},
-	}); err != nil {
-		t.Fatalf("k8s label patch: %v", err)
-	}
-	kAfterSame, _, err := k8s.Get(ctx, depBase+"/cond")
+	kT1Time, err := time.Parse(time.RFC3339, kT1)
 	if err != nil {
-		t.Fatalf("k8s get after label: %v", err)
+		t.Fatalf("k8s parse Progressing lastTransitionTime %q: %v", kT1, err)
+	}
+	kT1Sec := kT1Time.Truncate(time.Second)
+
+	// Repeat a non-transition label patch until the server stamps a write in a strictly later RFC3339 second.
+	touch := 0
+	var patchTSErr error
+	if err := Eventually(ctx, k8s.Clock(), 15*time.Second, 200*time.Millisecond, func(pctx context.Context) (bool, error) {
+		touch++
+		patched, _, err := k8s.Patch(pctx, depBase+"/cond", nil, ContentTypeMergePatch, map[string]any{
+			"metadata": map[string]any{"labels": map[string]string{"touch": fmt.Sprintf("%d", touch)}},
+		})
+		if err != nil {
+			return false, err
+		}
+		obsTime, err := K8sNewestManagedFieldsTime(patched)
+		if err != nil {
+			patchTSErr = err
+			return true, nil
+		}
+		return obsTime.Truncate(time.Second).After(kT1Sec), nil
+	}); err != nil {
+		t.Fatalf("k8s wait non-transition label patch in later RFC3339 second than %s: %v", kT1, err)
+	}
+	if patchTSErr != nil {
+		t.Fatalf("k8s label patch server timestamp: %v", patchTSErr)
+	}
+	kAfterSame, err := k8s.WaitObservedGeneration(ctx, depBase+"/cond", initGen, 10*time.Second)
+	if err != nil {
+		t.Fatalf("k8s wait observedGeneration after label patch: %v", err)
 	}
 	kT2 := K8sConditionTimestamp(kAfterSame, "Progressing")
 
 	// Flip spec.paused=true -> Progressing transitions True -> Unknown and updates lastTransitionTime.
-	if _, _, err := k8s.Patch(ctx, depBase+"/cond", nil, ContentTypeMergePatch, map[string]any{
+	pausedDep, _, err := k8s.Patch(ctx, depBase+"/cond", nil, ContentTypeMergePatch, map[string]any{
 		"spec": map[string]any{"paused": true},
-	}); err != nil {
+	})
+	if err != nil {
 		t.Fatalf("k8s pause patch: %v", err)
 	}
+	pausedGen := K8sMetaInt64(pausedDep, "generation")
 	var kT3 string
 	if err := Eventually(ctx, k8s.Clock(), 15*time.Second, 200*time.Millisecond, func(pctx context.Context) (bool, error) {
 		obj, _, err := k8s.Get(pctx, depBase+"/cond")
 		if err != nil {
 			return false, err
 		}
-		if K8sConditionStatus(obj, "Progressing") != "Unknown" {
+		if !K8sObservedGenerationSynced(obj, pausedGen) || K8sConditionStatus(obj, "Progressing") != "Unknown" {
 			return false, nil
 		}
 		kT3 = K8sConditionTimestamp(obj, "Progressing")
@@ -2065,19 +2121,21 @@ func TestK8sDiff_S13_TwoActorDisjointLeafCooperation(t *testing.T) {
 	defer cancel()
 
 	cmPath := "/api/v1/namespaces/" + ns + "/configmaps/coop"
-	if _, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMap(ns, "coop", map[string]string{"a": "1"})); err != nil {
+	aliceDoc := configMapEnvelope("coop", nil, map[string]string{"a": "1"}, "", 0)
+	bobDoc := configMapEnvelope("coop", nil, map[string]string{"b": "2"}, "", 0)
+	if _, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMapViaK8sMap(t, ns, aliceDoc)); err != nil {
 		t.Fatalf("k8s ssa alice: %v", err)
 	}
-	kFinal, _, err := k8s.ServerSideApply(ctx, cmPath, "bob", false, k8sConfigMap(ns, "coop", map[string]string{"b": "2"}))
+	kFinal, _, err := k8s.ServerSideApply(ctx, cmPath, "bob", false, k8sConfigMapViaK8sMap(t, ns, bobDoc))
 	if err != nil {
 		t.Fatalf("k8s ssa bob: %v", err)
 	}
 
 	obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "coop"}
-	if _, err := alice.Apply(ctx, ns, obj, configMapEnvelope("coop", nil, map[string]string{"a": "1"}, "", 0), resource.ApplyOptions{}); err != nil {
+	if _, err := alice.Apply(ctx, ns, obj, aliceDoc, resource.ApplyOptions{}); err != nil {
 		t.Fatalf("nayutar apply alice: %v", err)
 	}
-	nResObj, err := bob.Apply(ctx, ns, obj, configMapEnvelope("coop", nil, map[string]string{"b": "2"}, "", 0), resource.ApplyOptions{})
+	nResObj, err := bob.Apply(ctx, ns, obj, bobDoc, resource.ApplyOptions{})
 	if err != nil {
 		t.Fatalf("nayutar apply bob: %v", err)
 	}
@@ -2102,10 +2160,12 @@ func TestK8sDiff_S14_ForeignOwnedLeafDifferentValueConflict(t *testing.T) {
 	defer cancel()
 
 	cmPath := "/api/v1/namespaces/" + ns + "/configmaps/conf"
-	if _, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMap(ns, "conf", map[string]string{"shared": "v1"})); err != nil {
+	aliceDoc := configMapEnvelope("conf", nil, map[string]string{"shared": "v1"}, "", 0)
+	bobDoc := configMapEnvelope("conf", nil, map[string]string{"shared": "v2"}, "", 0)
+	if _, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMapViaK8sMap(t, ns, aliceDoc)); err != nil {
 		t.Fatalf("k8s ssa alice: %v", err)
 	}
-	_, kCode, kErr := k8s.ServerSideApply(ctx, cmPath, "bob", false, k8sConfigMap(ns, "conf", map[string]string{"shared": "v2"}))
+	_, kCode, kErr := k8s.ServerSideApply(ctx, cmPath, "bob", false, k8sConfigMapViaK8sMap(t, ns, bobDoc))
 	if !IsK8sConflict(kErr) {
 		t.Fatalf("k8s ssa bob expected 409 conflict, got code=%d err=%v", kCode, kErr)
 	}
@@ -2115,10 +2175,10 @@ func TestK8sDiff_S14_ForeignOwnedLeafDifferentValueConflict(t *testing.T) {
 	}
 
 	obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "conf"}
-	if _, err := alice.Apply(ctx, ns, obj, configMapEnvelope("conf", nil, map[string]string{"shared": "v1"}, "", 0), resource.ApplyOptions{}); err != nil {
+	if _, err := alice.Apply(ctx, ns, obj, aliceDoc, resource.ApplyOptions{}); err != nil {
 		t.Fatalf("nayutar apply alice: %v", err)
 	}
-	_, nErr := bob.Apply(ctx, ns, obj, configMapEnvelope("conf", nil, map[string]string{"shared": "v2"}, "", 0), resource.ApplyOptions{})
+	_, nErr := bob.Apply(ctx, ns, obj, bobDoc, resource.ApplyOptions{})
 	var we *wire.Error
 	if !errors.As(nErr, &we) || we.Status != http.StatusConflict {
 		t.Fatalf("nayutar apply bob expected 409 conflict, got %v", nErr)
@@ -2149,20 +2209,21 @@ func TestK8sDiff_S15_ForeignOwnedLeafSameValue_DivergeSpec(t *testing.T) {
 
 	// Kubernetes SSA: second manager applying the identical value succeeds (200) and shares ownership.
 	cmPath := "/api/v1/namespaces/" + ns + "/configmaps/same"
-	if _, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMap(ns, "same", map[string]string{"shared": "v1"})); err != nil {
+	sameDoc := configMapEnvelope("same", nil, map[string]string{"shared": "v1"}, "", 0)
+	if _, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMapViaK8sMap(t, ns, sameDoc)); err != nil {
 		t.Fatalf("k8s ssa alice: %v", err)
 	}
-	_, kCode, err := k8s.ServerSideApply(ctx, cmPath, "bob", false, k8sConfigMap(ns, "same", map[string]string{"shared": "v1"}))
+	_, kCode, err := k8s.ServerSideApply(ctx, cmPath, "bob", false, k8sConfigMapViaK8sMap(t, ns, sameDoc))
 	if err != nil {
 		t.Fatalf("k8s ssa bob same value: %v", err)
 	}
 
 	// Nayutar kisage: single-owner invariant rejects foreign-owned leaf even with identical value (409 K201).
 	obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "same"}
-	if _, err := alice.Apply(ctx, ns, obj, configMapEnvelope("same", nil, map[string]string{"shared": "v1"}, "", 0), resource.ApplyOptions{}); err != nil {
+	if _, err := alice.Apply(ctx, ns, obj, sameDoc, resource.ApplyOptions{}); err != nil {
 		t.Fatalf("nayutar apply alice: %v", err)
 	}
-	_, nErr := bob.Apply(ctx, ns, obj, configMapEnvelope("same", nil, map[string]string{"shared": "v1"}, "", 0), resource.ApplyOptions{})
+	_, nErr := bob.Apply(ctx, ns, obj, sameDoc, resource.ApplyOptions{})
 	var we *wire.Error
 	if !errors.As(nErr, &we) {
 		t.Fatalf("nayutar apply bob expected *wire.Error, got %v", nErr)
@@ -2190,24 +2251,26 @@ func TestK8sDiff_S16_OmittedFieldApplyVsPrune_DivergeSpec(t *testing.T) {
 
 	// Kubernetes SSA: omitting b from alice's declaration deletes b immediately.
 	cmPath := "/api/v1/namespaces/" + ns + "/configmaps/omit"
-	if _, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMap(ns, "omit", map[string]string{"a": "1", "b": "2"})); err != nil {
+	doc1 := configMapEnvelope("omit", nil, map[string]string{"a": "1", "b": "2"}, "", 0)
+	doc2 := configMapEnvelope("omit", nil, map[string]string{"a": "1"}, "", 0)
+	if _, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMapViaK8sMap(t, ns, doc1)); err != nil {
 		t.Fatalf("k8s ssa 1: %v", err)
 	}
-	kAfterOmit, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMap(ns, "omit", map[string]string{"a": "1"}))
+	kAfterOmit, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMapViaK8sMap(t, ns, doc2))
 	if err != nil {
 		t.Fatalf("k8s ssa 2: %v", err)
 	}
 
 	// Nayutar: Apply preserves omitted b; explicit Prune deletes b.
 	obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "omit"}
-	if _, err := alice.Apply(ctx, ns, obj, configMapEnvelope("omit", nil, map[string]string{"a": "1", "b": "2"}, "", 0), resource.ApplyOptions{}); err != nil {
+	if _, err := alice.Apply(ctx, ns, obj, doc1, resource.ApplyOptions{}); err != nil {
 		t.Fatalf("nayutar apply 1: %v", err)
 	}
-	nAfterApply, err := alice.Apply(ctx, ns, obj, configMapEnvelope("omit", nil, map[string]string{"a": "1"}, "", 0), resource.ApplyOptions{})
+	nAfterApply, err := alice.Apply(ctx, ns, obj, doc2, resource.ApplyOptions{})
 	if err != nil {
 		t.Fatalf("nayutar apply 2: %v", err)
 	}
-	nAfterPrune, err := alice.Prune(ctx, ns, obj, configMapEnvelope("omit", nil, map[string]string{"a": "1"}, "", 0), resource.ApplyOptions{})
+	nAfterPrune, err := alice.Prune(ctx, ns, obj, doc2, resource.ApplyOptions{})
 	if err != nil {
 		t.Fatalf("nayutar prune: %v", err)
 	}
@@ -2247,20 +2310,22 @@ func TestK8sDiff_S17_ForceTakeoverVsExplicitReleaseAdopt_DivergeSpec(t *testing.
 
 	// Kubernetes SSA: force=true transfers ownership unilaterally in 1 call.
 	cmPath := "/api/v1/namespaces/" + ns + "/configmaps/takeover"
-	if _, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMap(ns, "takeover", map[string]string{"k": "v1"})); err != nil {
+	aliceDoc := configMapEnvelope("takeover", nil, map[string]string{"k": "v1"}, "", 0)
+	bobDoc := configMapEnvelope("takeover", nil, map[string]string{"k": "v2"}, "", 0)
+	if _, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMapViaK8sMap(t, ns, aliceDoc)); err != nil {
 		t.Fatalf("k8s ssa alice: %v", err)
 	}
-	kForced, kCode, err := k8s.ServerSideApply(ctx, cmPath, "bob", true, k8sConfigMap(ns, "takeover", map[string]string{"k": "v2"}))
+	kForced, kCode, err := k8s.ServerSideApply(ctx, cmPath, "bob", true, k8sConfigMapViaK8sMap(t, ns, bobDoc))
 	if err != nil {
 		t.Fatalf("k8s ssa bob force: %v", err)
 	}
 
 	// Nayutar: no force flag; bob is blocked (K201) until alice Releases and bob Adopts + Applies.
 	obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "takeover"}
-	if _, err := alice.Apply(ctx, ns, obj, configMapEnvelope("takeover", nil, map[string]string{"k": "v1"}, "", 0), resource.ApplyOptions{}); err != nil {
+	if _, err := alice.Apply(ctx, ns, obj, aliceDoc, resource.ApplyOptions{}); err != nil {
 		t.Fatalf("nayutar apply alice: %v", err)
 	}
-	_, nBlockedErr := bob.Apply(ctx, ns, obj, configMapEnvelope("takeover", nil, map[string]string{"k": "v2"}, "", 0), resource.ApplyOptions{})
+	_, nBlockedErr := bob.Apply(ctx, ns, obj, bobDoc, resource.ApplyOptions{})
 	var blockedWE *wire.Error
 	if !errors.As(nBlockedErr, &blockedWE) || blockedWE.Code != ownership.CodeOwnershipConflict {
 		t.Fatalf("nayutar bob apply expected K201, got %v", nBlockedErr)
@@ -2299,7 +2364,7 @@ func TestK8sDiff_S17_ForceTakeoverVsExplicitReleaseAdopt_DivergeSpec(t *testing.
 	}); err != nil {
 		t.Fatalf("bob adopt: %v", err)
 	}
-	nFinal, err := bob.Apply(ctx, ns, obj, configMapEnvelope("takeover", nil, map[string]string{"k": "v2"}, "", 0), resource.ApplyOptions{})
+	nFinal, err := bob.Apply(ctx, ns, obj, bobDoc, resource.ApplyOptions{})
 	if err != nil {
 		t.Fatalf("bob apply after adopt: %v", err)
 	}
@@ -2325,7 +2390,8 @@ func TestK8sDiff_S18_OwnershipMetadataStorageLocation_DivergeSpec(t *testing.T) 
 	defer cancel()
 
 	cmPath := "/api/v1/namespaces/" + ns + "/configmaps/loc"
-	kObj, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMap(ns, "loc", map[string]string{"k": "v"}))
+	doc := configMapEnvelope("loc", nil, map[string]string{"k": "v"}, "", 0)
+	kObj, _, err := k8s.ServerSideApply(ctx, cmPath, "alice", false, k8sConfigMapViaK8sMap(t, ns, doc))
 	if err != nil {
 		t.Fatalf("k8s ssa: %v", err)
 	}
@@ -2333,7 +2399,7 @@ func TestK8sDiff_S18_OwnershipMetadataStorageLocation_DivergeSpec(t *testing.T) 
 	mfList, _ := mf.([]any)
 
 	obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "loc"}
-	if _, err := alice.Apply(ctx, ns, obj, configMapEnvelope("loc", nil, map[string]string{"k": "v"}, "", 0), resource.ApplyOptions{}); err != nil {
+	if _, err := alice.Apply(ctx, ns, obj, doc, resource.ApplyOptions{}); err != nil {
 		t.Fatalf("nayutar apply: %v", err)
 	}
 	nObj, err := alice.Get(ctx, ns, obj, 0)
@@ -2562,12 +2628,17 @@ func TestK8sDiff_S21_ConditionalPatchTestConflict(t *testing.T) {
 	defer cancel()
 
 	cmBase := "/api/v1/namespaces/" + ns + "/configmaps"
-	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMap(ns, "ptest", map[string]string{"k": "actual"})); err != nil {
+	initDoc := configMapEnvelope("ptest", nil, map[string]string{"k": "actual"}, "", 0)
+	testDoc := configMapEnvelope("ptest", nil, map[string]string{"k": "wrong"}, "", 0)
+	replaceDoc := configMapEnvelope("ptest", nil, map[string]string{"k": "mutated"}, "", 0)
+	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMapViaK8sMap(t, ns, initDoc)); err != nil {
 		t.Fatalf("k8s create: %v", err)
 	}
+	kTestData := k8sConfigMapData(k8sConfigMapViaK8sMap(t, ns, testDoc))
+	kReplaceData := k8sConfigMapData(k8sConfigMapViaK8sMap(t, ns, replaceDoc))
 	_, _, kPatchErr := k8s.Patch(ctx, cmBase+"/ptest", nil, ContentTypeJSONPatch, []map[string]any{
-		{"op": "test", "path": "/data/k", "value": "wrong"},
-		{"op": "replace", "path": "/data/k", "value": "mutated"},
+		{"op": "test", "path": "/data/k", "value": kTestData["k"]},
+		{"op": "replace", "path": "/data/k", "value": kReplaceData["k"]},
 	})
 	kRead, _, err := k8s.Get(ctx, cmBase+"/ptest")
 	if err != nil {
@@ -2575,12 +2646,12 @@ func TestK8sDiff_S21_ConditionalPatchTestConflict(t *testing.T) {
 	}
 
 	obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "ptest"}
-	if _, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, configMapEnvelope("ptest", nil, map[string]string{"k": "actual"}, "", 0)); err != nil {
+	if _, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, initDoc); err != nil {
 		t.Fatalf("nayutar create: %v", err)
 	}
 	_, nPatchErr := nc.Patch(ctx, ns, obj, []patch.Op{
-		{Kind: patch.OpTest, Path: "spec/data/k", Value: lkal.String("wrong")},
-		{Kind: patch.OpSet, Path: "spec/data/k", Value: lkal.String("mutated")},
+		{Kind: patch.OpTest, Path: "spec/data/k", Value: lkal.String(nayutarConfigMapData(testDoc)["k"])},
+		{Kind: patch.OpSet, Path: "spec/data/k", Value: lkal.String(nayutarConfigMapData(replaceDoc)["k"])},
 	})
 	nRead, err := nc.Get(ctx, ns, obj, 0)
 	if err != nil {
@@ -2614,7 +2685,8 @@ func TestK8sDiff_S22_EmptyPatchDiffIdempotence(t *testing.T) {
 	defer cancel()
 
 	cmBase := "/api/v1/namespaces/" + ns + "/configmaps"
-	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMap(ns, "empty", map[string]string{"k": "v1"})); err != nil {
+	initDoc := configMapEnvelope("empty", nil, map[string]string{"k": "v1"}, "", 0)
+	if _, _, err := k8s.Create(ctx, cmBase, k8sConfigMapViaK8sMap(t, ns, initDoc)); err != nil {
 		t.Fatalf("k8s create: %v", err)
 	}
 	kAfter, kCode, err := k8s.Patch(ctx, cmBase+"/empty", nil, ContentTypeJSONPatch, []map[string]any{})
@@ -2623,7 +2695,7 @@ func TestK8sDiff_S22_EmptyPatchDiffIdempotence(t *testing.T) {
 	}
 
 	obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "empty"}
-	n1, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, configMapEnvelope("empty", nil, map[string]string{"k": "v1"}, "", 0))
+	n1, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindConfigMap, initDoc)
 	if err != nil {
 		t.Fatalf("nayutar create: %v", err)
 	}
@@ -2634,14 +2706,17 @@ func TestK8sDiff_S22_EmptyPatchDiffIdempotence(t *testing.T) {
 	if len(ops) != 0 {
 		t.Fatalf("patch.Diff(doc, doc) = %v, want empty", ops)
 	}
+	rt := attachStatusRecorder(nc)
+	rt.lastStatus.Store(0)
 	nAfter, err := nc.Patch(ctx, ns, obj, ops)
 	if err != nil {
 		t.Fatalf("nayutar empty patch: %v", err)
 	}
+	nCode := int(rt.lastStatus.Load())
 
 	if err := CompareEquiv("S22",
 		CanonicalResult{Status: "ok", HTTPStatus: kCode, Object: &CanonicalObject{Name: "empty", Data: k8sConfigMapData(kAfter)}},
-		CanonicalResult{Status: "ok", HTTPStatus: http.StatusOK, Object: &CanonicalObject{Name: "empty", Data: nayutarConfigMapData(nAfter)}},
+		CanonicalResult{Status: "ok", HTTPStatus: nCode, Object: &CanonicalObject{Name: "empty", Data: nayutarConfigMapData(nAfter)}},
 	); err != nil {
 		t.Fatal(err)
 	}
@@ -2655,6 +2730,18 @@ type netpolPod struct {
 	ns   string
 	name string
 	ip   string
+}
+
+func ensureKubeNetworkPoliciesReady(t *testing.T, k8s *K8sClient) {
+	t.Helper()
+	knpReadyOnce.Do(func() {
+		ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 30*time.Second)
+		defer cancel()
+		knpReadyErr = k8s.WaitDaemonSetReady(ctx, "kube-system", "kube-network-policies", 30*time.Second)
+	})
+	if knpReadyErr != nil {
+		t.Fatalf("ensure kube-network-policies ready: %v", knpReadyErr)
+	}
 }
 
 func startEchoPod(t *testing.T, k8s *K8sClient, ctx context.Context, ns, name string, ports []int) netpolPod {
@@ -2690,6 +2777,13 @@ func startEchoPod(t *testing.T, k8s *K8sClient, ctx context.Context, ns, name st
 	if err != nil {
 		t.Fatalf("wait pod %s/%s: %v", ns, name, err)
 	}
+	// Verify every echo listener is bound locally so a dead or slow-starting listener
+	// fails setup loudly rather than being misread as a policy deny.
+	for _, p := range ports {
+		if err := k8s.WaitNetworkPolicyReady(ctx, ns, name, "127.0.0.1", p, 15*time.Second); err != nil {
+			t.Fatalf("wait pod %s/%s loopback listener :%d: %v", ns, name, p, err)
+		}
+	}
 	return netpolPod{ns: ns, name: name, ip: ip}
 }
 
@@ -2697,7 +2791,7 @@ const netpolControlPort = 9099
 
 // startUnrestrictedControlPod starts an echo pod in a policy-free namespace and
 // verifies its listener is reachable before it is used for per-pod negative-control
-// barriers (ADR 0075).
+// barriers.
 func startUnrestrictedControlPod(t *testing.T, k8s *K8sClient, ctx context.Context, prefix string) netpolPod {
 	t.Helper()
 	nsCtrl := newIsolatedNamespace(t, k8s, prefix, nil)
@@ -2736,60 +2830,177 @@ func installControlPathRule(t *testing.T, k8s *K8sClient, ctx context.Context, n
 	}
 }
 
-func evalNayutarTCP(t *testing.T, bundle netpol.PolicyBundle, srcIP, dstIP string, port int, cs netpol.ConnState) bool {
+func installCrossNSControlPathRule(t *testing.T, k8s *K8sClient, ctx context.Context, srcNS, dstNS string, controlPort int) {
 	t.Helper()
-	cp, cerr := netpol.Compile(bundle)
-	if cerr != nil {
-		t.Fatalf("netpol.Compile: %v", cerr)
+	if _, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+srcNS+"/networkpolicies", map[string]any{
+		"apiVersion": "networking.k8s.io/v1",
+		"kind":       "NetworkPolicy",
+		"metadata":   map[string]any{"name": "allow-control-probe", "namespace": srcNS},
+		"spec": map[string]any{
+			"podSelector": map[string]any{},
+			"policyTypes": []string{"Egress"},
+			"egress": []map[string]any{
+				{
+					"to": []map[string]any{{
+						"namespaceSelector": map[string]any{
+							"matchLabels": map[string]string{"kubernetes.io/metadata.name": dstNS},
+						},
+					}},
+					"ports": []map[string]any{{"protocol": "TCP", "port": controlPort}},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("install cross-ns control egress policy in %s: %v", srcNS, err)
 	}
-	return netpol.Evaluate(cp, netpol.Packet{
-		Family:    netpol.FamilyIPv4,
-		SrcLo:     ipv4Lo(srcIP),
-		DstLo:     ipv4Lo(dstIP),
-		Protocol:  netpol.PacketProtoTCP,
-		DstPort:   port,
-		ConnState: cs,
-	}) == netpol.VerdictAccept
+	if _, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+dstNS+"/networkpolicies", map[string]any{
+		"apiVersion": "networking.k8s.io/v1",
+		"kind":       "NetworkPolicy",
+		"metadata":   map[string]any{"name": "allow-control-probe", "namespace": dstNS},
+		"spec": map[string]any{
+			"podSelector": map[string]any{},
+			"policyTypes": []string{"Ingress"},
+			"ingress": []map[string]any{
+				{
+					"from": []map[string]any{{
+						"namespaceSelector": map[string]any{
+							"matchLabels": map[string]string{"kubernetes.io/metadata.name": srcNS},
+						},
+					}},
+					"ports": []map[string]any{{"protocol": "TCP", "port": controlPort}},
+				},
+			},
+		},
+	}); err != nil {
+		t.Fatalf("install cross-ns control ingress policy in %s: %v", dstNS, err)
+	}
+}
+
+func assertLoopbackListenerAlive(t *testing.T, k8s *K8sClient, ctx context.Context, ns, pod string, port int) {
+	t.Helper()
+	// Pod-to-self loopback bypasses NetworkPolicy, confirming the target stayed alive after the window.
+	alive, err := k8s.ProbeTCPFromPod(ctx, ns, pod, "127.0.0.1", port)
+	if err != nil {
+		t.Fatalf("re-check %s/%s loopback listener :%d: %v", ns, pod, port, err)
+	}
+	if !alive {
+		t.Fatalf("%s/%s loopback listener 127.0.0.1:%d unreachable after policy window", ns, pod, port)
+	}
+}
+
+func netpolTenantRule(name string, dir netpol.Direction, peerTenant string, proto netpol.RuleProto, portMin, portMax int64) lkal.Record {
+	fields := []lkal.Field{
+		{Key: "name", Value: lkal.String(name)},
+		{Key: "direction", Value: lkal.Enum(dir)},
+		{Key: "peerTenant", Value: lkal.String(peerTenant)},
+		{Key: "protocol", Value: lkal.Enum(proto)},
+	}
+	if portMin > 0 && portMax >= portMin {
+		fields = append(fields, lkal.Field{
+			Key: "ports",
+			Value: lkal.Record{Fields: []lkal.Field{
+				{Key: "min", Value: lkal.Int(portMin)},
+				{Key: "max", Value: lkal.Int(portMax)},
+			}},
+		})
+	}
+	return lkal.Record{Fields: fields}
+}
+
+func netpolEnvelope(t *testing.T, name string, intra netpol.IntraTenantMode, rules []lkal.Record) lkal.Record {
+	t.Helper()
+	specFields := []lkal.Field{
+		{Key: "intraTenant", Value: lkal.Enum(intra)},
+	}
+	if len(rules) > 0 {
+		rulesRec, err := orderedset.FromKeyedSlice(rules, "name")
+		if err != nil {
+			t.Fatalf("orderedset netpol rules (%s): %v", name, err)
+		}
+		specFields = append(specFields, lkal.Field{Key: "rules", Value: rulesRec})
+	}
+	return lkal.Record{Fields: []lkal.Field{
+		{Key: "meta", Value: metaRecord(netpol.ResourceGroup, netpol.ResourceKind, name, nil, "", 0)},
+		{Key: "spec", Value: lkal.Record{Fields: specFields}},
+	}}
+}
+
+func applyK8sNetpolFromDecl(t *testing.T, k8s *K8sClient, ctx context.Context, ns string, doc lkal.Record) {
+	t.Helper()
+	base, kPol := k8sNetpolViaK8sMap(t, ns, doc)
+	apiPath := "/apis/networking.k8s.io/v1/namespaces/" + ns + "/networkpolicies"
+	if _, _, err := k8s.Create(ctx, apiPath, base); err != nil {
+		t.Fatalf("create baseline networkpolicy in %s: %v", ns, err)
+	}
+	created, _, err := k8s.Create(ctx, apiPath, kPol)
+	if err != nil {
+		t.Fatalf("create networkpolicy in %s: %v", ns, err)
+	}
+	if proj := projectK8sViaK8sMap(t, created); proj.Tenant != ns {
+		t.Fatalf("projected netpol tenant %q != %q", proj.Tenant, ns)
+	}
+}
+
+// storeAndCompileNayutarNetpol stores each net.nayutar/networkpolicy declaration through
+// core/wire -> Objects (validating against netpol.KindSchema), derives the explicit LKAL
+// PolicyBundle document from those stored declarations, and decodes/compiles/enforces it
+// through netpol.DecodeBundle -> netpol.Compile -> netpol.Enforcer (RenderNft) -> CompileNft.
+func storeAndCompileNayutarNetpol(t *testing.T, ctx context.Context, name string, decls []NetpolTenantDecl) (*netpol.CompiledPolicy, netpol.NftTable) {
+	t.Helper()
+	nh := newNayutarHarness(t, watchcache.Config{})
+	nc := nh.clientFor("user:alice")
+	storedDecls := make([]NetpolTenantDecl, len(decls))
+	for i, d := range decls {
+		nh.registerTenant(t, d.Tenant)
+		stored, err := nc.Create(ctx, d.Tenant, netpol.ResourceGroup, netpol.ResourceKind, d.Doc)
+		if err != nil {
+			t.Fatalf("nayutar create networkpolicy (%s/%s): %v", d.Tenant, name, err)
+		}
+		storedDecls[i] = NetpolTenantDecl{
+			Tenant: d.Tenant,
+			CIDRs:  d.CIDRs,
+			Doc:    stored,
+		}
+	}
+	cp, table, _, err := CompileNetpolBundleFromDecls(ctx, name, storedDecls)
+	if err != nil {
+		t.Fatalf("CompileNetpolBundleFromDecls(%s): %v", name, err)
+	}
+	return cp, table
+}
+
+func evalNayutarNetpolTCP(t *testing.T, cp *netpol.CompiledPolicy, table netpol.NftTable, srcIP, dstIP string, port int, cs netpol.ConnState) bool {
+	t.Helper()
+	allowed, err := EvaluateNetpolTCP(cp, table, srcIP, dstIP, port, cs)
+	if err != nil {
+		t.Fatalf("EvaluateNetpolTCP: %v", err)
+	}
+	return allowed
 }
 
 func TestK8sDiff_S23_IntraTenantAllowedUnderBaseline(t *testing.T) {
 	k8s := mustK8sClient(t)
+	ensureKubeNetworkPoliciesReady(t, k8s)
 	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 90*time.Second)
 	defer cancel()
 
 	nsA := newIsolatedNamespace(t, k8s, "s23a", nil)
 	nsB := newIsolatedNamespace(t, k8s, "s23b", nil)
-	if err := k8s.ApplyDefaultDenyAll(ctx, nsA); err != nil {
-		t.Fatalf("default-deny nsA: %v", err)
-	}
-	if err := k8s.ApplyDefaultDenyAll(ctx, nsB); err != nil {
-		t.Fatalf("default-deny nsB: %v", err)
-	}
-	// Allow intra-namespace traffic in nsA (models Nayutar IntraTenantAllow).
-	if _, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+nsA+"/networkpolicies", map[string]any{
-		"apiVersion": "networking.k8s.io/v1",
-		"kind":       "NetworkPolicy",
-		"metadata":   map[string]any{"name": "intra-allow", "namespace": nsA},
-		"spec": map[string]any{
-			"podSelector": map[string]any{},
-			"policyTypes": []string{"Ingress", "Egress"},
-			"ingress":     []map[string]any{{"from": []map[string]any{{"podSelector": map[string]any{}}}}},
-			"egress":      []map[string]any{{"to": []map[string]any{{"podSelector": map[string]any{}}}}},
-		},
-	}); err != nil {
-		t.Fatalf("intra-allow nsA: %v", err)
-	}
+	polADoc := netpolEnvelope(t, "intra-allow", netpol.IntraTenantAllow, nil)
+	polBDoc := netpolEnvelope(t, "intra-allow", netpol.IntraTenantAllow, nil)
+	applyK8sNetpolFromDecl(t, k8s, ctx, nsA, polADoc)
+	applyK8sNetpolFromDecl(t, k8s, ctx, nsB, polBDoc)
 
 	a1 := startEchoPod(t, k8s, ctx, nsA, "a1", []int{8080})
-	a2 := startEchoPod(t, k8s, ctx, nsA, "a2", []int{8080})
+	a2 := startEchoPod(t, k8s, ctx, nsA, "a2", []int{8080, 9000})
 	b1 := startEchoPod(t, k8s, ctx, nsB, "b1", []int{8080})
 	ctrl := startUnrestrictedControlPod(t, k8s, ctx, "s23c")
 
-	// Positive-control barrier: prove intra-tenant path works before asserting cross-tenant drop.
-	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, a2.ip, 8080, 20*time.Second); err != nil {
+	// Positive-control barrier on distinct control port 9000 proves intra-NS path works.
+	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, a2.ip, 9000, 20*time.Second); err != nil {
 		t.Fatalf("positive-control barrier: %v", err)
 	}
-	// Per-pod negative-control barriers (ADR 0075): prove both a1 egress and b1 ingress are enforced.
+	// Per-pod negative-control barriers: prove both a1 egress and b1 ingress are enforced.
 	if err := k8s.WaitNetworkPolicyDenied(ctx, nsA, a1.name, ctrl.ip, netpolControlPort, 20*time.Second); err != nil {
 		t.Fatalf("negative-control barrier a1 egress: %v", err)
 	}
@@ -2803,16 +3014,18 @@ func TestK8sDiff_S23_IntraTenantAllowedUnderBaseline(t *testing.T) {
 	if err := k8s.AssertNetworkPolicyDeniedConsistently(ctx, nsA, a1.name, b1.ip, 8080); err != nil {
 		t.Fatalf("consistent deny cross: %v", err)
 	}
-	kCross := false
-
-	bundle := netpol.PolicyBundle{
-		Tenants: []netpol.TenantPolicy{
-			{Tenant: "ta", IntraTenant: netpol.IntraTenantAllow, CIDRs: []netpol.Prefix{mustParsePrefix(t, "10.200.1.0/24")}},
-			{Tenant: "tb", IntraTenant: netpol.IntraTenantAllow, CIDRs: []netpol.Prefix{mustParsePrefix(t, "10.200.2.0/24")}},
-		},
+	kCross, err := k8s.ProbeTCPFromPod(ctx, nsA, a1.name, b1.ip, 8080)
+	if err != nil {
+		t.Fatalf("probe cross: %v", err)
 	}
-	nIntra := evalNayutarTCP(t, bundle, "10.200.1.10", "10.200.1.11", 8080, netpol.ConnStateNew)
-	nCross := evalNayutarTCP(t, bundle, "10.200.1.10", "10.200.2.10", 8080, netpol.ConnStateNew)
+	assertLoopbackListenerAlive(t, k8s, ctx, nsB, b1.name, 8080)
+
+	cp, table := storeAndCompileNayutarNetpol(t, ctx, "s23.lkal", []NetpolTenantDecl{
+		{Tenant: nsA, CIDRs: []string{"10.200.1.0/24"}, Doc: polADoc},
+		{Tenant: nsB, CIDRs: []string{"10.200.2.0/24"}, Doc: polBDoc},
+	})
+	nIntra := evalNayutarNetpolTCP(t, cp, table, "10.200.1.10", "10.200.1.11", 8080, netpol.ConnStateNew)
+	nCross := evalNayutarNetpolTCP(t, cp, table, "10.200.1.10", "10.200.2.10", 8080, netpol.ConnStateNew)
 
 	if err := CompareEquiv("S23",
 		CanonicalResult{Status: "ok", Matrix: []ConnectivityVerdict{
@@ -2830,82 +3043,27 @@ func TestK8sDiff_S23_IntraTenantAllowedUnderBaseline(t *testing.T) {
 
 func TestK8sDiff_S24_CrossTenantMutualAllow(t *testing.T) {
 	k8s := mustK8sClient(t)
+	ensureKubeNetworkPoliciesReady(t, k8s)
 	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 90*time.Second)
 	defer cancel()
 
 	nsA := newIsolatedNamespace(t, k8s, "s24a", nil)
 	nsB := newIsolatedNamespace(t, k8s, "s24b", nil)
-
-	// Build Nayutar net.nayutar/networkpolicy envelopes and project via k8smap.ToKRM
-	// to obtain both the default-deny-all baseline and allow NetworkPolicies.
-	rulesA, err := orderedset.FromKeyedSlice([]lkal.Record{{Fields: []lkal.Field{
-		{Key: "name", Value: lkal.String("egress-0")},
-		{Key: "direction", Value: lkal.Enum("egress")},
-		{Key: "peerTenant", Value: lkal.String(nsB)},
-		{Key: "protocol", Value: lkal.Enum("tcp")},
-		{Key: "ports", Value: lkal.Record{Fields: []lkal.Field{
-			{Key: "min", Value: lkal.Int(8080)},
-			{Key: "max", Value: lkal.Int(8080)},
-		}}},
-	}}}, "name")
-	if err != nil {
-		t.Fatalf("orderedset rulesA: %v", err)
-	}
-	polADoc := lkal.Record{Fields: []lkal.Field{
-		{Key: "meta", Value: metaRecord(netpol.ResourceGroup, netpol.ResourceKind, "egress-to-b", nil, "", 0)},
-		{Key: "spec", Value: lkal.Record{Fields: []lkal.Field{
-			{Key: "intraTenant", Value: lkal.Enum("deny")},
-			{Key: "rules", Value: rulesA},
-		}}},
-	}}
-	rulesB, err := orderedset.FromKeyedSlice([]lkal.Record{{Fields: []lkal.Field{
-		{Key: "name", Value: lkal.String("ingress-0")},
-		{Key: "direction", Value: lkal.Enum("ingress")},
-		{Key: "peerTenant", Value: lkal.String(nsA)},
-		{Key: "protocol", Value: lkal.Enum("tcp")},
-		{Key: "ports", Value: lkal.Record{Fields: []lkal.Field{
-			{Key: "min", Value: lkal.Int(8080)},
-			{Key: "max", Value: lkal.Int(8080)},
-		}}},
-	}}}, "name")
-	if err != nil {
-		t.Fatalf("orderedset rulesB: %v", err)
-	}
-	polBDoc := lkal.Record{Fields: []lkal.Field{
-		{Key: "meta", Value: metaRecord(netpol.ResourceGroup, netpol.ResourceKind, "ingress-from-a", nil, "", 0)},
-		{Key: "spec", Value: lkal.Record{Fields: []lkal.Field{
-			{Key: "intraTenant", Value: lkal.Enum("deny")},
-			{Key: "rules", Value: rulesB},
-		}}},
-	}}
-	baseA, kPolA := k8sNetpolViaK8sMap(t, nsA, polADoc)
-	baseB, kPolB := k8sNetpolViaK8sMap(t, nsB, polBDoc)
-	if _, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+nsA+"/networkpolicies", baseA); err != nil {
-		t.Fatalf("default-deny nsA: %v", err)
-	}
-	if _, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+nsB+"/networkpolicies", baseB); err != nil {
-		t.Fatalf("default-deny nsB: %v", err)
-	}
-	kCreatedA, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+nsA+"/networkpolicies", kPolA)
-	if err != nil {
-		t.Fatalf("egress nsA: %v", err)
-	}
-	kCreatedB, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+nsB+"/networkpolicies", kPolB)
-	if err != nil {
-		t.Fatalf("ingress nsB: %v", err)
-	}
-	if projA := projectK8sViaK8sMap(t, kCreatedA); projA.Tenant != nsA {
-		t.Fatalf("projected netpol A tenant %q != %q", projA.Tenant, nsA)
-	}
-	if projB := projectK8sViaK8sMap(t, kCreatedB); projB.Tenant != nsB {
-		t.Fatalf("projected netpol B tenant %q != %q", projB.Tenant, nsB)
-	}
+	polADoc := netpolEnvelope(t, "egress-to-b", netpol.IntraTenantDeny, []lkal.Record{
+		netpolTenantRule("egress-0", netpol.DirectionEgress, nsB, netpol.RuleProtoTCP, 8080, 8080),
+	})
+	polBDoc := netpolEnvelope(t, "ingress-from-a", netpol.IntraTenantDeny, []lkal.Record{
+		netpolTenantRule("ingress-0", netpol.DirectionIngress, nsA, netpol.RuleProtoTCP, 8080, 8080),
+	})
+	applyK8sNetpolFromDecl(t, k8s, ctx, nsA, polADoc)
+	applyK8sNetpolFromDecl(t, k8s, ctx, nsB, polBDoc)
+	installCrossNSControlPathRule(t, k8s, ctx, nsA, nsB, 9000)
 
 	a1 := startEchoPod(t, k8s, ctx, nsA, "a1", []int{8080})
-	b1 := startEchoPod(t, k8s, ctx, nsB, "b1", []int{8080, 8081})
+	b1 := startEchoPod(t, k8s, ctx, nsB, "b1", []int{8080, 8081, 9000})
 	ctrl := startUnrestrictedControlPod(t, k8s, ctx, "s24c")
 
-	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, b1.ip, 8080, 20*time.Second); err != nil {
+	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, b1.ip, 9000, 20*time.Second); err != nil {
 		t.Fatalf("positive-control barrier: %v", err)
 	}
 	if err := k8s.WaitNetworkPolicyDenied(ctx, nsA, a1.name, ctrl.ip, netpolControlPort, 20*time.Second); err != nil {
@@ -2921,32 +3079,18 @@ func TestK8sDiff_S24_CrossTenantMutualAllow(t *testing.T) {
 	if err := k8s.AssertNetworkPolicyDeniedConsistently(ctx, nsA, a1.name, b1.ip, 8081); err != nil {
 		t.Fatalf("consistent deny 8081: %v", err)
 	}
-	k8081 := false
-
-	bundle := netpol.PolicyBundle{
-		Tenants: []netpol.TenantPolicy{
-			{
-				Tenant:      "ta",
-				IntraTenant: netpol.IntraTenantDeny,
-				CIDRs:       []netpol.Prefix{mustParsePrefix(t, "10.201.1.0/24")},
-				Rules: []netpol.Rule{{
-					Order: 10, Direction: netpol.DirectionEgress, PeerKind: netpol.PeerKindTenant, PeerTenant: "tb",
-					Protocol: netpol.RuleProtoTCP, HasPorts: true, PortMin: 8080, PortMax: 8080,
-				}},
-			},
-			{
-				Tenant:      "tb",
-				IntraTenant: netpol.IntraTenantDeny,
-				CIDRs:       []netpol.Prefix{mustParsePrefix(t, "10.201.2.0/24")},
-				Rules: []netpol.Rule{{
-					Order: 10, Direction: netpol.DirectionIngress, PeerKind: netpol.PeerKindTenant, PeerTenant: "ta",
-					Protocol: netpol.RuleProtoTCP, HasPorts: true, PortMin: 8080, PortMax: 8080,
-				}},
-			},
-		},
+	k8081, err := k8s.ProbeTCPFromPod(ctx, nsA, a1.name, b1.ip, 8081)
+	if err != nil {
+		t.Fatalf("probe 8081: %v", err)
 	}
-	n8080 := evalNayutarTCP(t, bundle, "10.201.1.10", "10.201.2.10", 8080, netpol.ConnStateNew)
-	n8081 := evalNayutarTCP(t, bundle, "10.201.1.10", "10.201.2.10", 8081, netpol.ConnStateNew)
+	assertLoopbackListenerAlive(t, k8s, ctx, nsB, b1.name, 8081)
+
+	cp, table := storeAndCompileNayutarNetpol(t, ctx, "s24.lkal", []NetpolTenantDecl{
+		{Tenant: nsA, CIDRs: []string{"10.201.1.0/24"}, Doc: polADoc},
+		{Tenant: nsB, CIDRs: []string{"10.201.2.0/24"}, Doc: polBDoc},
+	})
+	n8080 := evalNayutarNetpolTCP(t, cp, table, "10.201.1.10", "10.201.2.10", 8080, netpol.ConnStateNew)
+	n8081 := evalNayutarNetpolTCP(t, cp, table, "10.201.1.10", "10.201.2.10", 8081, netpol.ConnStateNew)
 
 	if err := CompareEquiv("S24",
 		CanonicalResult{Status: "ok", Matrix: []ConnectivityVerdict{
@@ -2964,36 +3108,20 @@ func TestK8sDiff_S24_CrossTenantMutualAllow(t *testing.T) {
 
 func TestK8sDiff_S25_CrossTenantOneSidedAllowDenied(t *testing.T) {
 	k8s := mustK8sClient(t)
+	ensureKubeNetworkPoliciesReady(t, k8s)
 	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 90*time.Second)
 	defer cancel()
 
 	nsA := newIsolatedNamespace(t, k8s, "s25a", nil)
 	nsB := newIsolatedNamespace(t, k8s, "s25b", nil)
-	if err := k8s.ApplyDefaultDenyAll(ctx, nsA); err != nil {
-		t.Fatalf("default-deny nsA: %v", err)
-	}
-	if err := k8s.ApplyDefaultDenyAll(ctx, nsB); err != nil {
-		t.Fatalf("default-deny nsB: %v", err)
-	}
-	installControlPathRule(t, k8s, ctx, nsA, 9000)
 	// Only nsA allows egress to nsB; nsB does NOT allow ingress from nsA.
-	if _, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+nsA+"/networkpolicies", map[string]any{
-		"apiVersion": "networking.k8s.io/v1",
-		"kind":       "NetworkPolicy",
-		"metadata":   map[string]any{"name": "one-sided-egress", "namespace": nsA},
-		"spec": map[string]any{
-			"podSelector": map[string]any{},
-			"policyTypes": []string{"Egress"},
-			"egress": []map[string]any{
-				{
-					"to":    []map[string]any{{"namespaceSelector": map[string]any{"matchLabels": map[string]string{"k8sdiff-tenant": nsB}}}},
-					"ports": []map[string]any{{"protocol": "TCP", "port": 8080}},
-				},
-			},
-		},
-	}); err != nil {
-		t.Fatalf("one-sided egress: %v", err)
-	}
+	polADoc := netpolEnvelope(t, "one-sided-egress", netpol.IntraTenantDeny, []lkal.Record{
+		netpolTenantRule("egress-0", netpol.DirectionEgress, nsB, netpol.RuleProtoTCP, 8080, 8080),
+	})
+	polBDoc := netpolEnvelope(t, "deny-all-b", netpol.IntraTenantDeny, nil)
+	applyK8sNetpolFromDecl(t, k8s, ctx, nsA, polADoc)
+	applyK8sNetpolFromDecl(t, k8s, ctx, nsB, polBDoc)
+	installControlPathRule(t, k8s, ctx, nsA, 9000)
 
 	a1 := startEchoPod(t, k8s, ctx, nsA, "a1", []int{9000})
 	aCtrl := startEchoPod(t, k8s, ctx, nsA, "actrl", []int{9000})
@@ -3014,27 +3142,17 @@ func TestK8sDiff_S25_CrossTenantOneSidedAllowDenied(t *testing.T) {
 	if err := k8s.AssertNetworkPolicyDeniedConsistently(ctx, nsA, a1.name, b1.ip, 8080); err != nil {
 		t.Fatalf("consistent deny one-sided: %v", err)
 	}
-	kAllowed := false
-
-	bundle := netpol.PolicyBundle{
-		Tenants: []netpol.TenantPolicy{
-			{
-				Tenant:      "ta",
-				IntraTenant: netpol.IntraTenantDeny,
-				CIDRs:       []netpol.Prefix{mustParsePrefix(t, "10.202.1.0/24")},
-				Rules: []netpol.Rule{{
-					Order: 10, Direction: netpol.DirectionEgress, PeerKind: netpol.PeerKindTenant, PeerTenant: "tb",
-					Protocol: netpol.RuleProtoTCP, HasPorts: true, PortMin: 8080, PortMax: 8080,
-				}},
-			},
-			{
-				Tenant:      "tb",
-				IntraTenant: netpol.IntraTenantDeny,
-				CIDRs:       []netpol.Prefix{mustParsePrefix(t, "10.202.2.0/24")},
-			},
-		},
+	kAllowed, err := k8s.ProbeTCPFromPod(ctx, nsA, a1.name, b1.ip, 8080)
+	if err != nil {
+		t.Fatalf("probe one-sided: %v", err)
 	}
-	nAllowed := evalNayutarTCP(t, bundle, "10.202.1.10", "10.202.2.10", 8080, netpol.ConnStateNew)
+	assertLoopbackListenerAlive(t, k8s, ctx, nsB, b1.name, 8080)
+
+	cp, table := storeAndCompileNayutarNetpol(t, ctx, "s25.lkal", []NetpolTenantDecl{
+		{Tenant: nsA, CIDRs: []string{"10.202.1.0/24"}, Doc: polADoc},
+		{Tenant: nsB, CIDRs: []string{"10.202.2.0/24"}, Doc: polBDoc},
+	})
+	nAllowed := evalNayutarNetpolTCP(t, cp, table, "10.202.1.10", "10.202.2.10", 8080, netpol.ConnStateNew)
 
 	if err := CompareEquiv("S25",
 		CanonicalResult{Status: "ok", Matrix: []ConnectivityVerdict{{Source: "a1", Target: "b1", Protocol: "tcp", Port: 8080, Allowed: kAllowed}}},
@@ -3046,58 +3164,28 @@ func TestK8sDiff_S25_CrossTenantOneSidedAllowDenied(t *testing.T) {
 
 func TestK8sDiff_S26_L4PortRangeFiltering(t *testing.T) {
 	k8s := mustK8sClient(t)
+	ensureKubeNetworkPoliciesReady(t, k8s)
 	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 90*time.Second)
 	defer cancel()
 
 	nsA := newIsolatedNamespace(t, k8s, "s26a", nil)
 	nsB := newIsolatedNamespace(t, k8s, "s26b", nil)
-	if err := k8s.ApplyDefaultDenyAll(ctx, nsA); err != nil {
-		t.Fatalf("default-deny nsA: %v", err)
-	}
-	if err := k8s.ApplyDefaultDenyAll(ctx, nsB); err != nil {
-		t.Fatalf("default-deny nsB: %v", err)
-	}
 	// Allow TCP 8080-8082 mutually between nsA and nsB; 8083 must be denied.
-	if _, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+nsA+"/networkpolicies", map[string]any{
-		"apiVersion": "networking.k8s.io/v1",
-		"kind":       "NetworkPolicy",
-		"metadata":   map[string]any{"name": "egress-range", "namespace": nsA},
-		"spec": map[string]any{
-			"podSelector": map[string]any{},
-			"policyTypes": []string{"Egress"},
-			"egress": []map[string]any{
-				{
-					"to":    []map[string]any{{"namespaceSelector": map[string]any{"matchLabels": map[string]string{"k8sdiff-tenant": nsB}}}},
-					"ports": []map[string]any{{"protocol": "TCP", "port": 8080, "endPort": 8082}},
-				},
-			},
-		},
-	}); err != nil {
-		t.Fatalf("egress range: %v", err)
-	}
-	if _, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+nsB+"/networkpolicies", map[string]any{
-		"apiVersion": "networking.k8s.io/v1",
-		"kind":       "NetworkPolicy",
-		"metadata":   map[string]any{"name": "ingress-range", "namespace": nsB},
-		"spec": map[string]any{
-			"podSelector": map[string]any{},
-			"policyTypes": []string{"Ingress"},
-			"ingress": []map[string]any{
-				{
-					"from":  []map[string]any{{"namespaceSelector": map[string]any{"matchLabels": map[string]string{"k8sdiff-tenant": nsA}}}},
-					"ports": []map[string]any{{"protocol": "TCP", "port": 8080, "endPort": 8082}},
-				},
-			},
-		},
-	}); err != nil {
-		t.Fatalf("ingress range: %v", err)
-	}
+	polADoc := netpolEnvelope(t, "egress-range", netpol.IntraTenantDeny, []lkal.Record{
+		netpolTenantRule("egress-0", netpol.DirectionEgress, nsB, netpol.RuleProtoTCP, 8080, 8082),
+	})
+	polBDoc := netpolEnvelope(t, "ingress-range", netpol.IntraTenantDeny, []lkal.Record{
+		netpolTenantRule("ingress-0", netpol.DirectionIngress, nsA, netpol.RuleProtoTCP, 8080, 8082),
+	})
+	applyK8sNetpolFromDecl(t, k8s, ctx, nsA, polADoc)
+	applyK8sNetpolFromDecl(t, k8s, ctx, nsB, polBDoc)
+	installCrossNSControlPathRule(t, k8s, ctx, nsA, nsB, 9000)
 
 	a1 := startEchoPod(t, k8s, ctx, nsA, "a1", []int{8080})
-	b1 := startEchoPod(t, k8s, ctx, nsB, "b1", []int{8080, 8081, 8082, 8083})
+	b1 := startEchoPod(t, k8s, ctx, nsB, "b1", []int{8080, 8081, 8082, 8083, 9000})
 	ctrl := startUnrestrictedControlPod(t, k8s, ctx, "s26c")
 
-	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, b1.ip, 8080, 20*time.Second); err != nil {
+	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, b1.ip, 9000, 20*time.Second); err != nil {
 		t.Fatalf("positive-control barrier: %v", err)
 	}
 	if err := k8s.WaitNetworkPolicyDenied(ctx, nsA, a1.name, ctrl.ip, netpolControlPort, 20*time.Second); err != nil {
@@ -3107,41 +3195,27 @@ func TestK8sDiff_S26_L4PortRangeFiltering(t *testing.T) {
 		t.Fatalf("negative-control barrier b1 ingress: %v", err)
 	}
 
-	bundle := netpol.PolicyBundle{
-		Tenants: []netpol.TenantPolicy{
-			{
-				Tenant:      "ta",
-				IntraTenant: netpol.IntraTenantDeny,
-				CIDRs:       []netpol.Prefix{mustParsePrefix(t, "10.203.1.0/24")},
-				Rules: []netpol.Rule{{
-					Order: 10, Direction: netpol.DirectionEgress, PeerKind: netpol.PeerKindTenant, PeerTenant: "tb",
-					Protocol: netpol.RuleProtoTCP, HasPorts: true, PortMin: 8080, PortMax: 8082,
-				}},
-			},
-			{
-				Tenant:      "tb",
-				IntraTenant: netpol.IntraTenantDeny,
-				CIDRs:       []netpol.Prefix{mustParsePrefix(t, "10.203.2.0/24")},
-				Rules: []netpol.Rule{{
-					Order: 10, Direction: netpol.DirectionIngress, PeerKind: netpol.PeerKindTenant, PeerTenant: "ta",
-					Protocol: netpol.RuleProtoTCP, HasPorts: true, PortMin: 8080, PortMax: 8082,
-				}},
-			},
-		},
-	}
+	cp, table := storeAndCompileNayutarNetpol(t, ctx, "s26.lkal", []NetpolTenantDecl{
+		{Tenant: nsA, CIDRs: []string{"10.203.1.0/24"}, Doc: polADoc},
+		{Tenant: nsB, CIDRs: []string{"10.203.2.0/24"}, Doc: polBDoc},
+	})
 	ports := []int{8080, 8081, 8082, 8083}
 	kMat := make([]ConnectivityVerdict, 0, len(ports))
 	nMat := make([]ConnectivityVerdict, 0, len(ports))
 	for _, p := range ports {
-		nAllowed := evalNayutarTCP(t, bundle, "10.203.1.10", "10.203.2.10", p, netpol.ConnStateNew)
+		nAllowed := evalNayutarNetpolTCP(t, cp, table, "10.203.1.10", "10.203.2.10", p, netpol.ConnStateNew)
 		var ok bool
+		var err error
 		if p == 8083 {
 			if err := k8s.AssertNetworkPolicyDeniedConsistently(ctx, nsA, a1.name, b1.ip, p); err != nil {
 				t.Fatalf("consistent deny port %d: %v", p, err)
 			}
-			ok = false
+			ok, err = k8s.ProbeTCPFromPod(ctx, nsA, a1.name, b1.ip, p)
+			if err != nil {
+				t.Fatalf("probe port %d: %v", p, err)
+			}
+			assertLoopbackListenerAlive(t, k8s, ctx, nsB, b1.name, p)
 		} else {
-			var err error
 			ok, err = k8s.ProbeTCPFromPod(ctx, nsA, a1.name, b1.ip, p)
 			if err != nil {
 				t.Fatalf("probe port %d: %v", p, err)
@@ -3157,58 +3231,28 @@ func TestK8sDiff_S26_L4PortRangeFiltering(t *testing.T) {
 
 func TestK8sDiff_S27_EstablishedReturnTrafficAllowed(t *testing.T) {
 	k8s := mustK8sClient(t)
+	ensureKubeNetworkPoliciesReady(t, k8s)
 	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 90*time.Second)
 	defer cancel()
 
 	nsA := newIsolatedNamespace(t, k8s, "s27a", nil)
 	nsB := newIsolatedNamespace(t, k8s, "s27b", nil)
-	if err := k8s.ApplyDefaultDenyAll(ctx, nsA); err != nil {
-		t.Fatalf("default-deny nsA: %v", err)
-	}
-	if err := k8s.ApplyDefaultDenyAll(ctx, nsB); err != nil {
-		t.Fatalf("default-deny nsB: %v", err)
-	}
 	// Allow only A -> B TCP 8080; NO rule allowing new B -> A connections.
-	if _, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+nsA+"/networkpolicies", map[string]any{
-		"apiVersion": "networking.k8s.io/v1",
-		"kind":       "NetworkPolicy",
-		"metadata":   map[string]any{"name": "egress-to-b", "namespace": nsA},
-		"spec": map[string]any{
-			"podSelector": map[string]any{},
-			"policyTypes": []string{"Egress"},
-			"egress": []map[string]any{
-				{
-					"to":    []map[string]any{{"namespaceSelector": map[string]any{"matchLabels": map[string]string{"k8sdiff-tenant": nsB}}}},
-					"ports": []map[string]any{{"protocol": "TCP", "port": 8080}},
-				},
-			},
-		},
-	}); err != nil {
-		t.Fatalf("egress nsA: %v", err)
-	}
-	if _, _, err := k8s.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+nsB+"/networkpolicies", map[string]any{
-		"apiVersion": "networking.k8s.io/v1",
-		"kind":       "NetworkPolicy",
-		"metadata":   map[string]any{"name": "ingress-from-a", "namespace": nsB},
-		"spec": map[string]any{
-			"podSelector": map[string]any{},
-			"policyTypes": []string{"Ingress"},
-			"ingress": []map[string]any{
-				{
-					"from":  []map[string]any{{"namespaceSelector": map[string]any{"matchLabels": map[string]string{"k8sdiff-tenant": nsA}}}},
-					"ports": []map[string]any{{"protocol": "TCP", "port": 8080}},
-				},
-			},
-		},
-	}); err != nil {
-		t.Fatalf("ingress nsB: %v", err)
-	}
+	polADoc := netpolEnvelope(t, "egress-to-b", netpol.IntraTenantDeny, []lkal.Record{
+		netpolTenantRule("egress-0", netpol.DirectionEgress, nsB, netpol.RuleProtoTCP, 8080, 8080),
+	})
+	polBDoc := netpolEnvelope(t, "ingress-from-a", netpol.IntraTenantDeny, []lkal.Record{
+		netpolTenantRule("ingress-0", netpol.DirectionIngress, nsA, netpol.RuleProtoTCP, 8080, 8080),
+	})
+	applyK8sNetpolFromDecl(t, k8s, ctx, nsA, polADoc)
+	applyK8sNetpolFromDecl(t, k8s, ctx, nsB, polBDoc)
+	installCrossNSControlPathRule(t, k8s, ctx, nsA, nsB, 9000)
 
 	a1 := startEchoPod(t, k8s, ctx, nsA, "a1", []int{8080})
-	b1 := startEchoPod(t, k8s, ctx, nsB, "b1", []int{8080})
+	b1 := startEchoPod(t, k8s, ctx, nsB, "b1", []int{8080, 9000})
 	ctrl := startUnrestrictedControlPod(t, k8s, ctx, "s27c")
 
-	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, b1.ip, 8080, 20*time.Second); err != nil {
+	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, b1.ip, 9000, 20*time.Second); err != nil {
 		t.Fatalf("positive-control barrier: %v", err)
 	}
 	if err := k8s.WaitNetworkPolicyDenied(ctx, nsB, b1.name, ctrl.ip, netpolControlPort, 20*time.Second); err != nil {
@@ -3218,37 +3262,25 @@ func TestK8sDiff_S27_EstablishedReturnTrafficAllowed(t *testing.T) {
 		t.Fatalf("negative-control barrier a1 ingress: %v", err)
 	}
 	// Receive payload ("ok") back from B over the established A -> B TCP socket.
-	out, err := k8s.ExecInPod(ctx, nsA, a1.name, "", "sh", "-c", fmt.Sprintf("nc -w 2 %s 8080", b1.ip))
-	kEstReturn := err == nil && strings.Contains(out, "ok")
+	kEstReturn, err := k8s.ProbeTCPEchoFromPod(ctx, nsA, a1.name, b1.ip, 8080, "ok")
+	if err != nil {
+		t.Fatalf("probe established return: %v", err)
+	}
 	if err := k8s.AssertNetworkPolicyDeniedConsistently(ctx, nsB, b1.name, a1.ip, 8080); err != nil {
 		t.Fatalf("consistent deny reverse new: %v", err)
 	}
-	kReverseNew := false
-
-	bundle := netpol.PolicyBundle{
-		Tenants: []netpol.TenantPolicy{
-			{
-				Tenant:      "ta",
-				IntraTenant: netpol.IntraTenantDeny,
-				CIDRs:       []netpol.Prefix{mustParsePrefix(t, "10.204.1.0/24")},
-				Rules: []netpol.Rule{{
-					Order: 10, Direction: netpol.DirectionEgress, PeerKind: netpol.PeerKindTenant, PeerTenant: "tb",
-					Protocol: netpol.RuleProtoTCP, HasPorts: true, PortMin: 8080, PortMax: 8080,
-				}},
-			},
-			{
-				Tenant:      "tb",
-				IntraTenant: netpol.IntraTenantDeny,
-				CIDRs:       []netpol.Prefix{mustParsePrefix(t, "10.204.2.0/24")},
-				Rules: []netpol.Rule{{
-					Order: 10, Direction: netpol.DirectionIngress, PeerKind: netpol.PeerKindTenant, PeerTenant: "ta",
-					Protocol: netpol.RuleProtoTCP, HasPorts: true, PortMin: 8080, PortMax: 8080,
-				}},
-			},
-		},
+	kReverseNew, err := k8s.ProbeTCPFromPod(ctx, nsB, b1.name, a1.ip, 8080)
+	if err != nil {
+		t.Fatalf("probe reverse new: %v", err)
 	}
-	nEstReturn := evalNayutarTCP(t, bundle, "10.204.2.10", "10.204.1.10", 40000, netpol.ConnStateEstablished)
-	nReverseNew := evalNayutarTCP(t, bundle, "10.204.2.10", "10.204.1.10", 8080, netpol.ConnStateNew)
+	assertLoopbackListenerAlive(t, k8s, ctx, nsA, a1.name, 8080)
+
+	cp, table := storeAndCompileNayutarNetpol(t, ctx, "s27.lkal", []NetpolTenantDecl{
+		{Tenant: nsA, CIDRs: []string{"10.204.1.0/24"}, Doc: polADoc},
+		{Tenant: nsB, CIDRs: []string{"10.204.2.0/24"}, Doc: polBDoc},
+	})
+	nEstReturn := evalNayutarNetpolTCP(t, cp, table, "10.204.2.10", "10.204.1.10", 40000, netpol.ConnStateEstablished)
+	nReverseNew := evalNayutarNetpolTCP(t, cp, table, "10.204.2.10", "10.204.1.10", 8080, netpol.ConnStateNew)
 
 	if err := CompareEquiv("S27",
 		CanonicalResult{Status: "ok", Flags: map[string]bool{"establishedReturn": kEstReturn, "reverseNew": kReverseNew}},
@@ -3260,6 +3292,7 @@ func TestK8sDiff_S27_EstablishedReturnTrafficAllowed(t *testing.T) {
 
 func TestK8sDiff_S28_NoPolicyDefaultAllowVsDefaultDeny_DivergeSpec(t *testing.T) {
 	k8s := mustK8sClient(t)
+	ensureKubeNetworkPoliciesReady(t, k8s)
 	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 90*time.Second)
 	defer cancel()
 
@@ -3267,10 +3300,12 @@ func TestK8sDiff_S28_NoPolicyDefaultAllowVsDefaultDeny_DivergeSpec(t *testing.T)
 	nsA := newIsolatedNamespace(t, k8s, "s28a", nil)
 	nsB := newIsolatedNamespace(t, k8s, "s28b", nil)
 	a1 := startEchoPod(t, k8s, ctx, nsA, "a1", []int{8080})
+	a2 := startEchoPod(t, k8s, ctx, nsA, "a2", []int{8080})
 	b1 := startEchoPod(t, k8s, ctx, nsB, "b1", []int{8080})
 
-	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, b1.ip, 8080, 20*time.Second); err != nil {
-		t.Fatalf("positive-control barrier k8s default allow: %v", err)
+	// Positive-control barrier on intra-NS path before judging cross-NS default-allow.
+	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, a2.ip, 8080, 20*time.Second); err != nil {
+		t.Fatalf("positive-control barrier intra-ns: %v", err)
 	}
 	kAllowed, err := k8s.ProbeTCPFromPod(ctx, nsA, a1.name, b1.ip, 8080)
 	if err != nil {
@@ -3278,13 +3313,13 @@ func TestK8sDiff_S28_NoPolicyDefaultAllowVsDefaultDeny_DivergeSpec(t *testing.T)
 	}
 
 	// Nayutar with zero allow rules -> denied by default.
-	bundle := netpol.PolicyBundle{
-		Tenants: []netpol.TenantPolicy{
-			{Tenant: "ta", IntraTenant: netpol.IntraTenantDeny, CIDRs: []netpol.Prefix{mustParsePrefix(t, "10.205.1.0/24")}},
-			{Tenant: "tb", IntraTenant: netpol.IntraTenantDeny, CIDRs: []netpol.Prefix{mustParsePrefix(t, "10.205.2.0/24")}},
-		},
-	}
-	nAllowed := evalNayutarTCP(t, bundle, "10.205.1.10", "10.205.2.10", 8080, netpol.ConnStateNew)
+	polADoc := netpolEnvelope(t, "no-allow-a", netpol.IntraTenantDeny, nil)
+	polBDoc := netpolEnvelope(t, "no-allow-b", netpol.IntraTenantDeny, nil)
+	cp, table := storeAndCompileNayutarNetpol(t, ctx, "s28.lkal", []NetpolTenantDecl{
+		{Tenant: nsA, CIDRs: []string{"10.205.1.0/24"}, Doc: polADoc},
+		{Tenant: nsB, CIDRs: []string{"10.205.2.0/24"}, Doc: polBDoc},
+	})
+	nAllowed := evalNayutarNetpolTCP(t, cp, table, "10.205.1.10", "10.205.2.10", 8080, netpol.ConnStateNew)
 
 	if err := CompareDivergeSpec("S28",
 		CanonicalResult{Status: "default-allow", Flags: map[string]bool{"allowed": kAllowed}},
@@ -3336,23 +3371,7 @@ func TestK8sDiff_S29_WorkloadScaleUpAndDownConvergence(t *testing.T) {
 
 	// Derive the Kubernetes ReplicaSet manifest from the Nayutar workload envelope via k8smap.ToKRM,
 	// adding KWOK nodeName and toleration so KWOK schedules pods cleanly on kwokNode.
-	s29Workload := func(replicas int64, uid string, rev int64) lkal.Record {
-		spec, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
-			Replicas: replicas,
-			Template: work.ContainerTemplate{
-				Image:   busyboxImage(),
-				Restart: "always",
-			},
-		})
-		if err != nil {
-			t.Fatalf("EncodeWorkloadSpec: %v", err)
-		}
-		return lkal.Record{Fields: []lkal.Field{
-			{Key: "meta", Value: metaRecord(work.GroupWork, work.KindWorkload, "app", nil, uid, rev)},
-			{Key: "spec", Value: spec},
-		}}
-	}
-	wlInitDoc := s29Workload(2, "", 0)
+	wlInitDoc := workloadEnvelopeAlways("app", 2, busyboxImage(), "", 0)
 	krmRes, err := k8smap.ToKRM(ns, wlInitDoc)
 	if err != nil {
 		t.Fatalf("k8smap.ToKRM(workload): %v", err)
@@ -3365,33 +3384,85 @@ func TestK8sDiff_S29_WorkloadScaleUpAndDownConvergence(t *testing.T) {
 	}
 
 	rsBase := "/apis/apps/v1/namespaces/" + ns + "/replicasets"
-	if _, _, err := k8s.Create(ctx, rsBase, rsMap); err != nil {
+	podsBase := "/api/v1/namespaces/" + ns + "/pods"
+	createdRS, _, err := k8s.Create(ctx, rsBase, rsMap)
+	if err != nil {
 		t.Fatalf("k8s create rs: %v", err)
 	}
-	waitRS := func(want int64) int64 {
-		var ready int64
-		if err := Eventually(ctx, k8s.Clock(), 25*time.Second, 250*time.Millisecond, func(pctx context.Context) (bool, error) {
+	countActiveRSPods := func(pctx context.Context) (int64, error) {
+		list, _, err := k8s.List(pctx, podsBase, url.Values{"labelSelector": {"nayutar.io/workload=app"}})
+		if err != nil {
+			return 0, err
+		}
+		items, _ := list["items"].([]any)
+		var active int64
+		for _, it := range items {
+			m, _ := it.(map[string]any)
+			if K8sMetaString(m, "deletionTimestamp") != "" {
+				continue
+			}
+			phase := K8sNestedString(m, "status", "phase")
+			if phase == "Succeeded" || phase == "Failed" {
+				continue
+			}
+			active++
+		}
+		return active, nil
+	}
+	// Wait only on controller convergence (status.observedGeneration == metadata.generation
+	// and status.replicas matching active pods across 3 consecutive polls) without constraining
+	// status.replicas to any expected constant.
+	waitRS := func(wantGen int64) int64 {
+		var observedReplicas int64
+		stablePolls := 0
+		lastReplicas := int64(-1)
+		if err := Eventually(ctx, k8s.Clock(), 25*time.Second, 200*time.Millisecond, func(pctx context.Context) (bool, error) {
 			obj, _, err := k8s.Get(pctx, rsBase+"/app")
 			if err != nil {
+				stablePolls = 0
 				return false, err
 			}
-			ready = K8sInt64(obj, "status", "readyReplicas")
+			if !K8sObservedGenerationSynced(obj, wantGen) {
+				stablePolls = 0
+				return false, nil
+			}
+			activePods, err := countActiveRSPods(pctx)
+			if err != nil {
+				stablePolls = 0
+				return false, err
+			}
 			cur := K8sInt64(obj, "status", "replicas")
-			return cur == want && ready == want, nil
+			if cur != activePods {
+				stablePolls = 0
+				return false, nil
+			}
+			if stablePolls == 0 || cur != lastReplicas {
+				lastReplicas = cur
+				stablePolls = 1
+				return false, nil
+			}
+			stablePolls++
+			if stablePolls < 3 {
+				return false, nil
+			}
+			observedReplicas = cur
+			return true, nil
 		}); err != nil {
-			t.Fatalf("k8s wait rs=%d: %v", want, err)
+			t.Fatalf("k8s wait rs generation=%d convergence: %v", wantGen, err)
 		}
-		return ready
+		return observedReplicas
 	}
-	kR2 := waitRS(2)
-	if _, _, err := k8s.Patch(ctx, rsBase+"/app", nil, ContentTypeMergePatch, map[string]any{"spec": map[string]any{"replicas": 3}}); err != nil {
+	kR2 := waitRS(K8sMetaInt64(createdRS, "generation"))
+	patched3, _, err := k8s.Patch(ctx, rsBase+"/app", nil, ContentTypeMergePatch, map[string]any{"spec": map[string]any{"replicas": 3}})
+	if err != nil {
 		t.Fatalf("k8s scale 3: %v", err)
 	}
-	kR3 := waitRS(3)
-	if _, _, err := k8s.Patch(ctx, rsBase+"/app", nil, ContentTypeMergePatch, map[string]any{"spec": map[string]any{"replicas": 1}}); err != nil {
+	kR3 := waitRS(K8sMetaInt64(patched3, "generation"))
+	patched1, _, err := k8s.Patch(ctx, rsBase+"/app", nil, ContentTypeMergePatch, map[string]any{"spec": map[string]any{"replicas": 1}})
+	if err != nil {
 		t.Fatalf("k8s scale 1: %v", err)
 	}
-	kR1 := waitRS(1)
+	kR1 := waitRS(K8sMetaInt64(patched1, "generation"))
 
 	// Nayutar: drive work.nayutar/workload -> work.nayutar/unit convergence 2 -> 3 -> 1
 	// through core/controller.ExecuteWorkloadReconcile with InScope enforcement.
@@ -3434,12 +3505,12 @@ func TestK8sDiff_S29_WorkloadScaleUpAndDownConvergence(t *testing.T) {
 	}
 	nR2 := reconcileAndCount()
 	nUID, nRev, _, _ := nayutarMeta(nW)
-	if _, err := nc.Update(ctx, ns, wObj, s29Workload(3, nUID, nRev)); err != nil {
+	if _, err := nc.Update(ctx, ns, wObj, workloadEnvelopeAlways("app", 3, busyboxImage(), nUID, nRev)); err != nil {
 		t.Fatalf("nayutar scale 3: %v", err)
 	}
 	nR3 := reconcileAndCount()
 	_, nRev, _, _ = nayutarMeta(nW)
-	if _, err := nc.Update(ctx, ns, wObj, s29Workload(1, nUID, nRev)); err != nil {
+	if _, err := nc.Update(ctx, ns, wObj, workloadEnvelopeAlways("app", 1, busyboxImage(), nUID, nRev)); err != nil {
 		t.Fatalf("nayutar scale 1: %v", err)
 	}
 	nR1 := reconcileAndCount()
@@ -3455,35 +3526,77 @@ func TestK8sDiff_S29_WorkloadScaleUpAndDownConvergence(t *testing.T) {
 func TestK8sDiff_S30_UnitLifecycleRunExitCodeAndStop(t *testing.T) {
 	k8s := mustK8sClient(t)
 	ns := newIsolatedNamespace(t, k8s, "s30", nil)
-	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 60*time.Second)
+	ctx, cancel := sim.WithTimeout(context.Background(), k8s.Clock(), 150*time.Second)
 	defer cancel()
 
-	runK8sPod := func(name string, exitCode int) (string, int64) {
-		uSpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
-			Template: work.ContainerTemplate{
-				Image:   busyboxImage(),
-				Command: []string{"sh", "-c", fmt.Sprintf("exit %d", exitCode)},
-				Restart: "never",
-			},
-		})
+	sandbox := newLKNodeSandbox(t, ctx, k8s.Clock())
+
+	encodeSpec := func(spec work.UnitSpec) lkal.Record {
+		rec, err := work.EncodeUnitSpec(spec)
 		if err != nil {
 			t.Fatalf("EncodeUnitSpec: %v", err)
 		}
+		return rec
+	}
+
+	spec0 := encodeSpec(work.UnitSpec{
+		Template: work.ContainerTemplate{
+			Image:   busyboxImage(),
+			Command: []string{"sh", "-c", "exit 0"},
+			Restart: "never",
+		},
+	})
+	spec7 := encodeSpec(work.UnitSpec{
+		Template: work.ContainerTemplate{
+			Image:   busyboxImage(),
+			Command: []string{"sh", "-c", "exit 7"},
+			Restart: "never",
+		},
+	})
+	stopGraceMs := int64(2000)
+	specStop := encodeSpec(work.UnitSpec{
+		Template: work.ContainerTemplate{
+			Image:       busyboxImage(),
+			Command:     []string{"sh", "-c", "trap 'exit 0' TERM; sleep 300 & wait"},
+			Restart:     "never",
+			StopGraceMs: &stopGraceMs,
+		},
+	})
+	specStopUntrapped := encodeSpec(work.UnitSpec{
+		Template: work.ContainerTemplate{
+			Image:       busyboxImage(),
+			Command:     []string{"sh", "-c", "sleep 300 & wait"},
+			Restart:     "never",
+			StopGraceMs: &stopGraceMs,
+		},
+	})
+
+	const stopObserveFinalizer = "k8sdiff.nayutar.test/observe-exit"
+
+	createK8sPod := func(name string, uSpecRec lkal.Record, finalizers ...string) {
 		unitDoc := lkal.Record{Fields: []lkal.Field{
 			{Key: "meta", Value: metaRecord(work.GroupWork, work.KindUnit, name, nil, "", 0)},
 			{Key: "spec", Value: uSpecRec},
 		}}
 		krmRes, err := k8smap.ToKRM(ns, unitDoc)
 		if err != nil {
-			t.Fatalf("k8smap.ToKRM(unit): %v", err)
+			t.Fatalf("k8smap.ToKRM(unit %s): %v", name, err)
 		}
 		podMap := krmToMap(t, krmRes.Primary)
 		podMap["spec"].(map[string]any)["containers"].([]any)[0].(map[string]any)["imagePullPolicy"] = "IfNotPresent"
+		if len(finalizers) > 0 {
+			podMap["metadata"].(map[string]any)["finalizers"] = finalizers
+		}
 		if _, _, err := k8s.Create(ctx, "/api/v1/namespaces/"+ns+"/pods", podMap); err != nil {
 			t.Fatalf("create pod %s: %v", name, err)
 		}
+	}
+
+	runK8sPodExit := func(name string, uSpecRec lkal.Record) (string, int64) {
+		createK8sPod(name, uSpecRec)
 		var phase string
-		var code int64
+		var rawCode int64
+		var termObj map[string]any
 		var lastObj map[string]any
 		if err := Eventually(ctx, k8s.Clock(), 45*time.Second, 250*time.Millisecond, func(pctx context.Context) (bool, error) {
 			obj, _, err := k8s.Get(pctx, "/api/v1/namespaces/"+ns+"/pods/"+name)
@@ -3495,77 +3608,204 @@ func TestK8sDiff_S30_UnitLifecycleRunExitCodeAndStop(t *testing.T) {
 			if p != "Succeeded" && p != "Failed" {
 				return false, nil
 			}
-			phase = strings.ToLower(p)
-			if cs, ok := K8sNested(obj, "status", "containerStatuses"); ok {
-				if list, ok := cs.([]any); ok && len(list) > 0 {
-					c0, _ := list[0].(map[string]any)
-					code = K8sInt64(c0, "state", "terminated", "exitCode")
-				}
+			c0, ok := K8sPodFirstContainerStatus(obj)
+			if !ok {
+				return false, nil
 			}
+			if _, ok := K8sNested(c0, "state", "terminated", "exitCode"); !ok {
+				return false, nil
+			}
+			phase = strings.ToLower(p)
+			rawCode = K8sInt64(c0, "state", "terminated", "exitCode")
+			termObj = obj
 			return true, nil
 		}); err != nil {
 			t.Fatalf("wait pod %s terminal (%s): %v", name, K8sPodStatusSummary(lastObj), err)
 		}
-		return phase, code
+		projStatus, code := extractK8sPodTerminatedStatus(t, termObj, rawCode)
+		if string(projStatus.Phase) != phase {
+			t.Fatalf("pod %s projected phase=%q != raw phase=%q (%s)", name, projStatus.Phase, phase, K8sPodStatusSummary(termObj))
+		}
+		return string(projStatus.Phase), code
 	}
 
-	kPhase0, kCode0 := runK8sPod("ok-pod", 0)
-	kPhase7, kCode7 := runK8sPod("fail-pod", 7)
+	runK8sPodStop := func(name string, uSpecRec lkal.Record) (string, int64) {
+		podPath := "/api/v1/namespaces/" + ns + "/pods/" + name
+		createK8sPod(name, uSpecRec, stopObserveFinalizer)
+		released := false
+		t.Cleanup(func() {
+			if released {
+				return
+			}
+			cctx, ccancel := sim.WithTimeout(context.Background(), k8s.Clock(), 15*time.Second)
+			defer ccancel()
+			_, _, _ = k8s.Patch(cctx, podPath, nil, ContentTypeMergePatch, map[string]any{
+				"metadata": map[string]any{"finalizers": nil},
+			})
+		})
 
-	runNayutarUnit := func(name string, exitCode uint32) (string, int64) {
-		uSpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
-			Template: work.ContainerTemplate{
-				Image:   busyboxImage(),
-				Restart: "never",
-			},
-		})
-		if err != nil {
-			t.Fatalf("EncodeUnitSpec: %v", err)
+		var lastObj map[string]any
+		if err := Eventually(ctx, k8s.Clock(), 45*time.Second, 250*time.Millisecond, func(pctx context.Context) (bool, error) {
+			obj, _, err := k8s.Get(pctx, podPath)
+			if err != nil {
+				return false, err
+			}
+			lastObj = obj
+			if K8sNestedString(obj, "status", "phase") != "Running" {
+				return false, nil
+			}
+			c0, ok := K8sPodFirstContainerStatus(obj)
+			if !ok {
+				return false, nil
+			}
+			_, running := K8sNested(c0, "state", "running")
+			return running, nil
+		}); err != nil {
+			t.Fatalf("wait pod %s running (%s): %v", name, K8sPodStatusSummary(lastObj), err)
 		}
-		nu, err := work.ToNodeUnit(ns, name, uSpecRec)
-		if err != nil {
-			t.Fatalf("work.ToNodeUnit: %v", err)
+		if _, err := k8s.Delete(ctx, podPath, url.Values{"gracePeriodSeconds": {"2"}}); err != nil {
+			t.Fatalf("delete pod %s: %v", name, err)
 		}
-		faults := nodesim.DefaultFaults()
-		faults.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
-			return nodesim.TaskScript{RunDuration: 10 * time.Millisecond, ExitCode: exitCode}
+
+		var phase string
+		var termObj map[string]any
+		var rawCode int64
+		var goneEarly bool
+		if err := Eventually(ctx, k8s.Clock(), 45*time.Second, 250*time.Millisecond, func(pctx context.Context) (bool, error) {
+			obj, _, err := k8s.Get(pctx, podPath)
+			if IsK8sNotFound(err) {
+				goneEarly = true
+				return true, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			lastObj = obj
+			p := K8sNestedString(obj, "status", "phase")
+			if p != "Succeeded" && p != "Failed" {
+				return false, nil
+			}
+			c0, ok := K8sPodFirstContainerStatus(obj)
+			if !ok {
+				return false, nil
+			}
+			if _, ok := K8sNested(c0, "state", "terminated", "exitCode"); !ok {
+				return false, nil
+			}
+			phase = strings.ToLower(p)
+			termObj = obj
+			rawCode = K8sInt64(c0, "state", "terminated", "exitCode")
+			return true, nil
+		}); err != nil {
+			t.Fatalf("wait pod %s terminated after delete (%s): %v", name, K8sPodStatusSummary(lastObj), err)
 		}
-		world := nodesim.NewWorld(sim.RealClock(), nu.Lifecycle.CNICount, faults)
-		runner, err := node.NewRunner(node.RunnerConfig{
-			Unit:    nu,
-			Runtime: world,
-			Netns:   world,
-			CNI:     world,
-			Clock:   sim.RealClock(),
-		})
-		if err != nil {
-			t.Fatalf("node.NewRunner: %v", err)
+		if goneEarly {
+			t.Fatalf("pod %s disappeared before containerStatuses[0].state.terminated was observed (%s)", name, K8sPodStatusSummary(lastObj))
 		}
-		finalState, err := runner.Run(ctx)
-		if err != nil {
-			t.Fatalf("runner.Run(%s): %v", name, err)
+		projStatus, code := extractK8sPodTerminatedStatus(t, termObj, rawCode)
+		if string(projStatus.Phase) != phase {
+			t.Fatalf("pod %s projected phase=%q != raw phase=%q (%s)", name, projStatus.Phase, phase, K8sPodStatusSummary(termObj))
 		}
-		if err := world.AssertClean(); err != nil {
-			t.Fatalf("world.AssertClean(%s): %v", name, err)
+
+		if _, _, err := k8s.Patch(ctx, podPath, nil, ContentTypeMergePatch, map[string]any{
+			"metadata": map[string]any{"finalizers": nil},
+		}); err != nil && !IsK8sNotFound(err) {
+			t.Fatalf("remove finalizer on pod %s: %v", name, err)
 		}
-		return string(work.ProjectLifecyclePhase(finalState)), int64(finalState.LastExitCode)
+		if err := Eventually(ctx, k8s.Clock(), 45*time.Second, 250*time.Millisecond, func(pctx context.Context) (bool, error) {
+			obj, _, err := k8s.Get(pctx, podPath)
+			if IsK8sNotFound(err) {
+				return true, nil
+			}
+			if err != nil {
+				return false, err
+			}
+			lastObj = obj
+			return false, nil
+		}); err != nil {
+			t.Fatalf("wait pod %s deleted (%s): %v", name, K8sPodStatusSummary(lastObj), err)
+		}
+		released = true
+		return string(projStatus.Phase), code
 	}
 
-	nPhase0, nCode0 := runNayutarUnit("ok-unit", 0)
-	nPhase7, nCode7 := runNayutarUnit("fail-unit", 7)
+	kPhase0, kCode0 := runK8sPodExit("ok-pod", spec0)
+	kPhase7, kCode7 := runK8sPodExit("fail-pod", spec7)
+	kStopPhase, kStopCode := runK8sPodStop("stop-pod", specStop)
+	kStopUntrappedPhase, kStopUntrappedCode := runK8sPodStop("stop-untrapped-pod", specStopUntrapped)
+
+	runNayutarExit := func(unitID string, uSpecRec lkal.Record) (string, int64) {
+		nu, err := work.ToNodeUnit(ns, unitID, uSpecRec)
+		if err != nil {
+			t.Fatalf("work.ToNodeUnit(%s): %v", unitID, err)
+		}
+		return sandbox.runUnitExit(t, ctx, nu)
+	}
+
+	runNayutarStop := func(unitID string, uSpecRec lkal.Record) (string, int64) {
+		nu, err := work.ToNodeUnit(ns, unitID, uSpecRec)
+		if err != nil {
+			t.Fatalf("work.ToNodeUnit(%s): %v", unitID, err)
+		}
+		return sandbox.runUnitAndStop(t, ctx, nu)
+	}
+
+	nPhase0, nCode0 := runNayutarExit("ok-"+runTag, spec0)
+	nPhase7, nCode7 := runNayutarExit("fail-"+runTag, spec7)
+	nStopPhase, nStopCode := runNayutarStop("stop-"+runTag, specStop)
+	nStopUntrappedPhase, nStopUntrappedCode := runNayutarStop("stop-untrapped-"+runTag, specStopUntrapped)
 
 	if err := CompareEquiv("S30",
-		CanonicalResult{Status: "ok", Objects: []CanonicalObject{
-			{Name: "zero", Phase: kPhase0, ExitCode: &kCode0},
-			{Name: "nonzero", Phase: kPhase7, ExitCode: &kCode7},
-		}},
-		CanonicalResult{Status: "ok", Objects: []CanonicalObject{
-			{Name: "zero", Phase: nPhase0, ExitCode: &nCode0},
-			{Name: "nonzero", Phase: nPhase7, ExitCode: &nCode7},
-		}},
+		CanonicalResult{
+			Status: "ok",
+			Objects: []CanonicalObject{
+				{Name: "zero", Phase: kPhase0, ExitCode: &kCode0},
+				{Name: "nonzero", Phase: kPhase7, ExitCode: &kCode7},
+				{Name: "stop", Phase: kStopPhase, ExitCode: &kStopCode},
+				{Name: "stopUntrapped", Phase: kStopUntrappedPhase, ExitCode: &kStopUntrappedCode},
+			},
+		},
+		CanonicalResult{
+			Status: "ok",
+			Objects: []CanonicalObject{
+				{Name: "zero", Phase: nPhase0, ExitCode: &nCode0},
+				{Name: "nonzero", Phase: nPhase7, ExitCode: &nCode7},
+				{Name: "stop", Phase: nStopPhase, ExitCode: &nStopCode},
+				{Name: "stopUntrapped", Phase: nStopUntrappedPhase, ExitCode: &nStopUntrappedCode},
+			},
+		},
 	); err != nil {
 		t.Fatal(err)
 	}
+}
+
+func crossCheckProjectedExitCode(uStatus work.UnitStatus, rawCode int64, summary string) (int64, error) {
+	if uStatus.LastExitCode == nil {
+		return 0, fmt.Errorf("projected k8s pod missing status.lastExitCode (raw=%d, %s)", rawCode, summary)
+	}
+	if *uStatus.LastExitCode != rawCode {
+		return 0, fmt.Errorf("projected k8s pod status.lastExitCode=%d != raw containerStatuses[0].state.terminated.exitCode=%d (%s)",
+			*uStatus.LastExitCode, rawCode, summary)
+	}
+	return *uStatus.LastExitCode, nil
+}
+
+func extractK8sPodTerminatedStatus(t *testing.T, podObj map[string]any, rawCode int64) (work.UnitStatus, int64) {
+	t.Helper()
+	proj := projectK8sViaK8sMap(t, podObj)
+	stRec, ok := recRecord(proj.Doc, "status")
+	if !ok {
+		t.Fatalf("projected k8s pod missing status (%s)", K8sPodStatusSummary(podObj))
+	}
+	uStatus, err := work.DecodeUnitStatus(stRec)
+	if err != nil {
+		t.Fatalf("DecodeUnitStatus(projected k8s pod) (%s): %v", K8sPodStatusSummary(podObj), err)
+	}
+	code, err := crossCheckProjectedExitCode(uStatus, rawCode, K8sPodStatusSummary(podObj))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return uStatus, code
 }
 
 const (
@@ -3605,7 +3845,7 @@ type k8sPodWatchObservation struct {
 // watchK8sPodsUntilQuiet consumes a raw Pod watch stream until triggerDone returns
 // true AND the stream remains silent for quietWindow. It records replacement pod
 // UIDs (distinct UIDs != baseUID) and DisruptionTarget=True(DeletionByTaintManager)
-// MODIFIED events occurring before DELETED (ADR 0060, ADR 0061).
+// MODIFIED events occurring before DELETED.
 func watchK8sPodsUntilQuiet(
 	ctx context.Context,
 	clock sim.Clock,
@@ -3728,7 +3968,7 @@ func countK8sLivePodsByNode(list map[string]any, failedNode, healthyNode string)
 // runNayutarNodeFailureOutcome executes the Nayutar side of S31 (prePlaceOnFailed=false,
 // grantEviction=false) or S32 (prePlaceOnFailed=true, grantEviction=true) for one
 // lexicographic node ordering and projects the watch history + final unit state into
-// ADR 0061 quantities (a), (b), (d), and (e).
+// the projected node-failure outcome quantities.
 func runNayutarNodeFailureOutcome(
 	t *testing.T,
 	ctx context.Context,
@@ -3749,7 +3989,7 @@ func runNayutarNodeFailureOutcome(
 
 	if prePlaceOnFailed {
 		unitName = "evict-0"
-		if _, err := nc.Create(ctx, tenantName, work.GroupWork, work.KindWorkload, workloadEnvelope("evict", nil, 1, busyboxImage(), "", 0)); err != nil {
+		if _, err := nc.Create(ctx, tenantName, work.GroupWork, work.KindWorkload, workloadEnvelopeAlways("evict", 1, busyboxImage(), "", 0)); err != nil {
 			t.Fatalf("nayutar create workload (%s): %v", tenantName, err)
 		}
 		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, tenantName, "evict"); err != nil {
@@ -3812,7 +4052,7 @@ func runNayutarNodeFailureOutcome(
 		initialEpoch = 0
 	}
 
-	// Prime the unit watch cache and open a raw watch BEFORE the departure point (ADR 0061).
+	// Prime the unit watch cache and open a raw watch BEFORE the departure point.
 	preList, err := nc.List(ctx, tenantName, work.GroupWork, work.KindUnit, resource.ListOptions{})
 	if err != nil {
 		t.Fatalf("nayutar pre-watch list (%s): %v", tenantName, err)
@@ -3847,7 +4087,7 @@ func runNayutarNodeFailureOutcome(
 		}
 	}
 
-	// Run departure reconcile + K=3 confirmation reconciles (ADR 0061 Decision 5).
+	// Run departure reconcile + K=3 confirmation reconciles.
 	for i := 0; i < 1+nayutarConfirmReconcile; i++ {
 		if err := controller.ExecutePlacementReconcile(ctx, plClient, tenantName, unitName); err != nil {
 			t.Fatalf("ExecutePlacementReconcile[%d] (%s): %v", i, tenantName, err)
@@ -3926,6 +4166,109 @@ func runNayutarNodeFailureOutcome(
 	}
 }
 
+func crossCheckProjectedPodStatus(rawPod map[string]any, uStatus work.UnitStatus, droppedFields []string) error {
+	rawPhase := K8sNestedString(rawPod, "status", "phase")
+	var wantPhase work.Phase
+	switch rawPhase {
+	case "Pending":
+		wantPhase = work.PhasePending
+	case "Running":
+		wantPhase = work.PhaseRunning
+	case "Succeeded":
+		wantPhase = work.PhaseSucceeded
+	case "Failed":
+		wantPhase = work.PhaseFailed
+	}
+	if uStatus.Phase != wantPhase {
+		return fmt.Errorf("projected status.phase = %q, raw status.phase = %q (want %q)", uStatus.Phase, rawPhase, wantPhase)
+	}
+	if rawObsGen := K8sInt64(rawPod, "status", "observedGeneration"); uStatus.ObservedGeneration != rawObsGen {
+		return fmt.Errorf("projected status.observedGeneration = %d, raw = %d", uStatus.ObservedGeneration, rawObsGen)
+	}
+	if uStatus.AssignedNode != "" {
+		return fmt.Errorf("projected status.assignedNode = %q, want empty", uStatus.AssignedNode)
+	}
+
+	c0, hasC0 := K8sPodFirstContainerStatus(rawPod)
+	if hasC0 {
+		if _, hasRawRC := c0["restartCount"]; hasRawRC {
+			rawRC := K8sInt64(c0, "restartCount")
+			if uStatus.RestartCount == nil {
+				return fmt.Errorf("projected status.restartCount = nil, raw status.containerStatuses[0].restartCount = %d", rawRC)
+			}
+			if *uStatus.RestartCount != rawRC {
+				return fmt.Errorf("projected status.restartCount = %d, raw status.containerStatuses[0].restartCount = %d", *uStatus.RestartCount, rawRC)
+			}
+		} else if uStatus.RestartCount != nil {
+			return fmt.Errorf("projected status.restartCount = %d, want nil when raw restartCount is absent", *uStatus.RestartCount)
+		}
+	} else if uStatus.RestartCount != nil {
+		return fmt.Errorf("projected status.restartCount = %d, want nil when raw containerStatuses[0] is absent", *uStatus.RestartCount)
+	}
+
+	activeStateKey := "lastState"
+	if rawPhase == "Succeeded" || rawPhase == "Failed" {
+		activeStateKey = "state"
+	}
+	var hasRawExit bool
+	var rawExit int64
+	if hasC0 {
+		if _, ok := K8sNested(c0, activeStateKey, "terminated", "exitCode"); ok {
+			hasRawExit = true
+			rawExit = K8sInt64(c0, activeStateKey, "terminated", "exitCode")
+		}
+	}
+	if hasRawExit {
+		if uStatus.LastExitCode == nil {
+			return fmt.Errorf("projected status.lastExitCode = nil, raw %s.terminated.exitCode = %d", activeStateKey, rawExit)
+		}
+		if *uStatus.LastExitCode != rawExit {
+			return fmt.Errorf("projected status.lastExitCode = %d, raw %s.terminated.exitCode = %d", *uStatus.LastExitCode, activeStateKey, rawExit)
+		}
+	} else if uStatus.LastExitCode != nil {
+		return fmt.Errorf("projected status.lastExitCode = %d, want nil when raw %s.terminated.exitCode is absent", *uStatus.LastExitCode, activeStateKey)
+	}
+
+	for condType, projCond := range uStatus.Conditions {
+		rawState, rawReason := K8sConditionStatusAndReason(rawPod, condType)
+		if rawState == "" {
+			return fmt.Errorf("projected condition %q missing from raw Pod status.conditions", condType)
+		}
+		if projCond.State != strings.ToLower(rawState) {
+			return fmt.Errorf("projected condition %q state = %q, raw = %q", condType, projCond.State, rawState)
+		}
+		if projCond.Reason != rawReason {
+			return fmt.Errorf("projected condition %q reason = %q, raw = %q", condType, projCond.Reason, rawReason)
+		}
+		rawLTT := K8sConditionTimestamp(rawPod, condType)
+		if slices.Contains(droppedFields, "status.conditions."+condType+".lastTransitionTime") {
+			if projCond.Since != "" {
+				return fmt.Errorf("projected condition %q since = %q, want empty when lastTransitionTime was dropped", condType, projCond.Since)
+			}
+		} else if projCond.Since != rawLTT {
+			return fmt.Errorf("projected condition %q since = %q, raw lastTransitionTime = %q", condType, projCond.Since, rawLTT)
+		}
+	}
+	if rawCondsVal, ok := K8sNested(rawPod, "status", "conditions"); ok {
+		if rawConds, ok := rawCondsVal.([]any); ok {
+			for _, item := range rawConds {
+				m, ok := item.(map[string]any)
+				if !ok {
+					continue
+				}
+				condType, _ := m["type"].(string)
+				if condType == "" || slices.Contains(droppedFields, "status.conditions."+condType) {
+					continue
+				}
+				if _, present := uStatus.Conditions[condType]; !present {
+					return fmt.Errorf("raw Pod condition %q was neither projected nor recorded in DroppedFields", condType)
+				}
+			}
+		}
+	}
+	return nil
+}
+
 func TestK8sDiff_S31_KWOKFakeNodeTaintPlacement(t *testing.T) {
 	k8s := mustK8sClient(t)
 	ns := newIsolatedNamespace(t, k8s, "s31", nil)
@@ -3945,7 +4288,7 @@ func TestK8sDiff_S31_KWOKFakeNodeTaintPlacement(t *testing.T) {
 	}
 
 	// Drive nodeA NotReady via KWOK's upstream node-not-ready chaos Stage and wait for
-	// Ready=False(nodeFailed) + kube-controller-manager's not-ready:NoSchedule taint (ADR 0060).
+	// Ready=False(nodeFailed) + kube-controller-manager's not-ready:NoSchedule taint.
 	if err := k8s.MarkKWOKNodeNotReady(ctx, nodeA); err != nil {
 		t.Fatalf("mark nodeA not-ready label: %v", err)
 	}
@@ -3953,7 +4296,7 @@ func TestK8sDiff_S31_KWOKFakeNodeTaintPlacement(t *testing.T) {
 		t.Fatalf("wait nodeA failed+NoSchedule (%s): %v", diagKWOKNodesAndPods(ctx, k8s, ns, []string{nodeA, nodeB}), err)
 	}
 
-	// Open raw Pod Watch before creating the Pod (ADR 0061).
+	// Open raw Pod Watch before creating the Pod.
 	podsBase := "/api/v1/namespaces/" + ns + "/pods"
 	initList, _, err := k8s.List(ctx, podsBase, nil)
 	if err != nil {
@@ -4005,15 +4348,38 @@ func TestK8sDiff_S31_KWOKFakeNodeTaintPlacement(t *testing.T) {
 	}
 	_ = podStream.Close()
 
-	// Verify k8smap.FromKRM projection on the scheduled Pod and read post-quiescence counts.
+	// Project the live v1.37 Pod with its status intact through k8smap.FromKRM (ModeOracleProject)
+	// to exercise status projection against real API responses; keep cross-system CompareEquiv
+	// on spec/placement outcomes because the Nayutar placement harness does not run a node runtime.
 	kPodObj, _, err := k8s.Get(ctx, podsBase+"/placed")
 	if err != nil {
 		t.Fatalf("k8s get placed pod: %v", err)
 	}
-	kProj := projectPodSpecViaK8sMap(t, kPodObj)
-	kSpecRec, _ := recRecord(kProj.Doc, "spec")
-	if kUnitSpec, err := work.DecodeUnitSpec(kSpecRec); err != nil || kUnitSpec.Placement == nil {
+	kProj := projectK8sViaK8sMap(t, kPodObj)
+	if kProj.Tenant != ns {
+		t.Fatalf("projected k8s pod tenant = %q, want %q", kProj.Tenant, ns)
+	}
+	kSpecRec, ok := recRecord(kProj.Doc, "spec")
+	if !ok {
+		t.Fatalf("projected k8s pod missing spec")
+	}
+	kUnitSpec, err := work.DecodeUnitSpec(kSpecRec)
+	if err != nil || kUnitSpec.Placement == nil || kUnitSpec.Placement.Node != K8sNestedString(kPodObj, "spec", "nodeName") {
 		t.Fatalf("DecodeUnitSpec(projected k8s pod): spec=%+v err=%v", kUnitSpec, err)
+	}
+	kStatusRec, ok := recRecord(kProj.Doc, "status")
+	if !ok {
+		t.Fatalf("projected k8s pod missing status after live ModeOracleProject projection")
+	}
+	kUnitStatus, err := work.DecodeUnitStatus(kStatusRec)
+	if err != nil {
+		t.Fatalf("DecodeUnitStatus(projected k8s pod): %v", err)
+	}
+	if kUnitStatus.Phase != work.PhaseRunning {
+		t.Fatalf("projected k8s pod status.phase = %q, want %q", kUnitStatus.Phase, work.PhaseRunning)
+	}
+	if err := crossCheckProjectedPodStatus(kPodObj, kUnitStatus, kProj.DroppedFields); err != nil {
+		t.Fatalf("cross-check projected k8s pod status: %v", err)
 	}
 	finalList, _, err := k8s.List(ctx, podsBase, nil)
 	if err != nil {
@@ -4027,7 +4393,7 @@ func TestK8sDiff_S31_KWOKFakeNodeTaintPlacement(t *testing.T) {
 		EvictionObserved: obs.evictionObserved,
 	})
 
-	// Nayutar side: run BOTH lexicographic orderings (failed-first and failed-last, ADR 0061 Decision 2).
+	// Nayutar side: run BOTH lexicographic orderings (failed-first and failed-last).
 	nFirst := ProjectNodeFailureOutcome(runNayutarNodeFailureOutcome(t, ctx, ns+"-ff", "node-a", "node-b", false, false))
 	nLast := ProjectNodeFailureOutcome(runNayutarNodeFailureOutcome(t, ctx, ns+"-fl", "node-z", "node-b", false, false))
 
@@ -4057,37 +4423,38 @@ func TestK8sDiff_S32_KWOKNodeNotReadyEvictionAndReplacement(t *testing.T) {
 		}
 	}
 
+	// Derive the Kubernetes ReplicaSet from the same LKAL workload declaration the Nayutar side
+	// consumes via k8smap.ToKRM, attaching only KWOK pool selection and short eviction tolerations.
+	wlDoc := workloadEnvelopeAlways("evict", 1, busyboxImage(), "", 0)
+	krmRes, err := k8smap.ToKRM(ns, wlDoc)
+	if err != nil {
+		t.Fatalf("k8smap.ToKRM(s32 workload): %v", err)
+	}
+	rsMap := krmToMap(t, krmRes.Primary)
+	rsPodSpec := rsMap["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)
+	rsPodSpec["nodeSelector"] = map[string]string{"k8sdiff-pool": poolLabel}
+	rsPodSpec["tolerations"] = []map[string]any{
+		{"key": "kwok.x-k8s.io/node", "operator": "Exists", "effect": "NoSchedule"},
+		{"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 2},
+		{"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 2},
+	}
+
 	rsBase := "/apis/apps/v1/namespaces/" + ns + "/replicasets"
-	_, _, err := k8s.Create(ctx, rsBase, map[string]any{
-		"apiVersion": "apps/v1",
-		"kind":       "ReplicaSet",
-		"metadata":   map[string]any{"name": "evict-rs", "namespace": ns},
-		"spec": map[string]any{
-			"replicas": 1,
-			"selector": map[string]any{"matchLabels": map[string]string{"app": "s32"}},
-			"template": map[string]any{
-				"metadata": map[string]any{"labels": map[string]string{"app": "s32"}},
-				"spec": map[string]any{
-					"nodeSelector": map[string]string{"k8sdiff-pool": poolLabel},
-					"tolerations": []map[string]any{
-						{"key": "kwok.x-k8s.io/node", "operator": "Exists", "effect": "NoSchedule"},
-						{"key": "node.kubernetes.io/not-ready", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 2},
-						{"key": "node.kubernetes.io/unreachable", "operator": "Exists", "effect": "NoExecute", "tolerationSeconds": 2},
-					},
-					"containers": []map[string]any{{"name": "c", "image": busyboxImage()}},
-				},
-			},
-		},
-	})
+	createdRS, _, err := k8s.Create(ctx, rsBase, rsMap)
 	if err != nil {
 		t.Fatalf("create rs: %v", err)
+	}
+	rsGen := K8sMetaInt64(createdRS, "generation")
+	if _, err := k8s.WaitObservedGeneration(ctx, rsBase+"/evict", rsGen, 25*time.Second); err != nil {
+		t.Fatalf("k8s wait rs observedGeneration (%s): %v", diagKWOKNodesAndPods(ctx, k8s, ns, []string{nodeA, nodeB}), err)
 	}
 
 	// Wait until initial Pod is Running on one of the 2 KWOK nodes.
 	podsBase := "/api/v1/namespaces/" + ns + "/pods"
+	const rsLabelSelector = "nayutar.io/workload=evict"
 	var initialNode, initialPodUID, watchStartRV string
 	if err := Eventually(ctx, k8s.Clock(), 25*time.Second, 250*time.Millisecond, func(pctx context.Context) (bool, error) {
-		list, _, err := k8s.List(pctx, podsBase, url.Values{"labelSelector": {"app=s32"}})
+		list, _, err := k8s.List(pctx, podsBase, url.Values{"labelSelector": {rsLabelSelector}})
 		if err != nil {
 			return false, err
 		}
@@ -4113,24 +4480,24 @@ func TestK8sDiff_S32_KWOKNodeNotReadyEvictionAndReplacement(t *testing.T) {
 		healthyNode = nodeA
 	}
 
-	// Open raw Pod Watch BEFORE applying the KWOK chaos label (ADR 0060, ADR 0061).
+	// Open raw Pod Watch BEFORE applying the KWOK chaos label.
 	wctx, wcancel := sim.WithTimeout(ctx, k8s.Clock(), 60*time.Second)
 	defer wcancel()
 	podStream, _, err := k8s.WatchRaw(wctx, podsBase, url.Values{
 		"resourceVersion": {watchStartRV},
-		"labelSelector":   {"app=s32"},
+		"labelSelector":   {rsLabelSelector},
 	})
 	if err != nil {
 		t.Fatalf("k8s watch pods: %v", err)
 	}
 	defer func() { _ = podStream.Close() }()
 
-	// Drive failedNode NotReady via KWOK's upstream node-not-ready chaos Stage (ADR 0060).
+	// Drive failedNode NotReady via KWOK's upstream node-not-ready chaos Stage.
 	if err := k8s.MarkKWOKNodeNotReady(ctx, failedNode); err != nil {
 		t.Fatalf("mark %s not-ready label: %v", failedNode, err)
 	}
 
-	// Wait only on non-circular conditions (ADR 0061 Decision 5):
+	// Wait only on non-circular conditions:
 	// (i) old Pod observed DELETED (or deletionTimestamp set) on raw Watch, AND
 	// (ii) Pod watch stays silent for kwokQuiescenceWindow.
 	obs, err := watchK8sPodsUntilQuiet(wctx, k8s.Clock(), podStream, initialPodUID, kwokQuiescenceWindow, func(ev K8sWatchEvent) bool {
@@ -4144,7 +4511,10 @@ func TestK8sDiff_S32_KWOKNodeNotReadyEvictionAndReplacement(t *testing.T) {
 	}
 	_ = podStream.Close()
 
-	finalList, _, err := k8s.List(ctx, podsBase, url.Values{"labelSelector": {"app=s32"}})
+	if _, err := k8s.WaitObservedGeneration(ctx, rsBase+"/evict", rsGen, 10*time.Second); err != nil {
+		t.Fatalf("k8s wait rs post-eviction observedGeneration (%s): %v", diagKWOKNodesAndPods(ctx, k8s, ns, []string{failedNode, healthyNode}), err)
+	}
+	finalList, _, err := k8s.List(ctx, podsBase, url.Values{"labelSelector": {rsLabelSelector}})
 	if err != nil {
 		t.Fatalf("k8s list final pods: %v", err)
 	}
@@ -4156,7 +4526,7 @@ func TestK8sDiff_S32_KWOKNodeNotReadyEvictionAndReplacement(t *testing.T) {
 		EvictionObserved: obs.evictionObserved,
 	})
 
-	// Nayutar side: run BOTH lexicographic orderings (failed-first and failed-last, ADR 0061 Decision 2).
+	// Nayutar side: run BOTH lexicographic orderings (failed-first and failed-last).
 	nFirst := ProjectNodeFailureOutcome(runNayutarNodeFailureOutcome(t, ctx, ns+"-ff", "node-a", "node-b", true, true))
 	nLast := ProjectNodeFailureOutcome(runNayutarNodeFailureOutcome(t, ctx, ns+"-fl", "node-z", "node-b", true, true))
 
@@ -4204,12 +4574,23 @@ func TestK8sDiff_HarnessSelfCheck(t *testing.T) {
 		t.Fatalf("entrylist got keys=%v vals=%v", keys, vals)
 	}
 
-	// 2. Validate k8smap ToKRM/FromKRM helpers for ConfigMap and NetworkPolicy.
-	cmDoc := configMapEnvelope("cm-sc", nil, map[string]string{"k": "v"}, "", 0)
+	// 2. Validate k8smap ToKRM/FromKRM helpers for ConfigMap (including uid/resourceVersion updates) and NetworkPolicy.
+	cmDoc := configMapEnvelope("cm-sc", nil, map[string]string{"k": "v"}, "00000000-0000-4000-8000-000000000001", 42)
 	krmCM := k8sConfigMapViaK8sMap(t, ns, cmDoc)
+	if K8sMetaString(krmCM, "uid") != "00000000-0000-4000-8000-000000000001" || K8sMetaString(krmCM, "resourceVersion") != "42" {
+		t.Fatalf("k8smap configmap update metadata mismatch: %#v", krmCM["metadata"])
+	}
 	projCM := projectK8sViaK8sMap(t, krmCM)
 	if projCM.Tenant != ns || nayutarConfigMapData(projCM.Doc)["k"] != "v" {
 		t.Fatalf("k8smap configmap roundtrip mismatch: %+v", projCM)
+	}
+	rt := attachStatusRecorder(nc)
+	rt.lastStatus.Store(0)
+	if _, err := nc.Patch(ctx, ns, elObj, nil); err != nil {
+		t.Fatalf("selfcheck empty patch: %v", err)
+	}
+	if got := int(rt.lastStatus.Load()); got != http.StatusOK {
+		t.Fatalf("statusRecordingTransport captured %d, want %d", got, http.StatusOK)
 	}
 	rulesRec, err := orderedset.FromKeyedSlice([]lkal.Record{{Fields: []lkal.Field{
 		{Key: "name", Value: lkal.String("egress-0")},
@@ -4319,7 +4700,8 @@ func TestK8sDiff_HarnessSelfCheck(t *testing.T) {
 		t.Fatal("SummarizeNayutarWatchStream accepted kube-root-ca.crt")
 	}
 
-	// 5. Verify ProbeTCPFromPod propagates exec/infrastructure errors rather than returning (false, nil).
+	// 5. Verify ProbeTCPFromPod and ProbeTCPEchoFromPod propagate exec/infrastructure
+	//    errors rather than returning (false, nil).
 	badK8s, err := NewK8sClient(K8sConfig{
 		Server:         "https://127.0.0.1:9",
 		KubeconfigPath: "/nonexistent/kubeconfig-selfcheck",
@@ -4331,8 +4713,74 @@ func TestK8sDiff_HarnessSelfCheck(t *testing.T) {
 	if ok, perr := badK8s.ProbeTCPFromPod(ctx, "default", "missing", "127.0.0.1", 8080); perr == nil || ok {
 		t.Fatalf("ProbeTCPFromPod(broken kubeconfig) = (%v, %v), want (false, non-nil error)", ok, perr)
 	}
+	if ok, perr := badK8s.ProbeTCPEchoFromPod(ctx, "default", "missing", "127.0.0.1", 8080, "ok"); perr == nil || ok {
+		t.Fatalf("ProbeTCPEchoFromPod(broken kubeconfig) = (%v, %v), want (false, non-nil error)", ok, perr)
+	}
+	scPeer := "peer-ns"
+	scPolB := netpolEnvelope(t, "ingress-0", netpol.IntraTenantDeny, []lkal.Record{
+		netpolTenantRule("ingress-0", netpol.DirectionIngress, ns, netpol.RuleProtoTCP, 8080, 8080),
+	})
+	scCP, scTable := storeAndCompileNayutarNetpol(t, ctx, "selfcheck-netpol.lkal", []NetpolTenantDecl{
+		{Tenant: ns, CIDRs: []string{"10.209.1.0/24"}, Doc: npDoc},
+		{Tenant: scPeer, CIDRs: []string{"10.209.2.0/24"}, Doc: scPolB},
+	})
+	if !evalNayutarNetpolTCP(t, scCP, scTable, "10.209.1.10", "10.209.2.10", 8080, netpol.ConnStateNew) {
+		t.Fatal("selfcheck netpol DecodeBundle path denied allowed flow")
+	}
+	if evalNayutarNetpolTCP(t, scCP, scTable, "10.209.1.10", "10.209.2.10", 8081, netpol.ConnStateNew) {
+		t.Fatal("selfcheck netpol DecodeBundle path allowed unpermitted port")
+	}
 
-	// 6. Verify ADR 0061 Nayutar-side role-projected S31 and S32 outcomes in both lexicographic orderings.
+	// 6. Verify Nayutar-side role-projected S31 and S32 outcomes in both lexicographic orderings,
+	//    and live-shaped v1.37 Pod status projection through projectK8sViaK8sMap.
+	livePod := map[string]any{
+		"apiVersion": "v1",
+		"kind":       "Pod",
+		"metadata":   map[string]any{"name": "placed", "namespace": ns, "uid": "00000000-0000-4000-8000-000000000001"},
+		"spec": map[string]any{
+			"nodeName":                      "s31b-node",
+			"restartPolicy":                 "OnFailure",
+			"terminationGracePeriodSeconds": 10,
+			"containers":                    []any{map[string]any{"name": "main", "image": busyboxImage()}},
+		},
+		"status": map[string]any{
+			"phase":             "Running",
+			"podIP":             "10.244.0.10",
+			"qosClass":          "BestEffort",
+			"nominatedNodeName": "other-node",
+			"conditions": []any{
+				map[string]any{"type": "Ready", "status": "True", "lastTransitionTime": nil},
+				map[string]any{"type": "PodScheduled", "status": "True", "reason": "Scheduled", "lastTransitionTime": "2026-12-04T00:00:00Z"},
+			},
+			"containerStatuses": []any{
+				map[string]any{
+					"name":         "main",
+					"ready":        true,
+					"restartCount": float64(0),
+					"state":        map[string]any{"running": map[string]any{"startedAt": "2026-12-04T00:00:00Z"}},
+					"lastState":    map[string]any{},
+				},
+			},
+		},
+	}
+	liveProj := projectK8sViaK8sMap(t, livePod)
+	liveStRec, ok := recRecord(liveProj.Doc, "status")
+	if !ok {
+		t.Fatal("selfcheck live pod projection missing status")
+	}
+	liveSt, err := work.DecodeUnitStatus(liveStRec)
+	if err != nil {
+		t.Fatalf("selfcheck live pod status decode: %v", err)
+	}
+	if err := crossCheckProjectedPodStatus(livePod, liveSt, liveProj.DroppedFields); err != nil {
+		t.Fatalf("selfcheck crossCheckProjectedPodStatus: %v", err)
+	}
+	mutRC := *liveSt.RestartCount + 5
+	mutSt := liveSt
+	mutSt.RestartCount = &mutRC
+	if err := crossCheckProjectedPodStatus(livePod, mutSt, liveProj.DroppedFields); err == nil {
+		t.Fatal("selfcheck crossCheckProjectedPodStatus accepted restartCount + 5 mutation")
+	}
 	wantS31 := NodeFailureOutcome{FailedNodeNoLive: true, HealthyNodeLive: 1, Replacements: 0, EvictionObserved: false}
 	wantS32 := NodeFailureOutcome{FailedNodeNoLive: true, HealthyNodeLive: 1, Replacements: 1, EvictionObserved: true}
 	if got := runNayutarNodeFailureOutcome(t, ctx, "sc-s31-ff", "node-a", "node-b", false, false); got != wantS31 {

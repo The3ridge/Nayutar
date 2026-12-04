@@ -55,7 +55,7 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
 | ワークロード種別 | `core/work/AGENTS.md` | `workload`/`unit`/`secret`/`configmap` スキーマ、部分木分離、ノード橋渡し |
 | コントローラ SDK | `core/controller/AGENTS.md` | 純粋調整核、`InScope` rely-guarantee、CAS 限定 RoC、`KindCasConflict` |
 | KRM ↔ LKAL 変換 | `core/k8smap/AGENTS.md` | K8s v1.37 KRM 5 種 ↔ LKAL 封筒の純粋変換、Lean モデル・DRT |
-| K8s 差分オラクル | `core/k8sdiff/AGENTS.md` | `kind`+`kwok` 32 シナリオ、`EQUIV`/`DIVERGE-SPEC`、生 Watch、未検証骨格 |
+| K8s 差分オラクル | `core/k8sdiff/AGENTS.md` | `kind`+`kwok` 33 シナリオ、`EQUIV`/`DIVERGE-SPEC`、生 Watch、未検証骨格 |
 | 開発環境の宣言と kisage | `config/AGENTS.md` | `config/dev.lkal`、開発用 etcd、kisage の使い方と信頼境界 |
 | エージェントハーネス | `scripts/agent-harness/AGENTS.md` | ガードが止めるものの一覧、編集後の検査、自己検査 |
 

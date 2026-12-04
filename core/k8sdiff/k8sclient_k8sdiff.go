@@ -585,23 +585,6 @@ func IsInitialEventsEnd(ev K8sWatchEvent) bool {
 	return ann["k8s.io/initial-events-end"] == "true"
 }
 
-// ApplyDefaultDenyAll installs a default-deny-all Ingress+Egress NetworkPolicy in namespace.
-func (c *K8sClient) ApplyDefaultDenyAll(ctx context.Context, namespace string) error {
-	_, _, err := c.Create(ctx, "/apis/networking.k8s.io/v1/namespaces/"+url.PathEscape(namespace)+"/networkpolicies", map[string]any{
-		"apiVersion": "networking.k8s.io/v1",
-		"kind":       "NetworkPolicy",
-		"metadata": map[string]any{
-			"name":      "default-deny-all",
-			"namespace": namespace,
-		},
-		"spec": map[string]any{
-			"podSelector": map[string]any{},
-			"policyTypes": []string{"Ingress", "Egress"},
-		},
-	})
-	return err
-}
-
 // ExecInPod runs cmd inside namespace/pod using kubectl exec.
 func (c *K8sClient) ExecInPod(ctx context.Context, namespace, pod, container string, command ...string) (string, error) {
 	args := make([]string, 0, len(command)+8)
@@ -685,6 +668,55 @@ func (c *K8sClient) ProbeTCPFromPod(ctx context.Context, namespace, pod, targetI
 	defer cancel()
 	out, err := c.ExecInPod(pctx, namespace, pod, "", "sh", "-c", TCPProbeShellScript(targetIP, port))
 	return ClassifyTCPProbeOutput(out, err)
+}
+
+// ProbeTCPEchoFromPod opens a TCP connection from namespace/pod to targetIP:port and
+// verifies that the peer sends a return payload containing wantSubstr. Probe execution
+// and infrastructure failures return (false, err) rather than (false, nil).
+func (c *K8sClient) ProbeTCPEchoFromPod(ctx context.Context, namespace, pod, targetIP string, port int, wantSubstr string) (bool, error) {
+	pctx, cancel := sim.WithTimeout(ctx, c.clock, 8*time.Second)
+	defer cancel()
+	out, err := c.ExecInPod(pctx, namespace, pod, "", "sh", "-c", TCPEchoProbeShellScript(targetIP, port))
+	return ClassifyTCPEchoProbeOutput(out, wantSubstr, err)
+}
+
+// WaitObservedGeneration waits until the object at apiPath reports
+// status.observedGeneration == metadata.generation (with generation >= minGen).
+func (c *K8sClient) WaitObservedGeneration(ctx context.Context, apiPath string, minGen int64, timeout time.Duration) (map[string]any, error) {
+	var lastObj map[string]any
+	err := Eventually(ctx, c.clock, timeout, defaultK8sPollInterval, func(pctx context.Context) (bool, error) {
+		obj, _, err := c.Get(pctx, apiPath)
+		if err != nil {
+			return false, err
+		}
+		lastObj = obj
+		return K8sObservedGenerationSynced(obj, minGen), nil
+	})
+	if err != nil {
+		return nil, fmt.Errorf("k8sdiff: wait observedGeneration==generation (>=%d) on %s (gen=%d obsGen=%d): %w",
+			minGen, apiPath, K8sMetaInt64(lastObj, "generation"), K8sInt64(lastObj, "status", "observedGeneration"), err)
+	}
+	return lastObj, nil
+}
+
+// WaitDaemonSetReady waits until DaemonSet namespace/name reports at least one
+// scheduled pod and all desired pods ready.
+func (c *K8sClient) WaitDaemonSetReady(ctx context.Context, namespace, name string, timeout time.Duration) error {
+	var lastDesired, lastReady int64
+	apiPath := "/apis/apps/v1/namespaces/" + url.PathEscape(namespace) + "/daemonsets/" + url.PathEscape(name)
+	err := Eventually(ctx, c.clock, timeout, defaultK8sPollInterval, func(pctx context.Context) (bool, error) {
+		obj, _, err := c.Get(pctx, apiPath)
+		if err != nil {
+			return false, err
+		}
+		lastDesired = K8sInt64(obj, "status", "desiredNumberScheduled")
+		lastReady = K8sInt64(obj, "status", "numberReady")
+		return lastDesired > 0 && lastReady >= lastDesired, nil
+	})
+	if err != nil {
+		return fmt.Errorf("k8sdiff: wait daemonset %s/%s ready (ready=%d desired=%d): %w", namespace, name, lastReady, lastDesired, err)
+	}
+	return nil
 }
 
 // WaitNetworkPolicyReady runs a positive-control barrier verifying that an
@@ -1004,6 +1036,16 @@ func K8sMetaInt64(obj map[string]any, field string) int64 {
 	return K8sInt64(obj, "metadata", field)
 }
 
+// K8sObservedGenerationSynced reports whether metadata.generation is positive
+// (and at least minGen) and status.observedGeneration equals metadata.generation.
+func K8sObservedGenerationSynced(obj map[string]any, minGen int64) bool {
+	gen := K8sMetaInt64(obj, "generation")
+	if gen <= 0 || gen < minGen {
+		return false
+	}
+	return K8sInt64(obj, "status", "observedGeneration") == gen
+}
+
 // K8sMetaMap returns metadata.<field> as a string map.
 func K8sMetaMap(obj map[string]any, field string) map[string]string {
 	v, ok := K8sNested(obj, "metadata", field)
@@ -1067,4 +1109,58 @@ func K8sConditionTimestamp(obj map[string]any, condType string) string {
 		}
 	}
 	return ""
+}
+
+// K8sNewestManagedFieldsTime returns the newest RFC3339 timestamp across
+// metadata.managedFields[].time, parsed with time.RFC3339.
+func K8sNewestManagedFieldsTime(obj map[string]any) (time.Time, error) {
+	v, ok := K8sNested(obj, "metadata", "managedFields")
+	if !ok {
+		return time.Time{}, errors.New("k8sdiff: missing metadata.managedFields")
+	}
+	list, ok := v.([]any)
+	if !ok || len(list) == 0 {
+		return time.Time{}, errors.New("k8sdiff: empty or non-array metadata.managedFields")
+	}
+	var newest time.Time
+	found := false
+	for i, item := range list {
+		m, ok := item.(map[string]any)
+		if !ok {
+			return time.Time{}, fmt.Errorf("k8sdiff: metadata.managedFields[%d] is not an object", i)
+		}
+		raw, exists := m["time"]
+		if !exists || raw == nil {
+			continue
+		}
+		s, ok := raw.(string)
+		if !ok || s == "" {
+			return time.Time{}, fmt.Errorf("k8sdiff: metadata.managedFields[%d].time is not a non-empty string", i)
+		}
+		ts, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			return time.Time{}, fmt.Errorf("k8sdiff: parse metadata.managedFields[%d].time %q: %w", i, s, err)
+		}
+		if !found || ts.After(newest) {
+			newest = ts
+			found = true
+		}
+	}
+	if !found {
+		return time.Time{}, errors.New("k8sdiff: no metadata.managedFields[].time present")
+	}
+	return newest, nil
+}
+
+func K8sPodFirstContainerStatus(obj map[string]any) (map[string]any, bool) {
+	cs, ok := K8sNested(obj, "status", "containerStatuses")
+	if !ok {
+		return nil, false
+	}
+	list, ok := cs.([]any)
+	if !ok || len(list) == 0 {
+		return nil, false
+	}
+	c0, ok := list[0].(map[string]any)
+	return c0, ok
 }

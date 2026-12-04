@@ -1371,6 +1371,7 @@ func TestLeanSrcDepsClosureAndParity(t *testing.T) {
 	}
 	makeDeps := func(leanRun func(specDir, relFile string) ([]string, error), pyRun func(string) ([]string, error)) LeanClosureDeps {
 		return LeanClosureDeps{
+			LeanSysroot:      "/fake-toolchain",
 			RunLeanSrcDeps:   leanRun,
 			RunPythonClosure: pyRun,
 		}
@@ -1487,13 +1488,32 @@ func TestLeanSrcDepsClosureAndParity(t *testing.T) {
 		}
 	})
 
-	t.Run("unclassified external path and in-repo stdlib spoof fail closed", func(t *testing.T) {
+	t.Run("unclassified external path and stdlib spoofs fail closed", func(t *testing.T) {
 		root := newSynth(t)
 		runnerOutside := func(specDir, relFile string) ([]string, error) {
 			return []string{"/tmp/rogue/Rogue.lean"}, nil
 		}
 		if _, err := LeanSrcDepsClosure(root, makeDeps(runnerOutside, nil)); err == nil || !strings.Contains(err.Error(), "unclassified dependency") {
 			t.Fatalf("outside path err = %v, want unclassified dependency", err)
+		}
+
+		for _, tc := range []struct {
+			name string
+			path string
+		}{
+			{"out-of-repo src/lean spoof", "/tmp/x/src/lean/Spoof.lean"},
+			{"sibling stdlib prefix collision", "/fake-toolchain/src/lean-spoof/Spoof.lean"},
+			{"non-lean file under stdlib", "/fake-toolchain/src/lean/README.md"},
+			{"traversal out of stdlib", "/fake-toolchain/src/lean/../other/Spoof.lean"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				runner := func(specDir, relFile string) ([]string, error) {
+					return []string{tc.path}, nil
+				}
+				if _, err := LeanSrcDepsClosure(root, makeDeps(runner, nil)); err == nil || !strings.Contains(err.Error(), "unclassified dependency") {
+					t.Fatalf("%s (%s) err = %v, want unclassified dependency", tc.name, tc.path, err)
+				}
+			})
 		}
 
 		writeSpecTree(t, root, map[string]string{"src/lean/Spoof.lean": ""})
@@ -1503,6 +1523,26 @@ func TestLeanSrcDepsClosureAndParity(t *testing.T) {
 		if _, err := LeanSrcDepsClosure(root, makeDeps(runnerSpoof, nil)); err == nil || !strings.Contains(err.Error(), "unclassified dependency") {
 			t.Fatalf("in-repo stdlib spoof err = %v, want unclassified dependency", err)
 		}
+
+		depsMissingSysroot := LeanClosureDeps{RunLeanSrcDeps: matchingLeanRunner}
+		if _, err := LeanSrcDepsClosure(root, depsMissingSysroot); err == nil || !strings.Contains(err.Error(), "LeanSysroot") {
+			t.Fatalf("missing LeanSysroot err = %v, want LeanSysroot error", err)
+		}
+
+		depsRelativeSysroot := LeanClosureDeps{LeanSysroot: "relative/toolchain", RunLeanSrcDeps: matchingLeanRunner}
+		if _, err := LeanSrcDepsClosure(root, depsRelativeSysroot); err == nil || !strings.Contains(err.Error(), "LeanSysroot") {
+			t.Fatalf("relative LeanSysroot err = %v, want LeanSysroot error", err)
+		}
+
+		depsUncleanSysroot := LeanClosureDeps{LeanSysroot: "/fake-toolchain/bin/..", RunLeanSrcDeps: matchingLeanRunner}
+		gotL, err := LeanSrcDepsClosure(root, depsUncleanSysroot)
+		if err != nil {
+			t.Fatalf("unclean LeanSysroot err = %v, want nil", err)
+		}
+		want := []string{"spec/Nayutar/ModelA.lean", "spec/Nayutar/ModelB.lean"}
+		if !slices.Equal(gotL, want) {
+			t.Fatalf("unclean LeanSysroot L = %v, want %v", gotL, want)
+		}
 	})
 
 	t.Run("check-protected-theorems CLI -verify-lean-deps end-to-end", func(t *testing.T) {
@@ -1511,6 +1551,7 @@ func TestLeanSrcDepsClosureAndParity(t *testing.T) {
 		script := strings.Join([]string{
 			"#!/bin/sh",
 			"set -eu",
+			`if [ "$1" = "--print-prefix" ]; then printf '/fake-toolchain\n'; exit 0; fi`,
 			`if [ "$1" != "--src-deps" ]; then exit 2; fi`,
 			`case "$2" in`,
 			`  Nayutar/Statements.lean)`,
@@ -1537,5 +1578,315 @@ func TestLeanSrcDepsClosureAndParity(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("checker -verify-lean-deps failed: %v\n%s", err, out)
 		}
+
+		fakeLeanSpoof := filepath.Join(t.TempDir(), "fake-lean-spoof.sh")
+		spoofScript := strings.Join([]string{
+			"#!/bin/sh",
+			"set -eu",
+			`if [ "$1" = "--print-prefix" ]; then printf '/fake-toolchain\n'; exit 0; fi`,
+			`if [ "$1" != "--src-deps" ]; then exit 2; fi`,
+			`printf '/tmp/x/src/lean/Spoof.lean\n'`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(fakeLeanSpoof, []byte(spoofScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		spoofCmd := exec.Command(bin, "-root", root, "-verify-lean-deps", "-lean-bin", fakeLeanSpoof)
+		spoofOut, spoofErr := spoofCmd.CombinedOutput()
+		if spoofErr == nil || !strings.Contains(string(spoofOut), "unclassified dependency") {
+			t.Fatalf("checker -verify-lean-deps with out-of-toolchain src/lean spoof: err=%v out=%q, want unclassified dependency failure", spoofErr, string(spoofOut))
+		}
+
+		// Real OS symlinks exercise cmd/check-protected-theorems's resolveCanonicalPath directly.
+		symBase := t.TempDir()
+		realStdlib := filepath.Join(symBase, "real-stdlib", "lean")
+		toolchain := filepath.Join(symBase, "toolchain")
+		outsideSub := filepath.Join(symBase, "outside", "sub")
+		for _, dir := range []string{realStdlib, filepath.Join(toolchain, "src"), outsideSub} {
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		writeFile(t, filepath.Join(realStdlib, "Init.lean"), "")
+		writeFile(t, filepath.Join(symBase, "outside", "Escape.lean"), "")
+		ln := func(target, linkPath string) {
+			t.Helper()
+			if out, err := exec.Command("ln", "-s", target, linkPath).CombinedOutput(); err != nil {
+				t.Fatalf("ln -s %s %s: %v\n%s", target, linkPath, err, out)
+			}
+		}
+		ln(realStdlib, filepath.Join(toolchain, "src", "lean"))
+		ln(outsideSub, filepath.Join(realStdlib, "link"))
+		ln(filepath.Join(realStdlib, "Init.lean"), filepath.Join(root, "spec", "Nayutar", "StdlibLink.lean"))
+
+		fakeLeanSymStdlib := filepath.Join(t.TempDir(), "fake-lean-sym-stdlib.sh")
+		symStdlibScript := strings.Join([]string{
+			"#!/bin/sh",
+			"set -eu",
+			`if [ "$1" = "--print-prefix" ]; then printf '%s\n' "` + toolchain + `"; exit 0; fi`,
+			`if [ "$1" != "--src-deps" ]; then exit 2; fi`,
+			`case "$2" in`,
+			`  Nayutar/Statements.lean)`,
+			`    printf '%s/src/lean/Init.lean\n%s/Nayutar/Statements/Demo.lean\n' "` + toolchain + `" "$(pwd)" ;;`,
+			`  Nayutar/Statements/Demo.lean)`,
+			`    printf '%s/Init.lean\n%s/Nayutar/ModelA.lean\n' "` + realStdlib + `" "$(pwd)" ;;`,
+			`  Nayutar/ModelA.lean)`,
+			`    printf '%s/src/lean/Init.lean\n%s/.lake/packages/kisage/Kisage.lean\n%s/Nayutar/ModelB.lean\n' "` + toolchain + `" "$(pwd)" "$(pwd)" ;;`,
+			`  Nayutar/ModelB.lean)`,
+			`    printf '%s/src/lean/Init.lean\n' "` + toolchain + `" ;;`,
+			`  *) exit 1 ;;`,
+			`esac`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(fakeLeanSymStdlib, []byte(symStdlibScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(bin, "-root", root, "-verify-lean-deps", "-lean-bin", fakeLeanSymStdlib).CombinedOutput(); err != nil {
+			t.Fatalf("checker with symlinked sysroot src/lean failed: %v\n%s", err, out)
+		}
+
+		fakeLeanDotDot := filepath.Join(t.TempDir(), "fake-lean-dotdot.sh")
+		dotDotScript := strings.Join([]string{
+			"#!/bin/sh",
+			"set -eu",
+			`if [ "$1" = "--print-prefix" ]; then printf '%s\n' "` + toolchain + `"; exit 0; fi`,
+			`if [ "$1" != "--src-deps" ]; then exit 2; fi`,
+			`printf '%s/src/lean/link/../Escape.lean\n' "` + toolchain + `"`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(fakeLeanDotDot, []byte(dotDotScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(bin, "-root", root, "-verify-lean-deps", "-lean-bin", fakeLeanDotDot).CombinedOutput(); err == nil || !strings.Contains(string(out), "unclassified dependency") {
+			t.Fatalf("checker with symlink/.. escaping stdlib: err=%v out=%q, want unclassified dependency failure", err, string(out))
+		}
+
+		fakeLeanSpecLink := filepath.Join(t.TempDir(), "fake-lean-spec-link.sh")
+		specLinkScript := strings.Join([]string{
+			"#!/bin/sh",
+			"set -eu",
+			`if [ "$1" = "--print-prefix" ]; then printf '%s\n' "` + toolchain + `"; exit 0; fi`,
+			`if [ "$1" != "--src-deps" ]; then exit 2; fi`,
+			`printf '%s/Nayutar/StdlibLink.lean\n' "$(pwd)"`,
+		}, "\n") + "\n"
+		if err := os.WriteFile(fakeLeanSpecLink, []byte(specLinkScript), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if out, err := exec.Command(bin, "-root", root, "-verify-lean-deps", "-lean-bin", fakeLeanSpecLink).CombinedOutput(); err == nil || !strings.Contains(string(out), "escapes repository") {
+			t.Fatalf("checker with spec/ symlink to stdlib: err=%v out=%q, want escapes repository failure", err, string(out))
+		}
 	})
+
+	t.Run("symlink under spec targeting stdlib fails closed", func(t *testing.T) {
+		root := newSynth(t)
+		specStdlibLink := filepath.Join(root, "spec", "Nayutar", "StdlibLink.lean")
+		specEscapeLink := filepath.Join(root, "spec", "Nayutar", "EscapeLink.lean")
+		specInternalLink := filepath.Join(root, "spec", "Nayutar", "AliasB.lean")
+		repoOutsideSpecLink := filepath.Join(root, "src", "lean", "StdlibLink.lean")
+		modelB := filepath.Join(root, "spec", "Nayutar", "ModelB.lean")
+
+		resolveMap := map[string]string{
+			specStdlibLink:      "/fake-toolchain/src/lean/Init.lean",
+			specEscapeLink:      "/tmp/outside/Evil.lean",
+			specInternalLink:    modelB,
+			repoOutsideSpecLink: "/fake-toolchain/src/lean/Init.lean",
+		}
+		resolver := func(p string) (string, error) {
+			if target, ok := resolveMap[p]; ok {
+				return target, nil
+			}
+			return filepath.Clean(p), nil
+		}
+
+		for _, tc := range []struct {
+			name string
+			dep  string
+			want string
+		}{
+			{"absolute spec symlink to stdlib", specStdlibLink, "escapes repository"},
+			{"relative spec symlink to stdlib", "Nayutar/StdlibLink.lean", "escapes repository"},
+			{"spec symlink escaping outside repo", specEscapeLink, "escapes repository"},
+			{"in-repo non-spec symlink to stdlib", repoOutsideSpecLink, "unclassified dependency"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				deps := LeanClosureDeps{
+					ResolvePath: resolver,
+					LeanSysroot: "/fake-toolchain",
+					RunLeanSrcDeps: func(specDir, relFile string) ([]string, error) {
+						return []string{tc.dep}, nil
+					},
+				}
+				if _, err := LeanSrcDepsClosure(root, deps); err == nil || !strings.Contains(err.Error(), tc.want) {
+					t.Fatalf("%s err = %v, want %q", tc.name, err, tc.want)
+				}
+			})
+		}
+
+		depsInternal := LeanClosureDeps{
+			ResolvePath: resolver,
+			LeanSysroot: "/fake-toolchain",
+			RunLeanSrcDeps: func(specDir, relFile string) ([]string, error) {
+				if relFile == "Nayutar/ModelA.lean" {
+					return []string{
+						"/fake-toolchain/src/lean/Init.lean",
+						filepath.Join(specDir, ".lake/packages/kisage/Kisage.lean"),
+						specInternalLink,
+					}, nil
+				}
+				return matchingLeanRunner(specDir, relFile)
+			},
+		}
+		got, err := LeanSrcDepsClosure(root, depsInternal)
+		if err != nil {
+			t.Fatalf("in-repo spec symlink err = %v, want nil", err)
+		}
+		want := []string{"spec/Nayutar/ModelA.lean", "spec/Nayutar/ModelB.lean"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("in-repo spec symlink closure = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("resolve before clean when dotdot follows symlink", func(t *testing.T) {
+		root := newSynth(t)
+		specDir := filepath.Join(root, "spec")
+		// Clean before Resolve collapses link/.. before Resolve sees link; Resolve before Clean follows link first.
+		stdlibEscapeRaw := "/fake-toolchain/src/lean/link/../Escape.lean"
+		specRelLinkRaw := specDir + string(filepath.Separator) + "link/../ModelB.lean"
+		resolver := func(p string) (string, error) {
+			switch p {
+			case stdlibEscapeRaw:
+				return "/tmp/outside/Escape.lean", nil
+			case specRelLinkRaw:
+				return filepath.Join(specDir, "Nayutar", "ModelB.lean"), nil
+			default:
+				return filepath.Clean(p), nil
+			}
+		}
+
+		depsEscape := LeanClosureDeps{
+			ResolvePath: resolver,
+			LeanSysroot: "/fake-toolchain",
+			RunLeanSrcDeps: func(specDir, relFile string) ([]string, error) {
+				return []string{stdlibEscapeRaw}, nil
+			},
+		}
+		if _, err := LeanSrcDepsClosure(root, depsEscape); err == nil || !strings.Contains(err.Error(), "unclassified dependency") {
+			t.Fatalf("stdlib symlink/.. escape err = %v, want unclassified dependency", err)
+		}
+
+		depsLocal := LeanClosureDeps{
+			ResolvePath: resolver,
+			LeanSysroot: "/fake-toolchain",
+			RunLeanSrcDeps: func(specDir, relFile string) ([]string, error) {
+				if relFile == "Nayutar/ModelA.lean" {
+					return []string{
+						"/fake-toolchain/src/lean/Init.lean",
+						filepath.Join(specDir, ".lake/packages/kisage/Kisage.lean"),
+						"link/../ModelB.lean",
+					}, nil
+				}
+				return matchingLeanRunner(specDir, relFile)
+			},
+		}
+		got, err := LeanSrcDepsClosure(root, depsLocal)
+		if err != nil {
+			t.Fatalf("relative spec symlink/.. err = %v, want nil", err)
+		}
+		want := []string{"spec/Nayutar/ModelA.lean", "spec/Nayutar/ModelB.lean"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("relative spec symlink/.. closure = %v, want %v", got, want)
+		}
+	})
+
+	t.Run("symlinked sysroot src/lean classifies canonical stdlib and rejects spoofs", func(t *testing.T) {
+		root := newSynth(t)
+		const symlinkStdlib = "/fake-toolchain/src/lean"
+		const canonicalStdlib = "/real-stdlib/lean"
+		rewriteStdlib := func(target string) func(string) (string, error) {
+			return func(p string) (string, error) {
+				if p == symlinkStdlib {
+					return target, nil
+				}
+				if rest, ok := strings.CutPrefix(p, symlinkStdlib+string(filepath.Separator)); ok {
+					return filepath.Join(target, rest), nil
+				}
+				clean := filepath.Clean(p)
+				if clean == symlinkStdlib {
+					return target, nil
+				}
+				if rest, ok := strings.CutPrefix(clean, symlinkStdlib+string(filepath.Separator)); ok {
+					return filepath.Join(target, rest), nil
+				}
+				return clean, nil
+			}
+		}
+
+		depsExternal := LeanClosureDeps{
+			ResolvePath: rewriteStdlib(canonicalStdlib),
+			LeanSysroot: "/fake-toolchain",
+			RunLeanSrcDeps: func(specDir, relFile string) ([]string, error) {
+				if relFile == "Nayutar/ModelB.lean" {
+					return []string{
+						"/fake-toolchain/src/lean/Init.lean",
+						"/fake-toolchain/bin/../src/lean/Init/Core.lean",
+						"/real-stdlib/lean/Init/Prelude.lean",
+					}, nil
+				}
+				return matchingLeanRunner(specDir, relFile)
+			},
+		}
+		got, err := LeanSrcDepsClosure(root, depsExternal)
+		if err != nil {
+			t.Fatalf("symlinked stdlib closure err = %v, want nil", err)
+		}
+		want := []string{"spec/Nayutar/ModelA.lean", "spec/Nayutar/ModelB.lean"}
+		if !slices.Equal(got, want) {
+			t.Fatalf("symlinked stdlib closure = %v, want %v", got, want)
+		}
+
+		for _, tc := range []struct {
+			name   string
+			target string
+			dep    string
+		}{
+			{"canonical sibling prefix collision", canonicalStdlib, "/real-stdlib/lean-spoof/Spoof.lean"},
+			{"traversal out of symlinked stdlib", canonicalStdlib, "/fake-toolchain/src/lean/../other/Spoof.lean"},
+			{"sysroot src/lean symlinked inside repo", filepath.Join(root, "src", "lean"), "/fake-toolchain/src/lean/Spoof.lean"},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				deps := LeanClosureDeps{
+					ResolvePath: rewriteStdlib(tc.target),
+					LeanSysroot: "/fake-toolchain",
+					RunLeanSrcDeps: func(specDir, relFile string) ([]string, error) {
+						return []string{tc.dep}, nil
+					},
+				}
+				if _, err := LeanSrcDepsClosure(root, deps); err == nil || !strings.Contains(err.Error(), "unclassified dependency") {
+					t.Fatalf("%s err = %v, want unclassified dependency", tc.name, err)
+				}
+			})
+		}
+	})
+}
+
+func TestProtectedModelClosureRejectsInvalidUTF8(t *testing.T) {
+	cases := []struct {
+		name string
+		raw  []byte
+	}{
+		{name: "raw invalid bytes", raw: []byte{0xff, 0xfe, 0xfd}},
+		{name: "invalid bytes in line comment", raw: []byte("-- \xff\xfe\xfd\nimport Nayutar.Fixture.Register\n")},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := copyProtectedSpec(t)
+			stmtPath := filepath.Join(root, "spec", "Nayutar", "Statements.lean")
+			if err := os.WriteFile(stmtPath, tc.raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ProtectedModelClosure(root); err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
+				t.Fatalf("ProtectedModelClosure() = %v, want invalid UTF-8 error", err)
+			}
+			if err := CheckProtectedTheorems(root); err == nil || !strings.Contains(err.Error(), "invalid UTF-8") {
+				t.Fatalf("CheckProtectedTheorems() = %v, want invalid UTF-8 error", err)
+			}
+		})
+	}
 }

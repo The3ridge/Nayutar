@@ -5,7 +5,9 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import re
+import stat
 import subprocess
 import sys
 from dataclasses import dataclass
@@ -28,30 +30,101 @@ MAX_CLAUDE_MD_LINES = 200
 MAX_AGENTS_MD_BYTES = 32768
 MAX_ROOT_AGENTS_MD_BYTES = 16384
 MAX_ROOT_AGENTS_MD_LINES = 200
+MIN_PYTHON_HOOK_TIMEOUT = 10
+MIN_GO_HOOK_TIMEOUT = 30
 IGNORED_INSTRUCTION_DIRS: frozenset[str] = frozenset(
     {".git", ".claude", ".agents", ".codex", ".lake", "node_modules"}
 )
 
 CLAUDE_SETTINGS_REL = ".claude/settings.json"
 CODEX_HOOKS_REL = ".codex/hooks.json"
+GO_LAUNCHER_REL = "scripts/agent-harness/nayutar-harness"
 
-REQUIRED_GUARDS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+
+@dataclass(frozen=True)
+class HookRequirement:
+    py_script: str
+    python_cmd: str
+    go_cmd: str
+    tools: tuple[str, ...] = ()
+
+
+REQUIRED_SESSION_HOOKS: dict[str, tuple[HookRequirement, ...]] = {
     CLAUDE_SETTINGS_REL: (
-        ("guard_protected_paths.py", ("Edit", "MultiEdit", "Write", "NotebookEdit")),
-        ("guard_push_commands.py", ("Bash",)),
+        HookRequirement(
+            py_script="harness_selfcheck.py",
+            python_cmd='python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/harness_selfcheck.py" --hook',
+            go_cmd=(
+                '"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook session-start '
+                "|| echo 'agent_harness_selfcheck_FAILED: the harness launcher could not run'"
+            ),
+        ),
     ),
     CODEX_HOOKS_REL: (
-        ("guard_protected_paths.py", ("apply_patch", "Edit", "Write")),
-        ("guard_push_commands.py", ("Bash",)),
+        HookRequirement(
+            py_script="harness_selfcheck.py",
+            python_cmd='python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/harness_selfcheck.py" --hook',
+            go_cmd=(
+                '"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook session-start '
+                "|| echo 'agent_harness_selfcheck_FAILED: the harness launcher could not run'"
+            ),
+        ),
     ),
 }
 
-REQUIRED_POST_HOOKS: dict[str, tuple[tuple[str, tuple[str, ...]], ...]] = {
+REQUIRED_GUARDS: dict[str, tuple[HookRequirement, ...]] = {
     CLAUDE_SETTINGS_REL: (
-        ("post_edit_checks.py", ("Edit", "MultiEdit", "Write")),
+        HookRequirement(
+            py_script="guard_protected_paths.py",
+            python_cmd='python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/guard_protected_paths.py"',
+            go_cmd='"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook pre-edit || exit 2',
+            tools=("Edit", "MultiEdit", "Write", "NotebookEdit"),
+        ),
+        HookRequirement(
+            py_script="guard_push_commands.py",
+            python_cmd='python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/guard_push_commands.py"',
+            go_cmd=(
+                '"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook pre-shell '
+                """|| echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"BLOCKED: the harness launcher could not run, so the hook fails closed"}}'"""
+            ),
+            tools=("Bash",),
+        ),
     ),
     CODEX_HOOKS_REL: (
-        ("post_edit_checks.py", ("apply_patch", "Edit", "Write")),
+        HookRequirement(
+            py_script="guard_protected_paths.py",
+            python_cmd='python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/guard_protected_paths.py"',
+            go_cmd='"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook pre-edit || exit 2',
+            tools=("apply_patch", "Edit", "Write"),
+        ),
+        HookRequirement(
+            py_script="guard_push_commands.py",
+            python_cmd='python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/guard_push_commands.py"',
+            go_cmd=(
+                '"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook pre-shell '
+                """|| echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"BLOCKED: the harness launcher could not run, so the hook fails closed"}}'"""
+            ),
+            tools=("Bash",),
+        ),
+    ),
+}
+
+REQUIRED_POST_HOOKS: dict[str, tuple[HookRequirement, ...]] = {
+    CLAUDE_SETTINGS_REL: (
+        HookRequirement(
+            py_script="post_edit_checks.py",
+            python_cmd='python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/post_edit_checks.py"',
+            go_cmd='"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook post-edit || exit 2',
+            tools=("Edit", "MultiEdit", "Write"),
+        ),
+    ),
+    CODEX_HOOKS_REL: (
+        HookRequirement(
+            py_script="post_edit_checks.py",
+            python_cmd='python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/post_edit_checks.py"',
+            go_cmd='"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook post-edit || exit 2',
+            tools=("apply_patch", "Edit", "Write"),
+        ),
     ),
 }
 
@@ -123,6 +196,49 @@ def _matcher_matches_tool(matcher: Any, tool_name: str) -> bool:
         return re.fullmatch(pat, tool_name) is not None
     except re.error:
         return pat == tool_name
+
+
+def _is_owner_executable_file(path: Path) -> bool:
+    try:
+        st = path.stat()
+    except OSError:
+        return False
+    return stat.S_ISREG(st.st_mode) and bool(st.st_mode & stat.S_IXUSR)
+
+
+def _timeout_at_least(raw: Any, floor: float) -> bool:
+    if isinstance(raw, bool) or not isinstance(raw, (int, float)):
+        return False
+    return math.isfinite(raw) and raw >= floor
+
+
+def _hook_command_form(cmd: str, req: HookRequirement) -> str:
+    trimmed = cmd.strip()
+    if trimmed == req.python_cmd:
+        return "python"
+    if trimmed == req.go_cmd:
+        return "go"
+    return ""
+
+
+def _hook_command_matches(cmd: str, req: HookRequirement) -> bool:
+    return _hook_command_form(cmd, req) != ""
+
+
+def _event_hook_form(rel_label: str, event_name: str, cmd: str) -> str:
+    if event_name == "SessionStart":
+        reqs = REQUIRED_SESSION_HOOKS.get(rel_label, ())
+    elif event_name == "PreToolUse":
+        reqs = REQUIRED_GUARDS.get(rel_label, ())
+    elif event_name == "PostToolUse":
+        reqs = REQUIRED_POST_HOOKS.get(rel_label, ())
+    else:
+        return ""
+    for req in reqs:
+        kind = _hook_command_form(cmd, req)
+        if kind:
+            return kind
+    return ""
 
 
 def _normalize_edit_deny_rule(rule: str) -> str:
@@ -290,9 +406,12 @@ def _check_hook_file(root: Path, rel_label: str, findings: list[Finding]) -> tup
                 findings.append(Finding("H9", rel_label, f"permissions.deny is missing '{rule}'"))
 
     total = 0
+    uses_go_launcher = False
+    session_start: list[str] = []
     pre_tool: list[tuple[Any, str]] = []
     post_tool: list[tuple[Any, str]] = []
-    for event_name, entries in hooks_map.items():
+    for event_name in sorted(hooks_map):
+        entries = hooks_map[event_name]
         for matcher, hook in _iter_hooks_with_matchers(entries):
             if hook.get("type") != "command":
                 continue
@@ -300,7 +419,9 @@ def _check_hook_file(root: Path, rel_label: str, findings: list[Finding]) -> tup
             cmd = hook.get("command")
             cmd_str = cmd if isinstance(cmd, str) else ""
 
-            if event_name == "PreToolUse":
+            if event_name == "SessionStart":
+                session_start.append(cmd_str)
+            elif event_name == "PreToolUse":
                 pre_tool.append((matcher, cmd_str))
                 if is_claude and hook.get("onFailure") != "block":
                     findings.append(
@@ -308,6 +429,27 @@ def _check_hook_file(root: Path, rel_label: str, findings: list[Finding]) -> tup
                     )
             elif event_name == "PostToolUse":
                 post_tool.append((matcher, cmd_str))
+
+            form = _event_hook_form(rel_label, event_name, cmd_str)
+            if form == "python":
+                if not _timeout_at_least(hook.get("timeout"), MIN_PYTHON_HOOK_TIMEOUT):
+                    findings.append(
+                        Finding(
+                            "H4",
+                            rel_label,
+                            f"{event_name} hook requires a numeric timeout >= {MIN_PYTHON_HOOK_TIMEOUT}",
+                        )
+                    )
+            elif form == "go":
+                uses_go_launcher = True
+                if not _timeout_at_least(hook.get("timeout"), MIN_GO_HOOK_TIMEOUT):
+                    findings.append(
+                        Finding(
+                            "H4",
+                            rel_label,
+                            f"{event_name} hook requires a numeric timeout >= {MIN_GO_HOOK_TIMEOUT}",
+                        )
+                    )
 
             for var in BAD_ENV_VARS:
                 if var in cmd_str:
@@ -326,27 +468,46 @@ def _check_hook_file(root: Path, rel_label: str, findings: list[Finding]) -> tup
                         Finding("H2", rel_label, f"hook command references missing repo script '{rel_script}'")
                     )
 
-    for script, tools in REQUIRED_GUARDS[rel_label]:
-        for tool in tools:
-            if not any(script in cmd and _matcher_matches_tool(m, tool) for m, cmd in pre_tool):
+    for req in REQUIRED_SESSION_HOOKS[rel_label]:
+        if not any(_hook_command_matches(cmd, req) for cmd in session_start):
+            findings.append(
+                Finding(
+                    "H4",
+                    rel_label,
+                    f"no SessionStart hook runs {req.py_script}",
+                )
+            )
+
+    for req in REQUIRED_GUARDS[rel_label]:
+        for tool in req.tools:
+            if not any(_hook_command_matches(cmd, req) and _matcher_matches_tool(m, tool) for m, cmd in pre_tool):
                 findings.append(
                     Finding(
                         "H4",
                         rel_label,
-                        f"no PreToolUse hook runs {script} for the {tool} tool",
+                        f"no PreToolUse hook runs {req.py_script} for the {tool} tool",
                     )
                 )
 
-    for script, tools in REQUIRED_POST_HOOKS[rel_label]:
-        for tool in tools:
-            if not any(script in cmd and _matcher_matches_tool(m, tool) for m, cmd in post_tool):
+    for req in REQUIRED_POST_HOOKS[rel_label]:
+        for tool in req.tools:
+            if not any(_hook_command_matches(cmd, req) and _matcher_matches_tool(m, tool) for m, cmd in post_tool):
                 findings.append(
                     Finding(
                         "H4",
                         rel_label,
-                        f"no PostToolUse hook runs {script} for the {tool} tool",
+                        f"no PostToolUse hook runs {req.py_script} for the {tool} tool",
                     )
                 )
+
+    if uses_go_launcher and not _is_owner_executable_file(root / GO_LAUNCHER_REL):
+        findings.append(
+            Finding(
+                "H4",
+                rel_label,
+                f"harness launcher '{GO_LAUNCHER_REL}' must exist and be executable by its owner",
+            )
+        )
     return total, deny_set
 
 

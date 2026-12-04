@@ -17,14 +17,18 @@ import (
 
 	"github.com/Kaikei-e/Nayutar/core"
 	"github.com/Kaikei-e/Nayutar/internal/agentharness/agy"
+	"github.com/Kaikei-e/Nayutar/internal/agentharness/claude"
+	"github.com/Kaikei-e/Nayutar/internal/agentharness/codex"
 	"github.com/Kaikei-e/Nayutar/internal/agentharness/policy"
+	"github.com/Kaikei-e/Nayutar/internal/agentharness/selfcheck"
 )
 
-const usage = "usage: nayutar-harness --root REPO agy-hook session-start|pre-edit|pre-shell|post-edit"
+const usage = "usage: nayutar-harness --root REPO claude-hook|codex-hook|agy-hook session-start|pre-edit|pre-shell|post-edit"
 
 type system struct {
-	fs      policy.FS
+	fs      selfcheck.FS
 	getenv  func(string) string
+	getwd   func() (string, error)
 	home    string
 	run     policy.Run
 	closure func(root string) ([]string, error)
@@ -32,10 +36,11 @@ type system struct {
 
 type osFS struct{}
 
-func (osFS) Lstat(name string) (fs.FileInfo, error) { return os.Lstat(name) }
-func (osFS) Stat(name string) (fs.FileInfo, error)  { return os.Stat(name) }
-func (osFS) Readlink(name string) (string, error)   { return os.Readlink(name) }
-func (osFS) ReadFile(name string) ([]byte, error)   { return os.ReadFile(name) }
+func (osFS) Lstat(name string) (fs.FileInfo, error)     { return os.Lstat(name) }
+func (osFS) Stat(name string) (fs.FileInfo, error)      { return os.Stat(name) }
+func (osFS) Readlink(name string) (string, error)       { return os.Readlink(name) }
+func (osFS) ReadFile(name string) ([]byte, error)       { return os.ReadFile(name) }
+func (osFS) ReadDir(name string) ([]fs.DirEntry, error) { return os.ReadDir(name) }
 
 func runTool(dir, name string, args ...string) (string, string, int, bool) {
 	cmd := exec.Command(name, args...)
@@ -55,7 +60,7 @@ func runTool(dir, name string, args ...string) (string, string, int, bool) {
 
 func realSystem() system {
 	home, _ := os.UserHomeDir()
-	return system{fs: osFS{}, getenv: os.Getenv, home: home, run: runTool, closure: core.ProtectedModelClosure}
+	return system{fs: osFS{}, getenv: os.Getenv, getwd: os.Getwd, home: home, run: runTool, closure: core.ProtectedModelClosure}
 }
 
 func main() {
@@ -67,14 +72,24 @@ func run(args []string, stdin io.Reader, stdout, stderr io.Writer, sys system) i
 	if len(args) >= 2 && args[0] == "--root" {
 		root, args = args[1], args[2:]
 	}
-	if len(args) != 2 || args[0] != "agy-hook" {
+	if len(args) != 2 {
 		fmt.Fprintln(stderr, usage)
 		return 2
 	}
-	if _, err := stdout.Write(agyHook(args[1], root, stdin, stderr, sys)); err != nil {
-		return 1
+	switch args[0] {
+	case "agy-hook":
+		if _, err := stdout.Write(agyHook(args[1], root, stdin, stderr, sys)); err != nil {
+			return 1
+		}
+		return 0
+	case "claude-hook":
+		return claudeHook(args[1], root, stdin, stdout, stderr, sys)
+	case "codex-hook":
+		return codexHook(args[1], root, stdin, stdout, stderr, sys)
+	default:
+		fmt.Fprintln(stderr, usage)
+		return 2
 	}
-	return 0
 }
 
 func (sys system) env(root, cwd string) *policy.Env {
@@ -169,14 +184,183 @@ func agyHook(event, root string, stdin io.Reader, stderr io.Writer, sys system) 
 }
 
 func sessionStart(root string, sys system) []byte {
-	data, err := sys.fs.ReadFile(root + "/.agents/hooks.json")
+	return agy.SessionStart(selfcheckMessage(root, sys))
+}
+
+func gitLSFiles(root string, run policy.Run, includeUntracked bool) []string {
+	args := []string{"-C", root, "ls-files", "-z"}
+	if includeUntracked {
+		args = append(args, "--cached", "--others", "--exclude-standard")
+	}
+	stdout, _, code, ok := run(root, "git", args...)
+	if !ok || code != 0 {
+		return nil
+	}
+	var files []string
+	for entry := range strings.SplitSeq(stdout, "\x00") {
+		if entry != "" {
+			files = append(files, entry)
+		}
+	}
+	return files
+}
+
+func runSelfcheck(root string, sys system) ([]selfcheck.Finding, selfcheck.Meta) {
+	return selfcheck.Run(selfcheck.Env{
+		Root:         root,
+		FS:           sys.fs,
+		TrackedFiles: gitLSFiles(root, sys.run, false),
+		RepoFiles:    gitLSFiles(root, sys.run, true),
+		Closure:      sys.closure,
+	})
+}
+
+func selfcheckMessage(root string, sys system) string {
+	findings, meta := runSelfcheck(root, sys)
+	return selfcheck.FormatHookMessage(findings, meta)
+}
+
+type hookAdapter struct {
+	mode            string
+	unreadableShell string
+	errUnreadable   error
+	parseEdit       func([]byte) ([]string, error)
+	parseShell      func([]byte) (string, error)
+	denyShell       func(string) []byte
+	sessionStart    func(string) []byte
+}
+
+func claudeHook(event, root string, stdin io.Reader, stdout, stderr io.Writer, sys system) int {
+	return runToolHook(hookAdapter{
+		mode:            "claude-hook",
+		unreadableShell: claude.UnreadableShellReason,
+		errUnreadable:   claude.ErrUnreadableCommand,
+		parseEdit: func(raw []byte) ([]string, error) {
+			call, err := claude.ParseCall(raw)
+			if err != nil {
+				return nil, err
+			}
+			return call.EditTargets()
+		},
+		parseShell: func(raw []byte) (string, error) {
+			call, err := claude.ParseCall(raw)
+			if err != nil {
+				return "", fmt.Errorf("%w: %v", claude.ErrUnreadableCommand, err)
+			}
+			return call.Command()
+		},
+		denyShell:    claude.DenyShell,
+		sessionStart: claude.SessionStart,
+	}, event, root, stdin, stdout, stderr, sys)
+}
+
+func codexHook(event, root string, stdin io.Reader, stdout, stderr io.Writer, sys system) int {
+	return runToolHook(hookAdapter{
+		mode:            "codex-hook",
+		unreadableShell: codex.UnreadableShellReason,
+		errUnreadable:   codex.ErrUnreadableCommand,
+		parseEdit: func(raw []byte) ([]string, error) {
+			call, err := codex.ParseCall(raw)
+			if err != nil {
+				return nil, err
+			}
+			return call.EditTargets()
+		},
+		parseShell: func(raw []byte) (string, error) {
+			call, err := codex.ParseCall(raw)
+			if err != nil {
+				return "", fmt.Errorf("%w: %v", codex.ErrUnreadableCommand, err)
+			}
+			return call.Command()
+		},
+		denyShell:    codex.DenyShell,
+		sessionStart: codex.SessionStart,
+	}, event, root, stdin, stdout, stderr, sys)
+}
+
+func runToolHook(a hookAdapter, event, root string, stdin io.Reader, stdout, stderr io.Writer, sys system) (code int) {
+	writeStdout := func(b []byte) int {
+		if _, err := stdout.Write(b); err != nil {
+			return 1
+		}
+		return 0
+	}
+	fail := func(reason string) int {
+		switch event {
+		case "pre-shell":
+			return writeStdout(a.denyShell("BLOCKED: " + reason))
+		case "session-start":
+			return writeStdout(a.sessionStart("agent_harness_selfcheck_FAILED: " + reason))
+		case "post-edit":
+			fmt.Fprintln(stderr, reason)
+			return 2
+		default:
+			fmt.Fprintln(stderr, "BLOCKED: "+reason)
+			return 2
+		}
+	}
+	defer func() {
+		if r := recover(); r != nil {
+			code = fail(fmt.Sprintf("the harness crashed (%v), so it fails closed", r))
+		}
+	}()
+	if !path.IsAbs(root) {
+		return fail("the harness was started without --root, so it fails closed")
+	}
+	root = path.Clean(root)
+	if event == "session-start" {
+		return writeStdout(a.sessionStart(selfcheckMessage(root, sys)))
+	}
+	if !slices.Contains([]string{"pre-edit", "pre-shell", "post-edit"}, event) {
+		return fail(fmt.Sprintf("unknown %s subcommand %q", a.mode, event))
+	}
+	cwd, err := sys.getwd()
+	if err != nil || !path.IsAbs(cwd) {
+		return fail(fmt.Sprintf("the harness could not determine the working directory: %v", err))
+	}
+	cwd = path.Clean(cwd)
+	raw, err := io.ReadAll(stdin)
 	if err != nil {
-		return agy.SessionStart(fmt.Sprintf("agent_harness_selfcheck_FAILED: .agents/hooks.json is unreadable: %v", err))
+		if event == "pre-shell" {
+			return writeStdout(a.denyShell(a.unreadableShell))
+		}
+		fmt.Fprintf(stderr, "guard could not read the hook payload: %v\n", err)
+		return 2
 	}
-	findings, handlers := agy.CheckWiring(data)
-	if len(findings) > 0 {
-		return agy.SessionStart(fmt.Sprintf("agent_harness_selfcheck_FAILED: %d finding(s) in .agents/hooks.json: %s",
-			len(findings), strings.Join(findings, "; ")))
+	if event == "pre-shell" {
+		command, err := a.parseShell(raw)
+		if err != nil {
+			if errors.Is(err, a.errUnreadable) {
+				return writeStdout(a.denyShell(a.unreadableShell))
+			}
+			return writeStdout(a.denyShell("BLOCKED: " + err.Error()))
+		}
+		if reason := sys.env(root, cwd).CheckShellCommand(command); reason != "" {
+			return writeStdout(a.denyShell(reason))
+		}
+		return 0
 	}
-	return agy.SessionStart(fmt.Sprintf("agent_harness_selfcheck: OK (agy_hooks=%d)", handlers))
+	targets, err := a.parseEdit(raw)
+	if err != nil {
+		fmt.Fprintln(stderr, err.Error())
+		return 2
+	}
+	env := sys.env(root, cwd)
+	var reasons []string
+	for _, target := range targets {
+		var reason string
+		if event == "pre-edit" {
+			reason = env.CheckEditPath(target)
+		} else {
+			reason = env.CheckEditedPath(target, sys.run)
+		}
+		if reason != "" {
+			reasons = append(reasons, reason)
+		}
+	}
+	if len(reasons) > 0 {
+		fmt.Fprintln(stderr, strings.Join(reasons, "\n"))
+		return 2
+	}
+	return 0
 }

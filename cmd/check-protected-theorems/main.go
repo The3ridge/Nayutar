@@ -21,12 +21,23 @@ func main() {
 	flag.Parse()
 	var err error
 	if *verifyLeanDeps {
-		deps := core.LeanClosureDeps{
-			ResolvePath:      resolveCanonicalPath,
-			RunLeanSrcDeps:   makeLeanSrcDepsRunner(*leanBin),
-			RunPythonClosure: runPythonClosure,
+		realRoot, resolveErr := resolveCanonicalPath(*root)
+		if resolveErr != nil {
+			err = fmt.Errorf("resolve repo root: %w", resolveErr)
+		} else {
+			sysroot, sysrootErr := runLeanPrintPrefix(*leanBin, filepath.Join(realRoot, "spec"))
+			if sysrootErr != nil {
+				err = sysrootErr
+			} else {
+				deps := core.LeanClosureDeps{
+					ResolvePath:      resolveCanonicalPath,
+					LeanSysroot:      sysroot,
+					RunLeanSrcDeps:   makeLeanSrcDepsRunner(*leanBin),
+					RunPythonClosure: runPythonClosure,
+				}
+				err = core.CheckProtectedTheoremsWithLeanDeps(*root, deps)
+			}
 		}
-		err = core.CheckProtectedTheoremsWithLeanDeps(*root, deps)
 	} else {
 		err = core.CheckProtectedTheorems(*root)
 	}
@@ -37,26 +48,55 @@ func main() {
 }
 
 func resolveCanonicalPath(p string) (string, error) {
-	abs, err := filepath.Abs(p)
-	if err != nil {
-		return "", err
+	if real, evalErr := filepath.EvalSymlinks(p); evalErr == nil {
+		return filepath.Abs(real)
 	}
-	if real, evalErr := filepath.EvalSymlinks(abs); evalErr == nil {
-		return real, nil
+	return filepath.Abs(p)
+}
+
+func leanCommand(leanBin string, args ...string) *exec.Cmd {
+	if leanBin != "" {
+		return exec.Command(leanBin, args...)
 	}
-	return abs, nil
+	if os.Getenv("LEAN_SRC_PATH") != "" {
+		return exec.Command("lean", args...)
+	}
+	lakeArgs := append([]string{"env", "lean"}, args...)
+	return exec.Command("lake", lakeArgs...)
+}
+
+func runLeanPrintPrefix(leanBin, specDir string) (string, error) {
+	cmd := leanCommand(leanBin, "--print-prefix")
+	cmd.Dir = specDir
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		detail := strings.TrimSpace(stderr.String())
+		if detail == "" {
+			detail = strings.TrimSpace(stdout.String())
+		}
+		if detail != "" {
+			return "", fmt.Errorf("lean --print-prefix failed: %w: %s", err, detail)
+		}
+		return "", fmt.Errorf("lean --print-prefix failed: %w", err)
+	}
+	var lines []string
+	for raw := range strings.SplitSeq(stdout.String(), "\n") {
+		line := strings.TrimSpace(raw)
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	if len(lines) != 1 {
+		return "", fmt.Errorf("lean --print-prefix returned unexpected output: %q", strings.TrimSpace(stdout.String()))
+	}
+	return lines[0], nil
 }
 
 func makeLeanSrcDepsRunner(leanBin string) func(specDir, relFile string) ([]string, error) {
 	return func(specDir, relFile string) ([]string, error) {
-		var cmd *exec.Cmd
-		if leanBin != "" {
-			cmd = exec.Command(leanBin, "--src-deps", relFile)
-		} else if os.Getenv("LEAN_SRC_PATH") != "" {
-			cmd = exec.Command("lean", "--src-deps", relFile)
-		} else {
-			cmd = exec.Command("lake", "env", "lean", "--src-deps", relFile)
-		}
+		cmd := leanCommand(leanBin, "--src-deps", relFile)
 		cmd.Dir = specDir
 		var stdout, stderr bytes.Buffer
 		cmd.Stdout = &stdout
@@ -73,7 +113,7 @@ func makeLeanSrcDepsRunner(leanBin string) func(specDir, relFile string) ([]stri
 		}
 		var lines []string
 		for raw := range strings.SplitSeq(stdout.String(), "\n") {
-			line := strings.TrimSpace(strings.TrimRight(raw, "\r"))
+			line := strings.TrimSpace(raw)
 			if line != "" {
 				lines = append(lines, line)
 			}

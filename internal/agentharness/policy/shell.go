@@ -633,7 +633,12 @@ func (c *shellCtx) checkSegmentMutation(base string, args, heredocs []string, vi
 		}
 	case base == "sed" || base == "gsed":
 		if inplace, pos := hasInplaceFlag(args, "-e", "-f"); inplace {
-			hit = c.firstProtected(pos)
+			if len(pos) > 1 {
+				hit = c.firstProtected(pos[1:])
+			}
+			if hit == "" {
+				hit = c.firstProtected(pos)
+			}
 			hit = orPipeline()
 		}
 	case base == "perl" || base == "ruby":

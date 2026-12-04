@@ -2,7 +2,7 @@
 
 `core/k8smap/` で作業するときの指示。共通の指示はリポジトリのルートの `AGENTS.md` にあり、ここには繰り返さない。パスはリポジトリのルートからの相対で書いてある。
 
-- 決定は ADR 0040（`accepted`）と ADR 0047（`proposed`）。Kubernetes v1.37 の 5 種別（`apps/v1` `ReplicaSet`・`v1` `Pod`・`v1` `Secret`・`v1` `ConfigMap`・`networking.k8s.io/v1` `NetworkPolicy`）の plain JSON 木（`KrmObject` / `KrmValue`）と、Nayutar LKAL 封筒（`work.nayutar/workload`・`work.nayutar/unit`・`core/secret`・`core/configmap`・`net.nayutar/networkpolicy`）のあいだを純粋関数 `ToKRM` / `FromKRM` で往復変換する。
+- 決定は ADR 0040（`accepted`）と ADR 0047（`accepted`）。Kubernetes v1.37 の 5 種別（`apps/v1` `ReplicaSet`・`v1` `Pod`・`v1` `Secret`・`v1` `ConfigMap`・`networking.k8s.io/v1` `NetworkPolicy`）の plain JSON 木（`KrmObject` / `KrmValue`）と、Nayutar LKAL 封筒（`work.nayutar/workload`・`work.nayutar/unit`・`core/secret`・`core/configmap`・`net.nayutar/networkpolicy`）のあいだを純粋関数 `ToKRM` / `FromKRM` で往復変換する。
 - 時計・乱数・ネットワーク・ファイル I/O・YAML パーサ・`k8s.io/*` 依存を一切持たない純粋パッケージであり、フィクスチャを含め `.yaml` / `.yml` ファイルは置かない。
 - Nayutar 側の欄の集合・必須・値域・パターン・既定値は手書きせず、`core/work` と `core/netpol` が `resource.CompileKindSchema` でコンパイルしたスキーマの `ValidateValue`・`Complete`・`Default` から直接取る。Go 側に残すのは写像規則と Kubernetes 側の文法（ラベル値 63 バイト上限・正規 RFC 4648 base64・`policyTypes`・`krmDefaults`）のみとする。
 - 6 つの変換規則と fail-closed 拒否境界（`ErrMalformed`・`ErrUnsupportedKind`・`ErrUnsupportedFeature`・`ErrTenantBoundary`・`ErrRefTarget`）を強制する：
