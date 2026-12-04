@@ -1442,6 +1442,7 @@ func decodeKrmNetpolPorts(path string, portsVal KrmValue, rule *netpolRuleIR) er
 		return &Error{Kind: ErrMalformed, Path: path, Detail: "ports must be an array"}
 	}
 	if len(arr) == 0 {
+		// Kubernetes v1.37 krmDefaults: empty networking/v1 NetworkPolicy rule ports matches all ports, equivalent to omitted ports.
 		return nil
 	}
 	if len(arr) != 1 {

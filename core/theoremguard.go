@@ -45,6 +45,10 @@ type LeanClosureDeps struct {
 	// ResolvePath canonicalizes a path (for example via filepath.Abs and
 	// filepath.EvalSymlinks). If nil, filepath.Clean is used.
 	ResolvePath func(path string) (string, error)
+	// LeanSysroot is the active Lean toolchain prefix (for example from
+	// `lean --print-prefix`). Only files under <LeanSysroot>/src/lean/
+	// classify as standard library dependencies.
+	LeanSysroot string
 	// RunLeanSrcDeps runs `lean --src-deps <relFile>` in specDir and returns
 	// the raw output path lines.
 	RunLeanSrcDeps func(specDir, relFile string) ([]string, error)
@@ -138,15 +142,34 @@ func isWithinDir(baseDir, target string) (string, bool) {
 	return filepath.ToSlash(rel), true
 }
 
-func isLeanStdlibPath(realRoot, realDep string) bool {
+func isWithinEitherDir(dir, altDir, target string) bool {
+	if _, ok := isWithinDir(dir, target); ok {
+		return true
+	}
+	if altDir != dir {
+		if _, ok := isWithinDir(altDir, target); ok {
+			return true
+		}
+	}
+	return false
+}
+
+func joinUnresolvedPath(base, rel string) string {
+	if strings.HasSuffix(base, string(filepath.Separator)) {
+		return base + rel
+	}
+	return base + string(filepath.Separator) + rel
+}
+
+func isLeanStdlibPath(realRoot, stdlibDir, realDep string) bool {
 	if realDep == realRoot {
 		return false
 	}
 	if _, insideRepo := isWithinDir(realRoot, realDep); insideRepo {
 		return false
 	}
-	depPosix := filepath.ToSlash(realDep)
-	return strings.Contains(depPosix, "/src/lean/") && strings.HasSuffix(depPosix, ".lean")
+	rel, ok := isWithinDir(stdlibDir, realDep)
+	return ok && strings.HasSuffix(rel, ".lean")
 }
 
 // LeanSrcDepsClosure computes the ground-truth transitive local model closure
@@ -156,9 +179,21 @@ func LeanSrcDepsClosure(root string, deps LeanClosureDeps) ([]string, error) {
 	if deps.RunLeanSrcDeps == nil {
 		return nil, errors.New("RunLeanSrcDeps must be configured")
 	}
+	if !filepath.IsAbs(deps.LeanSysroot) {
+		return nil, fmt.Errorf("LeanSysroot must be an absolute path: %q", deps.LeanSysroot)
+	}
 	resolve := deps.ResolvePath
 	if resolve == nil {
 		resolve = func(p string) (string, error) { return filepath.Clean(p), nil }
+	}
+	realSysroot, err := resolve(deps.LeanSysroot)
+	if err != nil {
+		return nil, fmt.Errorf("resolve Lean sysroot: %w", err)
+	}
+	realSysroot = filepath.Clean(realSysroot)
+	stdlibDir := filepath.Join(realSysroot, "src", "lean")
+	if resolvedStdlib, rErr := resolve(stdlibDir); rErr == nil {
+		stdlibDir = filepath.Clean(resolvedStdlib)
 	}
 
 	if _, err := os.ReadFile(filepath.Join(root, "spec", "lakefile.lean")); err == nil {
@@ -184,7 +219,10 @@ func LeanSrcDepsClosure(root string, deps LeanClosureDeps) ([]string, error) {
 	if err != nil {
 		return nil, fmt.Errorf("resolve repo root: %w", err)
 	}
+	realRoot = filepath.Clean(realRoot)
 	specDir := filepath.Join(realRoot, "spec")
+	cleanRoot := filepath.Clean(root)
+	cleanSpecDir := filepath.Join(cleanRoot, "spec")
 
 	challengeSpecRel := strings.Join(challengeParts, "/") + ".lean"
 	challengeRepoFile := "spec/" + challengeSpecRel
@@ -229,15 +267,20 @@ func LeanSrcDepsClosure(root string, deps LeanClosureDeps) ([]string, error) {
 			}
 			cand := dep
 			if !filepath.IsAbs(cand) {
-				cand = filepath.Join(specDir, cand)
+				cand = joinUnresolvedPath(specDir, cand)
 			}
 			cleanDep := filepath.Clean(cand)
 			realDep := cleanDep
-			if resolved, rErr := resolve(cleanDep); rErr == nil {
-				realDep = resolved
+			if resolved, rErr := resolve(cand); rErr == nil {
+				realDep = filepath.Clean(resolved)
 			}
 
-			if relToSpec, ok := isWithinDir(specDir, realDep); ok {
+			lexInSpec := isWithinEitherDir(specDir, cleanSpecDir, cleanDep)
+			relToSpec, realInSpec := isWithinDir(specDir, realDep)
+			if lexInSpec && !realInSpec {
+				return nil, fmt.Errorf("symlink under spec/ escapes repository for %s: %s", curRel, rawDep)
+			}
+			if realInSpec {
 				if rest, underLake := strings.CutPrefix(relToSpec, ".lake/"); underLake {
 					if pkgRest, underPkgs := strings.CutPrefix(rest, "packages/"); underPkgs {
 						pkgName, subPath, hasSub := strings.Cut(pkgRest, "/")
@@ -267,7 +310,7 @@ func LeanSrcDepsClosure(root string, deps LeanClosureDeps) ([]string, error) {
 				continue
 			}
 
-			if isLeanStdlibPath(realRoot, realDep) {
+			if !isWithinEitherDir(realRoot, cleanRoot, cleanDep) && isLeanStdlibPath(realRoot, stdlibDir, realDep) {
 				continue
 			}
 			return nil, fmt.Errorf("unclassified dependency from lean --src-deps for %s: %s", curRel, rawDep)
@@ -673,6 +716,13 @@ func checkClaudeSettingsProtection(root string, models []string) []error {
 	if err != nil {
 		return []error{fmt.Errorf("read %s: %w", settingsRel, err)}
 	}
+	return CheckClaudeSettingsProtectionBytes(data, models)
+}
+
+// CheckClaudeSettingsProtectionBytes reports every model in models that is not
+// covered by the given .claude/settings.json payload's permissions.deny rules.
+func CheckClaudeSettingsProtectionBytes(data []byte, models []string) []error {
+	const settingsRel = ".claude/settings.json"
 	var cfg struct {
 		Permissions struct {
 			Deny []string `json:"deny"`
@@ -755,6 +805,13 @@ func checkCodeownersProtection(root string, models []string) []error {
 	if err != nil {
 		return []error{fmt.Errorf("read %s: %w", coRel, err)}
 	}
+	return CheckCodeownersProtectionBytes(data, models)
+}
+
+// CheckCodeownersProtectionBytes reports every model in models that is not
+// covered by the given .github/CODEOWNERS payload.
+func CheckCodeownersProtectionBytes(data []byte, models []string) []error {
+	const coRel = ".github/CODEOWNERS"
 	rules := parseCodeowners(string(data))
 	var errs []error
 	for _, rel := range models {

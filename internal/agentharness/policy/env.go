@@ -84,11 +84,17 @@ func (e *Env) lexicalAbs(raw string) string {
 	return normpath(p)
 }
 
-var errSymlinkLoop = errors.New("too many levels of symbolic links")
+var (
+	errSymlinkLoop = errors.New("too many levels of symbolic links")
+	errEmbeddedNul = errors.New("path contains NUL byte")
+)
 
 // realpath resolves symlinks the way a non-strict resolve does: components
-// that do not exist are kept as written, and a loop is an error.
+// that do not exist are kept as written, and a loop or NUL byte is an error.
 func (e *Env) realpath(abs string) (string, error) {
+	if strings.IndexByte(abs, 0) >= 0 {
+		return "", errEmbeddedNul
+	}
 	pending := splitPath(abs)
 	resolved := ""
 	for hops := 0; len(pending) > 0; {
@@ -111,6 +117,9 @@ func (e *Env) realpath(abs string) (string, error) {
 		if err != nil {
 			resolved = candidate
 			continue
+		}
+		if strings.IndexByte(target, 0) >= 0 {
+			return "", errEmbeddedNul
 		}
 		if strings.HasPrefix(target, "/") {
 			resolved = ""

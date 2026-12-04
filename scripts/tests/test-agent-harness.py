@@ -475,7 +475,7 @@ def test_protected_paths(tmp: pathlib.Path) -> None:
     res = run_script(PROTECTED_SCRIPT, json.dumps({"tool_name": "Write", "tool_input": {}}), env=env)
     check("fails closed when a watched tool names no path", res.returncode == 2)
 
-    # Property-based checks for dynamic transitive closure protection (ADR 0049 Decision 4)
+    # Property-based checks for dynamic transitive closure protection
     closure_models, closure_err = gpp.protected_model_closure(ROOT)
     check(
         "dynamic closure on repo succeeds and is non-empty",
@@ -593,7 +593,7 @@ def test_protected_paths(tmp: pathlib.Path) -> None:
         ok, stderr = blocked(claude_edit("Edit", str(dyn_repo / rel)), cwd=dyn_repo)
         check(f"allows synthetic non-closure file {rel}", not ok, stderr.strip())
 
-    # Safe-subset header parser unit tests (ADR 0049 Decision 3 & 4)
+    # Safe-subset header parser unit tests
     parser_positive_cases = [
         ("(a) module + public import", "module\npublic import Nayutar.HelperA\n", ["Nayutar.HelperA"]),
         ("module + meta import", "module\nmeta import Nayutar.HelperA\n", ["Nayutar.HelperA"]),
@@ -669,6 +669,56 @@ def test_protected_paths(tmp: pathlib.Path) -> None:
         check(f"still allows Drt on broken Statements.lean ({label})", not ok, stderr.strip())
         ok, stderr = blocked(claude_edit("Edit", str(br / "README.md")), cwd=br)
         check(f"still allows README.md on broken Statements.lean ({label})", not ok, stderr.strip())
+
+    # Fail-closed when a draft model transitively imported by Statements has an unparsable header
+    transitive_broken_cases = [
+        ("b_ambiguous_block_comment", "(b) ambiguous /-/ block comment", "/-/- -/\nimport Nayutar.HelperB\n-- -/\n"),
+        ("c_dot_in_guillemet", "(c) dot in guillemet", "import Nayutar.«HelperC.Real»\n"),
+        ("d_letter_like_symbol", "(d) letter-like symbol", "import Nayutar.HelperD℘\nimport Nayutar.HiddenD\n"),
+    ]
+    for slug, label, content in transitive_broken_cases:
+        tr = tmp / f"broken_transitive_{slug}"
+        _write(
+            tr,
+            "spec/lakefile.toml",
+            'name = "nayutar"\n\n[[require]]\nname = "kisage"\n\n[[lean_lib]]\nname = "Nayutar"\n',
+        )
+        _write(
+            tr,
+            "spec/comparator.json",
+            '{"challenge_module":"Nayutar.Statements","solution_module":"Nayutar.Proofs","theorem_names":[]}',
+        )
+        _write(tr, "spec/Nayutar/Statements.lean", "import Nayutar.Mid\n")
+        _write(tr, "spec/Nayutar/Mid.lean", "import Nayutar.ImportedDraft\n")
+        _write(tr, "spec/Nayutar/ImportedDraft.lean", content)
+        _write(tr, "spec/Nayutar/UnrelatedDraft.lean", "")
+        _write(tr, "spec/Nayutar/Sub/NestedDraft.lean", "")
+        _write(tr, "spec/Nayutar/Proofs/P.lean", "")
+        _write(tr, "spec/Nayutar/Drt/D.lean", "")
+        _write(tr, "README.md", "")
+        for rel in (
+            "spec/Nayutar/ImportedDraft.lean",
+            "spec/Nayutar/Mid.lean",
+            "spec/Nayutar/UnrelatedDraft.lean",
+            "spec/Nayutar/Sub/NestedDraft.lean",
+        ):
+            ok, stderr = blocked(claude_edit("Edit", str(tr / rel)), cwd=tr)
+            check(
+                f"fails closed on transitively imported broken draft ({label}) for {rel}",
+                ok and "fails closed" in stderr,
+                stderr.strip(),
+            )
+        for rel in (
+            "spec/Nayutar/Proofs/P.lean",
+            "spec/Nayutar/Drt/D.lean",
+            "README.md",
+        ):
+            ok, stderr = blocked(claude_edit("Edit", str(tr / rel)), cwd=tr)
+            check(
+                f"still allows {rel} on transitively imported broken draft ({label})",
+                not ok,
+                stderr.strip(),
+            )
 
     missing_stmts = tmp / "missing_stmts_repo"
     _write(missing_stmts, "spec/comparator.json", '{"challenge_module":"Nayutar.Statements","solution_module":"Nayutar.Proofs","theorem_names":[]}')
@@ -1805,6 +1855,234 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
         res.returncode == 1 and "could not compute protected model closure" in res.stdout,
         res.stdout.strip(),
     )
+
+    go_wired = tmp / "go_wired"
+    _write(go_wired, "CLAUDE.md", (ROOT / "CLAUDE.md").read_text(encoding="utf-8"))
+    _write_executable(
+        go_wired / "scripts/agent-harness/nayutar-harness",
+        (ROOT / "scripts/agent-harness/nayutar-harness").read_text(encoding="utf-8"),
+    )
+    _write(go_wired, "AGENTS.md", "# Map\n")
+
+    go_claude = json.loads((ROOT / ".claude/settings.json").read_text(encoding="utf-8"))
+    go_claude["hooks"]["SessionStart"][0]["hooks"][0]["command"] = (
+        '"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook session-start '
+        "|| echo 'agent_harness_selfcheck_FAILED: the harness launcher could not run'"
+    )
+    go_claude["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = 120
+    go_claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = (
+        '"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook pre-shell '
+        """|| echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"BLOCKED: the harness launcher could not run, so the hook fails closed"}}'"""
+    )
+    go_claude["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = 30
+    go_claude["hooks"]["PreToolUse"][1]["hooks"][0]["command"] = (
+        '"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook pre-edit || exit 2'
+    )
+    go_claude["hooks"]["PreToolUse"][1]["hooks"][0]["timeout"] = 30
+    go_claude["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = (
+        '"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook post-edit || exit 2'
+    )
+    go_claude["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"] = 60
+    _write(go_wired, ".claude/settings.json", json.dumps(go_claude))
+
+    go_codex = json.loads((ROOT / ".codex/hooks.json").read_text(encoding="utf-8"))
+    go_codex["hooks"]["SessionStart"][0]["hooks"][0]["command"] = (
+        '"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook session-start '
+        "|| echo 'agent_harness_selfcheck_FAILED: the harness launcher could not run'"
+    )
+    go_codex["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = 120
+    go_codex["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = (
+        '"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook pre-edit || exit 2'
+    )
+    go_codex["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = 30
+    go_codex["hooks"]["PreToolUse"][1]["hooks"][0]["command"] = (
+        '"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook pre-shell '
+        """|| echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"BLOCKED: the harness launcher could not run, so the hook fails closed"}}'"""
+    )
+    go_codex["hooks"]["PreToolUse"][1]["hooks"][0]["timeout"] = 30
+    go_codex["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = (
+        '"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook post-edit || exit 2'
+    )
+    go_codex["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"] = 60
+    _write(go_wired, ".codex/hooks.json", json.dumps(go_codex))
+    _git_add_all(go_wired)
+
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check("selfcheck accepts Go launcher wiring for Claude and Codex", res.returncode == 0, res.stdout.strip())
+
+    wrong_adapter_claude = json.loads(json.dumps(go_claude))
+    wrong_adapter_claude["hooks"]["SessionStart"][0]["hooks"][0]["command"] = (
+        '"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" codex-hook session-start '
+        "|| echo 'agent_harness_selfcheck_FAILED: the harness launcher could not run'"
+    )
+    wrong_adapter_claude["hooks"]["PreToolUse"][1]["hooks"][0]["command"] = (
+        '"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" codex-hook pre-edit || exit 2'
+    )
+    wrong_adapter_codex = json.loads(json.dumps(go_codex))
+    wrong_adapter_codex["hooks"]["PreToolUse"][1]["hooks"][0]["command"] = (
+        '"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" claude-hook pre-shell '
+        """|| echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"BLOCKED: the harness launcher could not run, so the hook fails closed"}}'"""
+    )
+    wrong_adapter_codex["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = (
+        '"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" claude-hook post-edit || exit 2'
+    )
+    _write(go_wired, ".claude/settings.json", json.dumps(wrong_adapter_claude))
+    _write(go_wired, ".codex/hooks.json", json.dumps(wrong_adapter_codex))
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check(
+        "H4 rejects wrong adapter subcommands in Go launcher wiring",
+        res.returncode == 1
+        and "H4 .claude/settings.json: no SessionStart hook runs harness_selfcheck.py" in res.stdout
+        and "H4 .claude/settings.json: no PreToolUse hook runs guard_protected_paths.py for the Edit tool" in res.stdout
+        and "H4 .codex/hooks.json: no PreToolUse hook runs guard_push_commands.py for the Bash tool" in res.stdout
+        and "H4 .codex/hooks.json: no PostToolUse hook runs post_edit_checks.py for the apply_patch tool" in res.stdout,
+        res.stdout.strip(),
+    )
+
+    swapped_claude = json.loads(json.dumps(go_claude))
+    swapped_claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = (
+        '"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook pre-edit || exit 2'
+    )
+    swapped_claude["hooks"]["PreToolUse"][1]["hooks"][0]["command"] = (
+        '"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook pre-shell '
+        """|| echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"BLOCKED: the harness launcher could not run, so the hook fails closed"}}'"""
+    )
+    swapped_codex = json.loads(json.dumps(go_codex))
+    swapped_codex["hooks"]["SessionStart"][0]["hooks"][0]["command"] = (
+        '"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook pre-edit || exit 2'
+    )
+    swapped_codex["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = (
+        '"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook post-edit-extra || exit 2'
+    )
+    _write(go_wired, ".claude/settings.json", json.dumps(swapped_claude))
+    _write(go_wired, ".codex/hooks.json", json.dumps(swapped_codex))
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check(
+        "H4 rejects mixed-up matchers and wrong Go event names",
+        res.returncode == 1
+        and "H4 .claude/settings.json: no PreToolUse hook runs guard_push_commands.py for the Bash tool" in res.stdout
+        and "H4 .claude/settings.json: no PreToolUse hook runs guard_protected_paths.py for the Edit tool" in res.stdout
+        and "H4 .codex/hooks.json: no SessionStart hook runs harness_selfcheck.py" in res.stdout
+        and "H4 .codex/hooks.json: no PostToolUse hook runs post_edit_checks.py for the apply_patch tool" in res.stdout,
+        res.stdout.strip(),
+    )
+
+    py_wired = tmp / "py_wired"
+    for rel in (
+        "CLAUDE.md",
+        ".claude/settings.json",
+        ".codex/hooks.json",
+        "scripts/agent-harness/harness_selfcheck.py",
+        "scripts/agent-harness/guard_push_commands.py",
+        "scripts/agent-harness/guard_protected_paths.py",
+        "scripts/agent-harness/post_edit_checks.py",
+    ):
+        _write(py_wired, rel, (ROOT / rel).read_text(encoding="utf-8"))
+    _write(py_wired, "AGENTS.md", "# Map\n")
+    _git_add_all(py_wired)
+    py_claude = json.loads((ROOT / ".claude/settings.json").read_text(encoding="utf-8"))
+    py_codex = json.loads((ROOT / ".codex/hooks.json").read_text(encoding="utf-8"))
+
+    wrappers = [
+        ("echo_then_true", lambda c: f"echo {c}; true"),
+        ("or_true", lambda c: f"{c} || true"),
+        ("true_or", lambda c: f"true || {c}"),
+        ("exit_0_before", lambda c: f"exit 0; {c}"),
+        ("commented_out", lambda c: f"true # {c}"),
+        ("redirect_then_exit_0", lambda c: f"{c} >/dev/null 2>&1; exit 0"),
+    ]
+    for mode, repo_dir, base_claude_cfg, base_codex_cfg in (
+        ("python", py_wired, py_claude, py_codex),
+        ("go", go_wired, go_claude, go_codex),
+    ):
+        for wname, wrap in wrappers:
+            bad_claude = json.loads(json.dumps(base_claude_cfg))
+            bad_claude["hooks"]["PreToolUse"][1]["hooks"][0]["command"] = wrap(
+                bad_claude["hooks"]["PreToolUse"][1]["hooks"][0]["command"]
+            )
+            bad_codex = json.loads(json.dumps(base_codex_cfg))
+            bad_codex["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = wrap(
+                bad_codex["hooks"]["PreToolUse"][0]["hooks"][0]["command"]
+            )
+            _write(repo_dir, ".claude/settings.json", json.dumps(bad_claude))
+            _write(repo_dir, ".codex/hooks.json", json.dumps(bad_codex))
+            res = run_script(SELFCHECK_SCRIPT, args=["--root", str(repo_dir)])
+            check(
+                f"H4 rejects non-blocking {mode} wrapper {wname} for Claude and Codex",
+                res.returncode == 1
+                and "H4 .claude/settings.json: no PreToolUse hook runs guard_protected_paths.py for the Edit tool"
+                in res.stdout
+                and "H4 .codex/hooks.json: no PreToolUse hook runs guard_protected_paths.py for the apply_patch tool"
+                in res.stdout,
+                res.stdout.strip(),
+            )
+        _write(repo_dir, ".claude/settings.json", json.dumps(base_claude_cfg))
+        _write(repo_dir, ".codex/hooks.json", json.dumps(base_codex_cfg))
+
+    stripped_codex = json.loads(json.dumps(go_codex))
+    stripped_codex["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = stripped_codex["hooks"]["PreToolUse"][0][
+        "hooks"
+    ][0]["command"].removesuffix(" || exit 2")
+    _write(go_wired, ".codex/hooks.json", json.dumps(stripped_codex))
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check(
+        "H4 rejects Codex Go pre-edit hook with || exit 2 removed",
+        res.returncode == 1
+        and "H4 .codex/hooks.json: no PreToolUse hook runs guard_protected_paths.py for the apply_patch tool"
+        in res.stdout,
+        res.stdout.strip(),
+    )
+    _write(go_wired, ".codex/hooks.json", json.dumps(go_codex))
+
+    for mode, repo_dir, base_claude_cfg, base_codex_cfg, floor in (
+        ("python", py_wired, py_claude, py_codex, 10),
+        ("go", go_wired, go_claude, go_codex, 30),
+    ):
+        low_claude = json.loads(json.dumps(base_claude_cfg))
+        low_claude["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = 1
+        low_codex = json.loads(json.dumps(base_codex_cfg))
+        low_codex["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = 1
+        _write(repo_dir, ".claude/settings.json", json.dumps(low_claude))
+        _write(repo_dir, ".codex/hooks.json", json.dumps(low_codex))
+        res = run_script(SELFCHECK_SCRIPT, args=["--root", str(repo_dir)])
+        check(
+            f"H4 rejects timeout=1 for {mode} hooks",
+            res.returncode == 1
+            and f"H4 .claude/settings.json: PreToolUse hook requires a numeric timeout >= {floor}" in res.stdout
+            and f"H4 .codex/hooks.json: PreToolUse hook requires a numeric timeout >= {floor}" in res.stdout,
+            res.stdout.strip(),
+        )
+
+        missing_claude = json.loads(json.dumps(base_claude_cfg))
+        missing_claude["hooks"]["SessionStart"][0]["hooks"][0].pop("timeout", None)
+        missing_codex = json.loads(json.dumps(base_codex_cfg))
+        missing_codex["hooks"]["PostToolUse"][0]["hooks"][0].pop("timeout", None)
+        _write(repo_dir, ".claude/settings.json", json.dumps(missing_claude))
+        _write(repo_dir, ".codex/hooks.json", json.dumps(missing_codex))
+        res = run_script(SELFCHECK_SCRIPT, args=["--root", str(repo_dir)])
+        check(
+            f"H4 rejects missing timeout for {mode} hooks",
+            res.returncode == 1
+            and f"H4 .claude/settings.json: SessionStart hook requires a numeric timeout >= {floor}" in res.stdout
+            and f"H4 .codex/hooks.json: PostToolUse hook requires a numeric timeout >= {floor}" in res.stdout,
+            res.stdout.strip(),
+        )
+        _write(repo_dir, ".claude/settings.json", json.dumps(base_claude_cfg))
+        _write(repo_dir, ".codex/hooks.json", json.dumps(base_codex_cfg))
+
+    launcher_path = go_wired / "scripts/agent-harness/nayutar-harness"
+    os.chmod(launcher_path, 0o644)
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check(
+        "H4 rejects non-executable launcher when Go wiring is used",
+        res.returncode == 1
+        and "H4 .claude/settings.json: harness launcher 'scripts/agent-harness/nayutar-harness' must exist and be executable by its owner"
+        in res.stdout
+        and "H4 .codex/hooks.json: harness launcher 'scripts/agent-harness/nayutar-harness' must exist and be executable by its owner"
+        in res.stdout,
+        res.stdout.strip(),
+    )
+    os.chmod(launcher_path, 0o755)
 
 
 def main() -> int:

@@ -10,6 +10,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // EditTools are the tool names treated as file edits. write_file and edit_file
@@ -44,12 +45,18 @@ type Call struct {
 // ParseCall decodes a tool-call payload. Any shape it cannot read is an error,
 // which callers turn into a deny.
 func ParseCall(raw []byte) (Call, error) {
+	if !utf8.Valid(raw) {
+		return Call{}, errors.New("hook payload is not valid UTF-8")
+	}
 	var payload map[string]json.RawMessage
 	if err := json.Unmarshal(raw, &payload); err != nil {
 		return Call{}, fmt.Errorf("hook payload is not a JSON object: %v", err)
 	}
 	if payload == nil {
 		return Call{}, errors.New("hook payload is not a JSON object")
+	}
+	if hasLoneSurrogateEscape(raw) {
+		return Call{}, errors.New("hook payload contains an unpaired UTF-16 surrogate escape")
 	}
 	var tc struct {
 		Name *string        `json:"name"`
@@ -190,4 +197,71 @@ func encode(v any) []byte {
 		return []byte(`{"decision":"deny","reason":"the harness could not encode its reply"}` + "\n")
 	}
 	return append(out, '\n')
+}
+
+func hasLoneSurrogateEscape(raw []byte) bool {
+	for i := 0; i < len(raw); {
+		if raw[i] != '"' {
+			i++
+			continue
+		}
+		i++
+		for i < len(raw) {
+			if raw[i] == '"' {
+				i++
+				break
+			}
+			if raw[i] != '\\' {
+				i++
+				continue
+			}
+			if i+1 >= len(raw) {
+				return false
+			}
+			if raw[i+1] != 'u' {
+				i += 2
+				continue
+			}
+			u1, ok := parseHex4(raw, i+2)
+			if !ok {
+				i += 2
+				continue
+			}
+			i += 6
+			if u1 >= 0xDC00 && u1 <= 0xDFFF {
+				return true
+			}
+			if u1 >= 0xD800 && u1 <= 0xDBFF {
+				if i+6 <= len(raw) && raw[i] == '\\' && raw[i+1] == 'u' {
+					if u2, ok := parseHex4(raw, i+2); ok && u2 >= 0xDC00 && u2 <= 0xDFFF {
+						i += 6
+						continue
+					}
+				}
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func parseHex4(raw []byte, start int) (uint16, bool) {
+	if start+4 > len(raw) {
+		return 0, false
+	}
+	var v uint16
+	for _, b := range raw[start : start+4] {
+		v <<= 4
+		switch {
+		case b >= '0' && b <= '9':
+			v |= uint16(b - '0')
+		case b >= 'a' && b <= 'f':
+			v |= uint16(b - 'a' + 10)
+		case b >= 'A' && b <= 'F':
+			v |= uint16(b - 'A' + 10)
+		default:
+			return 0, false
+		}
+	}
+	return v, true
 }

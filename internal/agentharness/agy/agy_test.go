@@ -31,6 +31,7 @@ func TestParseCallRejectsUnreadablePayloads(t *testing.T) {
 	noDirs := map[string]any{"cwd": nil, "workspacePaths": nil}
 	cases := map[string][]byte{
 		"not json":         []byte("{not json"),
+		"invalid utf-8":    []byte{0xff, 0xfe},
 		"not an object":    []byte("[]"),
 		"null":             []byte("null"),
 		"no toolCall":      payload(t, "", nil, nil),
@@ -46,6 +47,69 @@ func TestParseCallRejectsUnreadablePayloads(t *testing.T) {
 	for name, raw := range cases {
 		if _, err := ParseCall(raw); err == nil {
 			t.Errorf("%s: ParseCall accepted %s", name, raw)
+		}
+	}
+}
+
+func TestParseCallSurrogateEscapes(t *testing.T) {
+	rejected := map[string]string{
+		"lone high":                        `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\ud800.md"}}}`,
+		"lone high upper bound":            `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\uDBFF.md"}}}`,
+		"lone high before bmp escape":      `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\ud800\u0041.md"}}}`,
+		"lone high before escaped slash":   `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\ud83d\\ude00.md"}}}`,
+		"lone high before valid pair":      `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\ud800\ud83d\ude00.md"}}}`,
+		"lone low":                         `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\udcff.md"}}}`,
+		"lone low lower bound":             `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\uDC00.md"}}}`,
+		"valid pair then lone low":         `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\ud83d\ude00\udc00.md"}}}`,
+		"reversed pair":                    `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\ude00\ud83d.md"}}}`,
+		"escaped backslash then lone high": `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\\\ud800.md"}}}`,
+		"nested edits file_path lone high": `{"cwd":"/repo","toolCall":{"name":"edit_file","args":{"Path":"README.md","edits":[{"file_path":"README\ud800.md"}]}}}`,
+	}
+	for name, raw := range rejected {
+		if _, err := ParseCall([]byte(raw)); err == nil {
+			t.Errorf("%s: ParseCall accepted %s", name, raw)
+		}
+	}
+
+	accepted := []struct {
+		name     string
+		raw      string
+		wantPath string
+	}{
+		{
+			name:     "valid surrogate pair",
+			raw:      `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\uD83D\uDE00.md"}}}`,
+			wantPath: "README😀.md",
+		},
+		{
+			name:     "valid lowercase surrogate pair",
+			raw:      `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\ud800\udc00.md"}}}`,
+			wantPath: "README\U00010000.md",
+		},
+		{
+			name:     "escaped backslash before ud800",
+			raw:      `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\\ud800.md"}}}`,
+			wantPath: `README\ud800.md`,
+		},
+		{
+			name:     "double escaped backslash before udcff",
+			raw:      `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\\\\udcff.md"}}}`,
+			wantPath: `README\\udcff.md`,
+		},
+		{
+			name:     "non-surrogate boundary escapes",
+			raw:      `{"cwd":"/repo","toolCall":{"name":"write_file","args":{"Path":"README\ud7ff\ue000.md"}}}`,
+			wantPath: "README\uD7FF\uE000.md",
+		},
+	}
+	for _, tc := range accepted {
+		call, err := ParseCall([]byte(tc.raw))
+		if err != nil {
+			t.Fatalf("%s: ParseCall rejected %s: %v", tc.name, tc.raw, err)
+		}
+		targets, err := call.EditTargets()
+		if err != nil || !slices.Equal(targets, []string{tc.wantPath}) {
+			t.Errorf("%s: EditTargets = %v (err %v), want [%q]", tc.name, targets, err, tc.wantPath)
 		}
 	}
 }

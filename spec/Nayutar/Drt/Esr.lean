@@ -322,18 +322,111 @@ private def dispositionName : RetryDisposition → String
   | .retryCAS => "retry_cas"
   | .reReadOnIndeterminate => "re_read_on_indeterminate"
 
-private def insertCondSorted (p : String × Condition) : List (String × Condition) → List (String × Condition)
+private def hasKey {α : Type} (k : String) : List (String × α) → Bool
+  | [] => false
+  | (k', _) :: rest => k' == k || hasKey k rest
+
+private def dedupLast {α : Type} : List (String × α) → List (String × α)
+  | [] => []
+  | (k, v) :: rest =>
+    let tail := dedupLast rest
+    if hasKey k tail then tail else (k, v) :: tail
+
+private def insertPairSorted {α : Type} (p : String × α) : List (String × α) → List (String × α)
   | [] => [p]
   | q :: qs =>
     if Esr.strLt p.1 q.1 then p :: q :: qs
-    else q :: insertCondSorted p qs
+    else q :: insertPairSorted p qs
 
-private def sortConds : List (String × Condition) → List (String × Condition)
+private def sortPairs {α : Type} : List (String × α) → List (String × α)
   | [] => []
-  | p :: ps => insertCondSorted p (sortConds ps)
+  | p :: ps => insertPairSorted p (sortPairs ps)
+
+private def canonPairs {α : Type} (xs : List (String × α)) : List (String × α) :=
+  sortPairs (dedupLast xs)
+
+private def pathLt : List String → List String → Bool
+  | [], [] => false
+  | [], _ :: _ => true
+  | _ :: _, [] => false
+  | a :: as, b :: bs =>
+    if a == b then pathLt as bs
+    else Esr.strLt a b
+
+private def insertPathSorted (p : List String) : List (List String) → List (List String)
+  | [] => [p]
+  | q :: qs =>
+    if pathLt p q then p :: q :: qs
+    else q :: insertPathSorted p qs
+
+private def sortPaths : List (List String) → List (List String)
+  | [] => []
+  | p :: ps => insertPathSorted p (sortPaths ps)
+
+private def pathToJson (p : List String) : Json :=
+  Json.arr (p.map toJson).toArray
+
+private def pathsToJson (ps : List (List String)) : Json :=
+  Json.arr ((sortPaths ps).map pathToJson).toArray
+
+private def rawPathsToJson (ps : List (List String)) : Json :=
+  Json.arr (ps.map pathToJson).toArray
+
+private def kvToJson (p : String × String) : Json :=
+  Json.mkObj [
+    ("key", toJson p.1),
+    ("value", toJson p.2)
+  ]
+
+private def refEntryToJson (p : String × (String × String)) : Json :=
+  Json.mkObj [
+    ("key", toJson p.1),
+    ("kind", toJson p.2.1),
+    ("name", toJson p.2.2)
+  ]
+
+private def mountEntryToJson (p : String × Mount) : Json :=
+  Json.mkObj [
+    ("key", toJson p.1),
+    ("source", toJson p.2.source),
+    ("destination", toJson p.2.destination),
+    ("mount_type", toJson p.2.mountType),
+    ("options", Json.arr (p.2.options.map toJson).toArray)
+  ]
+
+private def optNatToJson : Option Nat → Json
+  | none => Json.null
+  | some n => toJson n
+
+private def templateToJson (t : ContainerTemplate) : Json :=
+  Json.mkObj [
+    ("image", toJson t.image),
+    ("command", Json.arr (t.command.map toJson).toArray),
+    ("args", Json.arr (t.args.map toJson).toArray),
+    ("env", Json.arr ((canonPairs t.env).map kvToJson).toArray),
+    ("mounts", Json.arr ((canonPairs t.mounts).map mountEntryToJson).toArray),
+    ("working_dir", toJson t.workingDir),
+    ("restart", toJson t.restart),
+    ("stop_grace_ms", optNatToJson t.stopGraceMs),
+    ("backoff_base_ms", optNatToJson t.backoffBaseMs),
+    ("backoff_max_ms", optNatToJson t.backoffMaxMs),
+    ("backoff_reset_ms", optNatToJson t.backoffResetMs)
+  ]
+
+private def optTemplateToJson : Option ContainerTemplate → Json
+  | none => Json.null
+  | some t => templateToJson t
 
 private def condEntryToJson (p : String × Condition) : Json :=
   Json.mkObj [
+    ("name", toJson p.1),
+    ("state", toJson p.2.state),
+    ("reason", toJson p.2.reason)
+  ]
+
+private def statusOpToJson (p : String × Condition) : Json :=
+  Json.mkObj [
+    ("op_kind", toJson "set"),
     ("name", toJson p.1),
     ("state", toJson p.2.state),
     ("reason", toJson p.2.reason)
@@ -355,17 +448,26 @@ private def workloadStatusToJson : Option WorkloadStatus → Json
       ("desired_units", toJson ws.desiredUnits),
       ("current_units", toJson ws.currentUnits),
       ("ready_units", toJson ws.readyUnits),
-      ("conditions", Json.arr ((sortConds ws.conditions).map condEntryToJson).toArray)
+      ("conditions", Json.arr ((canonPairs ws.conditions).map condEntryToJson).toArray)
     ]
+
+private def reconcileErrorClass (msg : String) : String :=
+  if msg.startsWith "invalid tenant " then "invalid_tenant"
+  else if msg.startsWith "invalid workload name " || msg.startsWith "invalid unit name " then "invalid_name"
+  else "other"
 
 private def actionToJson (scope : ControllerScope) (act : Action) : Json :=
   let hasSpec := act.kind == .apply || act.kind == .prune
+  let req := act.toRequest
   let unitOwner : List String := match act.unitSpec with
     | some us => us.owner
     | none => []
-  let unitImage : String := match act.unitSpec with
-    | some us => us.template.image
-    | none => ""
+  let unitTemplate : Option ContainerTemplate := match act.unitSpec with
+    | some us => some us.template
+    | none => none
+  let unitRefs : List (String × (String × String)) := match act.unitSpec with
+    | some us => canonPairs us.refs
+    | none => []
   Json.mkObj [
     ("kind", toJson (actionKindName act.kind)),
     ("tenant", toJson act.tenant),
@@ -375,21 +477,26 @@ private def actionToJson (scope : ControllerScope) (act : Action) : Json :=
     ("expected_rev", toJson act.expectedRev),
     ("has_spec", toJson hasSpec),
     ("unit_owner", Json.arr (unitOwner.map toJson).toArray),
-    ("unit_image", toJson unitImage),
+    ("unit_template", optTemplateToJson unitTemplate),
+    ("unit_refs", Json.arr (unitRefs.map refEntryToJson).toArray),
+    ("leaf_paths", pathsToJson req.leafPaths),
+    ("projection_error", toJson ""),
+    ("status_paths", rawPathsToJson req.statusPaths),
     ("placement", placementToJson act.placement),
     ("workload_status", workloadStatusToJson act.workloadStatus),
-    ("status_ops", Json.arr (act.statusOps.map condEntryToJson).toArray),
-    ("in_scope", toJson (inScope scope act.toRequest))
+    ("status_ops", Json.arr (act.statusOps.map statusOpToJson).toArray),
+    ("in_scope", toJson (inScope scope req))
   ]
 
 private def evalOp : DrtOp → Json
   | .reconcileWorkload snap =>
     let scope := workloadControllerScope [snap.tenant]
     match reconcileWorkload snap with
-    | .error _ =>
+    | .error msg =>
       Json.mkObj [
         ("op", toJson "reconcile_workload"),
         ("ok", toJson false),
+        ("error_class", toJson (reconcileErrorClass msg)),
         ("disposition", toJson ""),
         ("actions", Json.arr #[])
       ]
@@ -397,16 +504,18 @@ private def evalOp : DrtOp → Json
       Json.mkObj [
         ("op", toJson "reconcile_workload"),
         ("ok", toJson true),
+        ("error_class", toJson ""),
         ("disposition", toJson ""),
         ("actions", Json.arr (acts.map (actionToJson scope)).toArray)
       ]
   | .reconcilePlacement snap =>
     let scope := unitPlacementControllerScope [snap.tenant]
     match reconcilePlacement snap with
-    | .error _ =>
+    | .error msg =>
       Json.mkObj [
         ("op", toJson "reconcile_placement"),
         ("ok", toJson false),
+        ("error_class", toJson (reconcileErrorClass msg)),
         ("disposition", toJson ""),
         ("actions", Json.arr #[])
       ]
@@ -414,6 +523,7 @@ private def evalOp : DrtOp → Json
       Json.mkObj [
         ("op", toJson "reconcile_placement"),
         ("ok", toJson true),
+        ("error_class", toJson ""),
         ("disposition", toJson ""),
         ("actions", Json.arr (acts.map (actionToJson scope)).toArray)
       ]
@@ -421,6 +531,7 @@ private def evalOp : DrtOp → Json
     Json.mkObj [
       ("op", toJson "in_scope"),
       ("ok", toJson (inScope scopeW.resolve req)),
+      ("error_class", toJson ""),
       ("disposition", toJson ""),
       ("actions", Json.arr #[])
     ]
@@ -428,6 +539,7 @@ private def evalOp : DrtOp → Json
     Json.mkObj [
       ("op", toJson "scopes_disjoint"),
       ("ok", toJson (scopesDisjoint scopeA.resolve scopeB.resolve)),
+      ("error_class", toJson ""),
       ("disposition", toJson ""),
       ("actions", Json.arr #[])
     ]
@@ -435,6 +547,7 @@ private def evalOp : DrtOp → Json
     Json.mkObj [
       ("op", toJson "decide_retry"),
       ("ok", toJson true),
+      ("error_class", toJson ""),
       ("disposition", toJson (dispositionName (decideRetry errClass))),
       ("actions", Json.arr #[])
     ]

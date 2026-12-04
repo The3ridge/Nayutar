@@ -1,6 +1,7 @@
 package policy
 
 import (
+	"errors"
 	"fmt"
 	"strings"
 )
@@ -101,6 +102,9 @@ func (e *Env) repoRootOf(target string) string {
 func (e *Env) CheckEditedPath(raw string, run Run) string {
 	lexical := e.lexicalAbs(raw)
 	resolved, err := e.realpath(lexical)
+	if errors.Is(err, errEmbeddedNul) {
+		return fmt.Sprintf("post_edit_checks: target path %s could not be safely resolved.", raw)
+	}
 	if err != nil {
 		resolved = lexical
 	}
