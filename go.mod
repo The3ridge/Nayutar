@@ -5,7 +5,7 @@ go 1.27.3
 require (
 	github.com/Kaikei-e/LKAL v0.2.0
 	github.com/anishathalye/porcupine v1.3.1
-	github.com/cedar-policy/cedar-go v1.9.3
+	github.com/cedar-policy/cedar-go v1.9.4
 	github.com/containerd/containerd/v2 v2.3.7
 	github.com/containerd/errdefs v1.0.0
 	github.com/opencontainers/go-digest v1.0.0
