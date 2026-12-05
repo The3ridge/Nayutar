@@ -244,7 +244,7 @@ jobs:
           cache: true
 
       - name: Vet store, liveness, resource and wire packages with etcd tag
-        run: go vet -tags etcd ./core/store/... ./core/liveness/... ./core/resource/... ./core/wire/...
+        run: go vet -tags etcd ./core/store/... ./core/liveness/... ./core/resource/... ./core/wire/... ./core/controller/...
 
       - name: Install etcd
         env:
@@ -264,7 +264,7 @@ jobs:
       - name: Run the store contract, linearizability checks, node registry, resource objects and wire handler against etcd with race detector
         env:
           NAYUTAR_ETCD_BIN: ${{ runner.temp }}/etcd/etcd
-        run: go test -race -count=1 -tags etcd ./core/store/... ./core/liveness/ ./core/resource/ ./core/wire/
+        run: go test -race -count=1 -tags etcd ./core/store/... ./core/liveness/ ./core/resource/ ./core/wire/ ./core/controller/
 
   node-containerd:
     name: Direct containerd execution (node)

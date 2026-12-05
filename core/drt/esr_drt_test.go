@@ -176,6 +176,7 @@ type esrScopeWire struct {
 	Name            string                     `json:"name"`
 	ReadOnlySys     []string                   `json:"read_only_sys"`
 	PrimaryKinds    []esrGroupKindWire         `json:"primary_kinds"`
+	RefSourceKinds  []esrGroupKindWire         `json:"ref_source_kinds"`
 	Writes          []esrWritePermWire         `json:"writes"`
 	OwnershipScopes []esrOwnershipEntryWire    `json:"ownership_scopes"`
 	StatusPrefixes  []esrStatusPrefixEntryWire `json:"status_prefixes"`
@@ -533,6 +534,10 @@ func toControllerPlacementSnap(w esrPlacementSnapWire) (controller.PlacementSnap
 }
 
 func toControllerScope(w esrScopeWire) (controller.ControllerScope, error) {
+	return toControllerScopeWithMode(w, false, false)
+}
+
+func toControllerScopeWithMode(w esrScopeWire, firstWinsOwn, firstWinsStatus bool) (controller.ControllerScope, error) {
 	switch w.Preset {
 	case "workload":
 		return controller.WorkloadControllerScope(w.Tenants...), nil
@@ -546,6 +551,10 @@ func toControllerScope(w esrScopeWire) (controller.ControllerScope, error) {
 		pks := make([]controller.GroupKind, len(w.PrimaryKinds))
 		for i, gk := range w.PrimaryKinds {
 			pks[i] = controller.GroupKind{Group: gk.Group, Kind: gk.Kind}
+		}
+		rsks := make([]controller.GroupKind, len(w.RefSourceKinds))
+		for i, gk := range w.RefSourceKinds {
+			rsks[i] = controller.GroupKind{Group: gk.Group, Kind: gk.Kind}
 		}
 		writes := make([]controller.WritePerm, len(w.Writes))
 		for i, wp := range w.Writes {
@@ -574,7 +583,12 @@ func toControllerScope(w esrScopeWire) (controller.ControllerScope, error) {
 				)
 				switch r.MatchKind {
 				case "root":
-					rule, err = ownership.NewRootRule(perms)
+					rule = ownership.Rule{
+						Match:  ownership.MatchRoot,
+						Prefix: ownership.Path(slices.Clone(r.PrefixPath)),
+						Perms:  perms,
+					}
+					err = rule.Validate()
 				case "exact":
 					rule, err = ownership.NewExactRule(ownership.Path(slices.Clone(r.PrefixPath)), perms)
 				case "subtree":
@@ -591,7 +605,9 @@ func toControllerScope(w esrScopeWire) (controller.ControllerScope, error) {
 			if err != nil {
 				return controller.ControllerScope{}, err
 			}
-			ownScopes[gk] = sc
+			if _, exists := ownScopes[gk]; !firstWinsOwn || !exists {
+				ownScopes[gk] = sc
+			}
 		}
 		statusPfxs := make(map[controller.GroupKind][]ownership.Path, len(w.StatusPrefixes))
 		for _, entry := range w.StatusPrefixes {
@@ -600,13 +616,16 @@ func toControllerScope(w esrScopeWire) (controller.ControllerScope, error) {
 			for i, p := range entry.Prefixes {
 				pfxs[i] = ownership.Path(slices.Clone(p))
 			}
-			statusPfxs[gk] = pfxs
+			if _, exists := statusPfxs[gk]; !firstWinsStatus || !exists {
+				statusPfxs[gk] = pfxs
+			}
 		}
 		return controller.ControllerScope{
 			Name:            w.Name,
 			Tenants:         slices.Clone(w.Tenants),
 			ReadOnlySys:     sys,
 			PrimaryKinds:    pks,
+			RefSourceKinds:  rsks,
 			Writes:          writes,
 			OwnershipScopes: ownScopes,
 			StatusPrefixes:  statusPfxs,
@@ -1012,6 +1031,28 @@ func genEsrRefs(rng *rand.Rand) []esrRefEntryWire {
 	return out
 }
 
+func esrMaxWorkloadName() string {
+	return strings.Repeat("a", 59)
+}
+
+func esrMaxMultiLabelWorkloadName() string {
+	return strings.Repeat("a", 29) + "." + strings.Repeat("b", 29)
+}
+
+func esrWorkloadName60() string {
+	return strings.Repeat("a", 60)
+}
+
+func esrWorkloadName250() string {
+	return strings.Repeat("a", 60) + "." + strings.Repeat("b", 60) + "." +
+		strings.Repeat("c", 60) + "." + strings.Repeat("d", 60) + ".123456"
+}
+
+func esrWorkloadName251() string {
+	return strings.Repeat("a", 60) + "." + strings.Repeat("b", 60) + "." +
+		strings.Repeat("c", 60) + "." + strings.Repeat("d", 60) + ".1234567"
+}
+
 func esrLongWorkloadName() string {
 	return strings.Repeat("a", 60) + "." + strings.Repeat("b", 60) + "." +
 		strings.Repeat("c", 60) + "." + strings.Repeat("d", 60) + ".12345678"
@@ -1023,7 +1064,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	replicas := int64(rng.IntN(4))
 	tmpl := genEsrValidTemplate(rng)
 	refs := genEsrRefs(rng)
-	gen := int64(1 + rng.IntN(5))
+	gen := int64(rng.IntN(6))
 	rev := int64(1 + rng.IntN(20))
 	owner := []string{work.QualifiedWorkload, wlName}
 
@@ -1104,11 +1145,86 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 		hasStatus = false
 	case "wl_long_name_bad_child_unit":
 		wlName = esrLongWorkloadName()
-		owner = []string{work.QualifiedWorkload, wlName}
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
 		refs = []esrRefEntryWire{}
 		hasStatus = false
+	case "wl_boundary_59b_name":
+		wlName = esrMaxWorkloadName()
+		owner = []string{work.QualifiedWorkload, wlName}
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		refs = []esrRefEntryWire{}
+		units = []esrUnitItemWire{{
+			Name:       controller.UnitName(wlName, 999),
+			Generation: 1,
+			Revision:   8,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: tmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
+		}}
+		hasStatus = false
+	case "wl_boundary_251b_ok":
+		wlName = esrWorkloadName251()
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		refs = []esrRefEntryWire{}
+		hasStatus = false
+	case "wl_dup_mount_invalid_then_valid":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		tmpl.Mounts = []esrMountEntryWire{
+			{Key: "m", Source: "", Destination: "/data", Options: []string{}},
+			{Key: "m", Source: "/host/s", Destination: "/data", MountType: "bind", Options: []string{"ro"}},
+		}
+		refs = []esrRefEntryWire{}
+		hasStatus = false
+	case "wl_dup_mount_valid_then_invalid":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		tmpl.Mounts = []esrMountEntryWire{
+			{Key: "m", Source: "/host/s", Destination: "/data", MountType: "bind", Options: []string{}},
+			{Key: "m", Source: "", Destination: "/data", Options: []string{}},
+		}
+		refs = []esrRefEntryWire{}
+		hasStatus = false
+	case "wl_dup_env_and_refs_last_wins":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		tmpl.Env = []esrKVWire{
+			{Key: "ENV", Value: "old"},
+			{Key: "ENV", Value: "new"},
+		}
+		refs = []esrRefEntryWire{
+			{Key: "cfg", Kind: "configmap", Name: "old-cfg"},
+			{Key: "cfg", Kind: "configmap", Name: "new-cfg"},
+		}
+		hasStatus = false
+	case "wl_dup_cond_last_wins":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		refs = []esrRefEntryWire{}
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   4,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: tmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
+		}}
+		hasStatus = true
+		wlStatus = esrWorkloadStatusWire{
+			ObservedGeneration: gen,
+			DesiredUnits:       1,
+			CurrentUnits:       1,
+			ReadyUnits:         1,
+			Conditions: []esrCondWire{
+				{Name: "Ready", State: "false", Reason: "Reconciling"},
+				{Name: "Ready", State: "true", Reason: "Available"},
+				{Name: "Progressing", State: "true", Reason: "Reconciling"},
+				{Name: "Progressing", State: "false", Reason: "Settled"},
+			},
+		}
 	case "wl_stale_bad_foreign_unit":
 		replicas = 0
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
@@ -1150,6 +1266,66 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 			},
 			Status:    esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
 			HasStatus: true,
+		}}
+		hasStatus = false
+	case "wl_generation_zero":
+		gen = 0
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		refs = []esrRefEntryWire{}
+		hasStatus = false
+	case "wl_prune_retired_and_modified":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v2")
+		tmpl.Env = []esrKVWire{{Key: "KEEP", Value: "1"}}
+		tmpl.Mounts = []esrMountEntryWire{
+			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}},
+		}
+		refs = []esrRefEntryWire{{Key: "cfg", Kind: "configmap", Name: "app-cfg"}}
+		oldTmpl := defaultEsrTemplate("registry.local/app:v1")
+		oldTmpl.Command = []string{"/bin/old"}
+		oldTmpl.Args = []string{"--legacy"}
+		oldTmpl.WorkingDir = "/legacy"
+		oldTmpl.Env = []esrKVWire{{Key: "KEEP", Value: "1"}, {Key: "OLD", Value: "1"}}
+		oldTmpl.Mounts = []esrMountEntryWire{
+			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{"ro"}},
+			{Key: "extra", Source: "/var/tmp", Destination: "/tmp", MountType: "bind", Options: []string{}},
+		}
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   7,
+			Spec: esrUnitSpecWire{
+				Owner:    owner,
+				Template: oldTmpl,
+				Refs: []esrRefEntryWire{
+					{Key: "cfg", Kind: "configmap", Name: "app-cfg"},
+					{Key: "oldref", Kind: "configmap", Name: "old"},
+				},
+			},
+			Status:    esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus: true,
+		}}
+		hasStatus = false
+	case "wl_dup_mount_shadowed_options_apply":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v2")
+		tmpl.Mounts = []esrMountEntryWire{
+			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}},
+		}
+		refs = []esrRefEntryWire{}
+		oldTmpl := defaultEsrTemplate("registry.local/app:v1")
+		oldTmpl.Mounts = []esrMountEntryWire{
+			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{"ro"}},
+			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}},
+		}
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   7,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: oldTmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
 		}}
 		hasStatus = false
 	case "wl_update_apply":
@@ -1412,6 +1588,15 @@ func genPlacementOp(rng *rand.Rand, profile string) esrOp {
 		nodes = []esrNodeCandidateWire{
 			{Name: "node-b", State: "ready", Evictable: false},
 		}
+	case "pl_dup_cond_last_wins":
+		unit.Spec.Placement = &esrPlacementWire{Node: "node-a", Epoch: 2}
+		unit.Status.Conditions = []esrCondWire{
+			{Name: "Scheduled", State: "false", Reason: "Unschedulable"},
+			{Name: "Scheduled", State: "true", Reason: "Placed"},
+			{Name: "Evicted", State: "true", Reason: "NodeEvicted"},
+			{Name: "Evicted", State: "false", Reason: "Healthy"},
+		}
+		nodes = []esrNodeCandidateWire{{Name: "node-a", State: "ready", Evictable: false}}
 	default:
 		if chance(rng, 50) {
 			unit.Spec.Template = genEsrValidTemplate(rng)
@@ -1465,12 +1650,22 @@ func genPlacementOp(rng *rand.Rand, profile string) esrOp {
 	}
 }
 
+func esrSpecPathOfLen(n int) []string {
+	p := make([]string, n)
+	p[0] = "spec"
+	for i := 1; i < n; i++ {
+		p[i] = "a"
+	}
+	return p
+}
+
 func makeWorkloadScopeWire(tenants ...string) esrScopeWire {
 	return esrScopeWire{
 		Preset:          "workload",
 		Tenants:         tenants,
 		ReadOnlySys:     []string{},
 		PrimaryKinds:    []esrGroupKindWire{},
+		RefSourceKinds:  []esrGroupKindWire{},
 		Writes:          []esrWritePermWire{},
 		OwnershipScopes: []esrOwnershipEntryWire{},
 		StatusPrefixes:  []esrStatusPrefixEntryWire{},
@@ -1483,19 +1678,24 @@ func makePlacementScopeWire(tenants ...string) esrScopeWire {
 		Tenants:         tenants,
 		ReadOnlySys:     []string{},
 		PrimaryKinds:    []esrGroupKindWire{},
+		RefSourceKinds:  []esrGroupKindWire{},
 		Writes:          []esrWritePermWire{},
 		OwnershipScopes: []esrOwnershipEntryWire{},
 		StatusPrefixes:  []esrStatusPrefixEntryWire{},
 	}
 }
 
-func makeCustomScopeWire(name string, tenants []string, primary []esrGroupKindWire, writes []esrWritePermWire, own []esrOwnershipEntryWire, status []esrStatusPrefixEntryWire) esrScopeWire {
+func makeCustomScopeWire(name string, tenants []string, primary, refSources []esrGroupKindWire, writes []esrWritePermWire, own []esrOwnershipEntryWire, status []esrStatusPrefixEntryWire) esrScopeWire {
+	if refSources == nil {
+		refSources = []esrGroupKindWire{}
+	}
 	return esrScopeWire{
 		Preset:          "custom",
 		Name:            name,
 		Tenants:         tenants,
 		ReadOnlySys:     []string{},
 		PrimaryKinds:    primary,
+		RefSourceKinds:  refSources,
 		Writes:          writes,
 		OwnershipScopes: own,
 		StatusPrefixes:  status,
@@ -1505,10 +1705,13 @@ func makeCustomScopeWire(name string, tenants []string, primary []esrGroupKindWi
 func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 	wlScope := makeWorkloadScopeWire("acme")
 	plScope := makePlacementScopeWire("acme")
+	wlGK := esrGroupKindWire{Group: work.GroupWork, Kind: work.KindWorkload}
+	unitGK := esrGroupKindWire{Group: work.GroupWork, Kind: work.KindUnit}
 	noDeleteScope := makeCustomScopeWire(
 		"no-delete",
 		[]string{"acme"},
-		[]esrGroupKindWire{{Group: work.GroupWork, Kind: work.KindUnit}},
+		[]esrGroupKindWire{unitGK},
+		[]esrGroupKindWire{},
 		[]esrWritePermWire{
 			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"},
 			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "prune"},
@@ -1523,7 +1726,8 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 	rootScope := makeCustomScopeWire(
 		"root-spec",
 		[]string{"acme"},
-		[]esrGroupKindWire{{Group: work.GroupWork, Kind: work.KindUnit}},
+		[]esrGroupKindWire{unitGK},
+		[]esrGroupKindWire{},
 		[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
 		[]esrOwnershipEntryWire{{
 			Group: work.GroupWork,
@@ -1536,6 +1740,7 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 		"bad-group-primary",
 		[]string{"acme"},
 		[]esrGroupKindWire{{Group: "BAD_GROUP", Kind: work.KindUnit}},
+		[]esrGroupKindWire{{Group: "BAD_GROUP", Kind: work.KindUnit}},
 		[]esrWritePermWire{},
 		[]esrOwnershipEntryWire{},
 		[]esrStatusPrefixEntryWire{},
@@ -1544,11 +1749,97 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 		"bad-kind-primary",
 		[]string{"acme"},
 		[]esrGroupKindWire{{Group: work.GroupWork, Kind: "BAD_KIND"}},
+		[]esrGroupKindWire{{Group: work.GroupWork, Kind: "BAD_KIND"}},
 		[]esrWritePermWire{},
 		[]esrOwnershipEntryWire{},
 		[]esrStatusPrefixEntryWire{},
 	)
+	customUnitRefScope := makeCustomScopeWire(
+		"custom-unit-ref-source",
+		[]string{"acme"},
+		[]esrGroupKindWire{wlGK, unitGK},
+		[]esrGroupKindWire{unitGK},
+		[]esrWritePermWire{},
+		[]esrOwnershipEntryWire{},
+		[]esrStatusPrefixEntryWire{},
+	)
+	customWlRefScope := makeCustomScopeWire(
+		"custom-wl-ref-source",
+		[]string{"acme"},
+		[]esrGroupKindWire{wlGK, unitGK},
+		[]esrGroupKindWire{wlGK},
+		[]esrWritePermWire{},
+		[]esrOwnershipEntryWire{},
+		[]esrStatusPrefixEntryWire{},
+	)
+	customRefNotPrimaryScope := makeCustomScopeWire(
+		"custom-ref-not-primary",
+		[]string{"acme"},
+		[]esrGroupKindWire{wlGK},
+		[]esrGroupKindWire{unitGK},
+		[]esrWritePermWire{},
+		[]esrOwnershipEntryWire{},
+		[]esrStatusPrefixEntryWire{},
+	)
+	emptyStatusPrefixScope := makeCustomScopeWire(
+		"empty-status-prefix",
+		[]string{"acme"},
+		[]esrGroupKindWire{unitGK},
+		[]esrGroupKindWire{},
+		[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "status", Verb: "patchStatus"}},
+		[]esrOwnershipEntryWire{},
+		[]esrStatusPrefixEntryWire{{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{}}}},
+	)
+	dupOwnDenyThenAllowScope := makeCustomScopeWire(
+		"dup-own-deny-then-allow",
+		[]string{"acme"},
+		[]esrGroupKindWire{unitGK},
+		[]esrGroupKindWire{},
+		[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
+		[]esrOwnershipEntryWire{
+			{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "placement"}, AllowDelete: true}}},
+			{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}}},
+		},
+		[]esrStatusPrefixEntryWire{},
+	)
+	dupOwnAllowThenDenyScope := makeCustomScopeWire(
+		"dup-own-allow-then-deny",
+		[]string{"acme"},
+		[]esrGroupKindWire{unitGK},
+		[]esrGroupKindWire{},
+		[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
+		[]esrOwnershipEntryWire{
+			{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}}},
+			{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "placement"}, AllowDelete: true}}},
+		},
+		[]esrStatusPrefixEntryWire{},
+	)
+	dupStatusDenyThenAllowScope := makeCustomScopeWire(
+		"dup-status-deny-then-allow",
+		[]string{"acme"},
+		[]esrGroupKindWire{unitGK},
+		[]esrGroupKindWire{},
+		[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "status", Verb: "patchStatus"}},
+		[]esrOwnershipEntryWire{},
+		[]esrStatusPrefixEntryWire{
+			{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{"status", "phase"}}},
+			{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{"status", "condition", "Scheduled"}}},
+		},
+	)
+	dupStatusAllowThenDenyScope := makeCustomScopeWire(
+		"dup-status-allow-then-deny",
+		[]string{"acme"},
+		[]esrGroupKindWire{unitGK},
+		[]esrGroupKindWire{},
+		[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "status", Verb: "patchStatus"}},
+		[]esrOwnershipEntryWire{},
+		[]esrStatusPrefixEntryWire{
+			{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{"status", "condition", "Scheduled"}}},
+			{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{"status", "phase"}}},
+		},
+	)
 
+	wlObj := esrObjRefWire{Group: work.GroupWork, Kind: work.KindWorkload, Name: "web"}
 	unitObj := esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}
 	cmObj := esrObjRefWire{Group: keyspace.CoreGroup, Kind: work.KindConfigMap, Name: "app-cfg"}
 	emptyObj := esrObjRefWire{}
@@ -1579,6 +1870,31 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 	case "scope_ref_proof_ok":
 		return mk(wlScope, esrRequestWire{
 			Tenant: "acme", Object: cmObj, Entrance: "none", Verb: "get",
+			RefProof: &esrRefProofWire{Source: wlObj, BackRefPresent: true, SourceRefsTarget: true},
+		})
+	case "scope_ref_proof_unit_source":
+		return mk(wlScope, esrRequestWire{
+			Tenant: "acme", Object: cmObj, Entrance: "none", Verb: "get",
+			RefProof: &esrRefProofWire{Source: unitObj, BackRefPresent: true, SourceRefsTarget: true},
+		})
+	case "scope_custom_ref_source_ok":
+		return mk(customUnitRefScope, esrRequestWire{
+			Tenant: "acme", Object: cmObj, Entrance: "none", Verb: "get",
+			RefProof: &esrRefProofWire{Source: unitObj, BackRefPresent: true, SourceRefsTarget: true},
+		})
+	case "scope_custom_ref_source_not_listed":
+		return mk(customWlRefScope, esrRequestWire{
+			Tenant: "acme", Object: cmObj, Entrance: "none", Verb: "get",
+			RefProof: &esrRefProofWire{Source: unitObj, BackRefPresent: true, SourceRefsTarget: true},
+		})
+	case "scope_custom_ref_source_not_primary":
+		return mk(customRefNotPrimaryScope, esrRequestWire{
+			Tenant: "acme", Object: cmObj, Entrance: "none", Verb: "get",
+			RefProof: &esrRefProofWire{Source: unitObj, BackRefPresent: true, SourceRefsTarget: true},
+		})
+	case "scope_ref_proof_placement_denied":
+		return mk(plScope, esrRequestWire{
+			Tenant: "acme", Object: cmObj, Entrance: "none", Verb: "get",
 			RefProof: &esrRefProofWire{Source: unitObj, BackRefPresent: true, SourceRefsTarget: true},
 		})
 	case "scope_ref_proof_missing":
@@ -1586,12 +1902,12 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 	case "scope_ref_proof_no_backref":
 		return mk(wlScope, esrRequestWire{
 			Tenant: "acme", Object: cmObj, Entrance: "none", Verb: "get",
-			RefProof: &esrRefProofWire{Source: unitObj, BackRefPresent: false, SourceRefsTarget: true},
+			RefProof: &esrRefProofWire{Source: wlObj, BackRefPresent: false, SourceRefsTarget: true},
 		})
 	case "scope_ref_proof_no_spec_ref":
 		return mk(wlScope, esrRequestWire{
 			Tenant: "acme", Object: cmObj, Entrance: "none", Verb: "get",
-			RefProof: &esrRefProofWire{Source: unitObj, BackRefPresent: true, SourceRefsTarget: false},
+			RefProof: &esrRefProofWire{Source: wlObj, BackRefPresent: true, SourceRefsTarget: false},
 		})
 	case "scope_ref_proof_non_primary_source":
 		return mk(wlScope, esrRequestWire{
@@ -1602,7 +1918,7 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 		return mk(wlScope, esrRequestWire{
 			Tenant: "acme", Object: cmObj, Entrance: "none", Verb: "get",
 			RefProof: &esrRefProofWire{
-				Source:           esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: "BAD_SOURCE"},
+				Source:           esrObjRefWire{Group: work.GroupWork, Kind: work.KindWorkload, Name: "BAD_SOURCE"},
 				BackRefPresent:   true,
 				SourceRefsTarget: true,
 			},
@@ -1611,7 +1927,7 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 		return mk(wlScope, esrRequestWire{
 			Tenant: "acme", Object: cmObj, Entrance: "none", Verb: "get",
 			RefProof: &esrRefProofWire{
-				Source:           esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: "BAD_SOURCE"},
+				Source:           esrObjRefWire{Group: work.GroupWork, Kind: work.KindWorkload, Name: "BAD_SOURCE"},
 				BackRefPresent:   false,
 				SourceRefsTarget: true,
 			},
@@ -1664,6 +1980,16 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
 			LeafPaths: [][]string{{"spec", "template", "$x"}},
 		})
+	case "scope_leaf_max_depth_ok":
+		return mk(rootScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
+			LeafPaths: [][]string{esrSpecPathOfLen(ownership.MaxPathDepth + 1)},
+		})
+	case "scope_leaf_max_depth_exceeded":
+		return mk(rootScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
+			LeafPaths: [][]string{esrSpecPathOfLen(ownership.MaxPathDepth + 2)},
+		})
 	case "scope_spec_apply_cross_denied":
 		return mk(wlScope, esrRequestWire{
 			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
@@ -1695,10 +2021,62 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 			Tenant: "acme", Object: unitObj, Entrance: "status", Verb: "patchStatus",
 			StatusPaths: [][]string{{"status", "phase"}},
 		})
+	case "scope_status_empty_prefix_denied":
+		return mk(emptyStatusPrefixScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "status", Verb: "patchStatus",
+			StatusPaths: [][]string{{"status", "phase"}},
+		})
+	case "scope_dup_gk_own_deny_then_allow":
+		return mk(dupOwnDenyThenAllowScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
+			LeafPaths: [][]string{{"spec", "template", "image"}},
+		})
+	case "scope_dup_gk_own_allow_then_deny":
+		return mk(dupOwnAllowThenDenyScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
+			LeafPaths: [][]string{{"spec", "template", "image"}},
+		})
+	case "scope_dup_gk_status_deny_then_allow":
+		return mk(dupStatusDenyThenAllowScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "status", Verb: "patchStatus",
+			StatusPaths: [][]string{{"status", "condition", "Scheduled"}},
+		})
+	case "scope_dup_gk_status_allow_then_deny":
+		return mk(dupStatusAllowThenDenyScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "status", Verb: "patchStatus",
+			StatusPaths: [][]string{{"status", "condition", "Scheduled"}},
+		})
+	case "scope_boundary_59b_idx999_ok":
+		return mk(wlScope, esrRequestWire{
+			Tenant:    "acme",
+			Object:    esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: controller.UnitName(esrMaxWorkloadName(), 999)},
+			Entrance:  "spec",
+			Verb:      "apply",
+			LeafPaths: [][]string{{"spec", "owner"}, {"spec", "template", "image"}},
+		})
+	case "scope_boundary_250b_idx99_ok":
+		return mk(wlScope, esrRequestWire{
+			Tenant:    "acme",
+			Object:    esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: controller.UnitName(esrWorkloadName250(), 99)},
+			Entrance:  "spec",
+			Verb:      "apply",
+			LeafPaths: [][]string{{"spec", "owner"}, {"spec", "template", "image"}},
+		})
+	case "scope_boundary_250b_idx100_denied":
+		return mk(wlScope, esrRequestWire{
+			Tenant:    "acme",
+			Object:    esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: controller.UnitName(esrWorkloadName250(), 100)},
+			Entrance:  "spec",
+			Verb:      "apply",
+			LeafPaths: [][]string{{"spec", "owner"}, {"spec", "template", "image"}},
+		})
 	default:
 		sc := wlScope
-		if chance(rng, 50) {
+		switch roll := rng.IntN(100); {
+		case roll < 45:
 			sc = plScope
+		case roll < 60:
+			sc = customUnitRefScope
 		}
 		verb := pick(rng, []string{"get", "list", "watch", "apply", "prune", "delete", "updateStatus", "patchStatus"})
 		ent := pick(rng, []string{"none", "spec", "status"})
@@ -1743,9 +2121,10 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 		var proof *esrRefProofWire
 		if verb == "get" && obj.Kind == work.KindConfigMap && chance(rng, 65) {
 			src := pick(rng, []esrObjRefWire{
+				wlObj,
 				unitObj,
 				cmObj,
-				{Group: work.GroupWork, Kind: work.KindUnit, Name: "BAD_SOURCE"},
+				{Group: work.GroupWork, Kind: work.KindWorkload, Name: "BAD_SOURCE"},
 			})
 			proof = &esrRefProofWire{
 				Source:           src,
@@ -1775,6 +2154,7 @@ func genScopesDisjointOp(rng *rand.Rand, profile string) esrOp {
 			Tenants:         []string{"acme"},
 			ReadOnlySys:     []string{},
 			PrimaryKinds:    []esrGroupKindWire{{Group: work.GroupWork, Kind: work.KindUnit}},
+			RefSourceKinds:  []esrGroupKindWire{},
 			Writes:          writes,
 			OwnershipScopes: own,
 			StatusPrefixes:  st,
@@ -1826,261 +2206,68 @@ func genScopesDisjointOp(rng *rand.Rand, profile string) esrOp {
 			[]esrOwnershipEntryWire{},
 			[]esrStatusPrefixEntryWire{{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{"status", "condition"}}}})
 		return esrOp{Op: "scopes_disjoint", ScopeA: &a, ScopeB: &pl}
+	case "disj_status_empty_prefix_vs_placement":
+		a := mkCustom("st-empty-vs-pl",
+			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "status", Verb: "patchStatus"}},
+			[]esrOwnershipEntryWire{},
+			[]esrStatusPrefixEntryWire{{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{}}}})
+		return esrOp{Op: "scopes_disjoint", ScopeA: &a, ScopeB: &pl}
+	case "disj_status_empty_prefix_vs_empty_prefix":
+		a := mkCustom("st-empty-a",
+			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "status", Verb: "patchStatus"}},
+			[]esrOwnershipEntryWire{},
+			[]esrStatusPrefixEntryWire{{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{}}}})
+		b := mkCustom("st-empty-b",
+			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "status", Verb: "patchStatus"}},
+			[]esrOwnershipEntryWire{},
+			[]esrStatusPrefixEntryWire{{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{}}}})
+		return esrOp{Op: "scopes_disjoint", ScopeA: &a, ScopeB: &b}
+	case "disj_dup_gk_own_last_wins_disjoint":
+		a := mkCustom("dup-own-disj",
+			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
+			[]esrOwnershipEntryWire{
+				{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "placement"}, AllowDelete: true}}},
+				{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}}},
+			},
+			[]esrStatusPrefixEntryWire{})
+		return esrOp{Op: "scopes_disjoint", ScopeA: &a, ScopeB: &pl}
+	case "disj_dup_gk_own_last_wins_overlap":
+		a := mkCustom("dup-own-ov",
+			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
+			[]esrOwnershipEntryWire{
+				{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}}},
+				{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "placement"}, AllowDelete: true}}},
+			},
+			[]esrStatusPrefixEntryWire{})
+		return esrOp{Op: "scopes_disjoint", ScopeA: &a, ScopeB: &pl}
+	case "disj_dup_gk_status_last_wins_disjoint":
+		a := mkCustom("dup-st-disj",
+			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "status", Verb: "patchStatus"}},
+			[]esrOwnershipEntryWire{},
+			[]esrStatusPrefixEntryWire{
+				{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{"status", "condition", "Scheduled"}}},
+				{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{"status", "phase"}}},
+			})
+		return esrOp{Op: "scopes_disjoint", ScopeA: &a, ScopeB: &pl}
+	case "disj_dup_gk_status_last_wins_overlap":
+		a := mkCustom("dup-st-ov",
+			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "status", Verb: "patchStatus"}},
+			[]esrOwnershipEntryWire{},
+			[]esrStatusPrefixEntryWire{
+				{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{"status", "phase"}}},
+				{Group: work.GroupWork, Kind: work.KindUnit, Prefixes: [][]string{{"status", "condition", "Scheduled"}}},
+			})
+		return esrOp{Op: "scopes_disjoint", ScopeA: &a, ScopeB: &pl}
 	default:
-		choices := []string{"disj_canonical", "disj_double_delete", "disj_overlap_spec", "disj_root_overlap", "disj_status_disjoint", "disj_status_overlap"}
+		choices := []string{
+			"disj_canonical", "disj_double_delete", "disj_overlap_spec",
+			"disj_root_overlap", "disj_status_disjoint", "disj_status_overlap",
+			"disj_status_empty_prefix_vs_placement", "disj_status_empty_prefix_vs_empty_prefix",
+			"disj_dup_gk_own_last_wins_disjoint", "disj_dup_gk_own_last_wins_overlap",
+			"disj_dup_gk_status_last_wins_disjoint", "disj_dup_gk_status_last_wins_overlap",
+		}
 		return genScopesDisjointOp(rng, pick(rng, choices))
 	}
-}
-
-func esrTemplateHasInvalidField(t esrTemplateWire) bool {
-	if t.Image == "" {
-		return true
-	}
-	if t.Restart != "" && t.Restart != "never" && t.Restart != "onFailure" && t.Restart != "always" {
-		return true
-	}
-	for _, m := range t.Mounts {
-		if m.Source == "" || m.Destination == "" {
-			return true
-		}
-	}
-	return false
-}
-
-func esrHasInvalidMountKey(t esrTemplateWire) bool {
-	for _, m := range t.Mounts {
-		if !ownership.ValidSeg(m.Key) {
-			return true
-		}
-	}
-	return false
-}
-
-func esrHasInvalidEnvOrRefKey(t esrTemplateWire, refs []esrRefEntryWire) bool {
-	for _, kv := range t.Env {
-		if !ownership.ValidSeg(kv.Key) {
-			return true
-		}
-	}
-	for _, r := range refs {
-		if !ownership.ValidSeg(r.Key) {
-			return true
-		}
-	}
-	return false
-}
-
-func esrTemplateHasOmittedLeafFields(t esrTemplateWire) bool {
-	return len(t.Command) > 0 || len(t.Args) > 0 || len(t.Mounts) > 0 ||
-		t.WorkingDir != "" || t.Restart != "" ||
-		t.StopGraceMs != nil || t.BackoffBaseMs != nil ||
-		t.BackoffMaxMs != nil || t.BackoffResetMs != nil
-}
-
-func esrRefMapsEqual(a, b map[string]lkal.Ref) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for k, v := range a {
-		if bv, ok := b[k]; !ok || !slices.Equal(v, bv) {
-			return false
-		}
-	}
-	return true
-}
-
-func esrWorkloadWouldEmitUnitSpecWrite(snap esrWorkloadSnapWire) bool {
-	if snap.Workload.Spec.Replicas <= 0 {
-		return false
-	}
-	ownerRef := lkal.Ref{work.QualifiedWorkload, snap.Workload.Name}
-	owned := make(map[string]controller.UnitItem, len(snap.Units))
-	for _, u := range snap.Units {
-		cu := toControllerUnitItem(u)
-		if slices.Equal(cu.Spec.Owner, ownerRef) {
-			owned[cu.Name] = cu
-		}
-	}
-	desiredTmpl := toWorkTemplate(snap.Workload.Spec.Template)
-	desiredRefs := toWorkRefs(snap.Workload.Spec.Refs)
-	for i := range int(snap.Workload.Spec.Replicas) {
-		uName := controller.UnitName(snap.Workload.Name, i)
-		existing, ok := owned[uName]
-		if !ok {
-			return true
-		}
-		if !slices.Equal(ownerRef, existing.Spec.Owner) ||
-			!esrRefMapsEqual(desiredRefs, existing.Spec.Refs) ||
-			!controller.TemplateEquivalent(desiredTmpl, existing.Spec.Template) {
-			return true
-		}
-	}
-	return false
-}
-
-func esrLeanIsEntranceSpecPath(p []string) bool {
-	if len(p) >= 2 && p[0] == "spec" {
-		return true
-	}
-	return len(p) == 3 && p[0] == "meta" && p[1] == "labels"
-}
-
-func esrPathMatchesPrefix(pfx, p []string) bool {
-	if len(pfx) > len(p) {
-		return false
-	}
-	return slices.Equal(pfx, p[:len(pfx)])
-}
-
-func esrResolveScopeRules(sc esrScopeWire, gk esrGroupKindWire) (primary []esrGroupKindWire, writes []esrWritePermWire, rules []esrScopeRuleWire, hasRules bool) {
-	switch sc.Preset {
-	case "workload":
-		primary = []esrGroupKindWire{
-			{Group: work.GroupWork, Kind: work.KindWorkload},
-			{Group: work.GroupWork, Kind: work.KindUnit},
-		}
-		writes = []esrWritePermWire{
-			{Group: work.GroupWork, Kind: work.KindWorkload, Entrance: "status", Verb: "updateStatus"},
-			{Group: work.GroupWork, Kind: work.KindWorkload, Entrance: "status", Verb: "patchStatus"},
-			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"},
-			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "prune"},
-			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "delete"},
-		}
-		if gk.Group == work.GroupWork && gk.Kind == work.KindUnit {
-			rules = []esrScopeRuleWire{
-				{MatchKind: "exact", PrefixPath: []string{"spec", "owner"}, AllowDelete: true},
-				{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true},
-				{MatchKind: "subtree", PrefixPath: []string{"spec", "refs"}, AllowDelete: true},
-			}
-			hasRules = true
-		}
-	case "placement":
-		primary = []esrGroupKindWire{
-			{Group: work.GroupWork, Kind: work.KindUnit},
-		}
-		writes = []esrWritePermWire{
-			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"},
-			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "prune"},
-			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "status", Verb: "patchStatus"},
-		}
-		if gk.Group == work.GroupWork && gk.Kind == work.KindUnit {
-			rules = []esrScopeRuleWire{
-				{MatchKind: "subtree", PrefixPath: []string{"spec", "placement"}, AllowDelete: true},
-			}
-			hasRules = true
-		}
-	case "custom":
-		primary = sc.PrimaryKinds
-		writes = sc.Writes
-		for _, entry := range sc.OwnershipScopes {
-			if entry.Group == gk.Group && entry.Kind == gk.Kind {
-				rules = entry.Rules
-				hasRules = true
-				break
-			}
-		}
-	}
-	return primary, writes, rules, hasRules
-}
-
-func esrInScopeMatchesInvalidLeafSeg(op esrOp) bool {
-	if op.Op != "in_scope" || op.Scope == nil || op.Request == nil {
-		return false
-	}
-	sc, req := *op.Scope, *op.Request
-	if req.SysResource != "" || req.Entrance != "spec" || (req.Verb != "apply" && req.Verb != "prune") {
-		return false
-	}
-	if keyspace.ValidateTenant(req.Tenant) != nil || !slices.Contains(sc.Tenants, req.Tenant) {
-		return false
-	}
-	if keyspace.ValidateGroup(req.Object.Group) != nil || keyspace.ValidateKind(req.Object.Kind) != nil || keyspace.ValidateName(req.Object.Name) != nil {
-		return false
-	}
-	gk := esrGroupKindWire{Group: req.Object.Group, Kind: req.Object.Kind}
-	_, writes, rules, hasRules := esrResolveScopeRules(sc, gk)
-	wantPerm := esrWritePermWire{Group: gk.Group, Kind: gk.Kind, Entrance: req.Entrance, Verb: req.Verb}
-	if !slices.Contains(writes, wantPerm) || !hasRules {
-		return false
-	}
-	isPrune := req.Verb == "prune"
-	if isPrune {
-		hasDel := false
-		for _, r := range rules {
-			if r.AllowDelete {
-				hasDel = true
-				break
-			}
-		}
-		if !hasDel {
-			return false
-		}
-	}
-	if req.Verb == "apply" && len(req.LeafPaths) == 0 {
-		return false
-	}
-	hasBadSeg := false
-	for _, p := range req.LeafPaths {
-		if !esrLeanIsEntranceSpecPath(p) {
-			return false
-		}
-		matched := false
-		for _, r := range rules {
-			if isPrune && !r.AllowDelete {
-				continue
-			}
-			switch r.MatchKind {
-			case "root":
-				matched = true
-			case "exact":
-				matched = slices.Equal(p, r.PrefixPath)
-			case "subtree":
-				matched = esrPathMatchesPrefix(r.PrefixPath, p)
-			}
-			if matched {
-				break
-			}
-		}
-		if !matched {
-			return false
-		}
-		if ownership.ValidatePath(ownership.Path(p)) != nil {
-			hasBadSeg = true
-		}
-	}
-	return hasBadSeg
-}
-
-func esrInScopeMatchesInvalidRefProofSource(op esrOp) bool {
-	if op.Op != "in_scope" || op.Scope == nil || op.Request == nil {
-		return false
-	}
-	sc, req := *op.Scope, *op.Request
-	if req.SysResource != "" || req.Verb != "get" || req.Entrance != "none" || req.RefProof == nil {
-		return false
-	}
-	if keyspace.ValidateTenant(req.Tenant) != nil || !slices.Contains(sc.Tenants, req.Tenant) {
-		return false
-	}
-	if keyspace.ValidateGroup(req.Object.Group) != nil || keyspace.ValidateKind(req.Object.Kind) != nil || keyspace.ValidateName(req.Object.Name) != nil {
-		return false
-	}
-	gk := esrGroupKindWire{Group: req.Object.Group, Kind: req.Object.Kind}
-	primary, _, _, _ := esrResolveScopeRules(sc, gk)
-	if slices.Contains(primary, gk) {
-		return false
-	}
-	pf := req.RefProof
-	if !pf.BackRefPresent || !pf.SourceRefsTarget {
-		return false
-	}
-	srcGK := esrGroupKindWire{Group: pf.Source.Group, Kind: pf.Source.Kind}
-	if !slices.Contains(primary, srcGK) {
-		return false
-	}
-	return keyspace.ValidateGroup(pf.Source.Group) != nil ||
-		keyspace.ValidateKind(pf.Source.Kind) != nil ||
-		keyspace.ValidateName(pf.Source.Name) != nil
 }
 
 type esrActionFieldMask struct {
@@ -2117,111 +2304,9 @@ type esrModelDivergence struct {
 }
 
 // esrKnownModelDivergences lists Go-Lean mismatches rooted in the user-owned Lean model
-// (spec/Nayutar/Esr.lean). Entries with wholeOp=true are excluded from generation;
-// entries with wholeOp=false remain in the corpus and mask only maskedFields on unit spec writes.
-var esrKnownModelDivergences = []esrModelDivergence{
-	{
-		name:       "wl_invalid_template",
-		modelLines: "spec/Nayutar/Esr.lean:790-801",
-		reason:     "Lean reconcileWorkload accepts invalid templates (empty image, unknown restart, empty mount source/dest) that Go work.EncodeUnitSpec rejects",
-		wholeOp:    true,
-		matches: func(op esrOp) bool {
-			if op.Op != "reconcile_workload" || op.WorkloadSnap == nil {
-				return false
-			}
-			s := *op.WorkloadSnap
-			return keyspace.ValidateTenant(s.Tenant) == nil &&
-				keyspace.ValidateName(s.Workload.Name) == nil &&
-				esrTemplateHasInvalidField(s.Workload.Spec.Template)
-		},
-		reproOp: func() esrOp {
-			return genWorkloadOp(rand.New(rand.NewPCG(1, 1)), "wl_invalid_template_empty_image")
-		},
-	},
-	{
-		name:         "wl_invalid_mount_key",
-		modelLines:   "spec/Nayutar/Esr.lean:668-675,238-241",
-		reason:       "Lean desiredUnitLeafPaths omits mounts and isEntranceSpecPath skips segment validation, so invalid mount keys like \"$mnt\" pass inScope in Lean while Go ownership.ProjectDeclaration rejects them with K101 (core/resource/ownership/project.go:140-142, core/resource/ownership/path.go:18-28)",
-		maskedFields: []string{"leaf_paths", "projection_error", "in_scope"},
-		matches: func(op esrOp) bool {
-			if op.Op != "reconcile_workload" || op.WorkloadSnap == nil {
-				return false
-			}
-			s := *op.WorkloadSnap
-			return keyspace.ValidateTenant(s.Tenant) == nil &&
-				keyspace.ValidateName(s.Workload.Name) == nil &&
-				!esrTemplateHasInvalidField(s.Workload.Spec.Template) &&
-				esrHasInvalidMountKey(s.Workload.Spec.Template) &&
-				esrWorkloadWouldEmitUnitSpecWrite(s)
-		},
-		reproOp: func() esrOp {
-			return genWorkloadOp(rand.New(rand.NewPCG(1, 2)), "wl_invalid_mount_key")
-		},
-	},
-	{
-		name:         "wl_invalid_env_or_ref_key",
-		modelLines:   "spec/Nayutar/Esr.lean:238-241,673-674",
-		reason:       "Lean isEntranceSpecPath skips segment validation, so invalid env/ref keys like \"$SECRET\" pass inScope in Lean while Go ownership.ProjectDeclaration rejects them with K101 (core/resource/ownership/project.go:140-142, core/resource/ownership/path.go:18-28)",
-		maskedFields: []string{"leaf_paths", "projection_error", "in_scope"},
-		matches: func(op esrOp) bool {
-			if op.Op != "reconcile_workload" || op.WorkloadSnap == nil {
-				return false
-			}
-			s := *op.WorkloadSnap
-			return keyspace.ValidateTenant(s.Tenant) == nil &&
-				keyspace.ValidateName(s.Workload.Name) == nil &&
-				!esrTemplateHasInvalidField(s.Workload.Spec.Template) &&
-				!esrHasInvalidMountKey(s.Workload.Spec.Template) &&
-				esrHasInvalidEnvOrRefKey(s.Workload.Spec.Template, s.Workload.Spec.Refs) &&
-				esrWorkloadWouldEmitUnitSpecWrite(s)
-		},
-		reproOp: func() esrOp {
-			return genWorkloadOp(rand.New(rand.NewPCG(1, 3)), "wl_invalid_env_key")
-		},
-	},
-	{
-		name:         "wl_desired_leaf_paths_omitted_fields",
-		modelLines:   "spec/Nayutar/Esr.lean:668-675",
-		reason:       "Lean desiredUnitLeafPaths omits command, args, mounts, workingDir, restart, stopGraceMs, and backoff* from specLeafPaths on unit apply/prune",
-		maskedFields: []string{"leaf_paths"},
-		matches: func(op esrOp) bool {
-			if op.Op != "reconcile_workload" || op.WorkloadSnap == nil {
-				return false
-			}
-			s := *op.WorkloadSnap
-			return keyspace.ValidateTenant(s.Tenant) == nil &&
-				keyspace.ValidateName(s.Workload.Name) == nil &&
-				!esrTemplateHasInvalidField(s.Workload.Spec.Template) &&
-				!esrHasInvalidMountKey(s.Workload.Spec.Template) &&
-				!esrHasInvalidEnvOrRefKey(s.Workload.Spec.Template, s.Workload.Spec.Refs) &&
-				esrTemplateHasOmittedLeafFields(s.Workload.Spec.Template) &&
-				esrWorkloadWouldEmitUnitSpecWrite(s)
-		},
-		reproOp: func() esrOp {
-			return genWorkloadOp(rand.New(rand.NewPCG(1, 4)), "wl_omitted_leaf_paths_fields")
-		},
-	},
-	{
-		name:       "in_scope_invalid_leaf_segment",
-		modelLines: "spec/Nayutar/Esr.lean:238-241",
-		reason:     "Lean isEntranceSpecPath does not validate path segments, accepting empty, '$'-prefixed, and control-char segments that Go ownership.ValidatePath rejects",
-		wholeOp:    true,
-		matches:    esrInScopeMatchesInvalidLeafSeg,
-		reproOp: func() esrOp {
-			return genInScopeOp(rand.New(rand.NewPCG(1, 5)), "scope_leaf_dollar_seg")
-		},
-	},
-	{
-		name:       "in_scope_invalid_ref_proof_source",
-		modelLines: "spec/Nayutar/Esr.lean:293-299",
-		reason:     "Lean inScope RefProof check omits isGroup/isLabel/isSubdomain checks on pf.source that Go checkRefProof enforces via envelope.Object",
-		wholeOp:    true,
-		matches:    esrInScopeMatchesInvalidRefProofSource,
-		reproOp: func() esrOp {
-			return genInScopeOp(rand.New(rand.NewPCG(1, 6)), "scope_ref_proof_bad_source_name")
-		},
-	},
-}
+// (spec/Nayutar/Esr.lean). All Layer-1 divergences (ADR 0046 D2(d) and ADR 0051 RefSourceKinds)
+// are resolved, so this table must remain empty.
+var esrKnownModelDivergences = []esrModelDivergence{}
 
 func esrMatchKnownDivergence(op esrOp) (esrModelDivergence, bool) {
 	for _, d := range esrKnownModelDivergences {
@@ -2258,30 +2343,45 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 		"wl_invalid_template_empty_image", "wl_invalid_template_bad_restart",
 		"wl_invalid_template_empty_mount_source", "wl_invalid_template_empty_mount_dest",
 		"wl_omitted_leaf_paths_fields", "wl_invalid_mount_key", "wl_invalid_env_key", "wl_invalid_ref_key",
-		"wl_stale_bad_unit_name", "wl_long_name_bad_child_unit", "wl_stale_bad_foreign_unit",
+		"wl_stale_bad_unit_name", "wl_long_name_bad_child_unit", "wl_boundary_59b_name", "wl_boundary_251b_ok",
+		"wl_dup_mount_invalid_then_valid", "wl_dup_mount_valid_then_invalid",
+		"wl_dup_env_and_refs_last_wins", "wl_dup_cond_last_wins",
+		"wl_stale_bad_foreign_unit",
 		"wl_create_units", "wl_prune_retired",
+		"wl_generation_zero", "wl_prune_retired_and_modified", "wl_dup_mount_shadowed_options_apply",
 		"wl_update_apply", "wl_delete_surplus", "wl_converged_noop", "wl_settled_status_update",
 	}
 	plProfiles := []string{
 		"pl_invalid_tenant", "pl_invalid_name", "pl_invalid_name_underscore", "pl_invalid_name_empty", "pl_invalid_name_too_long",
 		"pl_unplaced_placed", "pl_unplaced_unschedulable",
 		"pl_healthy_noop", "pl_not_ready_kept", "pl_evicted_reassign", "pl_evicted_prune", "pl_missing_node",
+		"pl_dup_cond_last_wins",
 	}
 	scopeProfiles := []string{
 		"scope_sys_read_ok", "scope_sys_write_denied", "scope_sys_unlisted_denied",
 		"scope_tenant_denied", "scope_primary_read_ok", "scope_non_primary_list_denied",
-		"scope_ref_proof_ok", "scope_ref_proof_missing", "scope_ref_proof_no_backref", "scope_ref_proof_no_spec_ref",
+		"scope_ref_proof_ok", "scope_ref_proof_unit_source",
+		"scope_custom_ref_source_ok", "scope_custom_ref_source_not_listed", "scope_custom_ref_source_not_primary", "scope_ref_proof_placement_denied",
+		"scope_ref_proof_missing", "scope_ref_proof_no_backref", "scope_ref_proof_no_spec_ref",
 		"scope_ref_proof_non_primary_source", "scope_ref_proof_bad_source_name", "scope_ref_proof_bad_source_name_no_backref",
 		"scope_ref_proof_bad_source_group", "scope_ref_proof_bad_source_kind",
 		"scope_spec_apply_ok", "scope_leaf_empty_seg", "scope_leaf_dollar_seg", "scope_leaf_ctrl_seg",
 		"scope_leaf_meta_label_dollar_seg", "scope_leaf_dollar_seg_outside_rule",
+		"scope_leaf_max_depth_ok", "scope_leaf_max_depth_exceeded",
 		"scope_spec_apply_cross_denied", "scope_pl_cross_denied",
 		"scope_spec_apply_empty_denied", "scope_spec_prune_ok", "scope_spec_prune_no_del_denied",
 		"scope_spec_status_path_denied", "scope_status_patch_ok", "scope_status_patch_denied",
+		"scope_status_empty_prefix_denied",
+		"scope_dup_gk_own_deny_then_allow", "scope_dup_gk_own_allow_then_deny",
+		"scope_dup_gk_status_deny_then_allow", "scope_dup_gk_status_allow_then_deny",
+		"scope_boundary_59b_idx999_ok", "scope_boundary_250b_idx99_ok", "scope_boundary_250b_idx100_denied",
 	}
 	disjProfiles := []string{
 		"disj_canonical", "disj_double_delete", "disj_overlap_spec",
 		"disj_root_overlap", "disj_status_disjoint", "disj_status_overlap",
+		"disj_status_empty_prefix_vs_placement", "disj_status_empty_prefix_vs_empty_prefix",
+		"disj_dup_gk_own_last_wins_disjoint", "disj_dup_gk_own_last_wins_overlap",
+		"disj_dup_gk_status_last_wins_disjoint", "disj_dup_gk_status_last_wins_overlap",
 	}
 
 	stats := esrCorpusStats{
@@ -2371,40 +2471,114 @@ func encodeEsrCases(t *testing.T, cases []esrCase) [][]byte {
 }
 
 type esrHooks struct {
-	wlUseApplyInsteadOfPrune      bool
-	wlSkipSurplusDelete           bool
-	wlZeroExpectedRevOnUpdate     bool
-	wlDropStatusUpdate            bool
-	wlCountPendingAsReady         bool
-	wlCorruptErrorClass           bool
-	wlCorruptTemplateImage        bool
-	wlDropTemplateCommand         bool
-	wlDropTemplateArgs            bool
-	wlDropTemplateEnv             bool
-	wlDropTemplateMounts          bool
-	wlCorruptTemplateMountDest    bool
-	wlDropTemplateWorkingDir      bool
-	wlDropTemplateRestart         bool
-	wlDropTemplateStopGrace       bool
-	wlDropTemplateBackoffBase     bool
-	wlDropTemplateBackoffMax      bool
-	wlDropTemplateBackoffReset    bool
-	wlDropUnitRefs                bool
-	wlDropLeafPath                bool
-	wlDropStatusPath              bool
-	plPickMaxLexNode              bool
-	plKeepEpochOneOnReassign      bool
-	plEvictNotReadyNonEvictable   bool
-	plDropUnschedulableStatus     bool
-	plSkipPruneWhenNoReplacement  bool
-	plCorruptErrorClass           bool
-	plDropLeafPath                bool
-	plDropStatusPath              bool
-	inScopeAllowSysWrite          bool
-	inScopeIgnoreMissingRefProof  bool
-	inScopeAllowWrongStatusPrefix bool
-	disjointAllowDoubleDelete     bool
-	retryOwnershipConflict        bool
+	wlUseApplyInsteadOfPrune                 bool
+	wlSkipSurplusDelete                      bool
+	wlZeroExpectedRevOnUpdate                bool
+	wlDropStatusUpdate                       bool
+	wlCountPendingAsReady                    bool
+	wlCorruptErrorClass                      bool
+	wlCorruptTemplateImage                   bool
+	wlDropTemplateCommand                    bool
+	wlDropTemplateArgs                       bool
+	wlDropTemplateEnv                        bool
+	wlDropTemplateMounts                     bool
+	wlCorruptTemplateMountDest               bool
+	wlDropTemplateWorkingDir                 bool
+	wlDropTemplateRestart                    bool
+	wlDropTemplateStopGrace                  bool
+	wlDropTemplateBackoffBase                bool
+	wlDropTemplateBackoffMax                 bool
+	wlDropTemplateBackoffReset               bool
+	wlDropUnitRefs                           bool
+	wlDropLeafPath                           bool
+	wlDropStatusPath                         bool
+	wlEmitObsGenOnGenZero                    bool
+	wlShadowedMountOptionTriggersPrune       bool
+	plPickMaxLexNode                         bool
+	plKeepEpochOneOnReassign                 bool
+	plEvictNotReadyNonEvictable              bool
+	plDropUnschedulableStatus                bool
+	plSkipPruneWhenNoReplacement             bool
+	plCorruptErrorClass                      bool
+	plDropLeafPath                           bool
+	plDropStatusPath                         bool
+	inScopeAllowSysWrite                     bool
+	inScopeIgnoreMissingRefProof             bool
+	inScopeIgnoreRefSourceKinds              bool
+	inScopeAllowWrongStatusPrefix            bool
+	inScopeTreatEmptyStatusPrefixAsWildcard  bool
+	inScopeFirstWinsOwnershipGK              bool
+	inScopeFirstWinsStatusGK                 bool
+	disjointAllowDoubleDelete                bool
+	disjointTreatEmptyStatusPrefixAsWildcard bool
+	disjointFirstWinsOwnershipGK             bool
+	disjointFirstWinsStatusGK                bool
+	retryOwnershipConflict                   bool
+}
+
+func esrUnitHasShadowedMountOption(u esrUnitItemWire, desired []esrMountEntryWire) bool {
+	desiredOptsEmpty := make(map[string]bool, len(desired))
+	for _, dm := range desired {
+		desiredOptsEmpty[dm.Key] = len(dm.Options) == 0
+	}
+	seenWithOpts := make(map[string]bool, len(u.Spec.Template.Mounts))
+	lastOptsEmpty := make(map[string]bool, len(u.Spec.Template.Mounts))
+	for _, cm := range u.Spec.Template.Mounts {
+		if len(cm.Options) > 0 {
+			seenWithOpts[cm.Key] = true
+		}
+		lastOptsEmpty[cm.Key] = len(cm.Options) == 0
+	}
+	for k := range seenWithOpts {
+		if lastOptsEmpty[k] && desiredOptsEmpty[k] {
+			return true
+		}
+	}
+	return false
+}
+
+func esrHasEmptyPath(ps []ownership.Path) bool {
+	for _, p := range ps {
+		if len(p) == 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func esrScopeWireHasEmptyStatusPrefix(w esrScopeWire) bool {
+	last := make(map[esrGroupKindWire][][]string, len(w.StatusPrefixes))
+	for _, e := range w.StatusPrefixes {
+		last[esrGroupKindWire{Group: e.Group, Kind: e.Kind}] = e.Prefixes
+	}
+	for _, pfxs := range last {
+		for _, p := range pfxs {
+			if len(p) == 0 {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func esrScopeWireHasDupGroupKind(w esrScopeWire) bool {
+	seenOwn := make(map[esrGroupKindWire]bool, len(w.OwnershipScopes))
+	for _, e := range w.OwnershipScopes {
+		gk := esrGroupKindWire{Group: e.Group, Kind: e.Kind}
+		if seenOwn[gk] {
+			return true
+		}
+		seenOwn[gk] = true
+	}
+	seenSt := make(map[esrGroupKindWire]bool, len(w.StatusPrefixes))
+	for _, e := range w.StatusPrefixes {
+		gk := esrGroupKindWire{Group: e.Group, Kind: e.Kind}
+		if seenSt[gk] {
+			return true
+		}
+		seenSt[gk] = true
+	}
+	return false
 }
 
 func mutateEmittedUnitSpec(a *controller.Action, hooks esrHooks) error {
@@ -2514,6 +2688,14 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 				if hooks.wlUseApplyInsteadOfPrune && a.Kind == controller.ActionPrune {
 					a.Kind = controller.ActionApply
 				}
+				if hooks.wlShadowedMountOptionTriggersPrune && a.Kind == controller.ActionApply && a.ExpectedRev > 0 {
+					for _, uw := range op.WorkloadSnap.Units {
+						if uw.Name == a.Object.Name && esrUnitHasShadowedMountOption(uw, op.WorkloadSnap.Workload.Spec.Template.Mounts) {
+							a.Kind = controller.ActionPrune
+							break
+						}
+					}
+				}
 				if hooks.wlZeroExpectedRevOnUpdate && a.Kind == controller.ActionApply && a.ExpectedRev > 0 {
 					a.ExpectedRev = 0
 				}
@@ -2529,6 +2711,9 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 				}
 				if hooks.wlDropStatusPath && len(wa.StatusPaths) > 0 {
 					wa.StatusPaths = wa.StatusPaths[:len(wa.StatusPaths)-1]
+				}
+				if hooks.wlEmitObsGenOnGenZero && a.Kind == controller.ActionUpdateStatus && snap.Workload.Generation == 0 {
+					wa.StatusPaths = append(wa.StatusPaths, []string{"status", "observedGeneration"})
 				}
 				wireActs = append(wireActs, wa)
 			}
@@ -2589,7 +2774,7 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 			}
 			steps[i] = esrStep{Op: op.Op, OK: true, ErrorClass: "", Disposition: "", Actions: wireActs}
 		case "in_scope":
-			sc, err := toControllerScope(*op.Scope)
+			sc, err := toControllerScopeWithMode(*op.Scope, hooks.inScopeFirstWinsOwnershipGK, hooks.inScopeFirstWinsStatusGK)
 			if err != nil {
 				return esrResult{}, err
 			}
@@ -2604,16 +2789,27 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 			if hooks.inScopeIgnoreMissingRefProof && req.Verb == controller.VerbGet && req.RefProof == nil && req.Tenant != "" && slices.Contains(sc.Tenants, req.Tenant) {
 				ok = true
 			}
+			if hooks.inScopeIgnoreRefSourceKinds && !ok && req.RefProof != nil {
+				alt := sc.Clone()
+				alt.RefSourceKinds = slices.Clone(alt.PrimaryKinds)
+				ok = controller.InScope(alt, req) == nil
+			}
 			if hooks.inScopeAllowWrongStatusPrefix && req.Entrance == controller.EntranceStatus && req.Verb == controller.VerbPatchStatus && slices.Contains(sc.Tenants, req.Tenant) {
 				ok = true
 			}
+			if hooks.inScopeTreatEmptyStatusPrefixAsWildcard && !ok && req.Entrance == controller.EntranceStatus && len(req.StatusPaths) > 0 {
+				gk := controller.GroupKind{Group: req.Object.Group, Kind: req.Object.Kind}
+				if esrHasEmptyPath(sc.StatusPrefixes[gk]) {
+					ok = true
+				}
+			}
 			steps[i] = esrStep{Op: op.Op, OK: ok, Disposition: "", Actions: []esrActionWire{}}
 		case "scopes_disjoint":
-			scA, err := toControllerScope(*op.ScopeA)
+			scA, err := toControllerScopeWithMode(*op.ScopeA, hooks.disjointFirstWinsOwnershipGK, hooks.disjointFirstWinsStatusGK)
 			if err != nil {
 				return esrResult{}, err
 			}
-			scB, err := toControllerScope(*op.ScopeB)
+			scB, err := toControllerScopeWithMode(*op.ScopeB, hooks.disjointFirstWinsOwnershipGK, hooks.disjointFirstWinsStatusGK)
 			if err != nil {
 				return esrResult{}, err
 			}
@@ -2621,6 +2817,14 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 			if hooks.disjointAllowDoubleDelete && !ok && len(scA.Writes) == 1 && len(scB.Writes) == 1 &&
 				scA.Writes[0].Verb == controller.VerbDelete && scB.Writes[0].Verb == controller.VerbDelete {
 				ok = true
+			}
+			if hooks.disjointTreatEmptyStatusPrefixAsWildcard && ok {
+				for gk, pa := range scA.StatusPrefixes {
+					if pb, hasB := scB.StatusPrefixes[gk]; hasB && (esrHasEmptyPath(pa) || esrHasEmptyPath(pb)) {
+						ok = false
+						break
+					}
+				}
 			}
 			steps[i] = esrStep{Op: op.Op, OK: ok, Disposition: "", Actions: []esrActionWire{}}
 		case "decide_retry":
@@ -3323,10 +3527,6 @@ func compareEsrPathsSorted(prefix string, w, g [][]string) string {
 	return compareEsrPaths(prefix, ws, gs)
 }
 
-func compareEsrAction(prefix string, w, g esrActionWire) string {
-	return compareEsrActionMasked(prefix, w, g, esrActionFieldMask{})
-}
-
 func compareEsrActionMasked(prefix string, w, g esrActionWire, mask esrActionFieldMask) string {
 	switch {
 	case w.Kind != g.Kind:
@@ -3542,18 +3742,205 @@ func leanEsrResults(t *testing.T, cases []esrCase) ([][]byte, [][]byte, []esrRes
 	return encoded, lines, results
 }
 
+func esrADR0071BoundaryCases(startID int) []esrCase {
+	wlScope := makeWorkloadScopeWire("acme")
+	tmpl := defaultEsrTemplate("registry.local/app:v1")
+	mkWlOp := func(name string, replicas int64) esrOp {
+		return esrOp{
+			Op: "reconcile_workload",
+			WorkloadSnap: &esrWorkloadSnapWire{
+				Tenant: "acme",
+				Workload: esrWorkloadItemWire{
+					Name:       name,
+					Generation: 1,
+					Revision:   2,
+					Spec:       esrWorkloadSpecWire{Replicas: replicas, Template: tmpl, Refs: []esrRefEntryWire{}},
+					Status:     esrWorkloadStatusWire{Conditions: []esrCondWire{}},
+					HasStatus:  false,
+				},
+				Units: []esrUnitItemWire{},
+			},
+		}
+	}
+	mkUnitApplyScopeOp := func(unitName string) esrOp {
+		sc := wlScope
+		req := esrRequestWire{
+			Tenant:      "acme",
+			Object:      esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: unitName},
+			Entrance:    "spec",
+			Verb:        "apply",
+			LeafPaths:   [][]string{{"spec", "owner"}, {"spec", "template", "image"}},
+			StatusPaths: [][]string{},
+		}
+		return esrOp{Op: "in_scope", Scope: &sc, Request: &req}
+	}
+
+	wl59 := esrMaxWorkloadName()
+	wl59Multi := esrMaxMultiLabelWorkloadName()
+	wl250 := esrWorkloadName250()
+	wl60 := esrWorkloadName60()
+
+	return []esrCase{
+		{
+			ID: startID,
+			Ops: []esrOp{
+				mkWlOp(wl59, 1000),
+				mkUnitApplyScopeOp(controller.UnitName(wl59, 999)),
+			},
+		},
+		{
+			ID: startID + 1,
+			Ops: []esrOp{
+				mkWlOp(wl59Multi, 1000),
+				mkUnitApplyScopeOp(controller.UnitName(wl59Multi, 999)),
+			},
+		},
+		{
+			ID: startID + 2,
+			Ops: []esrOp{
+				mkWlOp(wl250, 101),
+				mkUnitApplyScopeOp(controller.UnitName(wl250, 99)),
+				mkUnitApplyScopeOp(controller.UnitName(wl250, 100)),
+			},
+		},
+		{
+			ID: startID + 3,
+			Ops: []esrOp{
+				mkWlOp(wl60, 101),
+				mkUnitApplyScopeOp(controller.UnitName(wl60, 99)),
+				mkUnitApplyScopeOp(controller.UnitName(wl60, 100)),
+			},
+		},
+	}
+}
+
+func assertEsrADR0071BoundaryResults(t *testing.T, results []esrResult) {
+	t.Helper()
+	if len(results) != 4 {
+		t.Fatalf("got %d boundary results, want 4", len(results))
+	}
+
+	wl59 := esrMaxWorkloadName()
+	wl59Multi := esrMaxMultiLabelWorkloadName()
+	wl250 := esrWorkloadName250()
+	wl60 := esrWorkloadName60()
+	if len(wl59) != 59 || len(wl59Multi) != 59 || len(wl250) != 250 || len(wl60) != 60 {
+		t.Fatalf("unexpected fixture lengths: wl59=%d wl59Multi=%d wl250=%d wl60=%d",
+			len(wl59), len(wl59Multi), len(wl250), len(wl60))
+	}
+
+	// Cases 0 & 1: 59-byte single-label and multi-label workloads with 1000 replicas (0..999).
+	for ci, wlName := range []string{wl59, wl59Multi} {
+		step := results[ci].Steps[0]
+		if !step.OK {
+			t.Fatalf("boundary case %d reconcile failed: error_class=%q", ci, step.ErrorClass)
+		}
+		if len(step.Actions) != 1001 {
+			t.Fatalf("boundary case %d actions = %d, want 1001", ci, len(step.Actions))
+		}
+		for idx := range 1000 {
+			a := step.Actions[idx]
+			wantName := controller.UnitName(wlName, idx)
+			if a.Kind != "apply" || a.Name != wantName {
+				t.Fatalf("boundary case %d action[%d] = (%s, %q), want (apply, %q)", ci, idx, a.Kind, a.Name, wantName)
+			}
+			if len(a.Name) > 63 {
+				t.Fatalf("boundary case %d action[%d] name %q has len %d > 63", ci, idx, a.Name, len(a.Name))
+			}
+			if !a.InScope {
+				t.Fatalf("boundary case %d action[%d] (%q) in_scope = false, want true", ci, idx, a.Name)
+			}
+		}
+		if len(step.Actions[999].Name) != 63 {
+			t.Fatalf("boundary case %d index 999 name len = %d, want 63", ci, len(step.Actions[999].Name))
+		}
+		if stAct := step.Actions[1000]; stAct.Kind != "updateStatus" || !stAct.InScope {
+			t.Fatalf("boundary case %d status action = (%s, in_scope=%v), want (updateStatus, true)", ci, stAct.Kind, stAct.InScope)
+		}
+		if !results[ci].Steps[1].OK {
+			t.Fatalf("boundary case %d direct in_scope for index 999 = false, want true", ci)
+		}
+	}
+
+	// Case 2: 250-byte workload with 101 replicas (0..99 <= 253B in_scope=true, 100 = 254B in_scope=false).
+	step250 := results[2].Steps[0]
+	if !step250.OK || len(step250.Actions) != 102 {
+		t.Fatalf("250B case reconcile = (ok=%v, actions=%d), want (true, 102)", step250.OK, len(step250.Actions))
+	}
+	for idx := range 100 {
+		a := step250.Actions[idx]
+		if a.Kind != "apply" || !a.InScope || len(a.Name) > 253 {
+			t.Fatalf("250B case action[%d] = (%s, len=%d, in_scope=%v), want (apply, <=253, true)", idx, a.Kind, len(a.Name), a.InScope)
+		}
+	}
+	if len(step250.Actions[99].Name) != 253 {
+		t.Fatalf("250B case index 99 name len = %d, want 253", len(step250.Actions[99].Name))
+	}
+	if a100 := step250.Actions[100]; a100.Kind != "apply" || len(a100.Name) != 254 || a100.InScope {
+		t.Fatalf("250B case index 100 = (%s, len=%d, in_scope=%v), want (apply, 254, false)", a100.Kind, len(a100.Name), a100.InScope)
+	}
+	if stAct := step250.Actions[101]; stAct.Kind != "updateStatus" || !stAct.InScope {
+		t.Fatalf("250B case status action = (%s, in_scope=%v), want (updateStatus, true)", stAct.Kind, stAct.InScope)
+	}
+	if !results[2].Steps[1].OK {
+		t.Fatalf("250B direct in_scope for index 99 (253B) = false, want true")
+	}
+	if results[2].Steps[2].OK {
+		t.Fatalf("250B direct in_scope for index 100 (254B) = true, want false")
+	}
+
+	// Case 3: 60-byte workload with 101 replicas (pure core treats 64B child as valid subdomain).
+	step60 := results[3].Steps[0]
+	if !step60.OK || len(step60.Actions) != 102 {
+		t.Fatalf("60B case reconcile = (ok=%v, actions=%d), want (true, 102)", step60.OK, len(step60.Actions))
+	}
+	if len(step60.Actions[99].Name) != 63 || !step60.Actions[99].InScope {
+		t.Fatalf("60B case index 99 = (len=%d, in_scope=%v), want (63, true)", len(step60.Actions[99].Name), step60.Actions[99].InScope)
+	}
+	if len(step60.Actions[100].Name) != 64 || !step60.Actions[100].InScope {
+		t.Fatalf("60B case index 100 = (len=%d, in_scope=%v), want (64, true)", len(step60.Actions[100].Name), step60.Actions[100].InScope)
+	}
+	if !results[3].Steps[1].OK || !results[3].Steps[2].OK {
+		t.Fatalf("60B direct in_scope for indices 99/100 = (%v, %v), want (true, true)", results[3].Steps[1].OK, results[3].Steps[2].OK)
+	}
+}
+
+func TestEsrADR0071NameLengthBoundaries(t *testing.T) {
+	boundaryCases := esrADR0071BoundaryCases(0)
+	encoded, leanLines, leanResults := leanEsrResults(t, boundaryCases)
+	goResults := make([]esrResult, len(boundaryCases))
+	for i, tc := range boundaryCases {
+		goRes, err := runEsrCase(tc, esrHooks{})
+		if err != nil {
+			t.Fatalf("boundary case %d go error: %v\ncase: %s\nlean: %s", tc.ID, err, encoded[i], leanLines[i])
+		}
+		if diff := compareEsrResult(leanResults[i], goRes); diff != "" {
+			t.Fatalf("boundary case %d mismatch (%s)\ncase: %s\nlean: %s", tc.ID, diff, encoded[i], leanLines[i])
+		}
+		goResults[i] = goRes
+	}
+	assertEsrADR0071BoundaryResults(t, goResults)
+}
+
 func TestEsrMatchesLeanModel(t *testing.T) {
 	cfg, err := ConfigFromEnv()
 	if err != nil {
 		t.Fatal(err)
 	}
 	cases, stats := generateEsrCasesWithStats(cfg.Seed, cfg.Cases)
-	encoded, leanLines, leanResults := leanEsrResults(t, cases)
+	if stats.excludedOps != 0 {
+		t.Fatalf("expected 0 excluded ops with empty esrKnownModelDivergences, got %d", stats.excludedOps)
+	}
+	boundaryCases := esrADR0071BoundaryCases(len(cases))
+	allCases := make([]esrCase, 0, len(cases)+len(boundaryCases))
+	allCases = append(allCases, cases...)
+	allCases = append(allCases, boundaryCases...)
+	encoded, leanLines, leanResults := leanEsrResults(t, allCases)
 
 	repro := fmt.Sprintf("NAYUTAR_DRT_SEED=%d NAYUTAR_DRT_CASES=%d go test -tags drt -run '^TestEsrMatchesLeanModel$' ./core/drt/...", cfg.Seed, cfg.Cases)
 	totalSteps := 0
-	goResults := make([]esrResult, len(cases))
-	for i, tc := range cases {
+	goResults := make([]esrResult, len(allCases))
+	for i, tc := range allCases {
 		goRes, err := runEsrCase(tc, esrHooks{})
 		if err != nil {
 			t.Fatalf("seed=%d id=%d go error: %v\ncase: %s\nlean: %s\nreproduce: %s",
@@ -3566,8 +3953,9 @@ func TestEsrMatchesLeanModel(t *testing.T) {
 		goResults[i] = goRes
 		totalSteps += len(goRes.Steps)
 	}
-	t.Logf("compared %d cases (%d steps compared, %d generated ops, %d whole-op excluded, seed=%d)",
-		len(cases), totalSteps, stats.generatedOps, stats.excludedOps, cfg.Seed)
+	assertEsrADR0071BoundaryResults(t, goResults[len(cases):])
+	t.Logf("compared %d cases (%d random + %d ADR 0071 boundary; %d steps compared, %d generated ops, %d whole-op excluded, seed=%d)",
+		len(allCases), len(cases), len(boundaryCases), totalSteps, stats.generatedOps, stats.excludedOps, cfg.Seed)
 	for _, d := range esrKnownModelDivergences {
 		cnt := stats.byDivergence[d.name]
 		mode := "masked=" + strings.Join(d.maskedFields, ",")
@@ -3577,8 +3965,8 @@ func TestEsrMatchesLeanModel(t *testing.T) {
 		t.Logf("divergence %-38s %-30s ops=%d/%d (%.2f%%)",
 			d.name, mode, cnt, stats.generatedOps, 100*float64(cnt)/float64(max(stats.generatedOps, 1)))
 	}
-	t.Logf("normalization leaf_paths: sorted (no dedup) because Go ownership.ProjectDeclaration returns unordered map[string]Leaf (core/resource/ownership/project.go:65-66) and Lean desiredUnitLeafPaths emits input order (spec/Nayutar/Esr.lean:668-675)")
-	t.Logf("normalization updateStatus.status_paths: sorted multiset (no dedup) because Lean Action.toRequest (spec/Nayutar/Esr.lean:543-552) orders counters before conditions whereas Go EncodeWorkloadStatus+extractStatusRecordPaths (core/work/schemas.go:646-660,933; core/controller/reconciler.go:291-306) orders conditions before counters; patchStatus.status_paths compared as exact sequence")
+	t.Logf("normalization leaf_paths: sorted (deduplicated in Lean insertPathSorted matching unique Go map keys) because Go ownership.ProjectDeclaration returns unordered map[string]Leaf (core/resource/ownership/project.go:65-66) and Lean desiredUnitLeafPaths emits input order (spec/Nayutar/Esr.lean:755-784)")
+	t.Logf("normalization updateStatus.status_paths: sorted multiset (no dedup) because Lean Action.toRequest (spec/Nayutar/Esr.lean:582-603) orders counters before conditions whereas Go EncodeWorkloadStatus+extractStatusRecordPaths (core/work/schemas.go:646-660,933; core/controller/reconciler.go:316-331) orders conditions before counters; patchStatus.status_paths compared as exact sequence")
 	checkEsrTemplateCoverage(t, goResults, cfg.Seed)
 }
 
@@ -3727,8 +4115,22 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 					if len(a.LeafPaths) > 0 && !esrStepActionMask(op).leafPaths {
 						seen["wl/leaf_paths/nonempty"]++
 					}
+					if a.ProjectionError != "" {
+						seen["wl/projection_error/"+a.ProjectionError]++
+					}
 					if len(a.StatusPaths) > 0 {
 						seen["wl/status_paths/nonempty"]++
+					}
+					if a.Kind == "updateStatus" && a.WorkloadStatus != nil && a.WorkloadStatus.ObservedGeneration == 0 {
+						hasObsGen := false
+						for _, p := range a.StatusPaths {
+							if slices.Equal(p, []string{"status", "observedGeneration"}) {
+								hasObsGen = true
+							}
+						}
+						if len(a.StatusPaths) == 7 && !hasObsGen {
+							seen["wl/status_paths/gen_zero_no_obs_gen"]++
+						}
 					}
 					if a.WorkloadStatus != nil {
 						for _, c := range a.WorkloadStatus.Conditions {
@@ -3784,8 +4186,20 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 				if op.Request.RefProof != nil {
 					seen[fmt.Sprintf("in_scope/ref_proof/%v", s.OK)]++
 				}
+				if esrScopeWireHasEmptyStatusPrefix(*op.Scope) {
+					seen[fmt.Sprintf("in_scope/empty_status_prefix/%v", s.OK)]++
+				}
+				if esrScopeWireHasDupGroupKind(*op.Scope) {
+					seen[fmt.Sprintf("in_scope/dup_gk/%v", s.OK)]++
+				}
 			case "scopes_disjoint":
 				seen[fmt.Sprintf("scopes_disjoint/%v", s.OK)]++
+				if esrScopeWireHasEmptyStatusPrefix(*op.ScopeA) || esrScopeWireHasEmptyStatusPrefix(*op.ScopeB) {
+					seen[fmt.Sprintf("scopes_disjoint/empty_status_prefix/%v", s.OK)]++
+				}
+				if esrScopeWireHasDupGroupKind(*op.ScopeA) || esrScopeWireHasDupGroupKind(*op.ScopeB) {
+					seen[fmt.Sprintf("scopes_disjoint/dup_gk/%v", s.OK)]++
+				}
 			case "decide_retry":
 				seen["retry/class/"+op.ErrorClass]++
 				seen["retry/disp/"+s.Disposition]++
@@ -3802,6 +4216,8 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 		"wl/error",
 		"wl/error/invalid_tenant",
 		"wl/error/invalid_name",
+		"wl/error/invalid_spec",
+		"wl/projection_error/K101",
 		"wl/noop",
 		"wl/action/apply",
 		"wl/action/prune",
@@ -3823,6 +4239,7 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 		"wl/refs/nonempty",
 		"wl/leaf_paths/nonempty",
 		"wl/status_paths/nonempty",
+		"wl/status_paths/gen_zero_no_obs_gen",
 		"wl/status/ready=true",
 		"wl/status/ready=false",
 		"wl/in_scope",
@@ -3850,8 +4267,15 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 		"in_scope/sys/false",
 		"in_scope/ref_proof/true",
 		"in_scope/ref_proof/false",
+		"in_scope/empty_status_prefix/false",
+		"in_scope/dup_gk/true",
+		"in_scope/dup_gk/false",
 		"scopes_disjoint/true",
 		"scopes_disjoint/false",
+		"scopes_disjoint/empty_status_prefix/true",
+		"scopes_disjoint/empty_status_prefix/false",
+		"scopes_disjoint/dup_gk/true",
+		"scopes_disjoint/dup_gk/false",
 		"retry/disp/fail_closed",
 		"retry/disp/retry_cas",
 		"retry/disp/re_read_on_indeterminate",
@@ -4244,6 +4668,8 @@ func esrBrokenVariants() []esrHookVariant {
 		{"workload drops desired unit refs", esrHooks{wlDropUnitRefs: true}},
 		{"workload drops a desired unit leaf path", esrHooks{wlDropLeafPath: true}},
 		{"workload drops a workload status path", esrHooks{wlDropStatusPath: true}},
+		{"workload emits observedGeneration status path when generation is 0", esrHooks{wlEmitObsGenOnGenZero: true}},
+		{"workload triggers Prune on shadowed duplicate mount options", esrHooks{wlShadowedMountOptionTriggersPrune: true}},
 		{"placement picks lexicographically largest node", esrHooks{plPickMaxLexNode: true}},
 		{"placement keeps epoch 1 on reassignment", esrHooks{plKeepEpochOneOnReassign: true}},
 		{"placement evicts NotReady node before Evictable permit", esrHooks{plEvictNotReadyNonEvictable: true}},
@@ -4254,91 +4680,500 @@ func esrBrokenVariants() []esrHookVariant {
 		{"placement drops a placement status path", esrHooks{plDropStatusPath: true}},
 		{"InScope allows write on read-only /sys/nodes/", esrHooks{inScopeAllowSysWrite: true}},
 		{"InScope allows non-primary read without RefProof", esrHooks{inScopeIgnoreMissingRefProof: true}},
+		{"InScope ignores RefSourceKinds restriction on RefProof", esrHooks{inScopeIgnoreRefSourceKinds: true}},
 		{"InScope ignores status prefix restriction", esrHooks{inScopeAllowWrongStatusPrefix: true}},
+		{"InScope treats empty status prefix as wildcard", esrHooks{inScopeTreatEmptyStatusPrefixAsWildcard: true}},
+		{"InScope uses first-wins on duplicate ownership_scopes GroupKind", esrHooks{inScopeFirstWinsOwnershipGK: true}},
+		{"InScope uses first-wins on duplicate status_prefixes GroupKind", esrHooks{inScopeFirstWinsStatusGK: true}},
 		{"ScopesDisjoint allows two controllers both holding Delete", esrHooks{disjointAllowDoubleDelete: true}},
+		{"ScopesDisjoint treats empty status prefix as wildcard", esrHooks{disjointTreatEmptyStatusPrefixAsWildcard: true}},
+		{"ScopesDisjoint uses first-wins on duplicate ownership_scopes GroupKind", esrHooks{disjointFirstWinsOwnershipGK: true}},
+		{"ScopesDisjoint uses first-wins on duplicate status_prefixes GroupKind", esrHooks{disjointFirstWinsStatusGK: true}},
 		{"DecideRetry retries K201 ownership conflict", esrHooks{retryOwnershipConflict: true}},
 	}
 }
 
 func TestEsrKnownModelDivergencesReproduce(t *testing.T) {
-	cases := make([]esrCase, len(esrKnownModelDivergences))
-	for i, d := range esrKnownModelDivergences {
-		if d.wholeOp && len(d.maskedFields) > 0 {
-			t.Fatalf("divergence %q sets both wholeOp and maskedFields", d.name)
+	if len(esrKnownModelDivergences) != 0 {
+		for _, d := range esrKnownModelDivergences {
+			t.Errorf("unexpected remaining model divergence %q (%s): %s", d.name, d.modelLines, d.reason)
+			_ = d.reproOp
 		}
-		if !d.wholeOp && len(d.maskedFields) == 0 {
-			t.Fatalf("divergence %q has wholeOp=false but empty maskedFields", d.name)
-		}
-		op := d.reproOp()
-		matched, ok := esrMatchKnownDivergence(op)
-		if !ok || matched.name != d.name {
-			t.Fatalf("divergence %q reproOp matched (%q, %v), want (%q, true)", d.name, matched.name, ok, d.name)
-		}
-		cases[i] = esrCase{ID: i, Ops: []esrOp{op}}
-	}
-	_, leanLines, leanResults := leanEsrResults(t, cases)
-	for i, d := range esrKnownModelDivergences {
-		goRes, err := runEsrCase(cases[i], esrHooks{})
-		if err != nil {
-			t.Fatalf("divergence %q go error: %v", d.name, err)
-		}
-		rawDiff := compareEsrResult(leanResults[i], goRes)
-		if rawDiff == "" {
-			t.Fatalf("divergence %q (%s) no longer reproduces against Lean; remove it from esrKnownModelDivergences\nlean: %s",
-				d.name, d.modelLines, leanLines[i])
-		}
-		if d.wholeOp {
-			t.Logf("confirmed whole-op divergence %q (%s): %s", d.name, d.modelLines, rawDiff)
-			continue
-		}
-		fullMask := esrActionMaskFromFields(d.maskedFields)
-		if maskedDiff := compareEsrResultMasked(leanResults[i], goRes, func(int) esrActionFieldMask { return fullMask }); maskedDiff != "" {
-			t.Fatalf("divergence %q (%s) has unmasked mismatch under mask %v: %s\nlean: %s",
-				d.name, d.modelLines, d.maskedFields, maskedDiff, leanLines[i])
-		}
-		for _, f := range d.maskedFields {
-			reduced := make([]string, 0, len(d.maskedFields)-1)
-			for _, other := range d.maskedFields {
-				if other != f {
-					reduced = append(reduced, other)
-				}
-			}
-			redMask := esrActionMaskFromFields(reduced)
-			fieldDiff := compareEsrResultMasked(leanResults[i], goRes, func(int) esrActionFieldMask { return redMask })
-			if fieldDiff == "" {
-				t.Fatalf("divergence %q (%s) masks field %q but it does not differ on reproOp; remove %q from maskedFields",
-					d.name, d.modelLines, f, f)
-			}
-			t.Logf("confirmed masked field %q of %q (%s): %s", f, d.name, d.modelLines, fieldDiff)
-		}
+		t.Fatalf("expected 0 known ESR model divergences, got %d", len(esrKnownModelDivergences))
 	}
 
 	rng := rand.New(rand.NewPCG(42, 42))
-	mustAllow := []struct {
-		name string
-		op   esrOp
+	previouslyDivergentAndAllowed := []struct {
+		name  string
+		op    esrOp
+		check func(t *testing.T, step esrStep)
 	}{
-		{"wl_stale_bad_unit_name", genWorkloadOp(rng, "wl_stale_bad_unit_name")},
-		{"wl_long_name_bad_child_unit", genWorkloadOp(rng, "wl_long_name_bad_child_unit")},
-		{"wl_stale_bad_foreign_unit", genWorkloadOp(rng, "wl_stale_bad_foreign_unit")},
-		{"wl_prune_retired", genWorkloadOp(rng, "wl_prune_retired")},
-		{"wl_converged_noop", genWorkloadOp(rng, "wl_converged_noop")},
-		{"pl_invalid_name_underscore", genPlacementOp(rng, "pl_invalid_name_underscore")},
-		{"pl_invalid_name_empty", genPlacementOp(rng, "pl_invalid_name_empty")},
-		{"pl_invalid_name_too_long", genPlacementOp(rng, "pl_invalid_name_too_long")},
-		{"scope_leaf_dollar_seg_outside_rule", genInScopeOp(rng, "scope_leaf_dollar_seg_outside_rule")},
-		{"scope_ref_proof_bad_source_name_no_backref", genInScopeOp(rng, "scope_ref_proof_bad_source_name_no_backref")},
-		{"scope_ref_proof_non_primary_source", genInScopeOp(rng, "scope_ref_proof_non_primary_source")},
+		{
+			name: "wl_invalid_template_empty_image",
+			op:   genWorkloadOp(rng, "wl_invalid_template_empty_image"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK || s.ErrorClass != "invalid_spec" {
+					t.Fatalf("got (ok=%v, error_class=%q), want (false, invalid_spec)", s.OK, s.ErrorClass)
+				}
+			},
+		},
+		{
+			name: "wl_invalid_template_bad_restart",
+			op:   genWorkloadOp(rng, "wl_invalid_template_bad_restart"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK || s.ErrorClass != "invalid_spec" {
+					t.Fatalf("got (ok=%v, error_class=%q), want (false, invalid_spec)", s.OK, s.ErrorClass)
+				}
+			},
+		},
+		{
+			name: "wl_invalid_template_empty_mount_source",
+			op:   genWorkloadOp(rng, "wl_invalid_template_empty_mount_source"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK || s.ErrorClass != "invalid_spec" {
+					t.Fatalf("got (ok=%v, error_class=%q), want (false, invalid_spec)", s.OK, s.ErrorClass)
+				}
+			},
+		},
+		{
+			name: "wl_invalid_template_empty_mount_dest",
+			op:   genWorkloadOp(rng, "wl_invalid_template_empty_mount_dest"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK || s.ErrorClass != "invalid_spec" {
+					t.Fatalf("got (ok=%v, error_class=%q), want (false, invalid_spec)", s.OK, s.ErrorClass)
+				}
+			},
+		},
+		{
+			name: "wl_invalid_mount_key",
+			op:   genWorkloadOp(rng, "wl_invalid_mount_key"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) == 0 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
+				}
+				a := s.Actions[0]
+				if a.ProjectionError != "K101" || len(a.LeafPaths) != 0 || a.InScope {
+					t.Fatalf("action[0] = (proj=%q, leaves=%v, in_scope=%v), want (K101, [], false)", a.ProjectionError, a.LeafPaths, a.InScope)
+				}
+			},
+		},
+		{
+			name: "wl_invalid_env_key",
+			op:   genWorkloadOp(rng, "wl_invalid_env_key"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) == 0 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
+				}
+				a := s.Actions[0]
+				if a.ProjectionError != "K101" || len(a.LeafPaths) != 0 || a.InScope {
+					t.Fatalf("action[0] = (proj=%q, leaves=%v, in_scope=%v), want (K101, [], false)", a.ProjectionError, a.LeafPaths, a.InScope)
+				}
+			},
+		},
+		{
+			name: "wl_invalid_ref_key",
+			op:   genWorkloadOp(rng, "wl_invalid_ref_key"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) == 0 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
+				}
+				a := s.Actions[0]
+				if a.ProjectionError != "K101" || len(a.LeafPaths) != 0 || a.InScope {
+					t.Fatalf("action[0] = (proj=%q, leaves=%v, in_scope=%v), want (K101, [], false)", a.ProjectionError, a.LeafPaths, a.InScope)
+				}
+			},
+		},
+		{
+			name: "wl_omitted_leaf_paths_fields",
+			op:   genWorkloadOp(rng, "wl_omitted_leaf_paths_fields"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) == 0 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
+				}
+				a := s.Actions[0]
+				if a.ProjectionError != "" || !a.InScope || len(a.LeafPaths) < 15 {
+					t.Fatalf("action[0] = (proj=%q, in_scope=%v, leaves=%d), want (\"\", true, >=15)", a.ProjectionError, a.InScope, len(a.LeafPaths))
+				}
+			},
+		},
+		{name: "wl_stale_bad_unit_name", op: genWorkloadOp(rng, "wl_stale_bad_unit_name")},
+		{name: "wl_long_name_bad_child_unit", op: genWorkloadOp(rng, "wl_long_name_bad_child_unit")},
+		{name: "wl_boundary_59b_name", op: genWorkloadOp(rng, "wl_boundary_59b_name")},
+		{name: "wl_boundary_251b_ok", op: genWorkloadOp(rng, "wl_boundary_251b_ok")},
+		{
+			name: "wl_dup_mount_invalid_then_valid",
+			op:   genWorkloadOp(rng, "wl_dup_mount_invalid_then_valid"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) == 0 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
+				}
+				a := s.Actions[0]
+				if !a.InScope || a.UnitTemplate == nil || len(a.UnitTemplate.Mounts) != 1 || a.UnitTemplate.Mounts[0].Source != "/host/s" {
+					t.Fatalf("unexpected deduped mount action: %+v", a)
+				}
+			},
+		},
+		{
+			name: "wl_dup_mount_valid_then_invalid",
+			op:   genWorkloadOp(rng, "wl_dup_mount_valid_then_invalid"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK || s.ErrorClass != "invalid_spec" {
+					t.Fatalf("got (ok=%v, error_class=%q), want (false, invalid_spec)", s.OK, s.ErrorClass)
+				}
+			},
+		},
+		{
+			name: "wl_dup_env_and_refs_last_wins",
+			op:   genWorkloadOp(rng, "wl_dup_env_and_refs_last_wins"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) == 0 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
+				}
+				a := s.Actions[0]
+				if a.UnitTemplate == nil || len(a.UnitTemplate.Env) != 1 || a.UnitTemplate.Env[0].Value != "new" {
+					t.Fatalf("unexpected deduped env: %+v", a.UnitTemplate)
+				}
+				if len(a.UnitRefs) != 1 || a.UnitRefs[0].Name != "new-cfg" {
+					t.Fatalf("unexpected deduped refs: %+v", a.UnitRefs)
+				}
+			},
+		},
+		{
+			name: "wl_dup_cond_last_wins",
+			op:   genWorkloadOp(rng, "wl_dup_cond_last_wins"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) != 0 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, 0)", s.OK, len(s.Actions))
+				}
+			},
+		},
+		{name: "wl_stale_bad_foreign_unit", op: genWorkloadOp(rng, "wl_stale_bad_foreign_unit")},
+		{name: "wl_prune_retired", op: genWorkloadOp(rng, "wl_prune_retired")},
+		{name: "wl_converged_noop", op: genWorkloadOp(rng, "wl_converged_noop")},
+		{name: "pl_invalid_name_underscore", op: genPlacementOp(rng, "pl_invalid_name_underscore")},
+		{name: "pl_invalid_name_empty", op: genPlacementOp(rng, "pl_invalid_name_empty")},
+		{name: "pl_invalid_name_too_long", op: genPlacementOp(rng, "pl_invalid_name_too_long")},
+		{
+			name: "pl_dup_cond_last_wins",
+			op:   genPlacementOp(rng, "pl_dup_cond_last_wins"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) != 0 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, 0)", s.OK, len(s.Actions))
+				}
+			},
+		},
+		{
+			name: "scope_leaf_empty_seg",
+			op:   genInScopeOp(rng, "scope_leaf_empty_seg"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_leaf_dollar_seg",
+			op:   genInScopeOp(rng, "scope_leaf_dollar_seg"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_leaf_ctrl_seg",
+			op:   genInScopeOp(rng, "scope_leaf_ctrl_seg"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_leaf_meta_label_dollar_seg",
+			op:   genInScopeOp(rng, "scope_leaf_meta_label_dollar_seg"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{name: "scope_leaf_dollar_seg_outside_rule", op: genInScopeOp(rng, "scope_leaf_dollar_seg_outside_rule")},
+		{
+			name: "scope_leaf_max_depth_ok",
+			op:   genInScopeOp(rng, "scope_leaf_max_depth_ok"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK {
+					t.Fatalf("got ok=false, want true")
+				}
+			},
+		},
+		{
+			name: "scope_leaf_max_depth_exceeded",
+			op:   genInScopeOp(rng, "scope_leaf_max_depth_exceeded"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_ref_proof_ok",
+			op:   genInScopeOp(rng, "scope_ref_proof_ok"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK {
+					t.Fatalf("got ok=false, want true")
+				}
+			},
+		},
+		{
+			name: "scope_ref_proof_unit_source",
+			op:   genInScopeOp(rng, "scope_ref_proof_unit_source"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_custom_ref_source_ok",
+			op:   genInScopeOp(rng, "scope_custom_ref_source_ok"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK {
+					t.Fatalf("got ok=false, want true")
+				}
+			},
+		},
+		{
+			name: "scope_custom_ref_source_not_listed",
+			op:   genInScopeOp(rng, "scope_custom_ref_source_not_listed"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_custom_ref_source_not_primary",
+			op:   genInScopeOp(rng, "scope_custom_ref_source_not_primary"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_ref_proof_placement_denied",
+			op:   genInScopeOp(rng, "scope_ref_proof_placement_denied"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_ref_proof_bad_source_name",
+			op:   genInScopeOp(rng, "scope_ref_proof_bad_source_name"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_ref_proof_bad_source_group",
+			op:   genInScopeOp(rng, "scope_ref_proof_bad_source_group"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_ref_proof_bad_source_kind",
+			op:   genInScopeOp(rng, "scope_ref_proof_bad_source_kind"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{name: "scope_ref_proof_bad_source_name_no_backref", op: genInScopeOp(rng, "scope_ref_proof_bad_source_name_no_backref")},
+		{name: "scope_ref_proof_non_primary_source", op: genInScopeOp(rng, "scope_ref_proof_non_primary_source")},
+		{
+			name: "wl_generation_zero",
+			op:   genWorkloadOp(rng, "wl_generation_zero"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) < 2 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, >=2)", s.OK, len(s.Actions))
+				}
+				stAct := s.Actions[len(s.Actions)-1]
+				if stAct.Kind != "updateStatus" || stAct.WorkloadStatus == nil || stAct.WorkloadStatus.ObservedGeneration != 0 {
+					t.Fatalf("unexpected status action: %+v", stAct)
+				}
+				if len(stAct.StatusPaths) != 7 {
+					t.Fatalf("generation=0 status_paths len = %d (%v), want 7", len(stAct.StatusPaths), stAct.StatusPaths)
+				}
+				for _, p := range stAct.StatusPaths {
+					if slices.Equal(p, []string{"status", "observedGeneration"}) {
+						t.Fatalf("generation=0 status_paths unexpectedly included observedGeneration: %v", stAct.StatusPaths)
+					}
+				}
+			},
+		},
+		{
+			name: "wl_prune_retired_and_modified",
+			op:   genWorkloadOp(rng, "wl_prune_retired_and_modified"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) == 0 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
+				}
+				a := s.Actions[0]
+				if a.Kind != "prune" || a.ExpectedRev != 7 || !a.InScope || a.UnitTemplate == nil || a.UnitTemplate.Image != "registry.local/app:v2" {
+					t.Fatalf("unexpected prune action: %+v", a)
+				}
+			},
+		},
+		{
+			name: "wl_dup_mount_shadowed_options_apply",
+			op:   genWorkloadOp(rng, "wl_dup_mount_shadowed_options_apply"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK || len(s.Actions) == 0 {
+					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
+				}
+				a := s.Actions[0]
+				if a.Kind != "apply" || a.ExpectedRev != 7 || !a.InScope {
+					t.Fatalf("expected apply (not prune) for shadowed mount options, got %+v", a)
+				}
+			},
+		},
+		{
+			name: "scope_status_empty_prefix_denied",
+			op:   genInScopeOp(rng, "scope_status_empty_prefix_denied"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_dup_gk_own_deny_then_allow",
+			op:   genInScopeOp(rng, "scope_dup_gk_own_deny_then_allow"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK {
+					t.Fatalf("got ok=false, want true")
+				}
+			},
+		},
+		{
+			name: "scope_dup_gk_own_allow_then_deny",
+			op:   genInScopeOp(rng, "scope_dup_gk_own_allow_then_deny"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "scope_dup_gk_status_deny_then_allow",
+			op:   genInScopeOp(rng, "scope_dup_gk_status_deny_then_allow"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK {
+					t.Fatalf("got ok=false, want true")
+				}
+			},
+		},
+		{
+			name: "scope_dup_gk_status_allow_then_deny",
+			op:   genInScopeOp(rng, "scope_dup_gk_status_allow_then_deny"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "disj_status_empty_prefix_vs_placement",
+			op:   genScopesDisjointOp(rng, "disj_status_empty_prefix_vs_placement"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK {
+					t.Fatalf("got ok=false, want true")
+				}
+			},
+		},
+		{
+			name: "disj_status_empty_prefix_vs_empty_prefix",
+			op:   genScopesDisjointOp(rng, "disj_status_empty_prefix_vs_empty_prefix"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "disj_dup_gk_own_last_wins_disjoint",
+			op:   genScopesDisjointOp(rng, "disj_dup_gk_own_last_wins_disjoint"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK {
+					t.Fatalf("got ok=false, want true")
+				}
+			},
+		},
+		{
+			name: "disj_dup_gk_own_last_wins_overlap",
+			op:   genScopesDisjointOp(rng, "disj_dup_gk_own_last_wins_overlap"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
+		{
+			name: "disj_dup_gk_status_last_wins_disjoint",
+			op:   genScopesDisjointOp(rng, "disj_dup_gk_status_last_wins_disjoint"),
+			check: func(t *testing.T, s esrStep) {
+				if !s.OK {
+					t.Fatalf("got ok=false, want true")
+				}
+			},
+		},
+		{
+			name: "disj_dup_gk_status_last_wins_overlap",
+			op:   genScopesDisjointOp(rng, "disj_dup_gk_status_last_wins_overlap"),
+			check: func(t *testing.T, s esrStep) {
+				if s.OK {
+					t.Fatalf("got ok=true, want false")
+				}
+			},
+		},
 	}
-	for _, tc := range mustAllow {
+
+	cases := make([]esrCase, len(previouslyDivergentAndAllowed))
+	for i, tc := range previouslyDivergentAndAllowed {
 		if d, excluded := esrMatchKnownDivergence(tc.op); excluded {
 			t.Errorf("non-divergent case %q was over-matched by %q", tc.name, d.name)
+		}
+		cases[i] = esrCase{ID: i, Ops: []esrOp{tc.op}}
+	}
+	_, leanLines, leanResults := leanEsrResults(t, cases)
+	for i, tc := range previouslyDivergentAndAllowed {
+		goRes, err := runEsrCase(cases[i], esrHooks{})
+		if err != nil {
+			t.Fatalf("case %q go error: %v", tc.name, err)
+		}
+		if rawDiff := compareEsrResult(leanResults[i], goRes); rawDiff != "" {
+			t.Fatalf("case %q diverged from Lean with zero masking: %s\nlean: %s", tc.name, rawDiff, leanLines[i])
+		}
+		if tc.check != nil {
+			t.Run(tc.name, func(t *testing.T) {
+				tc.check(t, goRes.Steps[0])
+			})
 		}
 	}
 
 	// Self-test that updateStatus status_paths genuinely differs in emitted sequence order
-	// between Lean (spec/Nayutar/Esr.lean:543-552) and Go (core/work/schemas.go:646-660,933;
-	// core/controller/reconciler.go:291-306) while matching as a sorted multiset.
+	// between Lean (spec/Nayutar/Esr.lean:582-603) and Go (core/work/schemas.go:646-660,933;
+	// core/controller/reconciler.go:316-331) while matching as a sorted multiset.
 	usCase := esrCase{ID: 0, Ops: []esrOp{genWorkloadOp(rand.New(rand.NewPCG(99, 99)), "wl_settled_status_update")}}
 	_, _, usLean := leanEsrResults(t, []esrCase{usCase})
 	usGo, err := runEsrCase(usCase, esrHooks{})
@@ -4360,10 +5195,132 @@ func TestEsrKnownModelDivergencesReproduce(t *testing.T) {
 		if sortedDiff := compareEsrPathsSorted("updateStatus.status_paths", la.StatusPaths, ga.StatusPaths); sortedDiff != "" {
 			t.Fatalf("updateStatus status_paths differs beyond ordering: %s", sortedDiff)
 		}
-		t.Logf("confirmed updateStatus.status_paths order-only normalization (spec/Nayutar/Esr.lean:543-552 vs core/work/schemas.go:646-660,933): %s", rawOrderDiff)
+		t.Logf("confirmed updateStatus.status_paths order-only normalization (spec/Nayutar/Esr.lean:582-603 vs core/work/schemas.go:646-660,933): %s", rawOrderDiff)
 	}
 	if !foundUpdateStatus {
 		t.Fatalf("updateStatus ordering self-test produced no updateStatus action")
+	}
+}
+
+type esrInvalidScopeCase struct {
+	name  string
+	scope esrScopeWire
+}
+
+func esrInvalidScopeRuleCases() []esrInvalidScopeCase {
+	unitGK := esrGroupKindWire{Group: work.GroupWork, Kind: work.KindUnit}
+	mk := func(name string, own []esrOwnershipEntryWire) esrScopeWire {
+		return makeCustomScopeWire(
+			name,
+			[]string{"acme"},
+			[]esrGroupKindWire{unitGK},
+			[]esrGroupKindWire{},
+			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
+			own,
+			[]esrStatusPrefixEntryWire{},
+		)
+	}
+	return []esrInvalidScopeCase{
+		{
+			name: "root_non_empty_prefix",
+			scope: mk("bad-root", []esrOwnershipEntryWire{{
+				Group: work.GroupWork, Kind: work.KindUnit,
+				Rules: []esrScopeRuleWire{{MatchKind: "root", PrefixPath: []string{"spec"}, AllowDelete: true}},
+			}}),
+		},
+		{
+			name: "subtree_empty_prefix",
+			scope: mk("bad-subtree-empty", []esrOwnershipEntryWire{{
+				Group: work.GroupWork, Kind: work.KindUnit,
+				Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{}, AllowDelete: true}},
+			}}),
+		},
+		{
+			name: "exact_empty_prefix",
+			scope: mk("bad-exact-empty", []esrOwnershipEntryWire{{
+				Group: work.GroupWork, Kind: work.KindUnit,
+				Rules: []esrScopeRuleWire{{MatchKind: "exact", PrefixPath: []string{}, AllowDelete: true}},
+			}}),
+		},
+		{
+			name: "exact_dollar_segment",
+			scope: mk("bad-exact-dollar", []esrOwnershipEntryWire{{
+				Group: work.GroupWork, Kind: work.KindUnit,
+				Rules: []esrScopeRuleWire{{MatchKind: "exact", PrefixPath: []string{"spec", "$bad"}, AllowDelete: true}},
+			}}),
+		},
+		{
+			name: "subtree_control_segment",
+			scope: mk("bad-subtree-ctrl", []esrOwnershipEntryWire{{
+				Group: work.GroupWork, Kind: work.KindUnit,
+				Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "\t"}, AllowDelete: true}},
+			}}),
+		},
+		{
+			name: "exact_exceeds_max_depth",
+			scope: mk("bad-exact-depth", []esrOwnershipEntryWire{{
+				Group: work.GroupWork, Kind: work.KindUnit,
+				Rules: []esrScopeRuleWire{{MatchKind: "exact", PrefixPath: esrSpecPathOfLen(ownership.MaxPathDepth + 2), AllowDelete: true}},
+			}}),
+		},
+		{
+			name: "shadowed_invalid_root_in_dup_gk",
+			scope: mk("bad-shadowed-root", []esrOwnershipEntryWire{
+				{
+					Group: work.GroupWork, Kind: work.KindUnit,
+					Rules: []esrScopeRuleWire{{MatchKind: "root", PrefixPath: []string{"spec"}, AllowDelete: true}},
+				},
+				{
+					Group: work.GroupWork, Kind: work.KindUnit,
+					Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}},
+				},
+			}),
+		},
+	}
+}
+
+func TestEsrInvalidScopeRuleRejectedByBothGoAndLean(t *testing.T) {
+	plScope := makePlacementScopeWire("acme")
+	req := esrRequestWire{
+		Tenant:      "acme",
+		Object:      esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"},
+		Entrance:    "spec",
+		Verb:        "apply",
+		LeafPaths:   [][]string{{"spec", "template", "image"}},
+		StatusPaths: [][]string{},
+	}
+	for _, tc := range esrInvalidScopeRuleCases() {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := toControllerScope(tc.scope); err == nil {
+				t.Fatalf("Go toControllerScope unexpectedly accepted invalid scope rule %q", tc.name)
+			}
+			scCopy := tc.scope
+			ops := []struct {
+				label string
+				op    esrOp
+			}{
+				{
+					label: "in_scope",
+					op:    esrOp{Op: "in_scope", Scope: &scCopy, Request: &req},
+				},
+				{
+					label: "scopes_disjoint",
+					op:    esrOp{Op: "scopes_disjoint", ScopeA: &scCopy, ScopeB: &plScope},
+				},
+			}
+			for _, sub := range ops {
+				c := esrCase{ID: 0, Ops: []esrOp{sub.op}}
+				if _, err := runEsrCase(c, esrHooks{}); err == nil {
+					t.Fatalf("Go runEsrCase(%s) accepted invalid scope rule %q", sub.label, tc.name)
+				}
+				encoded := encodeEsrCases(t, []esrCase{c})
+				if _, err := RunModel("esr", encoded); err == nil {
+					t.Fatalf("Lean nayutar-drt esr (%s) accepted invalid scope rule %q", sub.label, tc.name)
+				} else if !strings.Contains(err.Error(), "invalid scope rule") {
+					t.Fatalf("Lean nayutar-drt esr (%s) error = %v, want substring %q", sub.label, err, "invalid scope rule")
+				}
+			}
+		})
 	}
 }
 
@@ -4424,6 +5381,36 @@ func TestEsrGoCorpusAndHooksSelfCheck(t *testing.T) {
 	}
 	checkEsrCoverage(t, cases, results, 1)
 	checkEsrFieldMutations(t, results, firstLine)
+
+	boundaryCases := esrADR0071BoundaryCases(len(cases))
+	_ = encodeEsrCases(t, boundaryCases)
+	boundaryResults := make([]esrResult, len(boundaryCases))
+	for i, tc := range boundaryCases {
+		res, err := runEsrCase(tc, esrHooks{})
+		if err != nil {
+			t.Fatalf("boundary case %d runEsrCase error: %v", tc.ID, err)
+		}
+		line, err := json.Marshal(res)
+		if err != nil {
+			t.Fatalf("boundary case %d marshal result: %v", tc.ID, err)
+		}
+		decoded, err := decodeEsrResult(line)
+		if err != nil {
+			t.Fatalf("boundary case %d decodeEsrResult: %v", tc.ID, err)
+		}
+		if diff := compareEsrResult(res, decoded); diff != "" {
+			t.Fatalf("boundary case %d round-trip diff: %s", tc.ID, diff)
+		}
+		boundaryResults[i] = decoded
+	}
+	assertEsrADR0071BoundaryResults(t, boundaryResults)
+
+	for _, tc := range esrInvalidScopeRuleCases() {
+		if _, err := toControllerScope(tc.scope); err == nil {
+			t.Fatalf("Go toControllerScope unexpectedly accepted invalid scope rule %q", tc.name)
+		}
+	}
+
 	for _, v := range esrBrokenVariants() {
 		caught := false
 		for i, tc := range cases {

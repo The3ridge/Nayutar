@@ -616,11 +616,106 @@ func leadingSpaces(s string) int {
 	return n
 }
 
+func isPostEditHookCommand(cmd, adapter string) bool {
+	if strings.Contains(cmd, "scripts/agent-harness/post_edit_checks.py") {
+		return true
+	}
+	if adapter == "" {
+		return false
+	}
+	for _, sep := range []string{`" `, `' `, " "} {
+		needle := "scripts/agent-harness/nayutar-harness" + sep + adapter + " post-edit"
+		if idx := strings.Index(cmd, needle); idx >= 0 {
+			rest := cmd[idx+len(needle):]
+			if rest == "" || rest[0] == ' ' || rest[0] == '\t' {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func TestAgentHarnessPostEditChecksAreWired(t *testing.T) {
 	if !fileExists(repoFile(t, "scripts/agent-harness/post_edit_checks.py")) {
 		t.Error("scripts/agent-harness/post_edit_checks.py is missing")
 	}
-	for _, rel := range []string{".claude/settings.json", ".codex/hooks.json"} {
+	t.Run("isPostEditHookCommand", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			cmd     string
+			adapter string
+			want    bool
+		}{
+			{
+				name:    "python form claude",
+				cmd:     `python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/post_edit_checks.py"`,
+				adapter: "claude-hook",
+				want:    true,
+			},
+			{
+				name:    "python form codex",
+				cmd:     `python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/post_edit_checks.py"`,
+				adapter: "codex-hook",
+				want:    true,
+			},
+			{
+				name:    "go post-edit form claude",
+				cmd:     `"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook post-edit || exit 2`,
+				adapter: "claude-hook",
+				want:    true,
+			},
+			{
+				name:    "go post-edit form codex",
+				cmd:     `"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook post-edit || exit 2`,
+				adapter: "codex-hook",
+				want:    true,
+			},
+			{
+				name:    "go pre-edit form rejected",
+				cmd:     `"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook pre-edit || exit 2`,
+				adapter: "claude-hook",
+				want:    false,
+			},
+			{
+				name:    "go post-edit wrong adapter for claude rejected",
+				cmd:     `"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" codex-hook post-edit || exit 2`,
+				adapter: "claude-hook",
+				want:    false,
+			},
+			{
+				name:    "go post-edit wrong adapter for codex rejected",
+				cmd:     `"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" claude-hook post-edit || exit 2`,
+				adapter: "codex-hook",
+				want:    false,
+			},
+			{
+				name:    "go post-edit suffix mismatch rejected",
+				cmd:     `"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness" codex-hook post-edit-extra || exit 2`,
+				adapter: "codex-hook",
+				want:    false,
+			},
+			{
+				name:    "unrelated command rejected",
+				cmd:     "echo ok",
+				adapter: "claude-hook",
+				want:    false,
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				if got := isPostEditHookCommand(tc.cmd, tc.adapter); got != tc.want {
+					t.Errorf("isPostEditHookCommand(%q, %q) = %v, want %v", tc.cmd, tc.adapter, got, tc.want)
+				}
+			})
+		}
+	})
+	for _, target := range []struct {
+		rel     string
+		adapter string
+	}{
+		{rel: ".claude/settings.json", adapter: "claude-hook"},
+		{rel: ".codex/hooks.json", adapter: "codex-hook"},
+	} {
 		var cfg struct {
 			Hooks struct {
 				PostToolUse []struct {
@@ -631,19 +726,23 @@ func TestAgentHarnessPostEditChecksAreWired(t *testing.T) {
 				} `json:"PostToolUse"`
 			} `json:"hooks"`
 		}
-		if err := json.Unmarshal([]byte(readRepoFile(t, rel)), &cfg); err != nil {
-			t.Fatalf("parse %s: %v", rel, err)
+		if err := json.Unmarshal([]byte(readRepoFile(t, target.rel)), &cfg); err != nil {
+			t.Fatalf("parse %s: %v", target.rel, err)
 		}
 		wired := false
 		for _, group := range cfg.Hooks.PostToolUse {
 			for _, hook := range group.Hooks {
-				if hook.Type == "command" && strings.Contains(hook.Command, "scripts/agent-harness/post_edit_checks.py") {
+				if hook.Type == "command" && isPostEditHookCommand(hook.Command, target.adapter) {
 					wired = true
 				}
 			}
 		}
 		if !wired {
-			t.Errorf("%s does not wire scripts/agent-harness/post_edit_checks.py under PostToolUse", rel)
+			t.Errorf(
+				"%s does not wire scripts/agent-harness/post_edit_checks.py or scripts/agent-harness/nayutar-harness %s post-edit under PostToolUse",
+				target.rel,
+				target.adapter,
+			)
 		}
 	}
 }
@@ -739,14 +838,14 @@ func TestStoreChecksRunAgainstPinnedEtcd(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(job, "go vet -tags etcd ./core/store/... ./core/liveness/... ./core/resource/... ./core/wire/...") {
-		t.Error("store-etcd job must run go vet with the etcd tag on the store, liveness, resource and wire packages")
+	if !strings.Contains(job, "go vet -tags etcd ./core/store/... ./core/liveness/... ./core/resource/... ./core/wire/... ./core/controller/...\n") {
+		t.Error("store-etcd job must run go vet with the etcd tag on the store, liveness, resource, wire and controller packages")
 	}
 	if strings.Contains(job, "go test -count=1 -tags etcd ") {
 		t.Error("store-etcd job must run a single -race test invocation rather than duplicating non-race and -race runs")
 	}
-	if !strings.Contains(job, "go test -race -count=1 -tags etcd ./core/store/... ./core/liveness/ ./core/resource/ ./core/wire/\n") {
-		t.Error("store-etcd job must run the store, liveness, resource and wire tests with -race and the etcd tag")
+	if !strings.Contains(job, "go test -race -count=1 -tags etcd ./core/store/... ./core/liveness/ ./core/resource/ ./core/wire/ ./core/controller/\n") {
+		t.Error("store-etcd job must run the store, liveness, resource, wire and controller tests with -race and the etcd tag")
 	}
 	if !strings.Contains(drt, `-tags "drt etcd" ./core/drt/etcddrt`) {
 		t.Error("drt workflow must run the etcd differential tests in ./core/drt/etcddrt")
@@ -771,6 +870,7 @@ func TestStoreChecksRunAgainstPinnedEtcd(t *testing.T) {
 		"core/liveness/registry_etcd_test.go":            "//go:build etcd",
 		"core/resource/objects_etcd_test.go":             "//go:build etcd",
 		"core/wire/wire_etcd_test.go":                    "//go:build etcd",
+		"core/controller/controller_etcd_test.go":        "//go:build etcd",
 		"core/drt/store_drt_test.go":                     "//go:build drt",
 		"core/drt/store_tenant_drt_test.go":              "//go:build drt",
 		"core/drt/keyspace_drt_test.go":                  "//go:build drt",
@@ -811,6 +911,7 @@ func TestStoreChecksRunAgainstPinnedEtcd(t *testing.T) {
 		"core/store/watchcache/linearizability_test.go":   {"func TestLinearizability(", "func TestLinearizabilityServesFromCache(", "func TestLinearizabilityCatchesStaleCacheReads("},
 		"core/store/watchcache/manager_test.go":           {"func TestManagerCompaction(", "func TestManagerCompactLaggingCache(", "func TestManagerTenantIsolationAndRelativeKeys("},
 		"core/store/watchcache/watchcache_etcd_test.go":   {"func TestEtcdReadYourWrites(", "func TestEtcdQuietPrefix(", "func TestEtcdFallback(", "func TestEtcdExactRevisions(", "func TestEtcdWatchFromRev(", "func TestEtcdWatchList(", "func TestEtcdBookmarks(", "func TestEtcdTooOld(", "func TestEtcdRelist(", "func TestEtcdStress(", "func TestEtcdLinearizability(", "func TestEtcdLinearizabilityAcrossLeaderFailure(", "func TestEtcdManagerCompaction(", "func TestEtcdManagerLaggingCache("},
+		"core/controller/controller_etcd_test.go":         {"func TestEtcdControllerRoC("},
 		"core/drt/etcddrt/store_etcd_drt_test.go":         {"func TestEtcdStoreMatchesLeanModel("},
 		"core/drt/store_tenant_drt_test.go":               {"func TestTenantViewMatchesLeanModel("},
 		"core/drt/store_drt_test.go": {
@@ -1456,7 +1557,7 @@ func TestAgentInstructionsMatchTheGoAndLeanSplit(t *testing.T) {
 	}
 	for _, needle := range []string{
 		"go test -tags drt ./core/drt/...",
-		"go test -tags etcd ./core/store/... ./core/liveness/ ",
+		"go test -tags etcd ./core/store/... ./core/liveness/ ./core/resource/ ./core/wire/ ./core/controller/",
 		`go test -tags "drt etcd" ./core/drt/...`,
 		"NAYUTAR_ETCD_BIN",
 		"lake comparator",
@@ -2241,6 +2342,12 @@ func checkK8sDiffWorkflow(body string) []string {
 		errs = append(errs, "k8s-diff job must raise host inotify limits in a step before kind create cluster")
 	}
 
+	if createClusterStep, ok := findWorkflowStep(steps, "Create single-node kind cluster (Kubernetes v1.37.0)"); !ok {
+		errs = append(errs, "k8s-diff job missing Create single-node kind cluster step")
+	} else {
+		errs = append(errs, checkKindClusterAPIServerArgs(createClusterStep.raw)...)
+	}
+
 	// Every step downloading with curl must verify checksums with sha256sum --check --strict.
 	for _, step := range steps {
 		if strings.Contains(step.run, "curl ") && !strings.Contains(step.run, "sha256sum --check --strict") {
@@ -2310,6 +2417,33 @@ func checkK8sDiffWorkflow(body string) []string {
 			errs = append(errs, "KNP/KWOK deploy step missing pin_manifest_image call for kwok.yaml")
 		} else if applyKWOKIdx < 0 || pinKWOKIdx >= applyKWOKIdx {
 			errs = append(errs, "KNP/KWOK deploy step must pin kwok.yaml before kubectl apply")
+		}
+		applyStageFast := `kubectl apply -f "${RUNNER_TEMP}/stage-fast.yaml"`
+		applyNodeNotReady := `kubectl apply -f "${RUNNER_TEMP}/node-not-ready.yaml"`
+		stageFastLineIdx, nodeNotReadyLineIdx := -1, -1
+		for i, line := range strings.Split(deployStep.run, "\n") {
+			trimmed := strings.TrimSpace(line)
+			if trimmed == applyStageFast {
+				stageFastLineIdx = i
+			}
+			if trimmed == applyNodeNotReady && nodeNotReadyLineIdx < 0 {
+				nodeNotReadyLineIdx = i
+			}
+		}
+		if stageFastLineIdx < 0 {
+			errs = append(errs, "KNP/KWOK deploy step missing kubectl apply for stage-fast.yaml")
+		} else if shaIdx >= 0 && shaIdx >= strings.Index(deployStep.run, applyStageFast) {
+			errs = append(errs, "KNP/KWOK deploy step must verify sha256sum before applying stage-fast.yaml")
+		}
+		if nodeNotReadyLineIdx < 0 {
+			errs = append(errs, "KNP/KWOK deploy step missing kubectl apply for node-not-ready.yaml")
+		} else {
+			if shaIdx >= 0 && shaIdx >= strings.Index(deployStep.run, applyNodeNotReady) {
+				errs = append(errs, "KNP/KWOK deploy step must verify sha256sum before applying node-not-ready.yaml")
+			}
+			if stageFastLineIdx >= 0 && stageFastLineIdx >= nodeNotReadyLineIdx {
+				errs = append(errs, "KNP/KWOK deploy step must apply node-not-ready.yaml after stage-fast.yaml")
+			}
 		}
 		for _, needle := range []string{
 			`index(val, "@sha256:")`,
@@ -2496,6 +2630,224 @@ func blockHasExit1(s string) bool {
 		block = s[:fiIdx]
 	}
 	return hasTrimmedLine(block, "exit 1")
+}
+
+func extractRawStepRunLines(stepRaw string) []string {
+	rawLines := strings.Split(stepRaw, "\n")
+	for idx, line := range rawLines {
+		clean := stripYAMLComment(line)
+		rest, itemCol, _ := skipLeadingSequenceMarkers(clean)
+		if !strings.HasPrefix(rest, "run:") {
+			continue
+		}
+		val := strings.TrimSpace(strings.TrimPrefix(rest, "run:"))
+		if !yamlBlockScalarIndicator.MatchString(val) {
+			return []string{val}
+		}
+		var runLines []string
+		for j := idx + 1; j < len(rawLines); j++ {
+			rline := strings.TrimRight(rawLines[j], "\r")
+			if strings.TrimSpace(rline) == "" {
+				runLines = append(runLines, "")
+				continue
+			}
+			if leadingSpaces(rline) <= itemCol {
+				break
+			}
+			runLines = append(runLines, rline)
+		}
+		return runLines
+	}
+	return nil
+}
+
+func checkKindClusterAPIServerArgs(stepRaw string) []string {
+	var errs []string
+	lines := extractRawStepRunLines(stepRaw)
+	stepRun := strings.Join(lines, "\n")
+
+	const heredocStart = `cat > "${RUNNER_TEMP}/kind-config.yaml" <<'EOF'`
+	startIdx, endIdx := -1, -1
+	for i, line := range lines {
+		trimmed := strings.TrimSpace(line)
+		if startIdx < 0 {
+			if trimmed == heredocStart {
+				startIdx = i
+			}
+			continue
+		}
+		if trimmed == "EOF" {
+			endIdx = i
+			break
+		}
+	}
+	if startIdx < 0 || endIdx < 0 {
+		return append(errs, "kind cluster step missing heredoc writing ${RUNNER_TEMP}/kind-config.yaml")
+	}
+
+	if strings.Count(stepRun, "kind-config.yaml") != 2 {
+		errs = append(errs, fmt.Sprintf("kind cluster step must reference kind-config.yaml exactly twice (heredoc + kind create --config), got %d", strings.Count(stepRun, "kind-config.yaml")))
+	}
+
+	// Join backslash-continued shell commands after the heredoc and verify kind create cluster passes --config.
+	foundKindCreate := false
+	for i := endIdx + 1; i < len(lines); i++ {
+		trimmed := strings.TrimSpace(lines[i])
+		if trimmed == "" || strings.HasPrefix(trimmed, "#") {
+			continue
+		}
+		var cmdParts []string
+		for ; i < len(lines); i++ {
+			part := strings.TrimSpace(lines[i])
+			if strings.HasPrefix(part, "#") {
+				break
+			}
+			if strings.HasSuffix(part, `\`) {
+				cmdParts = append(cmdParts, strings.TrimSpace(strings.TrimSuffix(part, `\`)))
+				continue
+			}
+			cmdParts = append(cmdParts, part)
+			break
+		}
+		cmd := strings.Join(cmdParts, " ")
+		if strings.HasPrefix(cmd, "kind create cluster ") || cmd == "kind create cluster" {
+			foundKindCreate = true
+			if !strings.Contains(cmd, `--config "${RUNNER_TEMP}/kind-config.yaml"`) {
+				errs = append(errs, `kind create cluster command must pass --config "${RUNNER_TEMP}/kind-config.yaml"`)
+			}
+			if strings.Count(cmd, "--config") != 1 {
+				errs = append(errs, fmt.Sprintf("kind create cluster command must pass --config exactly once, got %d", strings.Count(cmd, "--config")))
+			}
+		}
+	}
+	if !foundKindCreate {
+		errs = append(errs, "kind cluster step missing kind create cluster command after kind-config.yaml heredoc")
+	}
+
+	configLines := lines[startIdx+1 : endIdx]
+	kindConfig := strings.Join(configLines, "\n")
+	if !hasTrimmedLine(kindConfig, "apiVersion: kubeadm.k8s.io/v1beta4") {
+		errs = append(errs, "kind-config.yaml missing kubeadm.k8s.io/v1beta4 patch")
+	}
+	if !hasTrimmedLine(kindConfig, "kind: ClusterConfiguration") {
+		errs = append(errs, "kind-config.yaml missing ClusterConfiguration patch")
+	}
+
+	// Parse apiServer.extraArgs entries scoped strictly under ClusterConfiguration's apiServer block.
+	type extraArg struct {
+		name  string
+		value string
+	}
+	var apiServerArgs []extraArg
+	clusterCfgIndent := -1
+	inV1Beta4 := false
+	inClusterCfg := false
+	for i := 0; i < len(configLines); i++ {
+		clean := stripYAMLComment(configLines[i])
+		trimmed := strings.TrimSpace(clean)
+		if trimmed == "" {
+			continue
+		}
+		indent := leadingSpaces(clean)
+		if clusterCfgIndent >= 0 && indent < clusterCfgIndent {
+			clusterCfgIndent = -1
+			inV1Beta4 = false
+			inClusterCfg = false
+		}
+		if trimmed == "apiVersion: kubeadm.k8s.io/v1beta4" {
+			inV1Beta4 = true
+			inClusterCfg = false
+			clusterCfgIndent = indent
+			continue
+		}
+		if trimmed == "kind: ClusterConfiguration" && inV1Beta4 && indent == clusterCfgIndent {
+			inClusterCfg = true
+			continue
+		}
+		if trimmed != "apiServer:" || !inV1Beta4 || !inClusterCfg || indent != clusterCfgIndent {
+			continue
+		}
+		apiIndent := indent
+		j := i + 1
+		for ; j < len(configLines); j++ {
+			innerClean := stripYAMLComment(configLines[j])
+			innerTrim := strings.TrimSpace(innerClean)
+			if innerTrim == "" {
+				continue
+			}
+			innerIndent := leadingSpaces(innerClean)
+			if innerIndent <= apiIndent {
+				break
+			}
+			if innerTrim != "extraArgs:" {
+				continue
+			}
+			extraIndent := innerIndent
+			var cur extraArg
+			hasCur := false
+			parseField := func(s string) {
+				switch {
+				case strings.HasPrefix(s, "name:"):
+					cur.name = unquoteYAML(strings.TrimPrefix(s, "name:"))
+				case strings.HasPrefix(s, "value:"):
+					cur.value = unquoteYAML(strings.TrimPrefix(s, "value:"))
+				}
+			}
+			k := j + 1
+			for ; k < len(configLines); k++ {
+				itemClean := stripYAMLComment(configLines[k])
+				itemTrim := strings.TrimSpace(itemClean)
+				if itemTrim == "" {
+					continue
+				}
+				if leadingSpaces(itemClean) <= extraIndent {
+					break
+				}
+				if strings.HasPrefix(itemTrim, "- ") {
+					if hasCur {
+						apiServerArgs = append(apiServerArgs, cur)
+					}
+					cur = extraArg{}
+					hasCur = true
+					parseField(strings.TrimSpace(strings.TrimPrefix(itemTrim, "- ")))
+					continue
+				}
+				if hasCur {
+					parseField(itemTrim)
+				}
+			}
+			if hasCur {
+				apiServerArgs = append(apiServerArgs, cur)
+			}
+			j = k - 1
+		}
+		i = j - 1
+	}
+
+	wantArgs := []struct {
+		name  string
+		value string
+	}{
+		{name: "etcd-compaction-interval", value: "5s"},
+		{name: "watch-cache-sizes", value: "secrets#0"},
+	}
+	for _, want := range wantArgs {
+		var vals []string
+		for _, got := range apiServerArgs {
+			if got.name == want.name {
+				vals = append(vals, got.value)
+			}
+		}
+		if len(vals) != 1 {
+			errs = append(errs, fmt.Sprintf("kind-config.yaml apiServer.extraArgs must contain %q exactly once, got %d (%q)", want.name, len(vals), vals))
+		} else if vals[0] != want.value {
+			errs = append(errs, fmt.Sprintf("kind-config.yaml apiServer.extraArgs %q = %q, want %q", want.name, vals[0], want.value))
+		}
+		if n := strings.Count(kindConfig, want.name); n != 1 {
+			errs = append(errs, fmt.Sprintf("kind-config.yaml must mention %q exactly once, got %d", want.name, n))
+		}
+	}
+	return errs
 }
 
 func TestK8sDiffWorkflowLockRejectsDangerousEdits(t *testing.T) {
@@ -2842,6 +3194,66 @@ func TestK8sDiffWorkflowLockRejectsDangerousEdits(t *testing.T) {
 			name: "F6 adds -skip S01 to go test",
 			mutate: func(s string) string {
 				return strings.Replace(s, "-tags k8sdiff ", "-tags k8sdiff -skip S01 ", 1)
+			},
+		},
+		{
+			name: "alters etcd-compaction-interval value from 5s to 5m",
+			mutate: func(s string) string {
+				return strings.Replace(s, "- name: \"etcd-compaction-interval\"\n                        value: \"5s\"", "- name: \"etcd-compaction-interval\"\n                        value: \"5m\"", 1)
+			},
+		},
+		{
+			name: "removes etcd-compaction-interval extraArg",
+			mutate: func(s string) string {
+				return strings.Replace(s, "                      - name: \"etcd-compaction-interval\"\n                        value: \"5s\"\n", "", 1)
+			},
+		},
+		{
+			name: "alters watch-cache-sizes value from secrets#0 to secrets#100",
+			mutate: func(s string) string {
+				return strings.Replace(s, "- name: \"watch-cache-sizes\"\n                        value: \"secrets#0\"", "- name: \"watch-cache-sizes\"\n                        value: \"secrets#100\"", 1)
+			},
+		},
+		{
+			name: "removes watch-cache-sizes extraArg",
+			mutate: func(s string) string {
+				return strings.Replace(s, "                      - name: \"watch-cache-sizes\"\n                        value: \"secrets#0\"\n", "", 1)
+			},
+		},
+		{
+			name: "applies node-not-ready.yaml before stage-fast.yaml",
+			mutate: func(s string) string {
+				return strings.Replace(s,
+					"          kubectl apply -f \"${RUNNER_TEMP}/stage-fast.yaml\"\n          kubectl apply -f \"${RUNNER_TEMP}/node-not-ready.yaml\"",
+					"          kubectl apply -f \"${RUNNER_TEMP}/node-not-ready.yaml\"\n          kubectl apply -f \"${RUNNER_TEMP}/stage-fast.yaml\"",
+					1,
+				)
+			},
+		},
+		{
+			name: "overrides etcd-compaction-interval to 5m via second extraArg",
+			mutate: func(s string) string {
+				target := "                      - name: \"etcd-compaction-interval\"\n                        value: \"5s\""
+				return strings.Replace(s, target, target+"\n                      - name: \"etcd-compaction-interval\"\n                        value: \"5m\"", 1)
+			},
+		},
+		{
+			name: "overrides watch-cache-sizes to secrets#100 via second extraArg",
+			mutate: func(s string) string {
+				target := "                      - name: \"watch-cache-sizes\"\n                        value: \"secrets#0\""
+				return strings.Replace(s, target, target+"\n                      - name: \"watch-cache-sizes\"\n                        value: \"secrets#100\"", 1)
+			},
+		},
+		{
+			name: "removes --config kind-config.yaml from kind create cluster",
+			mutate: func(s string) string {
+				return strings.Replace(s, "            --config \"${RUNNER_TEMP}/kind-config.yaml\" \\\n", "", 1)
+			},
+		},
+		{
+			name: "moves extraArgs from apiServer to controllerManager",
+			mutate: func(s string) string {
+				return strings.Replace(s, "                  apiServer:\n", "                  controllerManager:\n", 1)
 			},
 		},
 	}

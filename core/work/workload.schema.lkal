@@ -100,6 +100,14 @@ def "container-template" {
 }
 
 root {
+  field "meta" {
+    type = .record
+    open = true
+    field "name" {
+      type = .string
+      max-length = 59
+    }
+  }
   field "spec" {
     type = .record
     required = true

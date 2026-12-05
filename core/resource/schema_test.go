@@ -12,7 +12,10 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
+	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
+	"github.com/Kaikei-e/Nayutar/core/resource/patch"
 	"github.com/Kaikei-e/Nayutar/core/resource/refs"
+	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
 	"github.com/Kaikei-e/Nayutar/core/store/tenant"
@@ -1209,5 +1212,339 @@ root {
 	var envErr *envelope.Error
 	if !errors.As(err, &envErr) || envErr.Kind != envelope.ErrMalformed || !strings.Contains(envErr.Detail, "L502") {
 		t.Fatalf("Create(missing order) = %v, want envelope.ErrMalformed with L502", err)
+	}
+}
+
+func TestObjectsKindSchemaMetaValidationCreateOnly(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	auth := &fakeAuthorizer{}
+
+	boundedKS, err := resource.CompileKindSchema("bounded-workload.schema.lkal", []byte(`@lkal "0.1"
+lkal-schema = "0.2"
+root {
+  field "meta" {
+    type = .record
+    open = true
+    field "name" {
+      type = .string
+      max-length = 59
+    }
+  }
+  field "spec" {
+    type = .record
+    field "replicas" { type = .int, required = true, min = 0 }
+    field "note" { type = .string }
+    field "secretRef" {
+      type = .ref
+      targets = [&secret]
+    }
+  }
+  field "status" {
+    type = .record
+    field "ready" { type = .int }
+  }
+}
+`))
+	if err != nil {
+		t.Fatalf("CompileKindSchema(bounded): %v", err)
+	}
+
+	defMetaKS, err := resource.CompileKindSchema("def-meta.schema.lkal", []byte(`@lkal "0.1"
+lkal-schema = "0.2"
+def "bounded-meta" {
+  type = .record
+  open = true
+  field "name" {
+    type = .string
+    max-length = 59
+  }
+}
+root {
+  field "meta" { use = &def/bounded-meta }
+  field "spec" {
+    type = .record
+    field "replicas" { type = .int }
+  }
+}
+`))
+	if err != nil {
+		t.Fatalf("CompileKindSchema(def-meta): %v", err)
+	}
+
+	closedMetaKS, err := resource.CompileKindSchema("closed-meta.schema.lkal", []byte(`@lkal "0.1"
+lkal-schema = "0.2"
+root {
+  field "meta" {
+    type = .record
+    field "name" {
+      type = .string
+      max-length = 59
+    }
+  }
+  field "spec" {
+    type = .record
+    field "replicas" { type = .int }
+  }
+}
+`))
+	if err != nil {
+		t.Fatalf("CompileKindSchema(closed-meta): %v", err)
+	}
+
+	closedDefMetaKS, err := resource.CompileKindSchema("closed-def-meta.schema.lkal", []byte(`@lkal "0.1"
+lkal-schema = "0.2"
+def "closed-meta" {
+  type = .record
+  field "name" {
+    type = .string
+    max-length = 59
+  }
+}
+root {
+  field "meta" { use = &def/closed-meta }
+  field "spec" {
+    type = .record
+    field "replicas" { type = .int }
+  }
+}
+`))
+	if err != nil {
+		t.Fatalf("CompileKindSchema(closed-def-meta): %v", err)
+	}
+
+	unboundedKS, err := resource.CompileKindSchema("secret.schema.lkal", []byte(`@lkal "0.1"
+lkal-schema = "0.2"
+root {
+  field "spec" {
+    type = .record
+    field "data" { type = .string }
+  }
+}
+`))
+	if err != nil {
+		t.Fatalf("CompileKindSchema(unbounded): %v", err)
+	}
+
+	cfg, _ := testObjectsConfig()
+	cfg.Tenant = "acme"
+	cfg.Authorizer = auth
+	cfg.ScopeResolver = func(p refs.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+		return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
+	}
+	cfg.Schemas = resource.Schemas{
+		"workload":      boundedKS,
+		"job":           defMetaKS,
+		"closedmeta":    closedMetaKS,
+		"closeddefmeta": closedDefMetaKS,
+		"secret":        unboundedKS,
+	}
+	objs := resource.NewObjects(st, cfg)
+
+	wlCand := func(name string, replicas int64, extra ...lkal.Field) lkal.Record {
+		specFields := append([]lkal.Field{f("replicas", lkal.Int(replicas))}, extra...)
+		return rec(
+			f("meta", rec(f("kind", lkal.String("workload")), f("name", lkal.String(name)))),
+			f("spec", rec(specFields...)),
+		)
+	}
+
+	// 59-byte names succeed on Create, Apply (absent), and Apply (CreateOnly: true).
+	if _, err := objs.Create(ctx, testPrincipal, wlCand("c"+strings.Repeat("a", 58), 1)); err != nil {
+		t.Fatalf("Create(59B): %v", err)
+	}
+	if res, err := objs.Apply(ctx, testPrincipal, wlCand("b"+strings.Repeat("a", 58), 1), resource.ApplyOptions{}); err != nil || !res.Created {
+		t.Fatalf("Apply(59B absent) = (%+v, %v), want Created=true", res, err)
+	}
+	if res, err := objs.Apply(ctx, testPrincipal, wlCand("d"+strings.Repeat("a", 58), 1), resource.ApplyOptions{CreateOnly: true}); err != nil || !res.Created {
+		t.Fatalf("Apply(59B CreateOnly) = (%+v, %v), want Created=true", res, err)
+	}
+
+	// 60-byte names fail on Create, Apply (absent), and Apply (CreateOnly: true).
+	name60 := strings.Repeat("x", 60)
+	assertMetaMalformed := func(op string, err error) {
+		t.Helper()
+		var ee *envelope.Error
+		if !errors.As(err, &ee) || ee.Kind != envelope.ErrMalformed || ee.Path != "meta/name" || !strings.Contains(ee.Detail, "L504") {
+			t.Fatalf("%s(60B) = %v, want envelope.ErrMalformed at meta/name with L504", op, err)
+		}
+	}
+	_, err = objs.Create(ctx, testPrincipal, wlCand(name60, 1))
+	assertMetaMalformed("Create", err)
+	_, err = objs.Apply(ctx, testPrincipal, wlCand(name60, 1), resource.ApplyOptions{})
+	assertMetaMalformed("Apply(absent)", err)
+	_, err = objs.Apply(ctx, testPrincipal, wlCand(name60, 1), resource.ApplyOptions{CreateOnly: true})
+	assertMetaMalformed("Apply(CreateOnly)", err)
+
+	// def-indirected field "meta" also enforces max-length on Create.
+	job60 := rec(
+		f("meta", rec(f("kind", lkal.String("job")), f("name", lkal.String(name60)))),
+		f("spec", rec(f("replicas", lkal.Int(1)))),
+	)
+	_, err = objs.Create(ctx, testPrincipal, job60)
+	assertMetaMalformed("Create(def-meta)", err)
+
+	// Closed field "meta" (without open = true) is compiled verbatim without auto-allowing envelope fields.
+	for _, kind := range []string{"closedmeta", "closeddefmeta"} {
+		closedCand := rec(
+			f("meta", rec(f("kind", lkal.String(kind)), f("name", lkal.String("ok")))),
+			f("spec", rec(f("replicas", lkal.Int(1)))),
+		)
+		_, err = objs.Create(ctx, testPrincipal, closedCand)
+		var ee *envelope.Error
+		if !errors.As(err, &ee) || ee.Kind != envelope.ErrMalformed || !strings.Contains(ee.Detail, "L503") {
+			t.Fatalf("Create(%s) = %v, want envelope.ErrMalformed with L503", kind, err)
+		}
+	}
+
+	// Creation validation order: envelope.Create -> validateMeta -> validateSpec -> checkRefs.
+	// 1) envelope.Create rejects forbidden meta/uid before validateMeta on both Create and Apply (absent).
+	forbidden60 := rec(
+		f("meta", rec(
+			f("kind", lkal.String("workload")),
+			f("name", lkal.String(name60)),
+			f("uid", lkal.String("11111111-2222-4333-8444-555555555555")),
+		)),
+		f("spec", rec(f("replicas", lkal.Int(1)))),
+	)
+	if _, err := objs.Create(ctx, testPrincipal, forbidden60); !errors.Is(err, envelope.ErrForbidden) {
+		t.Fatalf("Create(60B with forbidden uid) = %v, want envelope.ErrForbidden", err)
+	}
+	if _, err := objs.Apply(ctx, testPrincipal, forbidden60, resource.ApplyOptions{}); !errors.Is(err, envelope.ErrForbidden) {
+		t.Fatalf("Apply(60B absent with forbidden uid) = %v, want envelope.ErrForbidden", err)
+	}
+
+	// 2) validateMeta fails at meta/name before validateSpec (replicas < 0) on both Create and Apply (absent).
+	badSpec60 := wlCand(name60, -1)
+	_, err = objs.Create(ctx, testPrincipal, badSpec60)
+	assertMetaMalformed("Create(60B + bad spec)", err)
+	_, err = objs.Apply(ctx, testPrincipal, badSpec60, resource.ApplyOptions{})
+	assertMetaMalformed("Apply(60B absent + bad spec)", err)
+
+	// 3) validateMeta fails at meta/name before checkRefs (missing secret target, zero authorizer calls).
+	missingRef60 := wlCand(name60, 1, f("secretRef", lkal.Ref{"secret", "missing-target"}))
+	auth.Reset()
+	_, err = objs.Create(ctx, testPrincipal, missingRef60)
+	assertMetaMalformed("Create(60B + missing ref)", err)
+	if got := len(auth.Requests()); got != 0 {
+		t.Fatalf("Create(60B + missing ref) invoked authorizer %d times, want 0", got)
+	}
+	auth.Reset()
+	_, err = objs.Apply(ctx, testPrincipal, missingRef60, resource.ApplyOptions{})
+	assertMetaMalformed("Apply(60B absent + missing ref)", err)
+	if got := len(auth.Requests()); got != 0 {
+		t.Fatalf("Apply(60B absent + missing ref) invoked authorizer %d times, want 0", got)
+	}
+
+	// Kinds without field "meta" remain unaffected at 60 bytes and 253 bytes.
+	if _, err := objs.Create(ctx, testPrincipal, secretCand(strings.Repeat("s", 60))); err != nil {
+		t.Fatalf("Create(60B secret): %v", err)
+	}
+	if _, err := objs.Create(ctx, testPrincipal, secretCand(strings.Repeat("s", 253))); err != nil {
+		t.Fatalf("Create(253B secret): %v", err)
+	}
+
+	// Seed a pre-existing 60-byte workload directly in the backing store.
+	legacyName := strings.Repeat("y", 60)
+	legacyObj := keyspace.Object{Group: "core", Kind: "workload", Name: legacyName}
+	legacyCand := wlCand(legacyName, 1, f("note", lkal.String("initial")))
+	legacyDoc, err := envelope.Create(legacyCand, "aaaaaaaa-bbbb-4ccc-8ddd-eeeeeeeeeeee")
+	if err != nil {
+		t.Fatalf("envelope.Create(legacy): %v", err)
+	}
+	actor := ownership.ActorID(testPrincipal.Type + ":" + testPrincipal.ID)
+	legacyOwn, err := ownership.Create(actor, ownership.RootScope(ownership.PermAll), legacyCand)
+	if err != nil {
+		t.Fatalf("ownership.Create(legacy): %v", err)
+	}
+	docBytes, err := resource.Encode(legacyDoc)
+	if err != nil {
+		t.Fatalf("Encode(legacy): %v", err)
+	}
+	ownBytes, err := ownership.Encode(legacyOwn, legacyDoc)
+	if err != nil {
+		t.Fatalf("ownership.Encode(legacy): %v", err)
+	}
+	objKey, err := (keyspace.Key{Family: keyspace.FamilyObject, Tenant: "acme", Object: legacyObj}).Rel()
+	if err != nil {
+		t.Fatalf("objectKey: %v", err)
+	}
+	ownKey, err := (keyspace.Key{Family: keyspace.FamilyOwnership, Tenant: "acme", Object: legacyObj}).Rel()
+	if err != nil {
+		t.Fatalf("ownershipKey: %v", err)
+	}
+	ok, _, err := st.Txn(ctx, nil, []store.Op{
+		{Type: store.OpPut, Key: objKey, Value: docBytes},
+		{Type: store.OpPut, Key: ownKey, Value: ownBytes},
+	})
+	if err != nil || !ok {
+		t.Fatalf("seed legacy 60B workload: ok=%v err=%v", ok, err)
+	}
+
+	// Apply(CreateOnly: true) on an existing 60B object returns casConflict before validateMeta.
+	if _, err := objs.Apply(ctx, testPrincipal, legacyCand, resource.ApplyOptions{CreateOnly: true}); !resource.IsTransientCASConflict(err) {
+		t.Fatalf("Apply(CreateOnly existing 60B) = %v, want transient CAS conflict", err)
+	}
+
+	// Update, Patch, Apply (existing), Prune, Explain, Release, Adopt, UpdateStatus, PatchStatus, and Delete all succeed.
+	if _, err := objs.Update(ctx, testPrincipal, wlCand(legacyName, 2, f("note", lkal.String("updated")))); err != nil {
+		t.Fatalf("Update(existing 60B): %v", err)
+	}
+	if _, err := objs.Patch(ctx, testPrincipal, legacyObj, []patch.Op{
+		{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(3)},
+	}); err != nil {
+		t.Fatalf("Patch(existing 60B): %v", err)
+	}
+	if res, err := objs.Apply(ctx, testPrincipal, wlCand(legacyName, 4, f("note", lkal.String("applied"))), resource.ApplyOptions{}); err != nil || res.Created {
+		t.Fatalf("Apply(existing 60B) = (%+v, %v), want Created=false", res, err)
+	}
+	if _, err := objs.Prune(ctx, testPrincipal, wlCand(legacyName, 4), resource.ApplyOptions{}); err != nil {
+		t.Fatalf("Prune(existing 60B): %v", err)
+	}
+	findLeaf := func(exp ownership.Explanation, path string) ownership.LeafExplanation {
+		t.Helper()
+		for _, lf := range exp.Leaves {
+			if lf.Path.String() == path {
+				return lf
+			}
+		}
+		t.Fatalf("leaf %s missing from explain %+v", path, exp.Leaves)
+		return ownership.LeafExplanation{}
+	}
+	exp, err := objs.Explain(ctx, legacyObj, 0)
+	if err != nil {
+		t.Fatalf("Explain(existing 60B): %v", err)
+	}
+	replicasLeaf := findLeaf(exp, "spec/replicas")
+	relRes, err := objs.Release(ctx, testPrincipal, legacyObj, resource.ResolveOptions{
+		Path:             "spec/replicas",
+		Expect:           replicasLeaf.Expect,
+		ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+	})
+	if err != nil {
+		t.Fatalf("Release(existing 60B): %v", err)
+	}
+	unownedLeaf := findLeaf(relRes.Explanation, "spec/replicas")
+	if _, err := objs.Adopt(ctx, testPrincipal, legacyObj, resource.ResolveOptions{
+		Path:             "spec/replicas",
+		Expect:           unownedLeaf.Expect,
+		ExpectedOwnerRev: store.Rev(relRes.Explanation.OwnerRevision),
+	}); err != nil {
+		t.Fatalf("Adopt(existing 60B): %v", err)
+	}
+	statusDoc := rec(
+		f("meta", rec(f("kind", lkal.String("workload")), f("name", lkal.String(legacyName)))),
+		f("status", rec(f("observedGeneration", lkal.Int(5)), f("ready", lkal.Int(4)))),
+	)
+	if _, err := objs.UpdateStatus(ctx, statusDoc); err != nil {
+		t.Fatalf("UpdateStatus(existing 60B): %v", err)
+	}
+	if _, err := objs.PatchStatus(ctx, legacyObj, []patch.Op{
+		{Kind: patch.OpSet, Path: "status/ready", Value: lkal.Int(3)},
+	}); err != nil {
+		t.Fatalf("PatchStatus(existing 60B): %v", err)
+	}
+	if err := objs.Delete(ctx, legacyObj, 0); err != nil {
+		t.Fatalf("Delete(existing 60B): %v", err)
 	}
 }

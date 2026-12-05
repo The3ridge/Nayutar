@@ -1,6 +1,6 @@
 ---
 title: ノード故障シナリオの EQUIV 比較を、退避と再配置の結果だけに限り、故障検出は Kubernetes との比較の外に置く
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0024", "0041", "0048", "0060"]
 ---

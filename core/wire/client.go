@@ -382,6 +382,9 @@ func (c *Client) doApplyOrPrune(ctx context.Context, method, path string, declar
 	if opts.ExpectedOwnerRev > 0 {
 		q.Set("ownerRev", strconv.FormatInt(int64(opts.ExpectedOwnerRev), 10))
 	}
+	if opts.CreateOnly {
+		q.Set("createOnly", "true")
+	}
 	req, err := c.newRequest(ctx, method, path, q, body, MediaTypeResource)
 	if err != nil {
 		return resource.ApplyResult{}, err

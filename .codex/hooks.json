@@ -6,8 +6,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/agent-harness/harness_selfcheck.py\" --hook",
-            "timeout": 30,
+            "command": "\"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness\" codex-hook session-start || echo 'agent_harness_selfcheck_FAILED: the harness launcher could not run'",
+            "timeout": 120,
             "statusMessage": "Running agent harness self-check"
           }
         ]
@@ -19,8 +19,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/agent-harness/guard_protected_paths.py\"",
-            "timeout": 10,
+            "command": "\"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness\" codex-hook pre-edit || exit 2",
+            "timeout": 30,
             "statusMessage": "Checking protected paths"
           }
         ]
@@ -30,8 +30,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/agent-harness/guard_push_commands.py\"",
-            "timeout": 10,
+            "command": "\"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness\" codex-hook pre-shell || echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"BLOCKED: the harness launcher could not run, so the hook fails closed\"}}'",
+            "timeout": 30,
             "statusMessage": "Checking push-class commands"
           }
         ]
@@ -43,8 +43,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$(git rev-parse --show-toplevel)/scripts/agent-harness/post_edit_checks.py\"",
-            "timeout": 30,
+            "command": "\"$(git rev-parse --show-toplevel)/scripts/agent-harness/nayutar-harness\" codex-hook post-edit || exit 2",
+            "timeout": 60,
             "statusMessage": "Running post-edit checks"
           }
         ]

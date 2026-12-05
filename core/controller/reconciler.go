@@ -154,18 +154,43 @@ type UnitItem struct {
 	HasStatus  bool
 }
 
+// ConditionUnitsReconciled records fail-closed spec reconciliation errors on a workload's status.
+const ConditionUnitsReconciled = "UnitsReconciled"
+
 // WorkloadSnapshot is the pure observation passed to ReconcileWorkload.
+// When SpecFailureReasons is empty, output matches the baseline reconciler with no extra conditions.
 type WorkloadSnapshot struct {
-	Tenant   string
-	Workload WorkloadItem
-	Units    []UnitItem
+	Tenant             string
+	Workload           WorkloadItem
+	Units              []UnitItem
+	SpecFailureReasons []string
 }
 
 // PlacementSnapshot is the pure observation passed to ReconcilePlacement.
+// When SpecFailureReasons is empty, output matches the baseline reconciler.
 type PlacementSnapshot struct {
-	Tenant string
-	Unit   UnitItem
-	Nodes  []work.NodeCandidate
+	Tenant             string
+	Unit               UnitItem
+	Nodes              []work.NodeCandidate
+	SpecFailureReasons []string
+}
+
+func normalizeFailureReasons(reasons []string) []string {
+	if len(reasons) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(reasons))
+	for _, r := range reasons {
+		if r == "" {
+			continue
+		}
+		out = append(out, r)
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	slices.Sort(out)
+	return slices.Compact(out)
 }
 
 // DecodeWorkloadItem decodes a stored work.nayutar/workload envelope into a WorkloadItem.

@@ -620,9 +620,11 @@ func TestControllerContentionBudgetExhaustion(t *testing.T) {
 
 			const requeueDelay = 30 * time.Millisecond
 			ctrl, err := controller.NewController(controller.RunnerConfig{
-				Client:       client,
-				Clock:        clk,
-				RequeueDelay: requeueDelay,
+				Client:         client,
+				Clock:          clk,
+				Rand:           sim.NewDetRand(902),
+				RequeueDelay:   requeueDelay,
+				ResyncInterval: -1,
 				Reconcile: func(rctx context.Context, key string) error {
 					recCount.Add(1)
 					return controller.ExecuteWorkloadReconcile(rctx, client, "alpha", key)
@@ -666,12 +668,14 @@ func TestControllerContentionBudgetExhaustion(t *testing.T) {
 			synctest.Wait()
 
 			if conflictsToInject > controller.DefaultMaxImmediateRetries {
-				clk.Advance(requeueDelay - time.Millisecond)
+				// Jittered first requeue delay lies in [requeueDelay/2, requeueDelay].
+				beforeLower := requeueDelay/2 - time.Millisecond
+				clk.Advance(beforeLower)
 				synctest.Wait()
 				if got := recCount.Load(); got != 1 {
-					t.Fatalf("requeued before RequeueDelay elapsed: reconciles=%d, want 1", got)
+					t.Fatalf("requeued before jittered RequeueDelay lower bound elapsed: reconciles=%d, want 1", got)
 				}
-				clk.Advance(time.Millisecond)
+				clk.Advance(requeueDelay - beforeLower)
 				synctest.Wait()
 			} else {
 				// Negative control: ensure no delayed requeue happens after in-budget success.

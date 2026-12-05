@@ -1,6 +1,6 @@
 ---
 title: kube-network-policies は、v1.1.3 のマニフェストと、それが参照する v1.1.2 のイメージを、どちらもハッシュで固定して使う
-status: proposed
+status: accepted
 date: 2026-12-05
 depends-on: ["0045", "0048", "0075"]
 ---

@@ -1515,6 +1515,20 @@ sys.exit(0)
         )
 
 
+def _copy_harness_scripts(root: pathlib.Path) -> None:
+    for rel in (
+        "scripts/agent-harness/harness_selfcheck.py",
+        "scripts/agent-harness/guard_push_commands.py",
+        "scripts/agent-harness/guard_protected_paths.py",
+        "scripts/agent-harness/post_edit_checks.py",
+    ):
+        _write(root, rel, (ROOT / rel).read_text(encoding="utf-8"))
+    _write_executable(
+        root / "scripts/agent-harness/nayutar-harness",
+        (ROOT / "scripts/agent-harness/nayutar-harness").read_text(encoding="utf-8"),
+    )
+
+
 def test_selfcheck(tmp: pathlib.Path) -> None:
     print("harness_selfcheck.py")
     res = run_script(SELFCHECK_SCRIPT, args=["--root", str(ROOT)])
@@ -1524,6 +1538,7 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
     copied = [".claude/settings.json", ".codex/hooks.json", "CLAUDE.md", "AGENTS.md"]
     for rel in copied:
         _write(broken, rel, (ROOT / rel).read_text(encoding="utf-8"))
+    _copy_harness_scripts(broken)
 
     settings = json.loads((broken / ".claude/settings.json").read_text(encoding="utf-8"))
     pre = settings["hooks"]["PreToolUse"]
@@ -1625,6 +1640,7 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
         single = tmp / "single_rule" / rule.replace("/", "_").replace("*", "S")
         for rel in copied:
             _write(single, rel, (ROOT / rel).read_text(encoding="utf-8"))
+        _copy_harness_scripts(single)
         one = json.loads(intact_settings_text)
         one["permissions"]["deny"] = [r for r in one["permissions"]["deny"] if r != rule]
         _write(single, ".claude/settings.json", json.dumps(one))
@@ -1657,6 +1673,7 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
     nested = tmp / "nested_instructions"
     for rel in (".claude/settings.json", ".codex/hooks.json", "CLAUDE.md"):
         _write(nested, rel, (ROOT / rel).read_text(encoding="utf-8"))
+    _copy_harness_scripts(nested)
     _write(
         nested,
         "AGENTS.md",
@@ -1702,12 +1719,9 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
         "CLAUDE.md",
         ".github/CODEOWNERS",
         "spec/lakefile.toml",
-        "scripts/agent-harness/harness_selfcheck.py",
-        "scripts/agent-harness/guard_push_commands.py",
-        "scripts/agent-harness/guard_protected_paths.py",
-        "scripts/agent-harness/post_edit_checks.py",
     ):
         _write(sync_repo, rel, (ROOT / rel).read_text(encoding="utf-8"))
+    _copy_harness_scripts(sync_repo)
     _write(sync_repo, "AGENTS.md", "# Map\n")
     _write(
         sync_repo,
@@ -1970,8 +1984,6 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
     py_wired = tmp / "py_wired"
     for rel in (
         "CLAUDE.md",
-        ".claude/settings.json",
-        ".codex/hooks.json",
         "scripts/agent-harness/harness_selfcheck.py",
         "scripts/agent-harness/guard_push_commands.py",
         "scripts/agent-harness/guard_protected_paths.py",
@@ -1979,9 +1991,48 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
     ):
         _write(py_wired, rel, (ROOT / rel).read_text(encoding="utf-8"))
     _write(py_wired, "AGENTS.md", "# Map\n")
-    _git_add_all(py_wired)
+
     py_claude = json.loads((ROOT / ".claude/settings.json").read_text(encoding="utf-8"))
+    py_claude["hooks"]["SessionStart"][0]["hooks"][0]["command"] = (
+        'python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/harness_selfcheck.py" --hook'
+    )
+    py_claude["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = 30
+    py_claude["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = (
+        'python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/guard_push_commands.py"'
+    )
+    py_claude["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = 10
+    py_claude["hooks"]["PreToolUse"][1]["hooks"][0]["command"] = (
+        'python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/guard_protected_paths.py"'
+    )
+    py_claude["hooks"]["PreToolUse"][1]["hooks"][0]["timeout"] = 10
+    py_claude["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = (
+        'python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/post_edit_checks.py"'
+    )
+    py_claude["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"] = 30
+    _write(py_wired, ".claude/settings.json", json.dumps(py_claude))
+
     py_codex = json.loads((ROOT / ".codex/hooks.json").read_text(encoding="utf-8"))
+    py_codex["hooks"]["SessionStart"][0]["hooks"][0]["command"] = (
+        'python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/harness_selfcheck.py" --hook'
+    )
+    py_codex["hooks"]["SessionStart"][0]["hooks"][0]["timeout"] = 30
+    py_codex["hooks"]["PreToolUse"][0]["hooks"][0]["command"] = (
+        'python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/guard_protected_paths.py"'
+    )
+    py_codex["hooks"]["PreToolUse"][0]["hooks"][0]["timeout"] = 10
+    py_codex["hooks"]["PreToolUse"][1]["hooks"][0]["command"] = (
+        'python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/guard_push_commands.py"'
+    )
+    py_codex["hooks"]["PreToolUse"][1]["hooks"][0]["timeout"] = 10
+    py_codex["hooks"]["PostToolUse"][0]["hooks"][0]["command"] = (
+        'python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/post_edit_checks.py"'
+    )
+    py_codex["hooks"]["PostToolUse"][0]["hooks"][0]["timeout"] = 30
+    _write(py_wired, ".codex/hooks.json", json.dumps(py_codex))
+    _git_add_all(py_wired)
+
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(py_wired)])
+    check("selfcheck accepts Python wiring for Claude and Codex", res.returncode == 0, res.stdout.strip())
 
     wrappers = [
         ("echo_then_true", lambda c: f"echo {c}; true"),

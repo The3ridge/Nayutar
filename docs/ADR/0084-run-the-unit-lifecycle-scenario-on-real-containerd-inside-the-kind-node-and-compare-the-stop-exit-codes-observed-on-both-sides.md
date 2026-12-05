@@ -1,6 +1,6 @@
 ---
 title: unit のライフサイクルのシナリオ（S30）は、kind ノードの中の実 containerd で lk-node を動かし、停止時に両側で観測した終了コードを比べる
-status: proposed
+status: accepted
 date: 2026-12-05
 depends-on: ["0031", "0041", "0047", "0048"]
 ---

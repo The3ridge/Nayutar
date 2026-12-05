@@ -1,6 +1,6 @@
 ---
 title: 差分オラクルに、テナント内通信を拒否する設定（intraTenant = deny）を試す 33 本目のシナリオを足し、両側で実測した到達可否を比べる
-status: proposed
+status: accepted
 date: 2026-12-05
 depends-on: ["0033", "0041", "0048", "0075"]
 ---

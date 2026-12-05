@@ -3,10 +3,12 @@
 package k8sdiff
 
 import (
+	"bufio"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"maps"
 	"net/http"
 	"net/url"
@@ -1237,6 +1239,66 @@ func TestK8sDiff_S04_WatchUpdateDeleteOrderNoDup(t *testing.T) {
 	}
 }
 
+// openAndReadWatch opens a streaming watch bounded by openTimeout, runs an optional
+// mutate callback while the stream is open, and reads one event bounded by readTimeout
+// without letting openTimeout truncate the read window.
+func openAndReadWatch[S io.Closer, E any](
+	ctx context.Context,
+	clock sim.Clock,
+	openTimeout time.Duration,
+	readTimeout time.Duration,
+	open func(context.Context) (S, error),
+	mutate func() error,
+	readOne func(S) (E, error),
+) (E, error) {
+	var zero E
+	streamCtx, streamCancel := context.WithCancelCause(ctx)
+	defer streamCancel(nil)
+
+	openCtx, openCancel := sim.WithTimeout(ctx, clock, openTimeout)
+	stopOpen := context.AfterFunc(openCtx, func() {
+		streamCancel(openCtx.Err())
+	})
+	st, err := open(streamCtx)
+	openDisarmed := stopOpen()
+	openCancel()
+	if err != nil {
+		if cause := context.Cause(streamCtx); cause != nil && !errors.Is(err, cause) {
+			return zero, fmt.Errorf("watch open (%w): %w", cause, err)
+		}
+		return zero, fmt.Errorf("watch open: %w", err)
+	}
+	if !openDisarmed {
+		_ = st.Close()
+		return zero, fmt.Errorf("watch open: %w", openCtx.Err())
+	}
+	defer func() { _ = st.Close() }()
+
+	if mutate != nil {
+		if err := mutate(); err != nil {
+			return zero, err
+		}
+	}
+
+	readCtx, readCancel := sim.WithTimeout(ctx, clock, readTimeout)
+	stopRead := context.AfterFunc(readCtx, func() {
+		streamCancel(readCtx.Err())
+	})
+	defer func() {
+		stopRead()
+		readCancel()
+	}()
+
+	ev, err := readOne(st)
+	if err != nil {
+		if cause := context.Cause(streamCtx); cause != nil && !errors.Is(err, cause) {
+			return zero, fmt.Errorf("watch read (%w): %w", cause, err)
+		}
+		return zero, fmt.Errorf("watch read: %w", err)
+	}
+	return ev, nil
+}
+
 func TestK8sDiff_S05_WatchCompaction410GoneAndRelist(t *testing.T) {
 	const (
 		maxEvents   = 3 // M >= 2 so the in-window read sees v=(n-1) and v=n.
@@ -1258,72 +1320,83 @@ func TestK8sDiff_S05_WatchCompaction410GoneAndRelist(t *testing.T) {
 	secBase := "/api/v1/namespaces/" + ns + "/secrets"
 	nObj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindSecret, Name: "s"}
 
-	readOneK8sSecretEvent := func(afterRev int64, timeout time.Duration, mutate func()) (StreamEventType, string, map[string]string, int64) {
+	readOneK8sSecretEvent := func(afterRev int64, openTimeout, readTimeout time.Duration, mutate func() error) (StreamEventType, string, map[string]string, int64) {
 		t.Helper()
-		wctx, wcancel := sim.WithTimeout(ctx, k8s.Clock(), timeout)
-		defer wcancel()
-		st, _, err := k8s.WatchRaw(wctx, secBase, url.Values{
-			"resourceVersion": {fmt.Sprintf("%d", afterRev)},
-		})
+		ev, err := openAndReadWatch(ctx, k8s.Clock(), openTimeout, readTimeout,
+			func(wctx context.Context) (*K8sWatchStream, error) {
+				st, _, err := k8s.WatchRaw(wctx, secBase, url.Values{
+					"resourceVersion": {fmt.Sprintf("%d", afterRev)},
+				})
+				return st, err
+			},
+			mutate,
+			func(st *K8sWatchStream) (K8sWatchEvent, error) {
+				for {
+					ev, ok := st.Next()
+					if !ok {
+						if err := st.Err(); err != nil {
+							return K8sWatchEvent{}, err
+						}
+						return K8sWatchEvent{}, errors.New("stream ended without event")
+					}
+					if ev.Type == "BOOKMARK" {
+						continue
+					}
+					return ev, nil
+				}
+			},
+		)
 		if err != nil {
 			t.Fatalf("k8s watch(after=%d): %v", afterRev, err)
 		}
-		defer func() { _ = st.Close() }()
-		if mutate != nil {
-			mutate()
+		evRev, err := ParseRev(K8sMetaString(ev.Object, "resourceVersion"))
+		if err != nil {
+			t.Fatalf("k8s parse event rev: %v", err)
 		}
-		for {
-			ev, ok := st.Next()
-			if !ok {
-				t.Fatalf("k8s watch(after=%d) ended without event: %v", afterRev, st.Err())
-			}
-			if ev.Type == "BOOKMARK" {
-				continue
-			}
-			evRev, err := ParseRev(K8sMetaString(ev.Object, "resourceVersion"))
-			if err != nil {
-				t.Fatalf("k8s parse event rev: %v", err)
-			}
-			proj := projectK8sViaK8sMap(t, ev.Object)
-			return StreamEventType(ev.Type), K8sMetaString(ev.Object, "name"), nayutarSecretData(proj.Doc), evRev
-		}
+		proj := projectK8sViaK8sMap(t, ev.Object)
+		return StreamEventType(ev.Type), K8sMetaString(ev.Object, "name"), nayutarSecretData(proj.Doc), evRev
 	}
 
-	readOneNayutarSecretEvent := func(afterRev int64, timeout time.Duration, seenNames map[string]bool, mutate func()) (StreamEventType, string, map[string]string, int64) {
+	readOneNayutarSecretEvent := func(afterRev int64, openTimeout, readTimeout time.Duration, seenNames map[string]bool, mutate func() error) (StreamEventType, string, map[string]string, int64) {
 		t.Helper()
-		wctx, wcancel := sim.WithTimeout(ctx, k8s.Clock(), timeout)
-		defer wcancel()
-		st, err := nc.Watch(wctx, ns, keyspace.CoreGroup, work.KindSecret, wire.WatchOptions{
-			FromRev: store.Rev(afterRev + 1),
-		})
+		ev, err := openAndReadWatch(ctx, k8s.Clock(), openTimeout, readTimeout,
+			func(wctx context.Context) (*wire.WatchStream, error) {
+				return nc.Watch(wctx, ns, keyspace.CoreGroup, work.KindSecret, wire.WatchOptions{
+					FromRev: store.Rev(afterRev + 1),
+				})
+			},
+			mutate,
+			func(st *wire.WatchStream) (wire.WatchEvent, error) {
+				for {
+					ev, ok := st.Next()
+					if !ok {
+						if err := st.Err(); err != nil {
+							return wire.WatchEvent{}, err
+						}
+						return wire.WatchEvent{}, errors.New("stream ended without event")
+					}
+					if ev.Type == wire.EventBookmark {
+						continue
+					}
+					return ev, nil
+				}
+			},
+		)
 		if err != nil {
 			t.Fatalf("nayutar watch(from=%d): %v", afterRev+1, err)
 		}
-		defer func() { _ = st.Close() }()
-		if mutate != nil {
-			mutate()
+		if ev.Type != wire.EventPut || ev.Object == nil {
+			t.Fatalf("nayutar watch(from=%d) unexpected event type %v", afterRev+1, ev.Type)
 		}
-		for {
-			ev, ok := st.Next()
-			if !ok {
-				t.Fatalf("nayutar watch(from=%d) ended without event: %v", afterRev+1, st.Err())
-			}
-			if ev.Type == wire.EventBookmark {
-				continue
-			}
-			if ev.Type != wire.EventPut || ev.Object == nil {
-				t.Fatalf("nayutar watch(from=%d) unexpected event type %v", afterRev+1, ev.Type)
-			}
-			metaObj, err := envelope.Object(*ev.Object)
-			if err != nil {
-				t.Fatalf("envelope.Object: %v", err)
-			}
-			evType := StreamAdded
-			if seenNames[metaObj.Name] {
-				evType = StreamModified
-			}
-			return evType, metaObj.Name, nayutarSecretData(*ev.Object), int64(ev.Revision)
+		metaObj, err := envelope.Object(*ev.Object)
+		if err != nil {
+			t.Fatalf("envelope.Object: %v", err)
 		}
+		evType := StreamAdded
+		if seenNames[metaObj.Name] {
+			evType = StreamModified
+		}
+		return evType, metaObj.Name, nayutarSecretData(*ev.Object), int64(ev.Revision)
 	}
 
 	// Step 1: initial List on both systems (must be empty; primes Nayutar watch cache before X).
@@ -1387,19 +1460,23 @@ func TestK8sDiff_S05_WatchCompaction410GoneAndRelist(t *testing.T) {
 	}
 
 	// Step 4: Catch-up List (no resourceVersion) so Nayutar's closed revision reaches the latest write.
-	step4Ctx, step4Cancel := sim.WithTimeout(ctx, k8s.Clock(), 5*time.Second)
-	defer step4Cancel()
-	if _, _, err := k8s.List(step4Ctx, secBase, nil); err != nil {
+	kStep4Ctx, kStep4Cancel := sim.WithTimeout(ctx, k8s.Clock(), 5*time.Second)
+	defer kStep4Cancel()
+	if _, _, err := k8s.List(kStep4Ctx, secBase, nil); err != nil {
 		t.Fatalf("k8s step4 catch-up list: %v", err)
 	}
-	if _, err := nc.List(step4Ctx, ns, keyspace.CoreGroup, work.KindSecret, resource.ListOptions{}); err != nil {
+	kStep4Cancel()
+	nStep4Ctx, nStep4Cancel := sim.WithTimeout(ctx, k8s.Clock(), 5*time.Second)
+	defer nStep4Cancel()
+	if _, err := nc.List(nStep4Ctx, ns, keyspace.CoreGroup, work.KindSecret, resource.ListOptions{}); err != nil {
 		t.Fatalf("nayutar step4 catch-up list: %v", err)
 	}
+	nStep4Cancel()
 
 	// Step 5: In-window read after P = revs[n-2] must observe v=(n-1) without expiring.
 	wantInWinVal := fmt.Sprintf("%d", updateCount-1)
 	kInWinP := kRevs[updateCount-2]
-	_, kInWinName, kInWinData, kInWinRev := readOneK8sSecretEvent(kInWinP, 5*time.Second, nil)
+	_, kInWinName, kInWinData, kInWinRev := readOneK8sSecretEvent(kInWinP, 5*time.Second, 5*time.Second, nil)
 	if kInWinName != "s" || kInWinData["v"] != wantInWinVal {
 		t.Fatalf("k8s step5 in-window event = (%q, %v), want (\"s\", v=%s)", kInWinName, kInWinData, wantInWinVal)
 	}
@@ -1408,7 +1485,7 @@ func TestK8sDiff_S05_WatchCompaction410GoneAndRelist(t *testing.T) {
 	}
 
 	nInWinP := nRevs[updateCount-2]
-	_, nInWinName, nInWinData, nInWinRev := readOneNayutarSecretEvent(nInWinP, 5*time.Second, map[string]bool{"s": true}, nil)
+	_, nInWinName, nInWinData, nInWinRev := readOneNayutarSecretEvent(nInWinP, 5*time.Second, 5*time.Second, map[string]bool{"s": true}, nil)
 	if nInWinName != "s" || nInWinData["v"] != wantInWinVal {
 		t.Fatalf("nayutar step5 in-window event = (%q, %v), want (\"s\", v=%s)", nInWinName, nInWinData, wantInWinVal)
 	}
@@ -1492,9 +1569,10 @@ func TestK8sDiff_S05_WatchCompaction410GoneAndRelist(t *testing.T) {
 	nNormErr := NormalizeNayutarExpiryError(nTermErr.Status, string(nTermErr.Kind))
 
 	// Step 8: Re-List without resourceVersion, recording R > X and target object content.
-	relistCtx, relistCancel := sim.WithTimeout(ctx, k8s.Clock(), 5*time.Second)
-	defer relistCancel()
-	kRelist, _, err := k8s.List(relistCtx, secBase, nil)
+	kRelistCtx, kRelistCancel := sim.WithTimeout(ctx, k8s.Clock(), 5*time.Second)
+	defer kRelistCancel()
+	kRelist, _, err := k8s.List(kRelistCtx, secBase, nil)
+	kRelistCancel()
 	if err != nil {
 		t.Fatalf("k8s step8 relist: %v", err)
 	}
@@ -1525,14 +1603,15 @@ func TestK8sDiff_S05_WatchCompaction410GoneAndRelist(t *testing.T) {
 		t.Fatalf("k8s step8 relist missing secret \"s\"")
 	}
 
-	// Step 9 & 10 (Kubernetes): immediately watch after R, write v=(n+1), read 1 event.
+	// Step 9 & 10 (Kubernetes): immediately watch after R (5s open), write v=(n+1), read 1 event (10s).
 	nextVal := fmt.Sprintf("%d", updateCount+1)
-	kFirstType, kFirstName, kFirstData, kFirstRev := readOneK8sSecretEvent(kR, 10*time.Second, func() {
+	kFirstType, kFirstName, kFirstData, kFirstRev := readOneK8sSecretEvent(kR, 5*time.Second, 10*time.Second, func() error {
 		kNextDoc := k8sSecretViaK8sMap(t, ns, secretEnvelope("s", nil, map[string]string{"v": nextVal}, "", 0))
 		kNextDoc["metadata"].(map[string]any)["resourceVersion"] = kRelistItemRV
 		if _, _, perr := k8s.Put(ctx, secBase+"/s", kNextDoc); perr != nil {
-			t.Fatalf("k8s step10 put v=%s: %v", nextVal, perr)
+			return fmt.Errorf("k8s step10 put v=%s: %w", nextVal, perr)
 		}
+		return nil
 	})
 	if err := CheckStrictIncrease(kR, kFirstRev); err != nil {
 		t.Fatalf("k8s step10 firstEventRev <= R: %v", err)
@@ -1541,8 +1620,11 @@ func TestK8sDiff_S05_WatchCompaction410GoneAndRelist(t *testing.T) {
 		t.Fatalf("k8s step10 first event data = %v, want v=%s", kFirstData, nextVal)
 	}
 
-	// Step 8, 9, 10 (Nayutar): re-List, immediately watch after R, write v=(n+1), read 1 event.
-	nRelist, err := nc.List(relistCtx, ns, keyspace.CoreGroup, work.KindSecret, resource.ListOptions{})
+	// Step 8, 9, 10 (Nayutar): re-List (fresh 5s), immediately watch after R (5s open), write v=(n+1), read 1 event (10s).
+	nRelistCtx, nRelistCancel := sim.WithTimeout(ctx, k8s.Clock(), 5*time.Second)
+	defer nRelistCancel()
+	nRelist, err := nc.List(nRelistCtx, ns, keyspace.CoreGroup, work.KindSecret, resource.ListOptions{})
+	nRelistCancel()
 	if err != nil {
 		t.Fatalf("nayutar step8 relist: %v", err)
 	}
@@ -1568,10 +1650,11 @@ func TestK8sDiff_S05_WatchCompaction410GoneAndRelist(t *testing.T) {
 	if nRelistData == nil {
 		t.Fatalf("nayutar step8 relist missing secret \"s\"")
 	}
-	nFirstType, nFirstName, nFirstData, nFirstRev := readOneNayutarSecretEvent(nR, 10*time.Second, nSeen, func() {
+	nFirstType, nFirstName, nFirstData, nFirstRev := readOneNayutarSecretEvent(nR, 5*time.Second, 10*time.Second, nSeen, func() error {
 		if _, perr := nc.Update(ctx, ns, nObj, secretEnvelope("s", nil, map[string]string{"v": nextVal}, nRelistUID, nRelistRev)); perr != nil {
-			t.Fatalf("nayutar step10 put v=%s: %v", nextVal, perr)
+			return fmt.Errorf("nayutar step10 put v=%s: %w", nextVal, perr)
 		}
+		return nil
 	})
 	if err := CheckStrictIncrease(nR, nFirstRev); err != nil {
 		t.Fatalf("nayutar step10 firstEventRev <= R: %v", err)
@@ -3845,7 +3928,7 @@ type k8sPodWatchObservation struct {
 // watchK8sPodsUntilQuiet consumes a raw Pod watch stream until triggerDone returns
 // true AND the stream remains silent for quietWindow. It records replacement pod
 // UIDs (distinct UIDs != baseUID) and DisruptionTarget=True(DeletionByTaintManager)
-// MODIFIED events occurring before DELETED.
+// MODIFIED events on baseUID occurring before baseUID is DELETED.
 func watchK8sPodsUntilQuiet(
 	ctx context.Context,
 	clock sim.Clock,
@@ -3921,7 +4004,7 @@ func watchK8sPodsUntilQuiet(
 			}
 			switch ev.Type {
 			case "MODIFIED":
-				if !deletedUIDs[uid] {
+				if baseUID != "" && uid == baseUID && !deletedUIDs[baseUID] {
 					dtStatus, dtReason := K8sConditionStatusAndReason(ev.Object, "DisruptionTarget")
 					if dtStatus == "True" && dtReason == "DeletionByTaintManager" {
 						obs.evictionObserved = true
@@ -4336,6 +4419,9 @@ func TestK8sDiff_S31_KWOKFakeNodeTaintPlacement(t *testing.T) {
 		t.Fatalf("k8s create pod: %v", err)
 	}
 	createdUID := K8sMetaString(createdPod, "uid")
+	if createdUID == "" {
+		t.Fatalf("k8s create pod returned empty metadata.uid")
+	}
 
 	// Wait until Pod is Running on any node AND watch is quiet for kwokQuiescenceWindow.
 	obs, err := watchK8sPodsUntilQuiet(wctx, k8s.Clock(), podStream, createdUID, kwokQuiescenceWindow, func(ev K8sWatchEvent) bool {
@@ -4462,9 +4548,11 @@ func TestK8sDiff_S32_KWOKNodeNotReadyEvictionAndReplacement(t *testing.T) {
 		for _, it := range items {
 			m, _ := it.(map[string]any)
 			if K8sNestedString(m, "status", "phase") == "Running" {
-				if n := K8sNestedString(m, "spec", "nodeName"); n != "" {
+				n := K8sNestedString(m, "spec", "nodeName")
+				uid := K8sMetaString(m, "uid")
+				if n != "" && uid != "" {
 					initialNode = n
-					initialPodUID = K8sMetaString(m, "uid")
+					initialPodUID = uid
 					watchStartRV = K8sMetaString(list, "resourceVersion")
 					return true, nil
 				}
@@ -4795,4 +4883,373 @@ func TestK8sDiff_HarnessSelfCheck(t *testing.T) {
 	if got := runNayutarNodeFailureOutcome(t, ctx, "sc-s32-fl", "node-z", "node-b", true, true); got != wantS32 {
 		t.Fatalf("S32 failed-last = %+v, want %+v", got, wantS32)
 	}
+
+	// 7. Verify openAndReadWatch splits open vs read timeouts cleanly without truncating
+	//    the read window or leaking streams, including against a real Nayutar watch stream.
+	selfCheckSplitWatchTimeouts(t, ctx, nc, ns)
+
+	// 8. Verify watchK8sPodsUntilQuiet attributes DisruptionTarget eviction strictly to
+	//    baseUID prior to DELETED and stays false when baseUID is empty or only another Pod matches.
+	selfCheckWatchK8sPodsUntilQuiet(t)
+}
+
+type selfCheckCloser struct {
+	closed atomic.Bool
+}
+
+func (c *selfCheckCloser) Close() error {
+	c.closed.Store(true)
+	return nil
+}
+
+type timerNotifyClock struct {
+	*sim.FakeClock
+	timerArmed chan struct{}
+}
+
+func (c *timerNotifyClock) NewTimer(d time.Duration) sim.Timer {
+	tm := c.FakeClock.NewTimer(d)
+	c.timerArmed <- struct{}{}
+	return tm
+}
+
+func selfCheckSplitWatchTimeouts(t *testing.T, ctx context.Context, nc *wire.Client, ns string) {
+	t.Helper()
+
+	// Case A: open times out at 5s.
+	clkA := sim.NewFakeClock(time.Time{})
+	openEntered := make(chan struct{})
+	go func() {
+		<-openEntered
+		clkA.Advance(5 * time.Second)
+	}()
+	_, err := openAndReadWatch(ctx, clkA, 5*time.Second, 10*time.Second,
+		func(wctx context.Context) (*selfCheckCloser, error) {
+			close(openEntered)
+			<-wctx.Done()
+			return nil, wctx.Err()
+		},
+		nil,
+		func(*selfCheckCloser) (string, error) { return "", nil },
+	)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("openAndReadWatch open timeout err = %v, want context.DeadlineExceeded", err)
+	}
+
+	// Case B: open finishes at 4s and read finishes at +7s (11s total > 5s open, < 10s read).
+	clkB := sim.NewFakeClock(time.Time{})
+	stB := &selfCheckCloser{}
+	var streamCtxB context.Context
+	gotB, err := openAndReadWatch(ctx, clkB, 5*time.Second, 10*time.Second,
+		func(wctx context.Context) (*selfCheckCloser, error) {
+			streamCtxB = wctx
+			clkB.Advance(4 * time.Second)
+			if wctx.Err() != nil {
+				return nil, wctx.Err()
+			}
+			return stB, nil
+		},
+		func() error { return nil },
+		func(*selfCheckCloser) (string, error) {
+			clkB.Advance(7 * time.Second)
+			if streamCtxB.Err() != nil {
+				return "", streamCtxB.Err()
+			}
+			return "ok", nil
+		},
+	)
+	if err != nil || gotB != "ok" || !stB.closed.Load() {
+		t.Fatalf("openAndReadWatch split window = (%q, %v, closed=%v), want (\"ok\", nil, true)", gotB, err, stB.closed.Load())
+	}
+
+	// Case C: open succeeds immediately, read times out at 10s and stream closes.
+	clkC := sim.NewFakeClock(time.Time{})
+	stC := &selfCheckCloser{}
+	var streamCtxC context.Context
+	readEntered := make(chan struct{})
+	go func() {
+		<-readEntered
+		clkC.Advance(10 * time.Second)
+	}()
+	_, err = openAndReadWatch(ctx, clkC, 5*time.Second, 10*time.Second,
+		func(wctx context.Context) (*selfCheckCloser, error) {
+			streamCtxC = wctx
+			return stC, nil
+		},
+		nil,
+		func(*selfCheckCloser) (string, error) {
+			close(readEntered)
+			<-streamCtxC.Done()
+			return "", streamCtxC.Err()
+		},
+	)
+	if !errors.Is(err, context.DeadlineExceeded) || !stC.closed.Load() {
+		t.Fatalf("openAndReadWatch read timeout = (%v, closed=%v), want (DeadlineExceeded, true)", err, stC.closed.Load())
+	}
+
+	// Case D: open expires right as open returns a stream; stream must still close cleanly.
+	clkD := sim.NewFakeClock(time.Time{})
+	stD := &selfCheckCloser{}
+	_, err = openAndReadWatch(ctx, clkD, 5*time.Second, 10*time.Second,
+		func(wctx context.Context) (*selfCheckCloser, error) {
+			clkD.Advance(5 * time.Second)
+			<-wctx.Done()
+			return stD, nil
+		},
+		nil,
+		func(*selfCheckCloser) (string, error) {
+			t.Fatal("readOne must not run when open timed out")
+			return "", nil
+		},
+	)
+	if !errors.Is(err, context.DeadlineExceeded) || !stD.closed.Load() {
+		t.Fatalf("openAndReadWatch open boundary race = (%v, closed=%v), want (DeadlineExceeded, true)", err, stD.closed.Load())
+	}
+
+	// Case E: mutate returns an error; opened stream must close and readOne must not run.
+	clkE := sim.NewFakeClock(time.Time{})
+	stE := &selfCheckCloser{}
+	mutateBoom := errors.New("mutate failed")
+	_, err = openAndReadWatch(ctx, clkE, 5*time.Second, 10*time.Second,
+		func(context.Context) (*selfCheckCloser, error) {
+			return stE, nil
+		},
+		func() error { return mutateBoom },
+		func(*selfCheckCloser) (string, error) {
+			t.Fatal("readOne must not run when mutate failed")
+			return "", nil
+		},
+	)
+	if !errors.Is(err, mutateBoom) || !stE.closed.Load() {
+		t.Fatalf("openAndReadWatch mutate error = (%v, closed=%v), want (mutateBoom, true)", err, stE.closed.Load())
+	}
+
+	// Case F: live Nayutar HTTP/2 watch round-trip through openAndReadWatch.
+	secObj := keyspace.Object{Group: keyspace.CoreGroup, Kind: work.KindSecret, Name: "sc-split"}
+	createdSec, err := nc.Create(ctx, ns, keyspace.CoreGroup, work.KindSecret, secretEnvelope("sc-split", nil, map[string]string{"v": "0"}, "", 0))
+	if err != nil {
+		t.Fatalf("selfcheck create secret: %v", err)
+	}
+	secUID, secRev, _, _ := nayutarMeta(createdSec)
+	ev, err := openAndReadWatch(ctx, sim.RealClock(), 5*time.Second, 10*time.Second,
+		func(wctx context.Context) (*wire.WatchStream, error) {
+			return nc.Watch(wctx, ns, keyspace.CoreGroup, work.KindSecret, wire.WatchOptions{
+				FromRev: store.Rev(secRev + 1),
+			})
+		},
+		func() error {
+			_, uerr := nc.Update(ctx, ns, secObj, secretEnvelope("sc-split", nil, map[string]string{"v": "1"}, secUID, secRev))
+			return uerr
+		},
+		func(st *wire.WatchStream) (wire.WatchEvent, error) {
+			for {
+				ev, ok := st.Next()
+				if !ok {
+					if serr := st.Err(); serr != nil {
+						return wire.WatchEvent{}, serr
+					}
+					return wire.WatchEvent{}, errors.New("stream ended without event")
+				}
+				if ev.Type == wire.EventBookmark {
+					continue
+				}
+				return ev, nil
+			}
+		},
+	)
+	if err != nil || ev.Type != wire.EventPut || ev.Object == nil || nayutarSecretData(*ev.Object)["v"] != "1" {
+		t.Fatalf("selfcheck live split watch got (%+v, %v), want put v=1", ev, err)
+	}
+
+	// Case G: live Nayutar HTTP/2 watch aborts blocked Next() when readTimeout expires.
+	_, err = openAndReadWatch(ctx, sim.RealClock(), 5*time.Second, 50*time.Millisecond,
+		func(wctx context.Context) (*wire.WatchStream, error) {
+			return nc.Watch(wctx, ns, keyspace.CoreGroup, work.KindSecret, wire.WatchOptions{
+				FromRev: ev.Revision + 1,
+			})
+		},
+		nil,
+		func(st *wire.WatchStream) (wire.WatchEvent, error) {
+			for {
+				e, ok := st.Next()
+				if !ok {
+					if serr := st.Err(); serr != nil {
+						return wire.WatchEvent{}, serr
+					}
+					return wire.WatchEvent{}, errors.New("stream ended without event")
+				}
+				if e.Type == wire.EventBookmark {
+					continue
+				}
+				return e, nil
+			}
+		},
+	)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("selfcheck live split watch read timeout err = %v, want context.DeadlineExceeded", err)
+	}
+}
+
+func selfCheckWatchK8sPodsUntilQuiet(t *testing.T) {
+	t.Helper()
+
+	disruptionPodWith := func(uid, status, reason string) map[string]any {
+		return map[string]any{
+			"metadata": map[string]any{"uid": uid},
+			"status": map[string]any{
+				"conditions": []any{
+					map[string]any{"type": "DisruptionTarget", "status": status, "reason": reason},
+				},
+			},
+		}
+	}
+	disruptionPod := func(uid string) map[string]any {
+		return disruptionPodWith(uid, "True", "DeletionByTaintManager")
+	}
+	runningPod := func(uid, node string) map[string]any {
+		return map[string]any{
+			"metadata": map[string]any{"uid": uid},
+			"spec":     map[string]any{"nodeName": node},
+			"status":   map[string]any{"phase": "Running"},
+		}
+	}
+
+	runCase := func(name, baseUID string, events []K8sWatchEvent, trigger func(K8sWatchEvent) bool, expectedResets int, want k8sPodWatchObservation) {
+		t.Helper()
+		pr, pw := io.Pipe()
+		stream := &K8sWatchStream{body: pr, reader: bufio.NewReader(pr)}
+		clk := &timerNotifyClock{
+			FakeClock:  sim.NewFakeClock(time.Time{}),
+			timerArmed: make(chan struct{}, len(events)+2),
+		}
+		wctx, wcancel := context.WithCancel(context.Background())
+		defer wcancel()
+
+		doneCh := make(chan struct {
+			obs k8sPodWatchObservation
+			err error
+		}, 1)
+		go func() {
+			obs, err := watchK8sPodsUntilQuiet(wctx, clk, stream, baseUID, kwokQuiescenceWindow, trigger)
+			doneCh <- struct {
+				obs k8sPodWatchObservation
+				err error
+			}{obs: obs, err: err}
+		}()
+
+		for _, ev := range events {
+			line, err := json.Marshal(ev)
+			if err != nil {
+				t.Fatalf("%s marshal event: %v", name, err)
+			}
+			if _, err := pw.Write(append(line, '\n')); err != nil {
+				t.Fatalf("%s write event: %v", name, err)
+			}
+		}
+		for range expectedResets {
+			<-clk.timerArmed
+		}
+		clk.Advance(kwokQuiescenceWindow)
+
+		res := <-doneCh
+		_ = stream.Close()
+		_ = pw.Close()
+		if res.err != nil {
+			t.Fatalf("%s watchK8sPodsUntilQuiet err: %v", name, res.err)
+		}
+		if res.obs != want {
+			t.Fatalf("%s obs = %+v, want %+v", name, res.obs, want)
+		}
+	}
+
+	deletedBase := func(base string) func(K8sWatchEvent) bool {
+		return func(ev K8sWatchEvent) bool {
+			return K8sMetaString(ev.Object, "uid") == base && ev.Type == "DELETED"
+		}
+	}
+
+	runCase("old-pod-evicted-before-delete", "old-uid",
+		[]K8sWatchEvent{
+			{Type: "MODIFIED", Object: disruptionPod("old-uid")},
+			{Type: "DELETED", Object: map[string]any{"metadata": map[string]any{"uid": "old-uid"}}},
+			{Type: "ADDED", Object: runningPod("new-uid", "node-b")},
+		},
+		deletedBase("old-uid"), 2,
+		k8sPodWatchObservation{replacements: 1, evictionObserved: true},
+	)
+
+	runCase("other-pod-disruption-ignored", "old-uid",
+		[]K8sWatchEvent{
+			{Type: "MODIFIED", Object: disruptionPod("new-uid")},
+			{Type: "DELETED", Object: map[string]any{"metadata": map[string]any{"uid": "old-uid"}}},
+		},
+		deletedBase("old-uid"), 1,
+		k8sPodWatchObservation{replacements: 1, evictionObserved: false},
+	)
+
+	runCase("old-pod-disruption-after-delete-ignored", "old-uid",
+		[]K8sWatchEvent{
+			{Type: "DELETED", Object: map[string]any{"metadata": map[string]any{"uid": "old-uid"}}},
+			{Type: "MODIFIED", Object: disruptionPod("old-uid")},
+		},
+		deletedBase("old-uid"), 2,
+		k8sPodWatchObservation{replacements: 0, evictionObserved: false},
+	)
+
+	runCase("empty-base-uid-never-matches-eviction", "",
+		[]K8sWatchEvent{
+			{Type: "MODIFIED", Object: disruptionPod("")},
+			{Type: "ADDED", Object: runningPod("pod-1", "node-b")},
+		},
+		func(ev K8sWatchEvent) bool { return K8sMetaString(ev.Object, "uid") == "pod-1" }, 1,
+		k8sPodWatchObservation{replacements: 1, evictionObserved: false},
+	)
+
+	runCase("s31-placement-no-eviction", "created-uid",
+		[]K8sWatchEvent{
+			{Type: "ADDED", Object: map[string]any{"metadata": map[string]any{"uid": "created-uid"}}},
+			{Type: "MODIFIED", Object: runningPod("created-uid", "node-b")},
+		},
+		func(ev K8sWatchEvent) bool {
+			return K8sMetaString(ev.Object, "uid") == "created-uid" &&
+				K8sNestedString(ev.Object, "spec", "nodeName") != "" &&
+				K8sNestedString(ev.Object, "status", "phase") == "Running"
+		}, 1,
+		k8sPodWatchObservation{replacements: 0, evictionObserved: false},
+	)
+
+	runCase("old-pod-disruption-status-false-ignored", "old-uid",
+		[]K8sWatchEvent{
+			{Type: "MODIFIED", Object: disruptionPodWith("old-uid", "False", "DeletionByTaintManager")},
+			{Type: "DELETED", Object: map[string]any{"metadata": map[string]any{"uid": "old-uid"}}},
+		},
+		deletedBase("old-uid"), 1,
+		k8sPodWatchObservation{replacements: 0, evictionObserved: false},
+	)
+
+	runCase("old-pod-disruption-podgc-reason-ignored", "old-uid",
+		[]K8sWatchEvent{
+			{Type: "MODIFIED", Object: disruptionPodWith("old-uid", "True", "DeletionByPodGC")},
+			{Type: "DELETED", Object: map[string]any{"metadata": map[string]any{"uid": "old-uid"}}},
+		},
+		deletedBase("old-uid"), 1,
+		k8sPodWatchObservation{replacements: 0, evictionObserved: false},
+	)
+
+	runCase("old-pod-disruption-preemption-reason-ignored", "old-uid",
+		[]K8sWatchEvent{
+			{Type: "MODIFIED", Object: disruptionPodWith("old-uid", "True", "PreemptionByScheduler")},
+			{Type: "DELETED", Object: map[string]any{"metadata": map[string]any{"uid": "old-uid"}}},
+		},
+		deletedBase("old-uid"), 1,
+		k8sPodWatchObservation{replacements: 0, evictionObserved: false},
+	)
+
+	runCase("old-pod-disruption-only-on-deleted-ignored", "old-uid",
+		[]K8sWatchEvent{
+			{Type: "DELETED", Object: disruptionPod("old-uid")},
+		},
+		deletedBase("old-uid"), 1,
+		k8sPodWatchObservation{replacements: 0, evictionObserved: false},
+	)
 }

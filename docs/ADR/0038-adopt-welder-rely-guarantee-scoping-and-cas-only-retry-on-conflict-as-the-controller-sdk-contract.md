@@ -1,6 +1,6 @@
 ---
 title: Welder の要求中心 rely-guarantee と CAS 競合限定の再試行抽象をコントローラ SDK 契約として定める
-status: accepted
+status: superseded
 date: 2026-11-28
 depends-on: ["0003", "0004", "0007", "0010", "0013", "0015", "0017", "0023", "0026", "0029", "0030", "0032", "0037"]
 ---

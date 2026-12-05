@@ -18,7 +18,13 @@ import (
 )
 
 // probeKey is read to learn the store revision; it is never written.
-const probeKey = "\x00"
+const (
+	probeKey = "\x00"
+	// maxTxnRequestBytes matches clientv3's default 2 MiB send limit so oversized
+	// transactions are rejected pre-RPC with store.ErrTooLarge without relying on
+	// ambiguous gRPC send/receive size error text.
+	maxTxnRequestBytes = 2 << 20
+)
 
 // Store implements store.Store on an etcd client. It adds no key prefix of its own.
 type Store struct {
@@ -43,6 +49,44 @@ func mapErr(err error) error {
 	default:
 		return err
 	}
+}
+
+// For Txn, grpc-go uses identical error text for pre-apply client MaxCallSendMsgSize and
+// post-apply server MaxSendMsgSize, and receive-limit errors can fire on TxnResponse after
+// commit. Only etcd's pre-apply typed size errors map to store.ErrTooLarge here; requests
+// beyond maxTxnRequestBytes are rejected before RPC in Txn.
+func mapTxnErr(err error) error {
+	switch {
+	case errors.Is(err, rpctypes.ErrCompacted):
+		return fmt.Errorf("%w: %v", store.ErrCompacted, err)
+	case errors.Is(err, rpctypes.ErrFutureRev):
+		return fmt.Errorf("%w: %v", store.ErrFutureRev, err)
+	case errors.Is(err, rpctypes.ErrTooManyOps), errors.Is(err, rpctypes.ErrRequestTooLarge):
+		return fmt.Errorf("%w: %v", store.ErrTooLarge, err)
+	default:
+		return err
+	}
+}
+
+func txnRequestBytes(cmps []store.Cmp, ops []store.Op) int {
+	// Per-entry protobuf framing upper bounds: Compare <= len(Key)+32, OpPut <= len(Key)+len(Value)+32,
+	// OpDelete <= len(Key)+32 (Value is ignored), and each count-only probe op added when len(ops)==0
+	// is <= len(probeKey)+32 bytes.
+	size := 0
+	for _, c := range cmps {
+		size += len(c.Key) + 32
+	}
+	if len(ops) == 0 {
+		size += 2 * (len(probeKey) + 32)
+	} else {
+		for _, op := range ops {
+			size += len(op.Key) + 32
+			if op.Type == store.OpPut {
+				size += len(op.Value)
+			}
+		}
+	}
+	return size
 }
 
 const (
@@ -143,6 +187,9 @@ func (s *Store) Txn(ctx context.Context, cmps []store.Cmp, ops []store.Op) (bool
 	if err := store.ValidateTxn(cmps, ops); err != nil {
 		return false, 0, err
 	}
+	if txnRequestBytes(cmps, ops) > maxTxnRequestBytes {
+		return false, 0, fmt.Errorf("%w: transaction exceeds %d bytes", store.ErrTooLarge, maxTxnRequestBytes)
+	}
 	conds := make([]clientv3.Cmp, len(cmps))
 	for i, c := range cmps {
 		conds[i] = clientv3.Compare(clientv3.ModRevision(c.Key), cmpResults[c.Op], int64(c.ModRev))
@@ -165,7 +212,7 @@ func (s *Store) Txn(ctx context.Context, cmps []store.Cmp, ops []store.Op) (bool
 	}
 	resp, err := txn.Commit()
 	if err != nil {
-		return false, 0, mapErr(err)
+		return false, 0, mapTxnErr(err)
 	}
 	return resp.Succeeded, store.Rev(resp.Header.Revision), nil
 }

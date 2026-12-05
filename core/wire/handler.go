@@ -528,6 +528,42 @@ func (h *Handler) hasKind(group, kind string) bool {
 	return h.schemas[qkind] != nil
 }
 
+func wrapWireReadErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, watchcache.ErrTooOld) ||
+		errors.Is(err, watchcache.ErrNotReady) ||
+		errors.Is(err, watchcache.ErrClosed) ||
+		errors.Is(err, store.ErrCompacted) ||
+		errors.Is(err, store.ErrFutureRev) ||
+		errors.Is(err, store.ErrNotFound) ||
+		errors.Is(err, store.ErrInvalidArgument) ||
+		errors.Is(err, tenant.ErrNotRegistered) ||
+		errors.Is(err, tenant.ErrTerminating) ||
+		errors.Is(err, tenant.ErrFenced) ||
+		errors.Is(err, tenant.ErrInvalidName) ||
+		errors.Is(err, tenant.ErrCorruptRecord) ||
+		errors.Is(err, resource.ErrCorrupt) ||
+		errors.Is(err, resource.ErrNotFound) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", resource.ErrReadFailed, err)
+}
+
+func wrapWriteTenantReadErr(err error) error {
+	if err == nil {
+		return nil
+	}
+	if errors.Is(err, tenant.ErrNotRegistered) ||
+		errors.Is(err, tenant.ErrTerminating) ||
+		errors.Is(err, tenant.ErrInvalidName) ||
+		errors.Is(err, tenant.ErrCorruptRecord) {
+		return err
+	}
+	return fmt.Errorf("%w: %w", resource.ErrReadFailed, err)
+}
+
 func (h *Handler) openReadCache(ctx context.Context, route parsedRoute) (*watchcache.Cache, *Error) {
 	if !h.hasKind(route.group, route.res) {
 		return nil, &Error{
@@ -539,7 +575,7 @@ func (h *Handler) openReadCache(ctx context.Context, route parsedRoute) (*watchc
 	}
 	rec, err := h.registry.Get(ctx, route.tenant)
 	if err != nil {
-		return nil, mapBackendError(err)
+		return nil, mapBackendError(wrapWireReadErr(err))
 	}
 	if rec.State != tenant.StateActive {
 		return nil, &Error{
@@ -558,7 +594,7 @@ func (h *Handler) openReadCache(ctx context.Context, route parsedRoute) (*watchc
 func (h *Handler) openWriteObjects(ctx context.Context, tenantName string) (*resource.Objects, *Error) {
 	view, err := h.registry.View(ctx, tenantName)
 	if err != nil {
-		return nil, mapBackendError(err)
+		return nil, mapBackendError(wrapWriteTenantReadErr(err))
 	}
 	return resource.NewObjects(view, resource.Config{
 		Now:           h.now,
@@ -701,7 +737,7 @@ func (h *Handler) handleGet(w http.ResponseWriter, r *http.Request, route parsed
 	}
 	kv, _, err := cache.Get(r.Context(), key, store.Rev(atRev))
 	if err != nil {
-		h.writeError(w, mapBackendError(err))
+		h.writeError(w, mapBackendError(wrapWireReadErr(err)))
 		return
 	}
 	doc, err := resource.DecodeObject(obj, kv.Value, kv.ModRev)
@@ -776,7 +812,7 @@ func (h *Handler) handleList(w http.ResponseWriter, r *http.Request, route parse
 	}
 	kvs, rev, nextCont, err := cache.Range(r.Context(), prefix, store.Rev(atRev), pageLimit, cont)
 	if err != nil {
-		h.writeError(w, mapBackendError(err))
+		h.writeError(w, mapBackendError(wrapWireReadErr(err)))
 		return
 	}
 
@@ -870,7 +906,7 @@ func (h *Handler) handleWatch(w http.ResponseWriter, r *http.Request, route pars
 		SendInitialEvents: sendInitial,
 	})
 	if err != nil {
-		h.writeError(w, mapBackendError(err))
+		h.writeError(w, mapBackendError(wrapWireReadErr(err)))
 		return
 	}
 
@@ -1154,9 +1190,16 @@ func (h *Handler) handleApplyOrPrune(
 	principal refs.Principal,
 	isApply bool,
 ) {
-	if err := rejectUnknownParams(query, "expect", "ownerRev"); err != nil {
-		h.writeError(w, err)
-		return
+	if isApply {
+		if err := rejectUnknownParams(query, "expect", "ownerRev", "createOnly"); err != nil {
+			h.writeError(w, err)
+			return
+		}
+	} else {
+		if err := rejectUnknownParams(query, "expect", "ownerRev"); err != nil {
+			h.writeError(w, err)
+			return
+		}
 	}
 	expectVal, hasExpect := query["expect"]
 	if hasExpect && strings.TrimSpace(expectVal) == "" {
@@ -1183,6 +1226,24 @@ func (h *Handler) handleApplyOrPrune(
 			Message: `query parameter "ownerRev" must be >= 1`,
 		})
 		return
+	}
+	var createOnly bool
+	if isApply {
+		createOnly, _, werr = parseBoolParam(query, "createOnly")
+		if werr != nil {
+			h.writeError(w, werr)
+			return
+		}
+		if createOnly && (hasExpect || hasOwnerRev) {
+			h.writeError(w, &Error{
+				Kind:    KindBadRequest,
+				Status:  http.StatusBadRequest,
+				Code:    ownership.CodeInvalidInput,
+				Path:    "createOnly",
+				Message: `query parameter "createOnly" cannot be combined with "expect" or "ownerRev"`,
+			})
+			return
+		}
 	}
 	body, werr := h.readBody(w, r, MediaTypeResource)
 	if werr != nil {
@@ -1225,6 +1286,7 @@ func (h *Handler) handleApplyOrPrune(
 	opts := resource.ApplyOptions{
 		Expect:           expectVal,
 		ExpectedOwnerRev: store.Rev(ownerRevVal),
+		CreateOnly:       createOnly,
 	}
 	var res resource.ApplyResult
 	if isApply {

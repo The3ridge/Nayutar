@@ -46,6 +46,15 @@ private def list {α : Type} (j : Json) (field : String) (parse : Json → Excep
   let arr ← (← j.getObjVal? field).getArr?
   arr.toList.mapM parse
 
+private def optList {α : Type} (j : Json) (field : String) (parse : Json → Except String α) :
+    Except String (List α) :=
+  match j.getObjVal? field with
+  | .error _ => pure []
+  | .ok Json.null => pure []
+  | .ok v => do
+    let arr ← v.getArr?
+    arr.toList.mapM parse
+
 private def optField {α : Type} (j : Json) (field : String) (parse : Json → Except String α) :
     Except String (Option α) := do
   let v ← j.getObjVal? field
@@ -124,12 +133,25 @@ private def parseWritePerm (j : Json) : Except String WritePerm := do
     verb := ← parseVerb (← str j "verb")
   }
 
+private def hasGK {α : Type} (gk : GroupKind) : List (GroupKind × α) → Bool
+  | [] => false
+  | (k, _) :: rest => (k == gk) || hasGK gk rest
+
+private def dedupLastGK {α : Type} : List (GroupKind × α) → List (GroupKind × α)
+  | [] => []
+  | (k, v) :: rest =>
+    let rest' := dedupLastGK rest
+    if hasGK k rest' then rest' else (k, v) :: rest'
+
 private def parseScopeRule (j : Json) : Except String ScopeRule := do
-  return {
+  let r : ScopeRule := {
     matchKind := ← parseMatchKind (← str j "match_kind")
     prefixPath := ← list j "prefix_path" parseStrElem
     allowDelete := ← bool j "allow_delete"
   }
+  if !validScopeRule r then
+    throw s!"invalid scope rule: {reprStr r}"
+  return r
 
 private def parseOwnershipEntry (j : Json) : Except String (GroupKind × List ScopeRule) := do
   let gk : GroupKind := { group := ← str j "group", kind := ← str j "kind" }
@@ -153,9 +175,10 @@ private def parseScopeWire (j : Json) : Except String ScopeWire := do
       tenants := tenants
       readOnlySys := ← list j "read_only_sys" parseStrElem
       primaryKinds := ← list j "primary_kinds" parseGroupKind
+      refSourceKinds := ← optList j "ref_source_kinds" parseGroupKind
       writes := ← list j "writes" parseWritePerm
-      ownershipScopes := ← list j "ownership_scopes" parseOwnershipEntry
-      statusPrefixes := ← list j "status_prefixes" parseStatusPrefixEntry
+      ownershipScopes := dedupLastGK (← list j "ownership_scopes" parseOwnershipEntry)
+      statusPrefixes := dedupLastGK (← list j "status_prefixes" parseStatusPrefixEntry)
     }
   | other => throw s!"unknown scope preset: {other}"
 
@@ -322,16 +345,6 @@ private def dispositionName : RetryDisposition → String
   | .retryCAS => "retry_cas"
   | .reReadOnIndeterminate => "re_read_on_indeterminate"
 
-private def hasKey {α : Type} (k : String) : List (String × α) → Bool
-  | [] => false
-  | (k', _) :: rest => k' == k || hasKey k rest
-
-private def dedupLast {α : Type} : List (String × α) → List (String × α)
-  | [] => []
-  | (k, v) :: rest =>
-    let tail := dedupLast rest
-    if hasKey k tail then tail else (k, v) :: tail
-
 private def insertPairSorted {α : Type} (p : String × α) : List (String × α) → List (String × α)
   | [] => [p]
   | q :: qs =>
@@ -343,7 +356,7 @@ private def sortPairs {α : Type} : List (String × α) → List (String × α)
   | p :: ps => insertPairSorted p (sortPairs ps)
 
 private def canonPairs {α : Type} (xs : List (String × α)) : List (String × α) :=
-  sortPairs (dedupLast xs)
+  sortPairs (Nayutar.Esr.dedupLast xs)
 
 private def pathLt : List String → List String → Bool
   | [], [] => false
@@ -356,7 +369,8 @@ private def pathLt : List String → List String → Bool
 private def insertPathSorted (p : List String) : List (List String) → List (List String)
   | [] => [p]
   | q :: qs =>
-    if pathLt p q then p :: q :: qs
+    if p == q then q :: qs
+    else if pathLt p q then p :: q :: qs
     else q :: insertPathSorted p qs
 
 private def sortPaths : List (List String) → List (List String)
@@ -454,11 +468,15 @@ private def workloadStatusToJson : Option WorkloadStatus → Json
 private def reconcileErrorClass (msg : String) : String :=
   if msg.startsWith "invalid tenant " then "invalid_tenant"
   else if msg.startsWith "invalid workload name " || msg.startsWith "invalid unit name " then "invalid_name"
+  else if msg.startsWith "encode desired unit spec" then "invalid_spec"
   else "other"
 
 private def actionToJson (scope : ControllerScope) (act : Action) : Json :=
   let hasSpec := act.kind == .apply || act.kind == .prune
   let req := act.toRequest
+  let projFailed := hasSpec && !req.leafPaths.all isEntranceSpecPath
+  let leafPaths := if projFailed then [] else req.leafPaths
+  let projErr := if projFailed then "K101" else ""
   let unitOwner : List String := match act.unitSpec with
     | some us => us.owner
     | none => []
@@ -479,8 +497,8 @@ private def actionToJson (scope : ControllerScope) (act : Action) : Json :=
     ("unit_owner", Json.arr (unitOwner.map toJson).toArray),
     ("unit_template", optTemplateToJson unitTemplate),
     ("unit_refs", Json.arr (unitRefs.map refEntryToJson).toArray),
-    ("leaf_paths", pathsToJson req.leafPaths),
-    ("projection_error", toJson ""),
+    ("leaf_paths", pathsToJson leafPaths),
+    ("projection_error", toJson projErr),
     ("status_paths", rawPathsToJson req.statusPaths),
     ("placement", placementToJson act.placement),
     ("workload_status", workloadStatusToJson act.workloadStatus),

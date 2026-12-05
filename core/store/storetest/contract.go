@@ -529,6 +529,8 @@ func testTxnRejectsUndefinedRequests(t *testing.T, s store.Store) {
 		{"unknown comparison operator", []store.Cmp{{Key: "k"}}, nil},
 		{"negative comparison revision", []store.Cmp{{Key: "k", Op: store.CmpEqual, ModRev: -1}}, nil},
 		{"duplicate hidden behind a failing comparison", []store.Cmp{{Key: "a", Op: store.CmpEqual, ModRev: 0}}, []store.Op{put("k", "1"), put("k", "2")}},
+		{"valid put paired with empty key op", nil, []store.Op{put("a", "mutated"), put("", "1")}},
+		{"valid put with negative comparison revision", []store.Cmp{{Key: "k", Op: store.CmpEqual, ModRev: -1}}, []store.Op{put("a", "mutated")}},
 	}
 	for _, tc := range cases {
 		_, _, err := s.Txn(ctxFor(t), tc.cmps, tc.ops)
@@ -540,6 +542,8 @@ func testTxnRejectsUndefinedRequests(t *testing.T, s store.Store) {
 		t.Fatalf("rejected transactions moved the revision from %d to %d", rev, got)
 	}
 	wantAbsent(t, s, "k", 0, rev)
+	kv, _ := mustGet(t, s, "a", 0)
+	wantKV(t, kv, "a", "1", rev)
 }
 
 func testOversizedRequestsFailWhole(t *testing.T, s store.Store) {

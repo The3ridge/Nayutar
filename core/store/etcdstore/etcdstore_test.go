@@ -536,3 +536,58 @@ func TestEmptyPrefixCoversEveryKey(t *testing.T) {
 		t.Fatalf("Watch(\\xff\\xff) = %+v, progress=%d, err=%v", ffEvents, ffProg, err)
 	}
 }
+
+func TestTxnTooLargeAndInvalidArgumentLeaveStateUnchanged(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+
+	s := isolated(t)
+	ok, baseRev, err := s.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: "seed", Value: []byte("v0")}})
+	if err != nil || !ok {
+		t.Fatalf("seed Txn: ok=%v err=%v", ok, err)
+	}
+
+	manyOps := make([]store.Op, 200)
+	for i := range manyOps {
+		manyOps[i] = store.Op{Type: store.OpPut, Key: fmt.Sprintf("many/%03d", i), Value: []byte("x")}
+	}
+	tooLargeCases := []struct {
+		name string
+		ops  []store.Op
+	}{
+		{"too many ops", manyOps},
+		{"etcd max request bytes", []store.Op{{Type: store.OpPut, Key: "big/1", Value: []byte(strings.Repeat("x", 7<<18))}}},
+		{"client grpc send limit", []store.Op{{Type: store.OpPut, Key: "big/2", Value: []byte(strings.Repeat("x", 4<<20))}}},
+	}
+	for _, tc := range tooLargeCases {
+		if _, _, err := s.Txn(ctx, nil, tc.ops); !errors.Is(err, store.ErrTooLarge) {
+			t.Fatalf("%s: err = %v, want store.ErrTooLarge", tc.name, err)
+		}
+	}
+
+	invalidCases := []struct {
+		name string
+		cmps []store.Cmp
+		ops  []store.Op
+	}{
+		{"duplicate key with existing write", nil, []store.Op{{Type: store.OpPut, Key: "seed", Value: []byte("mut")}, {Type: store.OpPut, Key: "seed", Value: []byte("mut2")}}},
+		{"empty key paired with existing write", nil, []store.Op{{Type: store.OpPut, Key: "seed", Value: []byte("mut")}, {Type: store.OpPut, Key: "", Value: []byte("x")}}},
+	}
+	for _, tc := range invalidCases {
+		if _, _, err := s.Txn(ctx, tc.cmps, tc.ops); !errors.Is(err, store.ErrInvalidArgument) {
+			t.Fatalf("%s: err = %v, want store.ErrInvalidArgument", tc.name, err)
+		}
+	}
+
+	if gotRev, err := s.CurrentRev(ctx); err != nil || gotRev != baseRev {
+		t.Fatalf("CurrentRev after rejected Txns = (%d, %v), want (%d, nil)", gotRev, err, baseRev)
+	}
+	kv, _, err := s.Get(ctx, "seed", 0)
+	if err != nil || string(kv.Value) != "v0" || kv.ModRev != baseRev {
+		t.Fatalf("seed after rejected Txns = (%+v, %v), want v0 at %d", kv, err, baseRev)
+	}
+	kvs, _, _, err := s.Range(ctx, "", 0, 0, "")
+	if err != nil || len(kvs) != 1 {
+		t.Fatalf("Range after rejected Txns = (%d keys, %v), want 1 key", len(kvs), err)
+	}
+}

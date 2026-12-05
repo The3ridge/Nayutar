@@ -1,6 +1,6 @@
 ---
 title: ESR 仕様が空虚でない証拠を、機械閉包の形の検査と、実 CAS 競合を含む非 stutter の証人の両方とする
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0017", "0039", "0042", "0046", "0053", "0067", "0072"]
 ---
