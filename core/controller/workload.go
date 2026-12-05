@@ -127,9 +127,10 @@ func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 	}
 
 	// 3. Reconcile workload status counters and Ready/Progressing conditions.
+	failReasons := normalizeFailureReasons(snap.SpecFailureReasons)
 	desiredUnits := wl.Spec.Replicas
 	currentUnits := int64(len(ownedNames))
-	settled := !specChanged && currentUnits == desiredUnits && readyCount == desiredUnits
+	settled := !specChanged && len(failReasons) == 0 && currentUnits == desiredUnits && readyCount == desiredUnits
 	readyState, readyReason := "false", "Reconciling"
 	progState, progReason := "true", "Reconciling"
 	if settled {
@@ -137,15 +138,23 @@ func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 		progState, progReason = "false", "Settled"
 	}
 
+	conds := map[string]work.Condition{
+		work.ConditionReady:       {State: readyState, Reason: readyReason},
+		work.ConditionProgressing: {State: progState, Reason: progReason},
+	}
+	if len(failReasons) > 0 {
+		conds[ConditionUnitsReconciled] = work.Condition{
+			State:  "false",
+			Reason: strings.Join(failReasons, ","),
+		}
+	}
+
 	desiredStatus := work.WorkloadStatus{
 		ObservedGeneration: wl.Generation,
 		DesiredUnits:       desiredUnits,
 		CurrentUnits:       currentUnits,
 		ReadyUnits:         readyCount,
-		Conditions: map[string]work.Condition{
-			work.ConditionReady:       {State: readyState, Reason: readyReason},
-			work.ConditionProgressing: {State: progState, Reason: progReason},
-		},
+		Conditions:         conds,
 	}
 
 	if !wl.HasStatus || !workloadStatusMatches(desiredStatus, wl.Status) {

@@ -1,6 +1,6 @@
 ---
 title: スケールのシナリオ（S29）は、観測済みの世代が追いついて収束したあとの replicas と currentUnits を比べ、収束の途中は比べない
-status: proposed
+status: accepted
 date: 2026-12-05
 depends-on: ["0041", "0047", "0048"]
 ---

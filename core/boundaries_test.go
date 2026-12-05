@@ -909,7 +909,7 @@ var realTimeTestFiles = map[string]exemption{
 	"core/ci_test.go":                              {reason: "repository-structure tests read the source tree", keys: names("os.Lstat", "os.ReadFile", "path/filepath.WalkDir")},
 	"core/repo_test.go":                            {reason: "locates and reads the repository root", keys: names("os.Getwd", "os.ReadFile", "os.Stat")},
 	"core/spec_test.go":                            {reason: "repository-structure tests read the Lean sources", keys: names("os.ReadFile", "path/filepath.WalkDir")},
-	"core/theoremguard_test.go":                    {reason: "tests the theorem guard against Lean sources written under t.TempDir", keys: names("os.MkdirAll", "os.ReadFile", "os.WriteFile", "path/filepath.Glob")},
+	"core/theoremguard_test.go":                    {reason: "tests the theorem guard against Lean sources written under t.TempDir", keys: names("os.MkdirAll", "os.ReadFile", "os.WriteFile", "path/filepath.Glob", "path/filepath.WalkDir")},
 	"core/drt/config_test.go":                      {reason: "tests the seed environment variables", keys: names("os.Unsetenv")},
 	"core/drt/drt.go":                              {reason: "locates and spawns the Lean oracle process and reads its seed variables", keys: names("os.Getenv", "os.Getwd", "os.Stat", "os.UserHomeDir")},
 	"core/liveness/aggregator_test.go":             {reason: "offsetClock.After is a method, so its use inside a bubble cannot be decided syntactically", keys: names("time.After")},
@@ -1417,4 +1417,106 @@ func TestBuildTagScanning(t *testing.T) {
 	if !scannedByDefaultRun(file) {
 		t.Error("a build line after the package clause must not exclude the file")
 	}
+}
+
+var controllerPureCoreFiles = []string{
+	"core/controller/scope.go",
+	"core/controller/reconciler.go",
+	"core/controller/workload.go",
+	"core/controller/placement.go",
+}
+
+var controllerPureCoreBannedImports = names(
+	"sync",
+	"sync/atomic",
+	"core/store",
+	"core/store/memstore",
+	"core/store/etcdstore",
+	"core/store/tenant",
+)
+
+func canonicalControllerCoreImport(impPath string) string {
+	const modPrefix = "github.com/Kaikei-e/Nayutar/"
+	return strings.TrimPrefix(impPath, modPrefix)
+}
+
+func controllerPureCoreViolations(fset *token.FileSet, file *ast.File) []effectFinding {
+	var out []effectFinding
+	for _, imp := range file.Imports {
+		impPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		canon := canonicalControllerCoreImport(impPath)
+		if controllerPureCoreBannedImports.has(canon) {
+			line := fset.Position(imp.Pos()).Line
+			out = append(out, effectFinding{
+				line: line,
+				key:  "import:" + canon,
+				msg:  "pure controller core imports banned package " + strconv.Quote(impPath),
+			})
+		}
+	}
+	ast.Inspect(file, func(n ast.Node) bool {
+		if gs, ok := n.(*ast.GoStmt); ok {
+			line := fset.Position(gs.Pos()).Line
+			out = append(out, effectFinding{
+				line: line,
+				key:  "go",
+				msg:  "pure controller core spawns a goroutine",
+			})
+		}
+		return true
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].line < out[j].line })
+	return out
+}
+
+func TestControllerPureCoreBoundary(t *testing.T) {
+	root := repoRoot(t)
+	fset := token.NewFileSet()
+	for _, rel := range controllerPureCoreFiles {
+		path := filepath.Join(root, filepath.FromSlash(rel))
+		file, err := parser.ParseFile(fset, path, nil, parser.ParseComments)
+		if err != nil {
+			t.Fatalf("parse %s: %v", rel, err)
+		}
+		for _, f := range controllerPureCoreViolations(fset, file) {
+			t.Errorf("%s:%d %s", rel, f.line, f.msg)
+		}
+	}
+}
+
+func TestControllerPureCoreBoundaryClassifiesSnippets(t *testing.T) {
+	banned := []struct {
+		name string
+		src  string
+		want string
+	}{
+		{"go statement", "package controller\nfunc f() { go func() {}() }", "go"},
+		{"import sync", "package controller\nimport \"sync\"\nvar _ sync.Mutex", "import:sync"},
+		{"import sync/atomic", "package controller\nimport \"sync/atomic\"\nvar _ atomic.Int64", "import:sync/atomic"},
+		{"import core/store", "package controller\nimport \"github.com/Kaikei-e/Nayutar/core/store\"\nvar _ store.Rev", "import:core/store"},
+		{"import core/store/memstore", "package controller\nimport \"github.com/Kaikei-e/Nayutar/core/store/memstore\"\nvar _ = memstore.New", "import:core/store/memstore"},
+		{"import core/store/etcdstore", "package controller\nimport \"github.com/Kaikei-e/Nayutar/core/store/etcdstore\"\nvar _ = etcdstore.New", "import:core/store/etcdstore"},
+		{"import core/store/tenant", "package controller\nimport \"github.com/Kaikei-e/Nayutar/core/store/tenant\"\nvar _ tenant.Store", "import:core/store/tenant"},
+	}
+	for _, tc := range banned {
+		t.Run(tc.name, func(t *testing.T) {
+			fset, file := parseSnippet(t, tc.src)
+			got := controllerPureCoreViolations(fset, file)
+			for _, f := range got {
+				if f.key == tc.want {
+					return
+				}
+			}
+			t.Fatalf("no finding with key %q in %v", tc.want, got)
+		})
+	}
+	t.Run("clean/keyspace allowed", func(t *testing.T) {
+		fset, file := parseSnippet(t, "package controller\nimport \"github.com/Kaikei-e/Nayutar/core/store/keyspace\"\nvar _ keyspace.Object")
+		if got := controllerPureCoreViolations(fset, file); len(got) != 0 {
+			t.Fatalf("unexpected findings for keyspace import: %v", got)
+		}
+	})
 }

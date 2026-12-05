@@ -11,3 +11,6 @@
 /core/theoremguard_test.go @Kaikei-e
 /core/ci_test.go @Kaikei-e
 /scripts/tests/ @Kaikei-e
+/cmd/nayutar-harness/ @Kaikei-e
+/internal/agentharness/ @Kaikei-e
+/.agents/hooks.json @Kaikei-e

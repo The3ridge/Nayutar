@@ -19,7 +19,7 @@ Nayutar は Go の実装を証明しない（[[0003]]）。実装と証明の橋
 
 **controller の clustersim 試験は、回復フェーズで成功した controller の spec 書き込みごとに、ストアの状態から計算した spec rank を書き込みの前後で比べ、[[0054]] の契約が当てはまる書き込み（外から書かれる入力が書き込みの時点で内容として現在のもの）について、spec rank が増えたとき、およびストアを変えたのに厳密に減らなかったときに実行を失敗させる。spec rank を計算する Go 関数と、収束述語 `workloadMatched`・`placementMatched` を射影した Go 関数は、Lean モデルの対応する定義と `nayutar-drt` の DRT で対にする。** 次の 7 つは、この 1 つの決定の手順・条件・境界である。
 
-1. **何を測るか。** spec rank とは、`workloadRank` から status 項 `wlStatusBad` を除いたもの（`2 * (badDesiredCount + surplusCount)`）と、`placementRank` から status 項を除き node の集合を所望状態から取ったもの（`2 * |{u | unitPlacementSpecBad nodes u}|`）である。式は `spec/Nayutar/Esr.lean:1102-1149` の定義から取る。入力はストアの workload・unit・node の記録と、凍結した所望状態である。controller のキャッシュは使わない。rank の計算は試験側の読み取りで、スケジュールされたイベントではなく、[[0062]] のイベント列と `TraceHash` を乱さない。
+1. **何を測るか。** spec rank とは、`workloadRank` から status 項 `wlStatusBad` を除いたもの（`2 * (badDesiredCount + retiredDesiredCount + surplusCount)`）と、`placementRank` から status 項を除き node の集合を所望状態から取ったもの（`2 * |{u | unitPlacementSpecBad nodes u}|`）である。式は `spec/Nayutar/Esr.lean:1423-1493` の定義から取る。入力はストアの workload・unit・node の記録と、凍結した所望状態である。controller のキャッシュは使わない。rank の計算は試験側の読み取りで、スケジュールされたイベントではなく、[[0062]] のイベント列と `TraceHash` を乱さない。
 2. **何を検査するか。** 窓は [[0064]] の静止点より後である。それより前は rank を記録するだけで、表明しない。窓の中の成功した spec 書き込みについて、次を検査する。
    - 書き込みの時点で、外から書かれる入力の観測がストアの現在値と内容で等しい（版ではなく内容で比べる）とき、書き込み直後の spec rank が直前より大きければ違反とする。
    - 同じ条件で、書き込みがストアの内容を変えたのに spec rank が厳密に減っていなければ違反とする。ストアを変えない書き込み（不在のオブジェクトへの Delete など）は、この検査の対象でない。
@@ -41,7 +41,7 @@ Nayutar は Go の実装を証明しない（[[0003]]）。実装と証明の橋
    - (iv) 監視の誤り。
    DRT で対にするのは、spec rank と、収束述語 `workloadMatched`・`placementMatched` を所有 unit に射影したものである。後者の Go の関数は [[0064]] が持ち、その Lean との対にすることを本 ADR が決める。イベントごとに Lean のバイナリは呼ばない。ユーザーが適用する Lean 側の変更は、決定の下の「ユーザーが適用すること」に列挙する。
 
-**ユーザーが適用すること。** `spec/Nayutar/Drt/Esr.lean` の `DrtOp`（`:23`）に、spec rank の評価と射影した matched 述語の評価の演算を足し、`evalOp`（`:385`）が JSON に直す。Lean 側の rank の定義は `Esr.lean` から読むだけで、`Esr.lean` は変えない。spec rank（status 項を除いたもの）は、`workloadRank` の既存の部品（`badDesiredCount`・`surplusCount`）と `unitPlacementSpecBad` の組み合わせで、DRT 側の定義として書ける。`workloadRank` は `ClusterState` を取るが、読むのは `s.units` と、status 項経由の `s.tenant`・`s.workload` だけである。Go 側（`core/drt/esr_drt_test.go` の `esrOp` と `esrOpNames`、生成器、`compareEsrResult`、変異検出）と `core/drt/AGENTS.md` の表の更新は、実装時に行う。
+**ユーザーが適用すること。** `spec/Nayutar/Drt/Esr.lean` の `DrtOp`（`:23`）に、spec rank の評価と射影した matched 述語の評価の演算を足し、`evalOp`（`:385`）が JSON に直す。Lean 側の rank の定義は `Esr.lean` から読むだけで、`Esr.lean` は変えない。spec rank（status 項を除いたもの）は、`workloadSpecRank`（`badDesiredCount`・`retiredDesiredCount`・`surplusCount`）と `placementSpecRank`（`unitPlacementSpecBad`）を直接参照して DRT 側の定義として書ける。`workloadRank` は `ClusterState` を取るが、読むのは `s.units` と、status 項経由の `s.tenant`・`s.workload` だけである。Go 側（`core/drt/esr_drt_test.go` の `esrOp` と `esrOpNames`、生成器、`compareEsrResult`、変異検出）と `core/drt/AGENTS.md` の表の更新は、実装時に行う。
 
 **本 ADR が決めないこと。** 契約の中身と例外の定義（[[0054]]）、証明と rank の最終形（[[0055]]）、イベントの粒度と読み書きの対応づけの機構（[[0062]]）、スケジュール（[[0063]]）、静止点・予算・収束の判定と Go の述語（[[0064]]）、書き込みと競合の計数と報告（[[0065]]）、外殻の要求の規律をモデルに写すこと（[[0072]]）、最初の読みが見るもの（[[0073]]）。
 

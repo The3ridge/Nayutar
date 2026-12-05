@@ -721,7 +721,31 @@ func mapBackendError(err error) *Error {
 			Path:    "tenant",
 			Message: "invalid tenant name",
 		}
-	case errors.Is(err, watchcache.ErrTooOld), errors.Is(err, store.ErrCompacted):
+	case errors.Is(err, watchcache.ErrTooOld):
+		return &Error{
+			Kind:    KindGone,
+			Status:  http.StatusGone,
+			Message: "requested revision has been compacted or evicted",
+		}
+	case errors.Is(err, watchcache.ErrNotReady):
+		return &Error{
+			Kind:    KindUnavailable,
+			Status:  http.StatusServiceUnavailable,
+			Message: "watch cache is not ready",
+		}
+	case errors.Is(err, watchcache.ErrClosed):
+		return &Error{
+			Kind:    KindUnavailable,
+			Status:  http.StatusServiceUnavailable,
+			Message: "service is shutting down",
+		}
+	case errors.Is(err, resource.ErrReadFailed):
+		return &Error{
+			Kind:    KindUnavailable,
+			Status:  http.StatusServiceUnavailable,
+			Message: "store read unavailable",
+		}
+	case errors.Is(err, store.ErrCompacted):
 		return &Error{
 			Kind:    KindGone,
 			Status:  http.StatusGone,
@@ -744,18 +768,6 @@ func mapBackendError(err error) *Error {
 			Kind:    KindBadRequest,
 			Status:  http.StatusBadRequest,
 			Message: "invalid argument",
-		}
-	case errors.Is(err, watchcache.ErrNotReady):
-		return &Error{
-			Kind:    KindUnavailable,
-			Status:  http.StatusServiceUnavailable,
-			Message: "watch cache is not ready",
-		}
-	case errors.Is(err, watchcache.ErrClosed):
-		return &Error{
-			Kind:    KindUnavailable,
-			Status:  http.StatusServiceUnavailable,
-			Message: "service is shutting down",
 		}
 	default:
 		return internalWireError()

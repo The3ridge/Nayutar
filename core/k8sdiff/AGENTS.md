@@ -1,6 +1,6 @@
 # core/k8sdiff — Kubernetes v1.37 差分オラクル
 
-`core/k8sdiff/` で作業するときの指示。共通の指示はリポジトリのルートの `AGENTS.md` にあり、ここには繰り返さない。設計判断は ADR 0041・ADR 0045、実装済み扱いの取り下げと復帰条件は ADR 0048、ネットワークバリアの陰性対照要件は ADR 0075 を参照する。シナリオ別の決定（いずれも `proposed`）は ADR 0083（S33）・ADR 0084（S30）・ADR 0085（S29）・ADR 0086（kube-network-policies の版）を参照する。
+`core/k8sdiff/` で作業するときの指示。共通の指示はリポジトリのルートの `AGENTS.md` にあり、ここには繰り返さない。設計判断は ADR 0041・ADR 0045、実装済み扱いの取り下げと復帰条件は ADR 0048、ネットワークバリアの陰性対照要件は ADR 0075（`proposed`）を参照する。シナリオ別の決定（いずれも `accepted`）は ADR 0058・ADR 0068（S05 の 410 Gone と共通操作列）・ADR 0059（S02〜S04・S06 の `kube-root-ca.crt` 除外）・ADR 0060・ADR 0061（S31・S32 の KWOK `Ready=False` 駆動と退避／再配置結果の比較）・ADR 0083（S33）・ADR 0084（S30）・ADR 0085（S29）・ADR 0086（`kube-network-policies` の版固定）を参照する。
 
 - **現状（ADR 0048 決定 1）**：`core/k8sdiff` と `.github/workflows/k8s-diff.yml` は**骨格のみで、実クラスタでは未検証**である。ADR 0048 決定 2 の全条件（CI 実クラスタでの初回全件 PASS、既知欠陥の解消、製品経路の通過、バリアの充足と実行記録）を満たすまで実装済みとして扱わず、ADR 0018 決定 1 の達成や他変更の正しさの根拠にも使わない。
 - **純粋コア（ビルドタグなし）**：`canonical.go`・`barrier.go`・`netpol_bundle.go`・`canonical_test.go`・`netpol_bundle_test.go`・`probe_test.go` は通常の `go test ./...` で毎回走り、実時間・実ソケット・外部クラスタを一切使わない。`Eventually` / `Consistently` は `sim.Clock` 経由で駆動する。

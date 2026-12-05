@@ -179,6 +179,7 @@ type Error struct {
 	Path        string
 	Detail      string
 	Diagnostics []Diagnostic
+	Cause       error
 }
 
 func (e *Error) Error() string {
@@ -195,11 +196,21 @@ func (e *Error) Error() string {
 	return msg
 }
 
-func (e *Error) Unwrap() error {
+func (e *Error) Unwrap() []error {
 	if e == nil {
 		return nil
 	}
-	return e.Code.sentinel()
+	sentinel := e.Code.sentinel()
+	switch {
+	case sentinel != nil && e.Cause != nil:
+		return []error{sentinel, e.Cause}
+	case sentinel != nil:
+		return []error{sentinel}
+	case e.Cause != nil:
+		return []error{e.Cause}
+	default:
+		return nil
+	}
 }
 
 func newError(code Code, p Path, detail string, nextAction string) *Error {

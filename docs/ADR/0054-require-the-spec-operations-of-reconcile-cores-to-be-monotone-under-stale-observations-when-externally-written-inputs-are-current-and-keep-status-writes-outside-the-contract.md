@@ -1,6 +1,6 @@
 ---
 title: 調整核の spec 操作に、外から書かれる入力が現在と内容で一致するとき、古い観測から計算しても spec rank を増やさない単調性を課し、status の書き込みは契約の外に置く
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0037", "0039", "0046", "0051", "0052", "0053", "0067", "0072"]
 ---
@@ -23,7 +23,7 @@ depends-on: ["0037", "0039", "0046", "0051", "0052", "0053", "0067", "0072"]
 - **外から書かれる入力**: コントローラの spec 操作が読み、閉じた系の 2 つのコントローラがどちらも調整の一部として書かない入力。核ごとに次の 2 つだけである。workload の核では、workload の spec と generation（ユーザーが書く）。placement の核では、node の一覧（死活監視側が書く）。unit の `status.phase` は含めない（ノード側が書く unit の status の欄である。workload の核は `phase` を読むが、読むのは status の計算（`readyCount`、`core/controller/workload.go:109`）だけで、spec の操作は読まない。根拠 (b)）。
 - **現在と内容で一致する**: snapshot の外から書かれる入力が、ストアの現在値と内容で等しい（版が同じ、ではない）。
 - **自分たちの出力の観測**: unit の一覧、unit の配置、status。これらが古いことは、契約の前提を崩さない。
-- **spec rank**: 現行の `workloadRank`（`spec/Nayutar/Esr.lean:1122`）から status の項 `wlStatusBad` を除いたもの、`2 * (badDesiredCount d s.units + surplusCount d s.units)`。placement は `placementRank`（`:1143`）から status の項を除き、`2 * |{u | unitPlacementSpecBad nodes u}|`（`nodes` は `placementMatched`（`:1148`）の `s.nodes = nodes` の `nodes`）。どちらもオブジェクトごとの項の和である（`:1095-1110`、`:1133-1136`）。
+- **spec rank**: workload の spec rank は `workloadSpecRank d units := 2 * (badDesiredCount d units + retiredDesiredCount d units + surplusCount d units)`（status の項 `wlStatusBad` を除いた単一の正準 rank。`retiredDesiredCount` は所望添字のうち不一致かつ `hasRetiredUnitOwnedFields (desiredUnitSpecOf d) u.spec = true` である unit の個数、`spec/Nayutar/Esr.lean:1423-1456`）。[[0030]] の kisage モード表（`core/resource/ownership/plan.go`）のもとで、`Apply`（`ModeApply`）は退役葉を削除せず、`Prune`（`ModePrune`）は退役葉のみを削除して変更葉を先送りするため、退役葉と変更葉を併せ持つ unit は `Prune` と `Apply` の 2 回の spec 書き込みを要する（重み 4 → `Prune` で 2 → `Apply` で 0、退役葉のみの `Prune` は 4 → 0）。不在・退役葉なし不一致・余剰 unit は各 1 回（重み 2）である。placement は `placementSpecRank nodes units := 2 * |{u | unitPlacementSpecBad nodes u}|`（`nodes` は `placementMatched` の `s.nodes = nodes` の `nodes`、`spec/Nayutar/Esr.lean:1470-1493`）。どちらもオブジェクトごとの項の和であり、すべての状態変更 spec 書き込みが 2 以上減らす。
 
 本 ADR は実装を伴わない方針決定である。ここで言う「核」はモデル（[[0072]]）の核と、Go の `ReconcileWorkload` / `ReconcilePlacement` の両方を指す。
 
@@ -34,8 +34,8 @@ depends-on: ["0037", "0039", "0046", "0051", "0052", "0053", "0067", "0072"]
 1. **spec 書き込みの範囲。** workload の核では、`Apply`・`Prune`・`Delete`（`core/controller/workload.go:82-91`、`:100-110`、`:119-126`）。placement の核では、配置を書く `Apply`（`core/controller/placement.go:46-52`、`:69-75`）と `Prune`（`:81-87`）。`UpdateStatus`（`workload.go:155-163`）と `PatchStatus`（`placement.go:114-121`）は status 書き込みである。契約は、出力の 2 番目以降の操作にも課す。[[0072]] のモデルでは、成功のあとも出力の残りが続くからである（根拠 (a) の順次の総当たり）。
 2. **前提は 2 つの半分で違う。**
    - 「spec rank を増やさない」の前提は、**外から書かれる入力が内容で現在であること**だけである。workload の核では、snapshot の workload の spec と generation がストアのものと等しいこと。placement の核では、snapshot の node の一覧がストアの node 記録と等しいこと。版の再利用は、この半分には効かない（根拠 (a)）。
-   - 「ストアを変える書き込みは spec rank を厳密に減らす」の前提は、**両方の核で [[0067]] の補題 (v)**（`v ≥ 1` の CAS が成功したなら、snapshot の位置から書き込みまでのあいだ、対象への成功した書き込みは無い）である。版が再利用されると、同じ版の別の内容に書き込みが成功し、rank が変わらない書き込みが出る。
-   - 作成（`v = 0`）は (v) の外にある。作成は対象がストアに無いときだけ成功し（これは [[0052]]（proposed）の作成専用の意味論である。upsert の下でも同じことが成り立つのは総当たりの結果で、根拠 (a) の表のとおり、作成専用と upsert のどちらでも成功した spec 書き込みの rank の増加は 0 件、ストア全体の版では厳密に減らなかったものも 0 件だった）、現在の所望状態の unit を作るので、その unit の項は 1 つ減る（設計上の主張）。古い作成が作成後に不要になる場合（所望の replicas が減った）は、外から書かれる入力が現在でない場合であり、決定 3 に入る。
+   - 「ストアを変える書き込みは spec rank を厳密に減らす」の前提は、**両方の核で [[0067]] の補題 (v)**（`v ≥ 1` の CAS が成功したなら、snapshot の位置から書き込みまでのあいだ、対象への成功した書き込みは無い）である。版が再利用されると、同じ版の別の内容に書き込みが成功し、rank が変わらない書き込みが出る。実 `Objects`（[[0030]] の `ModeApply` / `ModePrune`）の下で、workload の核および再計算は退役葉がある既存 unit には `Prune` のみ、退役葉が無い既存 unit には `Apply` のみを発行するため、[[0067]] の補題 (v) により `Apply` は重み 2 → 0、`Prune` は重み 4 → 2（変更葉残存時）または 4 → 0（退役葉のみ時）へ厳密に減る。なお、この実 `Objects` での厳密減少は、snapshot の `workload` が `workload.schema.lkal` の既定値補完済みであること（`Objects` に保存された `workload` では `Complete` により常に成立）を前提とする。`spec/placement` は必須 2 葉（`node`・`epoch`）のみで退役葉と変更葉が混在しないため、placement 側の `Apply` / `Prune` はいずれも 2 → 0 へ厳密に減る。
+   - 作成（`v = 0`）は (v) の外にある。作成は [[0052]] 決定 3 の作成専用（`CreateOnly`）により対象がストアに無いときだけ成功し、現在の所望状態の unit を作るのでその unit の項は 2 → 0 へ厳密に減る。なお実 `ModeApply` の下では、`CreateOnly` なしの upsert が退役葉と変更葉を併せ持つ既存 unit に当たると、退役葉を残したまま変更葉だけを更新するため、非増加（4 → 4、前半）は満たすが厳密減少（後半）は満たさない。したがって後半の厳密減少は作成専用の前提（[[0052]] 決定 3）に拠る。古い作成が作成後に不要になる場合（所望の replicas が減った）は、外から書かれる入力が現在でない場合であり、決定 3 に入る。
 3. **前提が崩れたとき。** 古い外から書かれる入力から計算した spec 書き込みは、spec rank を増やしてよい。そうした書き込みが有限であることは [[0055]] が示す（S1）。本 ADR は有限性を主張しない。
 4. **status に求めること。** (i) status は snapshot だけから計算される。(ii) **書き込みの時点で**、snapshot の unit 一覧がストアと一致するとき、書かれる status は正しい。それ以上は求めない。unit の一覧が古い間は、間違った status が書かれうる。外殻では、同じ調整の中の自分の spec 書き込みのあとにも書かれる。これは契約が許す既知のふるまいである。status の収束は [[0055]] が示す（S4）。
 5. **Lean の補題の形。** 各 spec 操作は 1 つのオブジェクトだけを書き、spec rank はオブジェクトごとの項の和なので、補題は「オブジェクトごとの補題」と [[0067]] の (v) で書く。成功した書き込みの対象は、(v) によりストアと snapshot で同じ内容なので、古さによる違反は、その snapshot そのものに同じ操作を当てたときの違反に還元される。核の違反は、snapshot だけを見て検出できる。作成（`v = 0`）は決定 2 の別の論法に拠る。計算可能な核について `spec/Nayutar/Proofs/` に置く補題は、ユーザーが適用する（本 ADR は spec/ を編集しない）。
@@ -140,7 +140,7 @@ depends-on: ["0037", "0039", "0046", "0051", "0052", "0053", "0067", "0072"]
 
 今後の検証ゲート:
 - (i) 単調性の補題（オブジェクトごとの補題と [[0067]] の (v)）を `spec/Nayutar/Proofs/` に置き、`(cd spec && lake build)` が通る。
-- (ii) Go の核に対する性質テスト。固定するのは 3 点である。ストアの意味論（Go の `Apply` と同じ upsert）、rank の関数（[[0066]] が DRT で Lean と対にする Go の関数。rank を 2 つ作らない）、「書き込みの時点で入力が内容として現在」という絞り込み。生成した（snapshot、ストア）の組と、出力の先行する操作・相手の書き込みの割り込みを入れ、成功した spec 書き込みの rank の増加 0 と、ストアを変える書き込みの厳密な減少を検査する。本 ADR の総当たりを恒久にしたもので、[[0066]] の実行時監視より安く、補完の関係にある。
+- (ii) Go の核に対する性質テスト。固定するのは 3 点である。ストアの意味論（実 `Objects` および [[0030]] の `ModeApply` / `ModePrune`＋`v = 0` の `CreateOnly`。前半の非増加のみ upsert と版再利用でも別検査し、実 `Objects` の試験では `workload.schema.lkal` で既定値補完された保存済み `workload` を使う）、rank の関数（[[0066]] が DRT で Lean と対にする単一の正準 `workloadSpecRank` / `placementSpecRank`。rank を 2 つ作らず、`ActionPrune` 例外も置かない）、「書き込みの時点で入力が内容として現在」という絞り込み。生成した（snapshot、ストア）の組と、出力の先行する操作・相手の書き込みの割り込みを入れ、成功した spec 書き込みの rank の増加 0 と、ストアを変える書き込みの厳密な減少を検査する。本 ADR の総当たりを恒久にしたもので、[[0066]] の実行時監視より安く、補完の関係にある。
 - (iii) [[0066]] の実行時監視が、clustersim で本契約の違反を 0 件と報告する。
 - 撤退の条件: 核の修正で閉じられない違反が見つかったとき。その場合は、新しい ADR で契約を書き直す。
 

@@ -225,7 +225,7 @@ etcd-v3.6.16-linux-amd64/etcdctl --endpoints=http://127.0.0.1:12379 get --prefix
 etcd があれば、メンバーを停止させたりネットワークを分断したりする試験も実行できます。
 
 ```sh
-go test -tags etcd ./core/store/... ./core/liveness/ ./core/resource/ ./core/wire/
+go test -tags etcd ./core/store/... ./core/liveness/ ./core/resource/ ./core/wire/ ./core/controller/
 ```
 
 ### 4. 仕様を検査する（任意）
@@ -269,27 +269,27 @@ go test -tags drt ./core/drt/...
 
 | 領域 | 何をするか | コード |
 | --- | --- | --- |
-| ストア契約 | etcd v3 API から Lease を除いたサブセットです。インメモリの実装と etcd v3.6 のアダプタがあります。 | [`core/store`](core/store) |
+| ストア契約 | etcd v3 API から Lease を除いたサブセットです。インメモリの実装と etcd v3.6 のアダプタがあります（`ErrTooLarge`・`ErrInvalidArgument` の未適用を保証）。 | [`core/store`](core/store) |
 | テナントのキー空間 | テナントのキーをすべて 1 つの接頭辞の下に置きます。登録簿が書き込みをフェンスするので、テナントの削除後に届いた書き込みは拒否されます。 | [`core/store/keyspace`](core/store/keyspace)、[`core/store/tenant`](core/store/tenant) |
 | watch キャッシュ | 読み取り、リビジョン指定のスナップショット、watch をメモリから返します。キャッシュはテナントと kind の組ごとに 1 つです。 | [`core/store/watchcache`](core/store/watchcache) |
 | ノードの死活監視 | メモリに持った心拍から故障したノードを検知し、確定した状態の変化だけをストアに書きます。 | [`core/liveness`](core/liveness) |
 | リソースの封筒と Patch | すべてのリソースの形（`meta`・`spec`・`status`）を固定し、意図の書き込みと状態の書き込みを分け、両方の入口に対するパス単位の Patch と Diff を備えます。 | [`core/resource/envelope`](core/resource/envelope)、[`core/resource/patch`](core/resource/patch) |
-| kind のスキーマと順序付き集合 | LKAL v0.2 スキーマで kind ごとに内容を検査し、既定値を補い、参照の規則を導き、順序付きレコード集合（`order` 葉）を検査します。 | [`core/resource`](core/resource)、[`core/resource/orderedset`](core/resource/orderedset) |
+| kind のスキーマと順序付き集合 | LKAL v0.2 スキーマで kind ごとに内容を検査（作成経路限定の `meta` 部分スキーマ検査 `KindSchema.validateMeta` を含む）し、既定値を補い、参照の規則を導き、順序付きレコード集合（`order` 葉）を検査します。 | [`core/resource`](core/resource)、[`core/resource/orderedset`](core/resource/orderedset) |
 | 参照の検査 | 追加された参照（および任意の Cedar ポリシー）を書き込み時に検査し、オブジェクト本体および逆参照索引と同じトランザクションで書きます。 | [`core/resource/refs`](core/resource/refs)、[`core/resource/refcedar`](core/resource/refcedar) |
-| 葉パス所有権 | 葉パスごとの所有権を圧縮トライとして `/t/<tenant>/own/...` に格納し、本体・所有権・逆参照を 1 回の CAS トランザクションで更新します（`apply`・`prune`・`adopt`・`release`・`explain`）。 | [`core/resource/ownership`](core/resource/ownership)、[`core/resource`](core/resource) |
-| HTTP/2 ワイヤ層 | リソース、Patch、所有権サブリソースの読み書きと watch を、単一行 LKAL-JSON の HTTP/2（`h2` と prior-knowledge `h2c`）で扱うハンドラと Go クライアントです。 | [`core/wire`](core/wire) |
+| 葉パス所有権と書き込み契約 | 葉パスごとの所有権を圧縮トライとして `/t/<tenant>/own/...` に格納し、本体・所有権・逆参照を 1 回の CAS トランザクションで更新します（`apply`・`prune`・`adopt`・`release`・`explain`）。全 10 書き込み入口で失敗した `Txn` を結果不明 `K502`（`store.ErrTooLarge`・`store.ErrInvalidArgument`・`tenant.ErrFenced` の 3 除外あり）、`Txn` 前の読み取り失敗を `ErrReadFailed`、対象不在の版付き `Apply`/`Prune` を版競合として返し、`Apply` に `CreateOnly` 前提を備えます（[ADR 0052](docs/ADR/0052-extend-object-writes-with-indeterminate-outcomes-on-every-entrance-a-revision-conflict-for-absent-targets-and-a-create-only-apply-precondition.md)、`accepted`）。 | [`core/resource/ownership`](core/resource/ownership)、[`core/resource`](core/resource) |
+| HTTP/2 ワイヤ層 | リソース、Patch、所有権サブリソースの読み書きと watch を、単一行 LKAL-JSON の HTTP/2（`h2` と prior-knowledge `h2c`）で扱うハンドラと Go クライアントです。`K502` をコード付き HTTP 503、`ErrReadFailed` をコードなし HTTP 503、対象不在の版付き `Apply`/`Prune` や `createOnly` 衝突を HTTP 409 `casConflict` に写します。 | [`core/wire`](core/wire) |
 | ノードのコンテナ実行 | CRI と `PodSandbox` を使わず containerd v2.3（LTS 系列）を直接駆動し、Linux `netns` と CNI プラグインの連鎖を管理し、失敗時は逆順（LIFO）で解放します。 | [`core/node`](core/node)、[`cmd/lk-node`](cmd/lk-node) |
 | 既定拒否のネットワークポリシー | `br_netfilter` に頼らずテナント別ブリッジ（`nbr-*`）でテナントを分け、異テナント間は送信・受信の双方向許可を求め、`nft -f -` で `nftables` の規則（送信元・ブリッジ族・ホスト入力のガードを含む）を原子的に適用します。 | [`core/netpol`](core/netpol) |
 | シミュレーション境界 | 時計・通信・ディスク・乱数を `core/sim` のインターフェースに通し（AST 検査で強制）、決定論的イベントキューで複数サブシステムの障害シナリオを再生します。 | [`core/sim`](core/sim)、[`core/sim/clustersim`](core/sim/clustersim) |
-| ワークロード種別 | `workload`・`unit`・`secret`・`configmap` の最小 LKAL v0.2 スキーマを定義し、親所有部分木と配置部分木を分離してノード定義へ写像します。 | [`core/work`](core/work) |
-| コントローラ SDK | 2 層の純粋調整核（`workload`・`placement`）、fail-closed な `InScope` 読み書き制限、および CAS 版競合限定の再試行抽象を備えます。 | [`core/controller`](core/controller) |
+| ワークロード種別 | `workload`・`unit`・`secret`・`configmap` の最小 LKAL v0.2 スキーマ（派生 unit 名が 63 バイトのノードユニット ID 上限に収まるよう `workload.schema.lkal` に作成経路限定の 59 バイト `meta/name` 上限を含む；[ADR 0071](docs/ADR/0071-bound-workload-names-to-59-bytes-so-that-every-derived-unit-name-is-a-valid-node-unit-id-and-object-name.md)・[ADR 0088](docs/ADR/0088-enforce-kind-level-meta-schema-validation-on-creation-and-apply-max-length-59-to-workload-meta-name.md)、`accepted`）を定義し、親所有部分木と配置部分木を分離してノード定義へ写像します。 | [`core/work`](core/work) |
+| コントローラ SDK | Go の `specRank` 単調性性質試験を備えた 2 層の純粋調整核（`workload`・`placement`）、クライアント境界限定の fail-closed な `InScope`（深いコピーと `RefSourceKinds`）、読み取り失敗と分離した 3 類の書き込み失敗処理（版競合／結果不明 `K502`／fail-closed）、依存入力の再評価と `CreateOnly` を備えた 5 入口 RoC、キーごとの指数バックオフ再投入と定期再同期を担う同期的な `RunnerCore`、および純粋核による status 理由記録つきの fail-closed 継続実行を備えます（[ADR 0051](docs/ADR/0051-redefine-the-controller-sdk-contract-with-client-side-scoping-three-class-write-failure-handling-with-requeue-and-a-stated-progress-assumption.md)・[ADR 0069](docs/ADR/0069-factor-the-controller-runner-s-enqueue-mapping-per-key-step-and-requeue-decision-into-a-synchronous-part-shared-by-the-production-runner-and-the-clustersim-harness.md)、`accepted`；製品実行ファイルには未配線）。 | [`core/controller`](core/controller) |
 | KRM ↔ LKAL 変換 | Kubernetes v1.37 の 5 種別の KRM と Nayutar 封筒を純粋に往復変換し、strict モードでは暗黙の損失を拒否、oracle モードでは破棄欄を記録します。 | [`core/k8smap`](core/k8smap) |
 
 まだ作っていないもの：
 
 - **API サーバの実行ファイル、認証、クラスタ操作用の CLI。** HTTP/2 のハンドラとクライアント（`core/wire`）および手元の `.lkal` ファイルを読む `lk-node` はありますが、コントロールプレーンのサーバ実行ファイル、クライアント認証、`/x/` へのスキーマ保存、CLI はまだありません。
 - **テナント間の `Export` と `Binding`**（`identityHash` の検証つき）。テナント内の参照検証つき読み取りは `core/controller` にあり、テナント越境 `Binding` の検証は拡張点として残しています。
-- **フルスケジューラ、実行可能なコントロールプレーン結線、および実クラスタ検証済みの Kubernetes 差分オラクル。** `core/work` と `core/controller` に最小ワークロード／配置ライブラリ、`core/k8sdiff` に Kubernetes v1.37 向け 32 シナリオの未検証骨格がありますが、資源量スケジューリング、差分オラクルの実クラスタ検証（[ADR 0048](docs/ADR/0048-withdraw-the-realized-status-of-the-kubernetes-differential-oracle-until-every-scenario-passes-on-a-real-cluster.md)）、CAS 競合と古いキャッシュの下での ESR 証明（[ADR 0046](docs/ADR/0046-correct-the-esr-and-core-claims-of-adr-0039-to-the-model-actually-proved-and-fix-the-conditions-for-strengthening-it.md)）、`lk-node` とコントロールプレーンの接続はまだありません。
+- **フルスケジューラ、実行可能なコントロールプレーン結線、ADR 0046 の残件（`ClassifyWriteError` 統合と `clustersim` の ESR 実行時検証）、および実クラスタ検証済みの Kubernetes 差分オラクル。** `core/work` と `core/controller` に最小ワークロード／配置ライブラリ、`core/k8sdiff` に Kubernetes v1.37 向け 33 シナリオの未検証骨格があります（シナリオ別の ADR 0058〜0061・0068・0083〜0086 は `accepted` ですが、[ADR 0048](docs/ADR/0048-withdraw-the-realized-status-of-the-kubernetes-differential-oracle-until-every-scenario-passes-on-a-real-cluster.md) の CI 実クラスタ合格記録はまだありません）。強化した Lean ESR モデルの 19 定理（`Nayutar.Esr`；ADR 0053〜0057・0067・0071・0072 は `accepted`）は証明され `lake comparator` で検査済みですが、[ADR 0046](docs/ADR/0046-correct-the-esr-and-core-claims-of-adr-0039-to-the-model-actually-proved-and-fix-the-conditions-for-strengthening-it.md) に従い、決定 2(e)（本番の `ClassifyWriteError` と DRT 照合対象の判定関数の統合）と置換 ADR（決定 4）が揃うまで強い ESR/CORE の主張は名乗りません。`clustersim` 実行時検証（ADR 0062〜0066、`proposed`）、資源量スケジューリング、`lk-node` とコントロールプレーンの接続もまだありません。
 - **ノードのストレージ（`CSI Node`）、複数コンテナでの `netns` 共有、複数ノード間の経路制御。**
 - **YAML の取り込み CLI**：Helm チャート、Kubernetes のマニフェスト、Compose ファイル（`core/k8smap` は 5 種別のプレーン JSON KRM 木のみを扱い、YAML ファイルは扱いません）。
 
@@ -299,14 +299,14 @@ Nayutar は、1 人の開発者が AI コーディングエージェントと一
 
 | 検査 | 内容 | いまの範囲 |
 | --- | --- | --- |
-| **Lean 4 の証明** | 中核の状態機械のモデルを [`spec/`](spec) に置き、それについての定理を証明します。`lake comparator` が、各証明が主張どおりの定理を標準の公理だけで証明していることを確かめます。 | 102 定理：所有権 16、封筒・Patch・ネットワークポリシー 各 10、死活監視・順序付き集合・ノードライフサイクル・ESR（故障停止後の原子的な逐次モデル） 各 9、参照 8、KRM 変換 5、watch キャッシュ 4、枠組みのフィクスチャ 3 |
-| **差分ランダム試験** | ランダムな操作を Go のコードと Lean のモデルの両方で実行し、各ステップの結果を比べます。 | 14 スイート、PR では各 1,000 ケース、`main` への push では各 10,000 ケース（etcd `store` DRT は 4 シャード並列） |
+| **Lean 4 の証明** | 中核の状態機械のモデルを [`spec/`](spec) に置き、それについての定理を証明します。`lake comparator` が、各証明が主張どおりの定理を `[propext, Quot.sound, Classical.choice]` のみで証明していることを確かめます。 | 112 定理：ESR 19（強化モデル：ストア全体の単調 `rev`・kind 別スナップショットキャッシュ・操作単位の呼び出し規律・弱公平性のみの 2 層モデル収束・開いた `envBudget` 仕様・機械閉包・非 stutter 証人・純粋調整核の直接 `InScope` 定理；ADR 0053〜0057・0067・0071・0072 は `accepted`；[ADR 0046](docs/ADR/0046-correct-the-esr-and-core-claims-of-adr-0039-to-the-model-actually-proved-and-fix-the-conditions-for-strengthening-it.md) により決定 2(e) と置換 ADR まで強い ESR/CORE の主張は名乗らない）、所有権 16、封筒・Patch・ネットワークポリシー 各 10、死活監視・順序付き集合・ノードライフサイクル 各 9、参照 8、KRM 変換 5、watch キャッシュ 4、枠組みのフィクスチャ 3 |
+| **差分ランダム試験** | ランダムな操作を Go のコードと Lean のモデルの両方で実行し、各ステップの結果を比べます。 | 14 スイート、PR では各 1,000 ケース、`main` への push では各 10,000 ケース（etcd `store` DRT は 4 シャード並列、`esr` スイートの既知モデル乖離は 0 件） |
 | **線形化可能性検査と障害の注入** | Porcupine で操作の履歴を検査します。毎回の `go test` ではメモリ上で、実物の 3 メンバー etcd クラスタではメンバーの停止、過半数の喪失、ネットワークの分断を起こしながら検査します。 | ストア、watch キャッシュ |
-| **etcd 上の契約試験** | メモリ上で通る試験と同じものを、障害を起こさずに実物の 3 メンバー etcd クラスタにかけます。 | ノード登録簿、リソースのオブジェクト、HTTP/2 ワイヤ層 |
+| **etcd 上の契約試験** | メモリ上で通る試験と同じものを、障害を起こさずに実物の 3 メンバー etcd クラスタにかけます。 | ノード登録簿、リソースのオブジェクト、HTTP/2 ワイヤ層、コントローラ SDK（CI の `store-etcd` に配線済み） |
 | **決定論的シミュレーション** | `core/sim` を通してシード固定のイベントキュー上で複合障害シナリオを再生し、同一シード 100 回実行でのトレースハッシュ一致を、race 検出器の有無の両方で確かめます。 | クラスタ結合（2 層コントローラを含む `clustersim`）、ノードの死活監視（`livesim`）、ノードライフサイクル（`nodesim`） |
 | **実カーネル・ランタイム結合試験** | CI の Linux 上で実物の `containerd` + `runc`、Linux `netns`、CNI ブリッジ、`nftables`（送信元詐称・ブリッジ内 L2・ホスト入力ガードを含む）を動かして確かめます。 | ノード実行（`containerd` 2.3 LTS）、ネットワークポリシー（`nftables` の試験 23 本） |
 | **既知の脆弱性の検査** | `govulncheck` をモジュールとその試験に、`drt`・`etcd`・`containerd`・`nftables`・`k8sdiff` のビルドタグも含めてかけ、コードから到達できる脆弱性があれば失敗させます。 | すべての変更 |
-| **Kubernetes をオラクルにする** | 振る舞いを Kubernetes v1.37 と比べます。 | `core/k8sdiff`（32 シナリオ）と `k8s-diff.yml` の骨格のみ。実クラスタでは未検証（[ADR 0048](docs/ADR/0048-withdraw-the-realized-status-of-the-kubernetes-differential-oracle-until-every-scenario-passes-on-a-real-cluster.md)） |
+| **Kubernetes をオラクルにする** | 振る舞いを Kubernetes v1.37 と比べます。 | `core/k8sdiff`（33 シナリオ）と `k8s-diff.yml` の骨格のみ。シナリオ別の ADR 0058〜0061・0068・0083〜0086 は `accepted` だが、CI の実クラスタでは未検証（[ADR 0048](docs/ADR/0048-withdraw-the-realized-status-of-the-kubernetes-differential-oracle-until-every-scenario-passes-on-a-real-cluster.md)） |
 
 エージェントは証明を書けますが、定理の主張および `Statements/` から推移的に import される Lean モデルは書けません。[`scripts/agent-harness/`](scripts/agent-harness) のフック（差分試験で一致を保つ Go バイナリ [`cmd/nayutar-harness`](cmd/nayutar-harness) を含む）が保護対象の編集を止め、[`cmd/check-protected-theorems`](cmd/check-protected-theorems) が保護閉包を Lean 自身の import 解決と突き合わせて検査します（[ADR 0042](docs/ADR/0042-protect-lean-product-models-transitively-imported-by-statements-to-close-adr-0021-review-trigger-4.md)、[ADR 0049](docs/ADR/0049-derive-the-protected-model-closure-from-lean-import-resolution-and-fail-closed-on-unparsed-headers.md)）。GitHub 側では、[`CODEOWNERS`](.github/CODEOWNERS) が仕様・ワークフロー・ガードをメンテナに割り当て、CI・Lean・DRT のワークフローが `main` への PR と push のすべてで走ります。この 3 つのワークフローにパスやイベントの絞り込み、`main` 以外のブランチ、`if:` が入ると、[`core/ci_test.go`](core/ci_test.go) が失敗します。[ADR 0021](docs/ADR/0021-guard-the-trust-root-of-the-theorem-statements-on-the-server-and-run-the-lean-and-drt-workflows-on-every-change.md) は、`main` のルールセットがこれらの検査を必須にして初めて、このサーバ側の守りを成立したものと数えます。その設定はリポジトリの外にあります。
 
@@ -329,12 +329,12 @@ G0 の合格条件は [ADR 0018](docs/ADR/0018-define-the-g0-verification-gate-p
 
 | 条件 | いま |
 | --- | --- |
-| kind 上の Kubernetes v1.37 との差分試験：30 シナリオ以上、偽陽性 0 件 | `core/k8sdiff` と `k8s-diff.yml` に 32 シナリオの骨格あり。実クラスタでは未検証（[ADR 0048](docs/ADR/0048-withdraw-the-realized-status-of-the-kubernetes-differential-oracle-until-every-scenario-passes-on-a-real-cluster.md)） |
+| kind 上の Kubernetes v1.37 との差分試験：30 シナリオ以上、偽陽性 0 件 | `core/k8sdiff` と `k8s-diff.yml` に 33 シナリオの骨格あり。シナリオ別の ADR 0058〜0061・0068・0083〜0086 は `accepted` だが、CI の実クラスタ合格記録はまだ無い（[ADR 0048](docs/ADR/0048-withdraw-the-realized-status-of-the-kubernetes-differential-oracle-until-every-scenario-passes-on-a-real-cluster.md)） |
 | ストア／watch の Lean–Go DRT：1,000 ケース | `store` と `watchcache` のスイートが CI で走る |
 | 所有権 CAS の Lean–Go DRT：1,000 ケース | `ownership` のスイートが CI で走る |
 | watch の不変条件 4 件の Lean での証明 | 証明済み：欠落なし、重複なし、順序保存、ブックマーク単調性 |
 | 所有権の CAS 版プロトコルモデルの証明 | CAS の Plan とプロトコルについての保護定理 16 件 |
-| Lean 4 の抽象状態機械での終端状態到達性（ESR）の証明 | 故障停止後の原子的な逐次モデルで `Nayutar.Esr` の保護定理 9 件。CAS 競合と古いキャッシュの下での ESR は未証明（[ADR 0046](docs/ADR/0046-correct-the-esr-and-core-claims-of-adr-0039-to-the-model-actually-proved-and-fix-the-conditions-for-strengthening-it.md)） |
+| Lean 4 の抽象状態機械での終端状態到達性（ESR）の証明 | 強化モデル（ストア全体の単調 `rev`・kind 別スナップショットキャッシュ・操作単位の呼び出し規律・弱公平性のみの 2 層モデル収束・開いた `envBudget` 仕様・機械閉包・非 stutter 証人・純粋調整核の直接 `InScope`；ADR 0053〜0057・0067・0071・0072 は `accepted`）で `Nayutar.Esr` の保護定理 19 件を証明し、`lake comparator`（許容公理 `[propext, Quot.sound, Classical.choice]`）で検証済み。ただし [ADR 0046](docs/ADR/0046-correct-the-esr-and-core-claims-of-adr-0039-to-the-model-actually-proved-and-fix-the-conditions-for-strengthening-it.md) により、決定 2(e)（本番の `ClassifyWriteError` と DRT 照合対象の判定関数の統合）と置換 ADR（決定 4）が揃うまで強い ESR/CORE の主張は名乗らず、`clustersim` の実行時検証（ADR 0062〜0066、`proposed`）も未完了 |
 | CI での DRT の流量：PR で 1,000 ケース、マージ後 10,000 ケース | 設定済み |
 | 決定論的シミュレータ（数値の条件なし） | `core/sim` と `clustersim`・`livesim`・`nodesim` |
 
@@ -345,7 +345,7 @@ G0 の合格条件は [ADR 0018](docs/ADR/0018-define-the-g0-verification-gate-p
 cmd/                    dev-etcd の起動、lk-node の単体実行、保護対象の定理の検査、Go 版エージェントハーネス
 config/                 LKAL で宣言した開発環境
 core/
-  controller/           コントローラ SDK：純粋調整核、InScope 制限、CAS 限定再試行
+  controller/           コントローラ SDK：純粋調整核、InScope 制限、RoC、RunnerCore
   drt/                  Go と Lean の差分ランダム試験（etcd 並列シャードを含む）
   k8sdiff/              Kubernetes v1.37 差分オラクルの骨格（実クラスタ未検証）
   k8smap/               Kubernetes v1.37 KRM ↔ LKAL の双方向パス写像変換

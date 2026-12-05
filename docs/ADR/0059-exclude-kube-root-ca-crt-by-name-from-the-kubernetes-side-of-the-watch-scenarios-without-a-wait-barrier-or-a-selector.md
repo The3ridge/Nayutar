@@ -1,6 +1,6 @@
 ---
 title: 差分オラクルは、watch・一覧のシナリオで Kubernetes 側の集合・列・最終状態の比較から ConfigMap kube-root-ca.crt を名前で除き、待ちのバリアもセレクタも加えない
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0018", "0041", "0048"]
 ---

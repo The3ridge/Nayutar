@@ -878,18 +878,34 @@ func copyProtectedSpec(t *testing.T) string {
 	rels := []string{
 		"spec/comparator.json",
 	}
+	matches, err := filepath.Glob(filepath.Join(srcRoot, "spec", "Nayutar", "*.lean"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range matches {
+		rels = append(rels, "spec/Nayutar/"+filepath.Base(m))
+	}
 	for _, dir := range []string{
-		"spec/Nayutar",
 		"spec/Nayutar/Statements",
 		"spec/Nayutar/Proofs",
 		"spec/Nayutar/Fixture",
 	} {
-		matches, err := filepath.Glob(filepath.Join(srcRoot, filepath.FromSlash(dir), "*.lean"))
-		if err != nil {
+		walkRoot := filepath.Join(srcRoot, filepath.FromSlash(dir))
+		if err := filepath.WalkDir(walkRoot, func(path string, d os.DirEntry, walkErr error) error {
+			if walkErr != nil {
+				return walkErr
+			}
+			if d.IsDir() || filepath.Ext(path) != ".lean" {
+				return nil
+			}
+			rel, err := filepath.Rel(srcRoot, path)
+			if err != nil {
+				return err
+			}
+			rels = append(rels, filepath.ToSlash(rel))
+			return nil
+		}); err != nil {
 			t.Fatal(err)
-		}
-		for _, m := range matches {
-			rels = append(rels, dir+"/"+filepath.Base(m))
 		}
 	}
 	for _, rel := range rels {

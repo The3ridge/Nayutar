@@ -81,4 +81,90 @@ theorem spec_is_realizable (cfg : ClusterConfig) :
     ∃ tr : Trace ClusterState, Spec cfg tr := by
   sorry
 
+theorem temporal_machine_closure {S : Type} {InitP : S → Prop} {NextAct : S → S → Prop}
+    {k : Nat} {A : Nat → S → S → Prop}
+    (hRefl : ∀ s, NextAct s s)
+    (hSub : ∀ i, i < k → ∀ s s', A i s s' → NextAct s s')
+    (n : Nat) (p : Nat → S)
+    (hInit : InitP (p 0))
+    (hPath : ∀ j, j < n → NextAct (p j) (p (j + 1))) :
+    ∃ tr : Trace S,
+      (∀ j, j ≤ n → tr j = p j) ∧
+      InitP (tr 0) ∧
+      always (liftAction NextAct) tr ∧
+      (∀ i, i < k → weakFairness (A i) tr) := by
+  sorry
+
+theorem spec_iff_specWF (cfg : ClusterConfig) (tr : Trace ClusterState) :
+    Spec cfg tr ↔ SpecWF cfg tr := by
+  sorry
+
+theorem open_workload_spec_iff (cfg : ClusterConfig) (tr : Trace ClusterState) :
+    OpenWorkloadSpec cfg tr ↔ OpenWorkloadSpecWF cfg tr := by
+  sorry
+
+theorem open_placement_spec_iff (cfg : ClusterConfig) (tr : Trace ClusterState) :
+    OpenPlacementSpec cfg tr ↔ OpenPlacementSpecWF cfg tr := by
+  sorry
+
+theorem spec_machine_closed (cfg : ClusterConfig) (n : Nat) (p : Nat → ClusterState)
+    (hInit : Init cfg (p 0))
+    (hPath : ∀ j, j < n → Next cfg (p j) (p (j + 1))) :
+    ∃ tr : Trace ClusterState,
+      (∀ j, j ≤ n → tr j = p j) ∧ Spec cfg tr := by
+  sorry
+
+theorem open_workload_spec_machine_closed (cfg : ClusterConfig) (n : Nat)
+    (p : Nat → ClusterState)
+    (hInit : Init cfg (p 0))
+    (hPath : ∀ j, j < n →
+      OpenWorkloadNext cfg (p j) (p (j + 1)) ∧ workloadRelyStep cfg (p j) (p (j + 1))) :
+    ∃ tr : Trace ClusterState,
+      (∀ j, j ≤ n → tr j = p j) ∧
+      OpenWorkloadSpec cfg tr ∧
+      always (WorkloadRely cfg) tr := by
+  sorry
+
+theorem open_placement_spec_machine_closed (cfg : ClusterConfig) (n : Nat)
+    (p : Nat → ClusterState)
+    (hInit : Init cfg (p 0))
+    (hPath : ∀ j, j < n →
+      OpenPlacementNext cfg (p j) (p (j + 1)) ∧ placementRelyStep cfg (p j) (p (j + 1))) :
+    ∃ tr : Trace ClusterState,
+      (∀ j, j ≤ n → tr j = p j) ∧
+      OpenPlacementSpec cfg tr ∧
+      always (PlacementRely cfg) tr := by
+  sorry
+
+theorem esr_spec_witness (cfg : ClusterConfig) :
+    ∃ (d : DesiredWorkload) (ns : List NodeCandidate) (tr : Trace ClusterState),
+      Spec cfg tr ∧
+      1 ≤ d.spec.replicas ∧
+      (∃ k, (tr k).rev < (tr (k + 1)).rev ∧
+        ((tr (k + 1)).lastActor = some .workload ∨ (tr (k + 1)).lastActor = some .placement)) ∧
+      always (liftState (workloadDesiredStable cfg d)) tr ∧
+      always (liftState (nodesStable ns)) tr ∧
+      hasCrossControllerStaleCacheCASRetry cfg tr ∧
+      eventually (always (fun t =>
+        liftState (workloadMatched cfg d) t ∧
+        liftState (placementMatched ns) t)) tr := by
+  sorry
+
+theorem reconcile_workload_in_scope (cfg : ClusterConfig) (s : ClusterState)
+    (acts : List Action)
+    (hWf : StoreWellFormed cfg s)
+    (hRec : reconcileWorkload (storeWlSnap s) = .ok acts) :
+    ∀ act, act ∈ acts →
+      inScope (workloadControllerScope [cfg.tenant]) act.toRequest = true := by
+  sorry
+
+theorem reconcile_placement_in_scope (cfg : ClusterConfig) (s : ClusterState)
+    (u : UnitItem) (acts : List Action)
+    (hWf : StoreWellFormed cfg s)
+    (hMem : u ∈ s.units)
+    (hRec : reconcilePlacement { tenant := s.tenant, unit := u, nodes := s.nodes } = .ok acts) :
+    ∀ act, act ∈ acts →
+      inScope (unitPlacementControllerScope [cfg.tenant]) act.toRequest = true := by
+  sorry
+
 end Nayutar.Esr
