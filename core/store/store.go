@@ -101,7 +101,8 @@ var (
 	ErrCompacted = errors.New("store: revision has been compacted")
 	// ErrFutureRev is returned when a requested revision is newer than the store revision.
 	ErrFutureRev = errors.New("store: revision is in the future")
-	// ErrInvalidArgument is returned for requests the contract does not define.
+	// ErrInvalidArgument is returned for requests the contract does not define;
+	// a rejected request changes nothing.
 	ErrInvalidArgument = errors.New("store: invalid argument")
 	// ErrTooLarge is returned for a request beyond the limits of the store.
 	ErrTooLarge = errors.New("store: request exceeds the store's limits")
@@ -116,7 +117,7 @@ var (
 //
 // A store may bound the number of cmps and ops of a Txn and the byte size of a
 // request. A request beyond its limits fails with ErrTooLarge and changes
-// nothing.
+// nothing. A request rejected with ErrInvalidArgument likewise changes nothing.
 type Store interface {
 	// Get returns the key as of atRev together with the revision the read
 	// reflects: atRev itself, or the store revision when atRev is 0. An absent

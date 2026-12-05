@@ -1,6 +1,6 @@
 ---
 title: Kubernetes 側の 410 Gone は、watch キャッシュを無効にした Secret を etcd コンパクション後に古い resourceVersion から watch して誘発する
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0018", "0041", "0045", "0048"]
 ---

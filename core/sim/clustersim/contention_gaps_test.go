@@ -27,7 +27,9 @@ import (
 type gapHookBackend struct {
 	controller.Backend
 	beforeApply  func(ctx context.Context, decl lkal.Record)
+	afterApply   func(decl lkal.Record, opts resource.ApplyOptions, err error)
 	beforePrune  func(ctx context.Context, decl lkal.Record)
+	afterPrune   func(decl lkal.Record, err error)
 	beforeDelete func(ctx context.Context, obj keyspace.Object, rev int64)
 }
 
@@ -35,14 +37,22 @@ func (b *gapHookBackend) Apply(ctx context.Context, t string, p refs.Principal, 
 	if b.beforeApply != nil {
 		b.beforeApply(ctx, decl)
 	}
-	return b.Backend.Apply(ctx, t, p, decl, opts)
+	res, err := b.Backend.Apply(ctx, t, p, decl, opts)
+	if b.afterApply != nil {
+		b.afterApply(decl, opts, err)
+	}
+	return res, err
 }
 
 func (b *gapHookBackend) Prune(ctx context.Context, t string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 	if b.beforePrune != nil {
 		b.beforePrune(ctx, decl)
 	}
-	return b.Backend.Prune(ctx, t, p, decl, opts)
+	res, err := b.Backend.Prune(ctx, t, p, decl, opts)
+	if b.afterPrune != nil {
+		b.afterPrune(decl, err)
+	}
+	return res, err
 }
 
 func (b *gapHookBackend) Delete(ctx context.Context, t string, obj keyspace.Object, rev int64) error {
@@ -159,14 +169,12 @@ func createWorkloadAndUnit(t *testing.T, ctx context.Context, objs *resource.Obj
 	return wlDoc, res.Object
 }
 
-// TestKnownGapApplyAfterDeleteReturnsForbidden pins a known product gap:
-// when RoC re-reads an existing object at revision R and sends Apply carrying
-// meta/revision = R after a concurrent actor deletes the object, Objects.Apply
-// dispatches to applyCreate/envelope.Create and fails closed with ErrForbidden
-// instead of reporting a CAS conflict or NotFound, and Controller.runWorker does
-// not timer-requeue the key. When the product is fixed, this pin will fail;
-// remove this test and the applyAfterDeleteForbidden tolerance in the sweep.
-func TestKnownGapApplyAfterDeleteReturnsForbidden(t *testing.T) {
+// TestApplyAfterDeleteRetriesAsCASConflictAndConverges verifies that when RoC re-reads
+// an existing object at revision R and sends Apply carrying meta/revision = R after a
+// concurrent actor deletes the object, Objects.Apply returns a transient CAS conflict
+// on meta/revision, so CheckThenApply retries, observes the absent target, and recreates
+// the object with CreateOnly=true.
+func TestApplyAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := sim.NewFakeClock(sim.DefaultEpoch)
 		ctx, _, objs, base := setupGapEnv(t, clk)
@@ -201,6 +209,9 @@ func TestKnownGapApplyAfterDeleteReturnsForbidden(t *testing.T) {
 
 		applyCalls := 0
 		deletedBetweenReReadAndApply := false
+		var call2Err error
+		var call3CreateOnly bool
+		var call3Rev int64
 		hb := &gapHookBackend{
 			Backend: base,
 			beforeApply: func(ctx context.Context, decl lkal.Record) {
@@ -211,6 +222,15 @@ func TestKnownGapApplyAfterDeleteReturnsForbidden(t *testing.T) {
 						return
 					}
 					deletedBetweenReReadAndApply = true
+				}
+			},
+			afterApply: func(decl lkal.Record, opts resource.ApplyOptions, aerr error) {
+				if applyCalls == 2 {
+					call2Err = aerr
+				}
+				if applyCalls == 3 {
+					call3CreateOnly = opts.CreateOnly
+					call3Rev = controller.EnvelopeRevision(decl)
 				}
 			},
 		}
@@ -228,7 +248,6 @@ func TestKnownGapApplyAfterDeleteReturnsForbidden(t *testing.T) {
 			t.Fatalf("NewScopedClient: %v", err)
 		}
 
-		// Run CheckThenApply in a goroutine so FakeClock can advance past the single CAS backoff.
 		type outcome struct {
 			res controller.ApplyOutcome
 			err error
@@ -240,84 +259,45 @@ func TestKnownGapApplyAfterDeleteReturnsForbidden(t *testing.T) {
 			})
 			done <- outcome{res: res, err: aerr}
 		}()
-		synctest.Wait()
-		clk.Advance(10 * time.Millisecond)
-		synctest.Wait()
-		got := <-done
-
-		if !deletedBetweenReReadAndApply {
-			t.Fatal("test setup did not delete web-1 between RoC re-read and Apply")
-		}
-		if got.res.Attempts != 2 {
-			t.Fatalf("expected 2 attempts (1 CAS conflict + 1 fail-closed Apply after delete), got %d (err=%v)", got.res.Attempts, got.err)
-		}
-		var envErr *envelope.Error
-		if !errors.As(got.err, &envErr) || envErr.Kind != envelope.ErrForbidden || envErr.Path != resource.RevisionPath {
-			t.Fatalf("known gap pin no longer holds (if product was fixed, remove this pin and sweep tolerance): got err=%v", got.err)
-		}
-		if disp := controller.ClassifyWriteError(got.err); disp != controller.DispositionFailClosed {
-			t.Fatalf("ClassifyWriteError(%v) = %v, want DispositionFailClosed", got.err, disp)
-		}
-
-		var (
-			reconcileCalls atomic.Int64
-			errCount       atomic.Int64
-			lastErr        error
-		)
-		ctrl, err := controller.NewController(controller.RunnerConfig{
-			Client:       client,
-			Clock:        clk,
-			RequeueDelay: 20 * time.Millisecond,
-			Reconcile: func(_ context.Context, _ string) error {
-				if reconcileCalls.Add(1) == 1 {
-					return got.err
+		for range 5 {
+			synctest.Wait()
+			select {
+			case got := <-done:
+				if !deletedBetweenReReadAndApply {
+					t.Fatal("test setup did not delete web-1 between RoC re-read and Apply")
 				}
-				return nil
-			},
-			OnError: func(_ string, rerr error) {
-				lastErr = rerr
-				errCount.Add(1)
-			},
-		})
-		if err != nil {
-			t.Fatalf("NewController: %v", err)
+				var envErr *envelope.Error
+				if !errors.As(call2Err, &envErr) || envErr.Kind != envelope.ErrConflict || envErr.Path != resource.RevisionPath {
+					t.Fatalf("versioned Apply after delete returned %v, want CAS conflict on meta/revision", call2Err)
+				}
+				if got.err != nil || !got.res.Applied || got.res.Attempts != 3 {
+					t.Fatalf("CheckThenApply = (applied=%v attempts=%d err=%v), want applied=true attempts=3 err=nil",
+						got.res.Applied, got.res.Attempts, got.err)
+				}
+				if !call3CreateOnly || call3Rev != 0 {
+					t.Fatalf("attempt 3 after absent re-read: createOnly=%v rev=%d, want true and 0", call3CreateOnly, call3Rev)
+				}
+				uItem, derr := controller.DecodeUnitItem(got.res.Object)
+				if derr != nil {
+					t.Fatalf("decode converged unit: %v", derr)
+				}
+				if !controller.TemplateEquivalent(v3, uItem.Spec.Template) {
+					t.Fatalf("converged unit template = %+v, want %+v", uItem.Spec.Template, v3)
+				}
+				return
+			default:
+				clk.Advance(10 * time.Millisecond)
+			}
 		}
-		runCtx, cancel := context.WithCancel(ctx)
-		runDone := make(chan struct{})
-		go func() {
-			defer close(runDone)
-			_ = ctrl.Run(runCtx)
-		}()
-		synctest.Wait()
-
-		ctrl.Enqueue("web")
-		synctest.Wait()
-		if reconcileCalls.Load() != 1 || errCount.Load() != 1 || !errors.Is(lastErr, got.err) {
-			t.Fatalf("unexpected initial runWorker state: calls=%d errs=%d lastErr=%v", reconcileCalls.Load(), errCount.Load(), lastErr)
-		}
-
-		clk.Advance(200 * time.Millisecond)
-		synctest.Wait()
-		if reconcileCalls.Load() != 1 {
-			t.Fatalf("known gap pin no longer holds: Controller timer-requeued ErrForbidden (calls=%d)", reconcileCalls.Load())
-		}
-
-		ctrl.Enqueue("web")
-		synctest.Wait()
-		if reconcileCalls.Load() != 2 {
-			t.Fatalf("expected manual/watch enqueue to trigger recovery reconcile, calls=%d", reconcileCalls.Load())
-		}
-		cancel()
-		synctest.Wait()
-		<-runDone
+		t.Fatal("CheckThenApply did not converge")
 	})
 }
 
-// TestKnownGapPruneNotFoundFailsClosedWithoutTimerRequeue pins the asymmetry between
-// CheckThenDelete (swallows write-time ErrNotFound) and CheckThenPrune (returns
-// write-time ErrNotFound as a fail-closed error with no timer requeue in Controller.runWorker,
-// so recovery depends on a later watch event).
-func TestKnownGapPruneNotFoundFailsClosedWithoutTimerRequeue(t *testing.T) {
+// TestPruneAfterDeleteRetriesAsCASConflictAndConverges verifies that versioned Prune
+// against a concurrently deleted target returns a transient CAS conflict on meta/revision,
+// allowing CheckThenPrune to retry, observe the absent target without fail-closed error,
+// and letting the subsequent watch delete event recreate the unit cleanly.
+func TestPruneAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		clk := sim.NewFakeClock(sim.DefaultEpoch)
 		ctx, view, objs, base := setupGapEnv(t, clk)
@@ -334,7 +314,7 @@ func TestKnownGapPruneNotFoundFailsClosedWithoutTimerRequeue(t *testing.T) {
 		u0Obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}
 		u1Obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-1"}
 
-		// Create surplus web-1 to contrast CheckThenDelete swallowing write-time ErrNotFound.
+		// Create surplus web-1 to confirm CheckThenDelete still treats write-time ErrNotFound as success.
 		u1SpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:    lkal.Ref{work.QualifiedWorkload, "web"},
 			Template: v1,
@@ -390,8 +370,7 @@ func TestKnownGapPruneNotFoundFailsClosedWithoutTimerRequeue(t *testing.T) {
 			t.Fatalf("update workload to v2: %v", err)
 		}
 
-		// Pause the unit watch stream while the racing delete occurs so we can verify
-		// Controller.runWorker does not timer-requeue and that recovery waits for the watch event.
+		// Pause the unit watch stream while the racing delete occurs.
 		unitPrefix, err := keyspace.ObjectPrefix(work.GroupWork, work.KindUnit)
 		if err != nil {
 			t.Fatalf("unit prefix: %v", err)
@@ -411,6 +390,7 @@ func TestKnownGapPruneNotFoundFailsClosedWithoutTimerRequeue(t *testing.T) {
 
 		pruneCalls := 0
 		pruneRaced := false
+		var pruneWriteErr error
 		hbPrune := &gapHookBackend{
 			Backend: base,
 			beforePrune: func(ctx context.Context, decl lkal.Record) {
@@ -422,13 +402,20 @@ func TestKnownGapPruneNotFoundFailsClosedWithoutTimerRequeue(t *testing.T) {
 					}
 				}
 			},
+			afterPrune: func(_ lkal.Record, perr error) {
+				if pruneCalls == 1 {
+					pruneWriteErr = perr
+				}
+			},
 		}
 		pruneClient, err := controller.NewScopedClient(controller.ClientConfig{
-			Scope:     controller.WorkloadControllerScope("alpha"),
-			Principal: ctrlWorkload,
-			Backend:   hbPrune,
-			Clock:     clk,
-			Rand:      sim.NewDetRand(302),
+			Scope:       controller.WorkloadControllerScope("alpha"),
+			Principal:   ctrlWorkload,
+			Backend:     hbPrune,
+			Clock:       clk,
+			Rand:        sim.NewDetRand(302),
+			BaseBackoff: time.Millisecond,
+			MaxBackoff:  2 * time.Millisecond,
 		})
 		if err != nil {
 			t.Fatalf("NewScopedClient(prune): %v", err)
@@ -436,12 +423,14 @@ func TestKnownGapPruneNotFoundFailsClosedWithoutTimerRequeue(t *testing.T) {
 
 		var (
 			reconcileCalls atomic.Int64
+			errCount       atomic.Int64
 			lastErr        error
 		)
 		ctrl, err := controller.NewController(controller.RunnerConfig{
-			Client:       pruneClient,
-			Clock:        clk,
-			RequeueDelay: 20 * time.Millisecond,
+			Client:         pruneClient,
+			Clock:          clk,
+			RequeueDelay:   20 * time.Millisecond,
+			ResyncInterval: -1,
 			Watches: []controller.WatchSource{
 				{
 					Tenant: "alpha",
@@ -466,6 +455,7 @@ func TestKnownGapPruneNotFoundFailsClosedWithoutTimerRequeue(t *testing.T) {
 			},
 			OnError: func(_ string, rerr error) {
 				lastErr = rerr
+				errCount.Add(1)
 			},
 		})
 		if err != nil {
@@ -483,35 +473,31 @@ func TestKnownGapPruneNotFoundFailsClosedWithoutTimerRequeue(t *testing.T) {
 			ctrl.Enqueue("web")
 			synctest.Wait()
 		}
+		// Advance past the single CAS backoff so CheckThenPrune re-reads and observes the absent target.
+		clk.Advance(10 * time.Millisecond)
+		synctest.Wait()
+
 		if !pruneRaced {
 			t.Fatal("prune race did not fire")
 		}
 		if pruneCalls != 1 {
-			t.Fatalf("expected 1 prune write attempt (0 RoC retries), got %d", pruneCalls)
+			t.Fatalf("expected 1 prune write attempt (re-read sees absent target -> no-op), got %d", pruneCalls)
 		}
-		if !errors.Is(lastErr, resource.ErrNotFound) {
-			t.Fatalf("known gap pin no longer holds (if CheckThenPrune was changed to handle NotFound, remove this pin): lastErr=%v", lastErr)
+		var envErr *envelope.Error
+		if !errors.As(pruneWriteErr, &envErr) || envErr.Kind != envelope.ErrConflict || envErr.Path != resource.RevisionPath {
+			t.Fatalf("versioned Prune after delete returned %v, want CAS conflict on meta/revision", pruneWriteErr)
 		}
-		if disp := controller.ClassifyWriteError(lastErr); disp != controller.DispositionFailClosed {
-			t.Fatalf("ClassifyWriteError(%v) = %v, want DispositionFailClosed", lastErr, disp)
-		}
-
-		callsBeforeAdvance := reconcileCalls.Load()
-		clk.Advance(200 * time.Millisecond)
-		synctest.Wait()
-		if reconcileCalls.Load() != callsBeforeAdvance {
-			t.Fatalf("known gap pin no longer holds: Controller timer-requeued CheckThenPrune NotFound (before=%d after=%d)",
-				callsBeforeAdvance, reconcileCalls.Load())
-		}
-		if _, gerr := objs.Get(ctx, u0Obj); !errors.Is(gerr, resource.ErrNotFound) {
-			t.Fatalf("expected web-0 to remain missing before watch event arrives, got err=%v", gerr)
+		if errCount.Load() != 0 {
+			t.Fatalf("expected 0 controller errors after CAS retry observed absent target, got %d (lastErr=%v)", errCount.Load(), lastErr)
 		}
 
+		// Deliver the watch delete event so workload reconciles and recreates web-0 with v2.
+		callsBeforeWatch := reconcileCalls.Load()
 		close(gate)
 		synctest.Wait()
-		if reconcileCalls.Load() <= callsBeforeAdvance {
+		if reconcileCalls.Load() <= callsBeforeWatch {
 			t.Fatalf("expected watch delete event to trigger recovery reconcile (before=%d after=%d)",
-				callsBeforeAdvance, reconcileCalls.Load())
+				callsBeforeWatch, reconcileCalls.Load())
 		}
 		recreated, gerr := objs.Get(ctx, u0Obj)
 		if gerr != nil {

@@ -17,7 +17,13 @@ import (
 )
 
 const (
-	defaultRequeueDelay = 20 * time.Millisecond
+	// DefaultRequeueBaseDelay is the initial base delay for per-key exponential requeue backoff.
+	DefaultRequeueBaseDelay = 20 * time.Millisecond
+	// DefaultRequeueMaxDelay caps per-key exponential requeue backoff.
+	DefaultRequeueMaxDelay = 5 * time.Second
+	// DefaultResyncInterval is the default periodic full-key resync interval.
+	DefaultResyncInterval = 30 * time.Second
+
 	defaultWatchBackoff = 10 * time.Millisecond
 	relistPageSize      = 512
 	maxRelistRangeRetry = 3
@@ -69,18 +75,32 @@ func (q *WorkQueue) Add(key string) {
 	q.signalLocked()
 }
 
+func (q *WorkQueue) tryGetLocked() (string, bool) {
+	if len(q.queue) == 0 {
+		return "", false
+	}
+	key := q.queue[0]
+	q.queue = q.queue[1:]
+	delete(q.dirty, key)
+	q.processing[key] = struct{}{}
+	if len(q.queue) > 0 {
+		q.signalLocked()
+	}
+	return key, true
+}
+
+// TryGet pops the next queued key without blocking, returning ("", false) when empty.
+func (q *WorkQueue) TryGet() (string, bool) {
+	q.mu.Lock()
+	defer q.mu.Unlock()
+	return q.tryGetLocked()
+}
+
 // Get blocks until a key is available, ctx is canceled, or ShutDown is called.
 func (q *WorkQueue) Get(ctx context.Context) (string, bool) {
 	for {
 		q.mu.Lock()
-		if len(q.queue) > 0 {
-			key := q.queue[0]
-			q.queue = q.queue[1:]
-			delete(q.dirty, key)
-			q.processing[key] = struct{}{}
-			if len(q.queue) > 0 {
-				q.signalLocked()
-			}
+		if key, ok := q.tryGetLocked(); ok {
 			q.mu.Unlock()
 			return key, true
 		}
@@ -139,30 +159,253 @@ type WatchSource struct {
 	OnRelist func(ctx context.Context) ([]string, error)
 }
 
-// RunnerConfig configures the SDK execution shell (Controller).
-type RunnerConfig struct {
-	Client       *ScopedClient
-	Watches      []WatchSource
-	Reconcile    func(ctx context.Context, key string) error
-	Clock        sim.Clock
-	RequeueDelay time.Duration
-	WatchBackoff time.Duration
-	OnError      func(key string, err error)
+// RunnerCoreConfig configures the goroutine-free, channel-free RunnerCore.
+type RunnerCoreConfig struct {
+	Queue           *WorkQueue
+	Reconcile       func(ctx context.Context, key string) error
+	Rand            sim.Rand
+	RequeueDelay    time.Duration
+	RequeueMaxDelay time.Duration
+	OnError         func(key string, err error)
 }
 
-// Controller is the ADR 0038 SDK execution shell coupling watchcache watches
-// (with automatic 410 Gone / ErrTooOld re-list), a deduplicating WorkQueue, InScope
-// validation, and bounded-retry RoC reconciliation.
-type Controller struct {
-	client       *ScopedClient
-	watches      []WatchSource
-	reconcile    func(ctx context.Context, key string) error
-	clock        sim.Clock
-	requeueDelay time.Duration
-	watchBackoff time.Duration
-	onError      func(key string, err error)
+// StepResult captures the outcome of one synchronous reconcile step.
+type StepResult struct {
+	Key     string
+	Handled bool
+	Err     error
+	Requeue bool
+	Delay   time.Duration
+}
 
+// RunnerCore owns the synchronous, goroutine-free, channel-free runner decisions shared
+// by Controller.Run and deterministic simulation harnesses: watch-event to key mapping,
+// list/resync enqueue-all-keys, single-key reconcile step with WorkQueue Done ordering,
+// and per-instance per-key requeue backoff decisions.
+type RunnerCore struct {
 	queue       *WorkQueue
+	reconcile   func(ctx context.Context, key string) error
+	onError     func(key string, err error)
+	requeueBase time.Duration
+	requeueMax  time.Duration
+
+	mu       sync.Mutex
+	rand     sim.Rand
+	attempts map[string]int
+}
+
+// NewRunnerCore constructs a RunnerCore after validating cfg.
+func NewRunnerCore(cfg RunnerCoreConfig) (*RunnerCore, error) {
+	if cfg.Reconcile == nil {
+		return nil, errors.New("controller: nil Reconcile func")
+	}
+	q := cfg.Queue
+	if q == nil {
+		q = NewWorkQueue()
+	}
+	rnd := cfg.Rand
+	if rnd == nil {
+		rnd = sim.CryptoRand()
+	}
+	base := cfg.RequeueDelay
+	if base <= 0 {
+		base = DefaultRequeueBaseDelay
+	}
+	maxDelay := cfg.RequeueMaxDelay
+	if maxDelay <= 0 {
+		maxDelay = max(DefaultRequeueMaxDelay, base)
+	}
+	if maxDelay < base {
+		maxDelay = base
+	}
+	return &RunnerCore{
+		queue:       q,
+		reconcile:   cfg.Reconcile,
+		onError:     cfg.OnError,
+		requeueBase: base,
+		requeueMax:  maxDelay,
+		rand:        rnd,
+		attempts:    make(map[string]int),
+	}, nil
+}
+
+// Queue returns the underlying WorkQueue.
+func (rc *RunnerCore) Queue() *WorkQueue { return rc.queue }
+
+// Enqueue adds key to the work queue without altering per-key backoff history.
+func (rc *RunnerCore) Enqueue(key string) {
+	rc.queue.Add(key)
+}
+
+// EnqueueKeys adds every key in keys without altering per-key backoff history.
+func (rc *RunnerCore) EnqueueKeys(keys []string) {
+	for _, k := range keys {
+		rc.queue.Add(k)
+	}
+}
+
+// MapWatchEvent maps one non-bookmark watch event to its reconcile key.
+func (rc *RunnerCore) MapWatchEvent(src WatchSource, ev watchcache.Event) (string, bool) {
+	if ev.Type == watchcache.EventBookmark {
+		return "", false
+	}
+	if src.KeyFunc != nil {
+		return src.KeyFunc(ev)
+	}
+	parsed, err := keyspace.ParseRel(src.Tenant, ev.Key)
+	if err != nil {
+		return "", false
+	}
+	return parsed.Object.Name, true
+}
+
+// EnqueueWatchEvent maps ev through src and enqueues the resulting key, if any.
+func (rc *RunnerCore) EnqueueWatchEvent(src WatchSource, ev watchcache.Event) (string, bool) {
+	key, ok := rc.MapWatchEvent(src, ev)
+	if !ok {
+		return "", false
+	}
+	rc.queue.Add(key)
+	return key, true
+}
+
+// EnqueueListItems maps every KV from an initial list or resync snapshot through src
+// and enqueues the resulting keys without modifying per-key backoff counts.
+func (rc *RunnerCore) EnqueueListItems(src WatchSource, kvs []store.KV, rev store.Rev) int {
+	added := 0
+	for _, kv := range kvs {
+		if _, ok := rc.EnqueueWatchEvent(src, watchcache.Event{
+			Type:  watchcache.EventPut,
+			Rev:   rev,
+			Key:   kv.Key,
+			Value: kv.Value,
+		}); ok {
+			added++
+		}
+	}
+	return added
+}
+
+// Step performs a single non-blocking dequeue from the WorkQueue and processes that key.
+// If the queue is empty, Handled is false.
+func (rc *RunnerCore) Step(ctx context.Context) StepResult {
+	key, ok := rc.queue.TryGet()
+	if !ok {
+		return StepResult{}
+	}
+	return rc.ProcessKey(ctx, key)
+}
+
+// ProcessKey runs Reconcile for a dequeued key, calls WorkQueue.Done strictly after
+// Reconcile and before the requeue decision, notifies OnError, and returns the requeue decision.
+func (rc *RunnerCore) ProcessKey(ctx context.Context, key string) StepResult {
+	err := rc.reconcile(ctx, key)
+	rc.queue.Done(key)
+	if err != nil && rc.onError != nil {
+		rc.onError(key, err)
+	}
+	requeue, delay := rc.DecideRequeue(key, err)
+	return StepResult{
+		Key:     key,
+		Handled: true,
+		Err:     err,
+		Requeue: requeue,
+		Delay:   delay,
+	}
+}
+
+// DecideRequeue updates per-key attempt history and computes whether key should be
+// requeued and after what jittered exponential backoff duration.
+func (rc *RunnerCore) DecideRequeue(key string, err error) (bool, time.Duration) {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	if err == nil {
+		delete(rc.attempts, key)
+		return false, 0
+	}
+	if !ShouldRequeueError(err) {
+		return false, 0
+	}
+	attempt := rc.attempts[key]
+	rc.attempts[key] = attempt + 1
+
+	upper := rc.requeueBase
+	shift := min(max(attempt, 0), 20)
+	for range shift {
+		if upper >= rc.requeueMax/2 {
+			upper = rc.requeueMax
+			break
+		}
+		upper *= 2
+	}
+	if upper > rc.requeueMax {
+		upper = rc.requeueMax
+	}
+	return true, jitterDuration(rc.rand, upper)
+}
+
+// Attempts returns the current consecutive requeueable failure count recorded for key.
+func (rc *RunnerCore) Attempts(key string) int {
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return rc.attempts[key]
+}
+
+// NextResyncDelay returns a jittered resync interval in [interval/2, interval].
+func (rc *RunnerCore) NextResyncDelay(interval time.Duration) time.Duration {
+	if interval <= 0 {
+		return 0
+	}
+	rc.mu.Lock()
+	defer rc.mu.Unlock()
+	return jitterDuration(rc.rand, interval)
+}
+
+// ReportError invokes the configured OnError callback, if any.
+func (rc *RunnerCore) ReportError(key string, err error) {
+	if rc.onError != nil && err != nil {
+		rc.onError(key, err)
+	}
+}
+
+func jitterDuration(rnd sim.Rand, upper time.Duration) time.Duration {
+	n := int64(upper)
+	if n <= 1 {
+		return upper
+	}
+	half := n / 2
+	return time.Duration(half + rnd.Int64N(n-half+1))
+}
+
+// RunnerConfig configures the SDK execution shell (Controller).
+type RunnerConfig struct {
+	Client          *ScopedClient
+	Watches         []WatchSource
+	Reconcile       func(ctx context.Context, key string) error
+	Clock           sim.Clock
+	Rand            sim.Rand
+	RequeueDelay    time.Duration
+	RequeueMaxDelay time.Duration
+	WatchBackoff    time.Duration
+	// ResyncInterval controls periodic full-key resync; 0 uses DefaultResyncInterval, < 0 disables.
+	ResyncInterval time.Duration
+	// ResyncKeys optionally lists keys to enqueue on periodic resync in addition to watch caches.
+	ResyncKeys func(ctx context.Context) ([]string, error)
+	OnError    func(key string, err error)
+}
+
+// Controller is the SDK execution shell coupling watchcache watches (with automatic
+// 410 Gone / ErrTooOld re-list), a deduplicating WorkQueue, InScope validation,
+// bounded-retry RoC reconciliation, per-key backoff requeue, and periodic resync.
+type Controller struct {
+	client         *ScopedClient
+	watches        []WatchSource
+	clock          sim.Clock
+	watchBackoff   time.Duration
+	resyncInterval time.Duration
+	resyncKeys     func(ctx context.Context) ([]string, error)
+
+	core        *RunnerCore
 	relistCount atomic.Int64
 }
 
@@ -178,29 +421,47 @@ func NewController(cfg RunnerConfig) (*Controller, error) {
 	if clk == nil {
 		clk = cfg.Client.clock
 	}
-	requeueDelay := cfg.RequeueDelay
-	if requeueDelay <= 0 {
-		requeueDelay = defaultRequeueDelay
+	rnd := cfg.Rand
+	if rnd == nil {
+		rnd = sim.NewDetRand(cfg.Client.randUint64())
+	}
+	core, err := NewRunnerCore(RunnerCoreConfig{
+		Reconcile:       cfg.Reconcile,
+		Rand:            rnd,
+		RequeueDelay:    cfg.RequeueDelay,
+		RequeueMaxDelay: cfg.RequeueMaxDelay,
+		OnError:         cfg.OnError,
+	})
+	if err != nil {
+		return nil, err
 	}
 	watchBackoff := cfg.WatchBackoff
 	if watchBackoff <= 0 {
 		watchBackoff = defaultWatchBackoff
 	}
+	resyncInterval := cfg.ResyncInterval
+	if resyncInterval == 0 {
+		resyncInterval = DefaultResyncInterval
+	} else if resyncInterval < 0 {
+		resyncInterval = 0
+	}
 	return &Controller{
-		client:       cfg.Client,
-		watches:      slices.Clone(cfg.Watches),
-		reconcile:    cfg.Reconcile,
-		clock:        clk,
-		requeueDelay: requeueDelay,
-		watchBackoff: watchBackoff,
-		onError:      cfg.OnError,
-		queue:        NewWorkQueue(),
+		client:         cfg.Client,
+		watches:        slices.Clone(cfg.Watches),
+		clock:          clk,
+		watchBackoff:   watchBackoff,
+		resyncInterval: resyncInterval,
+		resyncKeys:     cfg.ResyncKeys,
+		core:           core,
 	}, nil
 }
 
+// Core returns the synchronous RunnerCore underlying this Controller.
+func (c *Controller) Core() *RunnerCore { return c.core }
+
 // Enqueue manually schedules key for reconciliation.
 func (c *Controller) Enqueue(key string) {
-	c.queue.Add(key)
+	c.core.Enqueue(key)
 }
 
 // RelistCount reports how many times watch streams recovered from 410 Gone / ErrTooOld via re-list.
@@ -210,10 +471,10 @@ func (c *Controller) RelistCount() int64 {
 
 // ReconcileOnce executes a single synchronous reconcile invocation for key.
 func (c *Controller) ReconcileOnce(ctx context.Context, key string) error {
-	return c.reconcile(ctx, key)
+	return c.core.reconcile(ctx, key)
 }
 
-// Run verifies all watch sources through InScope, starts watch loops and the worker loop,
+// Run verifies all watch sources through InScope, starts watch, resync, and worker loops,
 // and blocks until ctx is canceled and all goroutines exit cleanly.
 func (c *Controller) Run(ctx context.Context) error {
 	for _, ws := range c.watches {
@@ -238,6 +499,14 @@ func (c *Controller) Run(ctx context.Context) error {
 		}(i, ws)
 	}
 
+	if c.resyncInterval > 0 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.runResync(runCtx)
+		}()
+	}
+
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
@@ -245,7 +514,7 @@ func (c *Controller) Run(ctx context.Context) error {
 	}()
 
 	<-ctx.Done()
-	c.queue.ShutDown()
+	c.core.Queue().ShutDown()
 	wg.Wait()
 	requeueWG.Wait()
 	return ctx.Err()
@@ -253,44 +522,62 @@ func (c *Controller) Run(ctx context.Context) error {
 
 func (c *Controller) runWorker(ctx context.Context, requeueWG *sync.WaitGroup) {
 	for {
-		key, ok := c.queue.Get(ctx)
+		key, ok := c.core.Queue().Get(ctx)
 		if !ok {
 			return
 		}
-		err := c.reconcile(ctx, key)
-		c.queue.Done(key)
-		if err != nil {
-			if c.onError != nil {
-				c.onError(key, err)
-			}
-			// Requeue on CAS budget exhaustion or indeterminate write outcomes (K502);
-			// fail-closed semantic errors do not spin.
-			if ctx.Err() == nil && shouldRequeueError(err) {
-				requeueWG.Add(1)
-				go func(k string) {
-					defer requeueWG.Done()
-					select {
-					case <-c.clock.After(c.requeueDelay):
-						c.queue.Add(k)
-					case <-ctx.Done():
-					}
-				}(key)
-			}
+		res := c.core.ProcessKey(ctx, key)
+		if res.Requeue && ctx.Err() == nil {
+			requeueWG.Add(1)
+			go func(k string, d time.Duration) {
+				defer requeueWG.Done()
+				select {
+				case <-c.clock.After(d):
+					c.core.Enqueue(k)
+				case <-ctx.Done():
+				}
+			}(res.Key, res.Delay)
 		}
 	}
 }
 
-func shouldRequeueError(err error) bool {
-	return errors.Is(err, ErrConflictBudgetExhausted) ||
-		ClassifyWriteError(err) == DispositionReReadOnIndeterminate
+func (c *Controller) runResync(ctx context.Context) {
+	for {
+		delay := c.core.NextResyncDelay(c.resyncInterval)
+		select {
+		case <-c.clock.After(delay):
+			c.resyncAll(ctx)
+		case <-ctx.Done():
+			return
+		}
+	}
+}
+
+func (c *Controller) resyncAll(ctx context.Context) {
+	if c.resyncKeys != nil {
+		keys, err := c.resyncKeys(ctx)
+		if err != nil {
+			if ctx.Err() == nil {
+				c.core.ReportError("resync", err)
+			}
+		} else {
+			c.core.EnqueueKeys(keys)
+		}
+	}
+	for _, ws := range c.watches {
+		if ws.Cache == nil {
+			continue
+		}
+		if err := c.enqueueAllFromCache(ctx, ws); err != nil && ctx.Err() == nil {
+			c.core.ReportError(ws.Group+"/"+ws.Kind, err)
+		}
+	}
 }
 
 func (c *Controller) runWatch(ctx context.Context, srcIdx int, src WatchSource) {
 	prefix, err := keyspace.ObjectPrefix(src.Group, src.Kind)
 	if err != nil {
-		if c.onError != nil {
-			c.onError(src.Group+"/"+src.Kind, err)
-		}
+		c.core.ReportError(src.Group+"/"+src.Kind, err)
 		return
 	}
 
@@ -320,9 +607,7 @@ func (c *Controller) runWatch(ctx context.Context, srcIdx int, src WatchSource) 
 				relistRecovery = true
 				continue
 			}
-			if c.onError != nil {
-				c.onError(prefix, err)
-			}
+			c.core.ReportError(prefix, err)
 			select {
 			case <-c.clock.After(c.watchBackoff):
 			case <-ctx.Done():
@@ -353,13 +638,7 @@ func (c *Controller) runWatch(ctx context.Context, srcIdx int, src WatchSource) 
 			if !needRelist && ev.Rev > lastRev {
 				lastRev = ev.Rev
 			}
-			if src.KeyFunc != nil {
-				if key, ok := src.KeyFunc(ev); ok {
-					c.queue.Add(key)
-				}
-			} else if parsed, parseErr := keyspace.ParseRel(src.Tenant, ev.Key); parseErr == nil {
-				c.queue.Add(parsed.Object.Name)
-			}
+			c.core.EnqueueWatchEvent(src, ev)
 		}
 		watchCancel()
 		for range w.Events() {
@@ -369,9 +648,7 @@ func (c *Controller) runWatch(ctx context.Context, srcIdx int, src WatchSource) 
 			if ctx.Err() != nil {
 				return
 			}
-			if c.onError != nil {
-				c.onError(prefix, recoveryErr)
-			}
+			c.core.ReportError(prefix, recoveryErr)
 			lastRev = 0
 			needRelist = true
 			relistRecovery = true
@@ -397,9 +674,7 @@ func (c *Controller) runWatch(ctx context.Context, srcIdx int, src WatchSource) 
 		if needRelist {
 			lastRev = 0
 		}
-		if c.onError != nil {
-			c.onError(prefix, wErr)
-		}
+		c.core.ReportError(prefix, wErr)
 		select {
 		case <-c.clock.After(c.watchBackoff):
 		case <-ctx.Done():
@@ -414,9 +689,7 @@ func (c *Controller) handleRelistRecovery(ctx context.Context, srcIdx int, src W
 		if err != nil {
 			return err
 		}
-		for _, k := range keys {
-			c.queue.Add(k)
-		}
+		c.core.EnqueueKeys(keys)
 		return nil
 	}
 	scope := c.client.Scope()
@@ -472,20 +745,7 @@ func (c *Controller) enqueueAllFromCache(ctx context.Context, ws WatchSource) er
 			if snapRev == 0 {
 				snapRev = rev
 			}
-			for _, kv := range kvs {
-				if ws.KeyFunc != nil {
-					if key, ok := ws.KeyFunc(watchcache.Event{
-						Type:  watchcache.EventPut,
-						Rev:   snapRev,
-						Key:   kv.Key,
-						Value: kv.Value,
-					}); ok {
-						c.queue.Add(key)
-					}
-				} else if parsed, parseErr := keyspace.ParseRel(ws.Tenant, kv.Key); parseErr == nil {
-					c.queue.Add(parsed.Object.Name)
-				}
-			}
+			c.core.EnqueueListItems(ws, kvs, snapRev)
 			if nextCont == "" {
 				return nil
 			}

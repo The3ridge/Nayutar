@@ -39,11 +39,12 @@ type contentionStats struct {
 	liveRoCReReads            int
 	casConflicts              int
 	rocReReads                int
+	rocListReReads            int
+	rocNodeListReReads        int
 	rocRetryWrites            int
 	rocRetrySuccesses         int
 	rocIdempotentAborts       int
 	budgetExhausted           int
-	applyAfterDeleteForbidden int
 	racingPruneNotFound       int
 	racingDeleteNotFound      int
 	racingStatusNotFound      int
@@ -63,11 +64,12 @@ func (s *contentionStats) add(o contentionStats) {
 	s.liveRoCReReads += o.liveRoCReReads
 	s.casConflicts += o.casConflicts
 	s.rocReReads += o.rocReReads
+	s.rocListReReads += o.rocListReReads
+	s.rocNodeListReReads += o.rocNodeListReReads
 	s.rocRetryWrites += o.rocRetryWrites
 	s.rocRetrySuccesses += o.rocRetrySuccesses
 	s.rocIdempotentAborts += o.rocIdempotentAborts
 	s.budgetExhausted += o.budgetExhausted
-	s.applyAfterDeleteForbidden += o.applyAfterDeleteForbidden
 	s.racingPruneNotFound += o.racingPruneNotFound
 	s.racingDeleteNotFound += o.racingDeleteNotFound
 	s.racingStatusNotFound += o.racingStatusNotFound
@@ -87,25 +89,15 @@ type contentionResult struct {
 	trace     []string
 }
 
-type deleteRecord struct {
-	obj    keyspace.Object
-	delRev store.Rev
-}
-
-// commitTraceStore records committed object deletes so Apply-after-delete races
-// are recognized only when the store history proves a delete occurred after readRev.
+// commitTraceStore notifies the simulator when a committed Txn mutates any unit key.
 type commitTraceStore struct {
 	tenant.Store
-	tenantName       string
 	unitPrefix       string
 	onStoreUnitEvent func()
-
-	mu      sync.Mutex
-	deletes []deleteRecord
 }
 
 func (s *commitTraceStore) Txn(ctx context.Context, cmps []store.Cmp, ops []store.Op) (bool, store.Rev, error) {
-	prevRev, _ := s.Store.CurrentRev(ctx)
+	prevRev, _ := s.CurrentRev(ctx)
 	ok, newRev, err := s.Store.Txn(ctx, cmps, ops)
 	if err != nil || !ok || newRev <= prevRev {
 		return ok, newRev, err
@@ -115,32 +107,11 @@ func (s *commitTraceStore) Txn(ctx context.Context, cmps []store.Cmp, ops []stor
 		if strings.HasPrefix(op.Key, s.unitPrefix) {
 			unitChanged = true
 		}
-		if op.Type == store.OpDelete {
-			if _, _, gerr := s.Store.Get(ctx, op.Key, prevRev); gerr == nil {
-				if parsed, perr := keyspace.ParseRel(s.tenantName, op.Key); perr == nil && parsed.Family == keyspace.FamilyObject {
-					s.mu.Lock()
-					s.deletes = append(s.deletes, deleteRecord{obj: parsed.Object, delRev: newRev})
-					s.mu.Unlock()
-				}
-			}
-		}
 	}
 	if unitChanged && s.onStoreUnitEvent != nil {
 		s.onStoreUnitEvent()
 	}
 	return true, newRev, nil
-}
-
-func (s *commitTraceStore) wasDeletedAfter(obj keyspace.Object, readRev int64) (store.Rev, bool) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	for i := len(s.deletes) - 1; i >= 0; i-- {
-		d := s.deletes[i]
-		if d.obj == obj && int64(d.delRev) > readRev {
-			return d.delRev, true
-		}
-	}
-	return 0, false
 }
 
 func scheduleMonotonicLag(q *sim.Queue, rng sim.Rand, minLag, maxLag int64, lastMs *int64, fn func()) {
@@ -535,8 +506,6 @@ func (d *actorDriver) drainRecordedErrors() {
 			d.awaitingRequeue[rec.key] = true
 			d.mu.Unlock()
 			d.logEvent("reconcile-notfound", d.name, rec.key, err.Error())
-		case d.cb != nil && d.cb.consumeProvenApplyAfterDelete(err):
-			d.logEvent("reconcile-apply-after-delete-forbidden", d.name, rec.key)
 		case !errors.Is(err, context.Canceled):
 			d.logEvent("reconcile-err", d.name, rec.key, err.Error())
 			d.onFatalErr(fmt.Errorf("actor %s key %s: %w", d.name, rec.key, err))
@@ -568,7 +537,6 @@ type contentionBackend struct {
 	driver        *actorDriver
 	base          controller.Backend
 	liveStore     tenant.Store
-	traceStore    *commitTraceStore
 	wlCache       *watchcache.Cache
 	unitCache     *watchcache.Cache
 	nodeCache     *laggingNodeCache
@@ -577,20 +545,22 @@ type contentionBackend struct {
 	maxRPCDelayMs int64
 	allowedScope  controller.ControllerScope
 
-	reconcileInputReadDone bool
-	inConflict             bool
-	reReadDone             bool
-	lastNonCAS             bool
-	conflictObj            keyspace.Object
-	lastNonCASObj          keyspace.Object
-	provenApplyAfterDelete error
+	reconcileInputReadDone    bool
+	reconcileListReadDone     bool
+	reconcileNodeListReadDone bool
+	inConflict                bool
+	reReadDone                bool
+	lastNonCAS                bool
+	conflictObj               keyspace.Object
+	lastNonCASObj             keyspace.Object
 }
 
 func (b *contentionBackend) beginReconcile() {
 	b.reconcileInputReadDone = false
+	b.reconcileListReadDone = false
+	b.reconcileNodeListReadDone = false
 	b.inConflict, b.reReadDone, b.lastNonCAS = false, false, false
 	b.conflictObj, b.lastNonCASObj = keyspace.Object{}, keyspace.Object{}
-	b.provenApplyAfterDelete = nil
 }
 
 func (b *contentionBackend) endReconcile(err error) {
@@ -600,14 +570,6 @@ func (b *contentionBackend) endReconcile(err error) {
 	}
 	b.inConflict, b.reReadDone, b.lastNonCAS = false, false, false
 	b.conflictObj, b.lastNonCASObj = keyspace.Object{}, keyspace.Object{}
-}
-
-func (b *contentionBackend) consumeProvenApplyAfterDelete(err error) bool {
-	if b.provenApplyAfterDelete != nil && errors.Is(err, b.provenApplyAfterDelete) {
-		b.provenApplyAfterDelete = nil
-		return true
-	}
-	return false
 }
 
 func (b *contentionBackend) yieldRPC(ctx context.Context) error {
@@ -701,6 +663,15 @@ func (b *contentionBackend) List(ctx context.Context, tenantName, group, kind st
 	if err := b.yieldRPC(ctx); err != nil {
 		return resource.ListResult{}, err
 	}
+	useCache := !b.inConflict && !b.reconcileListReadDone
+	b.reconcileListReadDone = true
+	if !useCache {
+		if b.inConflict {
+			b.obs.rocListReReads++
+		}
+		b.obs.liveRoCReReads++
+		return b.base.List(ctx, tenantName, group, kind, opts)
+	}
 	c := b.cacheFor(group, kind)
 	if c == nil {
 		return b.base.List(ctx, tenantName, group, kind, opts)
@@ -767,6 +738,15 @@ func (b *contentionBackend) ListNodes(ctx context.Context) ([]liveness.Record, s
 	if err := b.yieldRPC(ctx); err != nil {
 		return nil, 0, err
 	}
+	useCache := !b.inConflict && !b.reconcileNodeListReadDone
+	b.reconcileNodeListReadDone = true
+	if !useCache {
+		if b.inConflict {
+			b.obs.rocNodeListReReads++
+		}
+		b.obs.liveRoCReReads++
+		return b.base.ListNodes(ctx)
+	}
 	if b.nodeCache == nil {
 		return b.base.ListNodes(ctx)
 	}
@@ -818,18 +798,6 @@ func (b *contentionBackend) wrapWrite(ctx context.Context, obj keyspace.Object, 
 		}
 		b.driver.logEvent("racing-notfound", b.driver.name, op, obj.Name, err.Error())
 		return err
-	}
-	if op == "apply" && declRev > 0 && b.traceStore != nil {
-		var envErr *envelope.Error
-		if errors.As(err, &envErr) && envErr.Kind == envelope.ErrForbidden && envErr.Path == resource.RevisionPath {
-			if delRev, ok := b.traceStore.wasDeletedAfter(obj, declRev); ok {
-				b.obs.applyAfterDeleteForbidden++
-				b.provenApplyAfterDelete = err
-				b.driver.logEvent("apply-after-delete-forbidden", b.driver.name, obj.Name,
-					strconv.FormatInt(declRev, 10), strconv.FormatInt(int64(delRev), 10))
-				return err
-			}
-		}
 	}
 	b.obs.otherNonCASWriteErrors++
 	b.driver.logEvent("non-cas-write-err", b.driver.name, op, obj.Name, err.Error())
@@ -989,7 +957,6 @@ func runContentionSim(seed uint64, enableInterference bool) (contentionResult, e
 	var onStoreUnitEvent func()
 	traceStore := &commitTraceStore{
 		Store:      rawView,
-		tenantName: tenantName,
 		unitPrefix: unitPrefix,
 		onStoreUnitEvent: func() {
 			if onStoreUnitEvent != nil {
@@ -1124,7 +1091,7 @@ func runContentionSim(seed uint64, enableInterference bool) (contentionResult, e
 			return err
 		}
 		cb := &contentionBackend{
-			driver: d, base: baseBackend, liveStore: rawView, traceStore: traceStore,
+			driver: d, base: baseBackend, liveStore: rawView,
 			wlCache: wlCache, unitCache: unitCache, obs: &obs, maxRPCDelayMs: maxRPC,
 			allowedScope: wlScope,
 		}
@@ -1137,9 +1104,11 @@ func runContentionSim(seed uint64, enableInterference bool) (contentionResult, e
 			return err
 		}
 		ctrl, err := controller.NewController(controller.RunnerConfig{
-			Client:       client,
-			Clock:        d.rClock,
-			RequeueDelay: 15 * time.Millisecond,
+			Client:         client,
+			Clock:          d.rClock,
+			Rand:           q.SubRand(stream + 4),
+			RequeueDelay:   15 * time.Millisecond,
+			ResyncInterval: -1,
 			Watches: []controller.WatchSource{
 				{Tenant: tenantName, Group: work.GroupWork, Kind: work.KindWorkload, Cache: wlCache},
 				{Tenant: tenantName, Group: work.GroupWork, Kind: work.KindUnit, Cache: unitCache, KeyFunc: unitOwnerKeyFunc(tenantName)},
@@ -1170,7 +1139,7 @@ func runContentionSim(seed uint64, enableInterference bool) (contentionResult, e
 			return nil, err
 		}
 		cb := &contentionBackend{
-			driver: d, base: baseBackend, liveStore: rawView, traceStore: traceStore,
+			driver: d, base: baseBackend, liveStore: rawView,
 			unitCache: unitCache, liveNodes: nReg, obs: &obs, maxRPCDelayMs: maxRPC,
 			allowedScope: plScope,
 		}
@@ -1183,9 +1152,11 @@ func runContentionSim(seed uint64, enableInterference bool) (contentionResult, e
 			return nil, err
 		}
 		ctrl, err := controller.NewController(controller.RunnerConfig{
-			Client:       client,
-			Clock:        d.rClock,
-			RequeueDelay: 15 * time.Millisecond,
+			Client:         client,
+			Clock:          d.rClock,
+			Rand:           q.SubRand(stream + 4),
+			RequeueDelay:   15 * time.Millisecond,
+			ResyncInterval: -1,
 			Watches: []controller.WatchSource{
 				{Tenant: tenantName, Group: work.GroupWork, Kind: work.KindUnit, Cache: unitCache},
 			},
@@ -1468,6 +1439,9 @@ func checkContentionInvariants(
 	if obs.otherNonCASWriteErrors != 0 {
 		return fmt.Errorf("unexpected non-CAS write errors = %d (stats=%+v)", obs.otherNonCASWriteErrors, obs)
 	}
+	if obs.racingPruneNotFound != 0 {
+		return fmt.Errorf("versioned Prune on absent target should return CAS conflict, not NotFound: racingPruneNotFound = %d", obs.racingPruneNotFound)
+	}
 	if obs.nonCASRetries != 0 {
 		return fmt.Errorf("retried after non-CAS error inside RoC: nonCASRetries = %d", obs.nonCASRetries)
 	}
@@ -1605,16 +1579,20 @@ func TestControllerContentionAcrossSeeds(t *testing.T) {
 		}
 		return nil
 	})
-	t.Logf("seeds=%d staleCacheReads=%d (min=%d) staleObjectReads=%d (min=%d) liveRoCReReads=%d casConflicts=%d (min=%d) rocReReads=%d (min=%d) rocRetryWrites=%d (min=%d) rocRetrySuccesses=%d rocIdempotentAborts=%d budgetExhausted=%d applyAfterDeleteForbidden=%d racingPruneNotFound=%d racingDeleteNotFound=%d racingStatusNotFound=%d notFoundReconcileErrs=%d notFoundRequeued=%d",
+	if total.rocListReReads == 0 || total.rocNodeListReReads == 0 {
+		t.Fatalf("non-vacuity violation: live RoC List/ListNodes re-reads did not execute (rocListReReads=%d, rocNodeListReReads=%d)",
+			total.rocListReReads, total.rocNodeListReReads)
+	}
+	t.Logf("seeds=%d staleCacheReads=%d (min=%d) staleObjectReads=%d (min=%d) liveRoCReReads=%d rocListReReads=%d rocNodeListReReads=%d casConflicts=%d (min=%d) rocReReads=%d (min=%d) rocRetryWrites=%d (min=%d) rocRetrySuccesses=%d rocIdempotentAborts=%d budgetExhausted=%d racingPruneNotFound=%d racingDeleteNotFound=%d racingStatusNotFound=%d notFoundReconcileErrs=%d notFoundRequeued=%d",
 		seedCount,
 		total.staleCacheReads, minStaleCache,
 		total.staleObjectReads, minStaleObject,
 		total.liveRoCReReads,
+		total.rocListReReads, total.rocNodeListReReads,
 		total.casConflicts, minCASConflicts,
 		total.rocReReads, minRoCReReads,
 		total.rocRetryWrites, minRoCRetries,
 		total.rocRetrySuccesses, total.rocIdempotentAborts, total.budgetExhausted,
-		total.applyAfterDeleteForbidden,
 		total.racingPruneNotFound, total.racingDeleteNotFound, total.racingStatusNotFound,
 		total.notFoundReconcileErrs, total.notFoundRequeued,
 	)

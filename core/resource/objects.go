@@ -27,6 +27,8 @@ var (
 	ErrExists = errors.New("resource: already exists")
 	// ErrCorrupt is returned when a stored value cannot be decoded or violates stored envelope invariants.
 	ErrCorrupt = errors.New("resource: stored value is not a valid envelope")
+	// ErrReadFailed is returned when a store read before a write transaction fails.
+	ErrReadFailed = errors.New("resource: read failed")
 )
 
 const (
@@ -214,13 +216,20 @@ func decodeStored(obj keyspace.Object, key string, value []byte) (lkal.Record, e
 	return doc, nil
 }
 
+func wrapReadErr(op string, callerPinned bool, err error) error {
+	if callerPinned && (errors.Is(err, store.ErrCompacted) || errors.Is(err, store.ErrFutureRev)) {
+		return fmt.Errorf("%s: %w", op, err)
+	}
+	return fmt.Errorf("%w: %s: %w", ErrReadFailed, op, err)
+}
+
 func (o *Objects) readStored(ctx context.Context, obj keyspace.Object, key string, atRev store.Rev) (lkal.Record, store.Rev, store.Rev, error) {
 	kv, snapRev, err := o.st.Get(ctx, key, atRev)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return lkal.Record{}, 0, snapRev, fmt.Errorf("%w: %s", ErrNotFound, key)
 		}
-		return lkal.Record{}, 0, 0, fmt.Errorf("get %s: %w", key, err)
+		return lkal.Record{}, 0, 0, wrapReadErr("get "+key, atRev > 0, err)
 	}
 	doc, err := decodeStored(obj, key, kv.Value)
 	if err != nil {
@@ -229,13 +238,13 @@ func (o *Objects) readStored(ctx context.Context, obj keyspace.Object, key strin
 	return doc, kv.ModRev, snapRev, nil
 }
 
-func (o *Objects) readOwnership(ctx context.Context, ownKey string, stored lkal.Record, atRev store.Rev) (ownership.State, store.Rev, []byte, error) {
+func (o *Objects) readOwnership(ctx context.Context, ownKey string, stored lkal.Record, atRev store.Rev, callerPinned bool) (ownership.State, store.Rev, []byte, error) {
 	kv, _, err := o.st.Get(ctx, ownKey, atRev)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
 			return ownership.State{}, 0, nil, fmt.Errorf("%w: %s: missing ownership record", ErrCorrupt, ownKey)
 		}
-		return ownership.State{}, 0, nil, fmt.Errorf("get %s: %w", ownKey, err)
+		return ownership.State{}, 0, nil, wrapReadErr("get "+ownKey, callerPinned, err)
 	}
 	st, err := ownership.Decode(kv.Value, stored)
 	if err != nil {
@@ -323,7 +332,7 @@ func (o *Objects) readTargets(ctx context.Context, targets []keyspace.Object) (m
 				infos[target] = targetInfo{key: key, state: targetAbsent}
 				continue
 			}
-			return nil, fmt.Errorf("get target %s: %w", key, err)
+			return nil, fmt.Errorf("%w: get target %s: %w", ErrReadFailed, key, err)
 		}
 		doc, err := decodeStored(target, key, kv.Value)
 		if err != nil {
@@ -527,6 +536,9 @@ func (o *Objects) Create(ctx context.Context, principal refs.Principal, candidat
 	if err != nil {
 		return lkal.Record{}, err
 	}
+	if err := ks.validateMeta(doc); err != nil {
+		return lkal.Record{}, err
+	}
 	if err := ks.validateSpec(doc); err != nil {
 		return lkal.Record{}, err
 	}
@@ -548,16 +560,19 @@ func (o *Objects) Create(ctx context.Context, principal refs.Principal, candidat
 	if err != nil {
 		return lkal.Record{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return lkal.Record{}, fmt.Errorf("%w: create %s: %w", ErrReadFailed, key, err)
+	}
 	ok, rev, err := o.st.Txn(ctx, cmps, ops)
 	if err != nil {
-		return lkal.Record{}, mapOwnershipTxnErr("create "+key, err)
+		return lkal.Record{}, mapTxnErr("create "+key, err)
 	}
 	if !ok {
 		if _, _, getErr := o.st.Get(ctx, key, 0); getErr != nil {
 			if errors.Is(getErr, store.ErrNotFound) {
-				return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+				return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 			}
-			return lkal.Record{}, fmt.Errorf("create %s: %w", key, getErr)
+			return lkal.Record{}, fmt.Errorf("%w: create %s: %w", ErrReadFailed, key, getErr)
 		}
 		return lkal.Record{}, fmt.Errorf("%w: %s", ErrExists, key)
 	}
@@ -612,22 +627,23 @@ func (o *Objects) List(ctx context.Context, group, kind string, opts ListOptions
 		rev  store.Rev
 		cont string
 	)
+	callerPinned := opts.AtRev > 0
 	if opts.Limit > 0 {
 		kvs, rev, cont, err = o.st.Range(ctx, prefix, opts.AtRev, opts.Limit, opts.Continue)
 		if err != nil {
-			return ListResult{}, fmt.Errorf("list %s: %w", prefix, err)
+			return ListResult{}, wrapReadErr("list "+prefix, callerPinned, err)
 		}
 	} else {
 		page, snapRev, nextCont, err := o.st.Range(ctx, prefix, opts.AtRev, defaultListPageSize, opts.Continue)
 		if err != nil {
-			return ListResult{}, fmt.Errorf("list %s: %w", prefix, err)
+			return ListResult{}, wrapReadErr("list "+prefix, callerPinned, err)
 		}
 		rev = snapRev
 		kvs = append(kvs, page...)
 		for nextCont != "" {
 			page, _, nextCont, err = o.st.Range(ctx, prefix, rev, defaultListPageSize, nextCont)
 			if err != nil {
-				return ListResult{}, fmt.Errorf("list %s: %w", prefix, err)
+				return ListResult{}, wrapReadErr("list "+prefix, callerPinned, err)
 			}
 			kvs = append(kvs, page...)
 		}
@@ -686,7 +702,7 @@ func (o *Objects) Update(ctx context.Context, principal refs.Principal, candidat
 	if _, err := refs.DeleteDelta(old); err != nil {
 		return lkal.Record{}, err
 	}
-	oldOwn, ownModRev, oldOwnRaw, err := o.readOwnership(ctx, ownKey, old, snapRev)
+	oldOwn, ownModRev, oldOwnRaw, err := o.readOwnership(ctx, ownKey, old, snapRev, false)
 	if err != nil {
 		return lkal.Record{}, err
 	}
@@ -731,12 +747,15 @@ func (o *Objects) Update(ctx context.Context, principal refs.Principal, candidat
 	if err != nil {
 		return lkal.Record{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return lkal.Record{}, fmt.Errorf("%w: update %s: %w", ErrReadFailed, key, err)
+	}
 	ok, newRev, err := o.st.Txn(ctx, cmps, ops)
 	if err != nil {
-		return lkal.Record{}, mapOwnershipTxnErr("update "+key, err)
+		return lkal.Record{}, mapTxnErr("update "+key, err)
 	}
 	if !ok {
-		return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+		return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 	}
 	outRev := modRev
 	if envChanged {
@@ -792,12 +811,15 @@ func (o *Objects) UpdateStatus(ctx context.Context, candidate lkal.Record) (lkal
 	if err != nil {
 		return lkal.Record{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return lkal.Record{}, fmt.Errorf("%w: update %s: %w", ErrReadFailed, key, err)
+	}
 	ok, newRev, err := o.st.Txn(ctx, cmps, ops)
 	if err != nil {
-		return lkal.Record{}, fmt.Errorf("update %s: %w", key, err)
+		return lkal.Record{}, mapTxnErr("update "+key, err)
 	}
 	if !ok {
-		return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+		return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 	}
 	return envelope.WithRevision(next, int64(newRev)), nil
 }
@@ -837,7 +859,7 @@ func (o *Objects) Patch(ctx context.Context, principal refs.Principal, obj keysp
 	if _, err := refs.DeleteDelta(old); err != nil {
 		return lkal.Record{}, err
 	}
-	oldOwn, ownModRev, oldOwnRaw, err := o.readOwnership(ctx, ownKey, old, snapRev)
+	oldOwn, ownModRev, oldOwnRaw, err := o.readOwnership(ctx, ownKey, old, snapRev, false)
 	if err != nil {
 		return lkal.Record{}, err
 	}
@@ -890,12 +912,15 @@ func (o *Objects) Patch(ctx context.Context, principal refs.Principal, obj keysp
 	if err != nil {
 		return lkal.Record{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return lkal.Record{}, fmt.Errorf("%w: patch %s: %w", ErrReadFailed, key, err)
+	}
 	ok, newRev, err := o.st.Txn(ctx, cmps, storeOps)
 	if err != nil {
-		return lkal.Record{}, mapOwnershipTxnErr("patch "+key, err)
+		return lkal.Record{}, mapTxnErr("patch "+key, err)
 	}
 	if !ok {
-		return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+		return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 	}
 	outRev := modRev
 	if envChanged {
@@ -960,12 +985,15 @@ func (o *Objects) PatchStatus(ctx context.Context, obj keyspace.Object, ops []pa
 	if err != nil {
 		return lkal.Record{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return lkal.Record{}, fmt.Errorf("%w: patch %s: %w", ErrReadFailed, key, err)
+	}
 	ok, newRev, err := o.st.Txn(ctx, cmps, storeOps)
 	if err != nil {
-		return lkal.Record{}, fmt.Errorf("patch %s: %w", key, err)
+		return lkal.Record{}, mapTxnErr("patch "+key, err)
 	}
 	if !ok {
-		return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+		return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 	}
 	return envelope.WithRevision(next, int64(newRev)), nil
 }
@@ -974,6 +1002,26 @@ func (o *Objects) PatchStatus(ctx context.Context, obj keyspace.Object, ops []pa
 type ApplyOptions struct {
 	Expect           string
 	ExpectedOwnerRev store.Rev
+	CreateOnly       bool
+}
+
+func hasMetaRevision(doc lkal.Record) bool {
+	for _, f := range doc.Fields {
+		if f.Key != "meta" {
+			continue
+		}
+		meta, ok := f.Value.(lkal.Record)
+		if !ok {
+			return false
+		}
+		for _, mf := range meta.Fields {
+			if mf.Key == "revision" {
+				return true
+			}
+		}
+		return false
+	}
+	return false
 }
 
 // ApplyResult holds the updated object envelope, ownerRevision, creation flag, and non-blocking notices.
@@ -993,6 +1041,20 @@ func (o *Objects) Apply(ctx context.Context, principal refs.Principal, declarati
 			Detail: "ownerRevision must be >= 0",
 		}
 	}
+	if opts.CreateOnly && opts.Expect != "" {
+		return ApplyResult{}, &ownership.Error{
+			Code:   ownership.CodeInvalidInput,
+			Path:   "createOnly",
+			Detail: "createOnly cannot be combined with expect",
+		}
+	}
+	if opts.CreateOnly && opts.ExpectedOwnerRev != 0 {
+		return ApplyResult{}, &ownership.Error{
+			Code:   ownership.CodeInvalidInput,
+			Path:   "createOnly",
+			Detail: "createOnly cannot be combined with ownerRevision",
+		}
+	}
 	obj, err := envelope.Object(declaration)
 	if err != nil {
 		return ApplyResult{}, err
@@ -1009,6 +1071,13 @@ func (o *Objects) Apply(ctx context.Context, principal refs.Principal, declarati
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	if opts.CreateOnly && hasMetaRevision(canonical) {
+		return ApplyResult{}, &ownership.Error{
+			Code:   ownership.CodeInvalidInput,
+			Path:   "createOnly",
+			Detail: "createOnly cannot be combined with meta/revision",
+		}
+	}
 	ks, err := o.lookupKindSchema(obj)
 	if err != nil {
 		return ApplyResult{}, err
@@ -1021,15 +1090,36 @@ func (o *Objects) Apply(ctx context.Context, principal refs.Principal, declarati
 	old, oModRev, snapRev, err := o.readStored(ctx, obj, key, 0)
 	if err != nil {
 		if errors.Is(err, ErrNotFound) {
+			if hasMetaRevision(canonical) {
+				return ApplyResult{}, &envelope.Error{
+					Kind:   envelope.ErrConflict,
+					Path:   RevisionPath,
+					Detail: "object does not exist for requested revision",
+				}
+			}
 			return o.applyCreate(ctx, principal, obj, key, ownKey, ks, actor, sc, canonical, opts)
 		}
 		return ApplyResult{}, err
+	}
+	if opts.CreateOnly {
+		return ApplyResult{}, &envelope.Error{
+			Kind:   envelope.ErrConflict,
+			Path:   RevisionPath,
+			Detail: "object already exists",
+		}
 	}
 	return o.applyExisting(ctx, principal, obj, key, ownKey, ks, actor, sc, old, oModRev, snapRev, canonical, opts, ownership.ModeApply)
 }
 
 // Prune conservatively deletes only the caller's retired Origin=Created leaves under EntranceSpec.
 func (o *Objects) Prune(ctx context.Context, principal refs.Principal, declaration lkal.Record, opts ApplyOptions) (ApplyResult, error) {
+	if opts.CreateOnly {
+		return ApplyResult{}, &ownership.Error{
+			Code:   ownership.CodeInvalidInput,
+			Path:   "createOnly",
+			Detail: "createOnly is not supported on prune",
+		}
+	}
 	if opts.ExpectedOwnerRev < 0 {
 		return ApplyResult{}, &ownership.Error{
 			Code:   ownership.CodeInvalidInput,
@@ -1064,6 +1154,13 @@ func (o *Objects) Prune(ctx context.Context, principal refs.Principal, declarati
 
 	old, oModRev, snapRev, err := o.readStored(ctx, obj, key, 0)
 	if err != nil {
+		if errors.Is(err, ErrNotFound) && hasMetaRevision(canonical) {
+			return ApplyResult{}, &envelope.Error{
+				Kind:   envelope.ErrConflict,
+				Path:   RevisionPath,
+				Detail: "object does not exist for requested revision",
+			}
+		}
 		return ApplyResult{}, err
 	}
 	return o.applyExisting(ctx, principal, obj, key, ownKey, ks, actor, sc, old, oModRev, snapRev, canonical, opts, ownership.ModePrune)
@@ -1121,6 +1218,9 @@ func (o *Objects) applyCreate(
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	if err := ks.validateMeta(doc); err != nil {
+		return ApplyResult{}, err
+	}
 	if err := ks.validateSpec(doc); err != nil {
 		return ApplyResult{}, err
 	}
@@ -1142,12 +1242,15 @@ func (o *Objects) applyCreate(
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return ApplyResult{}, fmt.Errorf("%w: apply %s: %w", ErrReadFailed, key, err)
+	}
 	ok, rev, err := o.st.Txn(ctx, cmps, ops)
 	if err != nil {
-		return ApplyResult{}, mapOwnershipTxnErr("apply "+key, err)
+		return ApplyResult{}, mapTxnErr("apply "+key, err)
 	}
 	if !ok {
-		return ApplyResult{}, &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+		return ApplyResult{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 	}
 	return ApplyResult{
 		Object:        envelope.WithRevision(doc, int64(rev)),
@@ -1177,7 +1280,7 @@ func (o *Objects) applyExisting(
 	if _, err := envelope.Update(old, int64(oModRev), canonical); err != nil {
 		return ApplyResult{}, err
 	}
-	oldOwn, ownModRev, oldOwnRaw, err := o.readOwnership(ctx, ownKey, old, snapRev)
+	oldOwn, ownModRev, oldOwnRaw, err := o.readOwnership(ctx, ownKey, old, snapRev, false)
 	if err != nil {
 		return ApplyResult{}, err
 	}
@@ -1249,12 +1352,15 @@ func (o *Objects) applyExisting(
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	if err := ctx.Err(); err != nil {
+		return ApplyResult{}, fmt.Errorf("%w: %s %s: %w", ErrReadFailed, mode.String(), key, err)
+	}
 	ok, newRev, err := o.st.Txn(ctx, cmps, ops)
 	if err != nil {
-		return ApplyResult{}, mapOwnershipTxnErr(mode.String()+" "+key, err)
+		return ApplyResult{}, mapTxnErr(mode.String()+" "+key, err)
 	}
 	if !ok {
-		return ApplyResult{}, &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+		return ApplyResult{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 	}
 	outRev := oModRev
 	if envChanged {
@@ -1289,7 +1395,7 @@ func (o *Objects) Explain(ctx context.Context, obj keyspace.Object, atRev store.
 	if err != nil {
 		return ownership.Explanation{}, err
 	}
-	st, ownModRev, _, err := o.readOwnership(ctx, ownKey, doc, snapRev)
+	st, ownModRev, _, err := o.readOwnership(ctx, ownKey, doc, snapRev, atRev > 0)
 	if err != nil {
 		return ownership.Explanation{}, err
 	}
@@ -1350,7 +1456,7 @@ func (o *Objects) runResolve(ctx context.Context, principal refs.Principal, obj 
 	if err != nil {
 		return ResolveResult{}, err
 	}
-	oldOwn, ownModRev, oldOwnRaw, err := o.readOwnership(ctx, ownKey, doc, snapRev)
+	oldOwn, ownModRev, oldOwnRaw, err := o.readOwnership(ctx, ownKey, doc, snapRev, false)
 	if err != nil {
 		return ResolveResult{}, err
 	}
@@ -1387,16 +1493,23 @@ func (o *Objects) runResolve(ctx context.Context, principal refs.Principal, obj 
 			{Key: ownKey, Op: store.CmpEqual, ModRev: ownModRev},
 		}
 		ops := []store.Op{{Type: store.OpPut, Key: ownKey, Value: nextOwnRaw}}
+		if err := ctx.Err(); err != nil {
+			opName := "release " + key
+			if isAdopt {
+				opName = "adopt " + key
+			}
+			return ResolveResult{}, fmt.Errorf("%w: %s: %w", ErrReadFailed, opName, err)
+		}
 		ok, newRev, err := o.st.Txn(ctx, cmps, ops)
 		if err != nil {
 			opName := "release " + key
 			if isAdopt {
 				opName = "adopt " + key
 			}
-			return ResolveResult{}, mapOwnershipTxnErr(opName, err)
+			return ResolveResult{}, mapTxnErr(opName, err)
 		}
 		if !ok {
-			return ResolveResult{}, &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+			return ResolveResult{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 		}
 		finalOwnRev = newRev
 	}
@@ -1410,19 +1523,22 @@ func (o *Objects) runResolve(ctx context.Context, principal refs.Principal, obj 
 	}, nil
 }
 
-func mapOwnershipTxnErr(op string, err error) error {
-	if errors.Is(err, context.DeadlineExceeded) {
-		return &ownership.Error{
-			Code:   ownership.CodeIndeterminateOutcome,
-			Detail: "indeterminate transaction outcome",
-			Diagnostics: []ownership.Diagnostic{{
-				Code:       ownership.CodeIndeterminateOutcome,
-				Reason:     "indeterminate transaction outcome",
-				NextAction: "re-read object and ownership state via explain before retrying",
-			}},
-		}
+func mapTxnErr(op string, err error) error {
+	if errors.Is(err, store.ErrTooLarge) ||
+		errors.Is(err, store.ErrInvalidArgument) ||
+		errors.Is(err, tenant.ErrFenced) {
+		return fmt.Errorf("%s: %w", op, err)
 	}
-	return fmt.Errorf("%s: %w", op, err)
+	return &ownership.Error{
+		Code:   ownership.CodeIndeterminateOutcome,
+		Detail: "indeterminate transaction outcome",
+		Diagnostics: []ownership.Diagnostic{{
+			Code:       ownership.CodeIndeterminateOutcome,
+			Reason:     "indeterminate transaction outcome",
+			NextAction: "re-read object and ownership state via explain before retrying",
+		}},
+		Cause: err,
+	}
 }
 
 func asMalformedPatchErr(err error) error {
@@ -1450,7 +1566,7 @@ func (o *Objects) Delete(ctx context.Context, obj keyspace.Object, rev int64) er
 		if errors.Is(err, store.ErrNotFound) {
 			return fmt.Errorf("%w: %s", ErrNotFound, key)
 		}
-		return fmt.Errorf("delete %s: %w", key, err)
+		return fmt.Errorf("%w: delete %s: %w", ErrReadFailed, key, err)
 	}
 	if rev != 0 && rev != int64(kv.ModRev) {
 		return &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "revision mismatch"}
@@ -1478,12 +1594,15 @@ func (o *Objects) deleteWithDelta(ctx context.Context, obj keyspace.Object, key,
 		}
 		ops = append(ops, store.Op{Type: store.OpDelete, Key: brKey})
 	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: delete %s: %w", ErrReadFailed, key, err)
+	}
 	ok, _, err := o.st.Txn(ctx, []store.Cmp{bodyCmp}, ops)
 	if err != nil {
-		return fmt.Errorf("delete %s: %w", key, err)
+		return mapTxnErr("delete "+key, err)
 	}
 	if !ok {
-		return &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+		return &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 	}
 	return nil
 }
@@ -1495,7 +1614,7 @@ func (o *Objects) deleteScanningBackRefs(ctx context.Context, obj keyspace.Objec
 	for {
 		kvs, rev, next, err := o.st.Range(ctx, keyspace.BackRefsPrefix, snapRev, deleteBackRefBatch, cont)
 		if err != nil {
-			return fmt.Errorf("delete %s: %w", key, err)
+			return fmt.Errorf("%w: delete %s: %w", ErrReadFailed, key, err)
 		}
 		if snapRev == 0 {
 			snapRev = rev
@@ -1512,6 +1631,9 @@ func (o *Objects) deleteScanningBackRefs(ctx context.Context, obj keyspace.Objec
 		cont = next
 	}
 
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("%w: delete %s: %w", ErrReadFailed, key, err)
+	}
 	cmps := []store.Cmp{bodyCmp}
 	batchSize := deleteBackRefBatch
 	for len(refKeys) > 0 {
@@ -1526,10 +1648,10 @@ func (o *Objects) deleteScanningBackRefs(ctx context.Context, obj keyspace.Objec
 				batchSize = n / 2
 				continue
 			}
-			return fmt.Errorf("delete %s: %w", key, err)
+			return mapTxnErr("delete "+key, err)
 		}
 		if !ok {
-			return &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+			return &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 		}
 		refKeys = refKeys[n:]
 	}
@@ -1539,10 +1661,10 @@ func (o *Objects) deleteScanningBackRefs(ctx context.Context, obj keyspace.Objec
 		{Type: store.OpDelete, Key: ownKey},
 	})
 	if err != nil {
-		return fmt.Errorf("delete %s: %w", key, err)
+		return mapTxnErr("delete "+key, err)
 	}
 	if !ok {
-		return &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "concurrent modification"}
+		return &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 	}
 	return nil
 }

@@ -559,7 +559,7 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 			out, err = client.CheckThenApply(ctx, "acme", uObj, nil, func(_ *lkal.Record) (lkal.Record, bool, error) {
 				return unitSpecV2, true, nil
 			})
-			if !errors.Is(err, controller.ErrConflictBudgetExhausted) || out.Attempts != controller.DefaultMaxImmediateRetries+1 {
+			if !errors.Is(err, controller.ErrConflictBudgetExhausted) || out.Attempts != 6 {
 				t.Fatalf("exhausted RoC = (attempts=%d, err=%v), want ErrConflictBudgetExhausted after 6 attempts", out.Attempts, err)
 			}
 			var wireErr *wire.Error

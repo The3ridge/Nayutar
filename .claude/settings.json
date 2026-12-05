@@ -54,8 +54,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/agent-harness/harness_selfcheck.py\" --hook",
-            "timeout": 30
+            "command": "\"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness\" claude-hook session-start || echo 'agent_harness_selfcheck_FAILED: the harness launcher could not run'",
+            "timeout": 120
           }
         ]
       }
@@ -66,8 +66,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/agent-harness/guard_push_commands.py\"",
-            "timeout": 10,
+            "command": "\"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness\" claude-hook pre-shell || echo '{\"hookSpecificOutput\":{\"hookEventName\":\"PreToolUse\",\"permissionDecision\":\"deny\",\"permissionDecisionReason\":\"BLOCKED: the harness launcher could not run, so the hook fails closed\"}}'",
+            "timeout": 30,
             "onFailure": "block"
           }
         ]
@@ -77,8 +77,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/agent-harness/guard_protected_paths.py\"",
-            "timeout": 10,
+            "command": "\"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness\" claude-hook pre-edit || exit 2",
+            "timeout": 30,
             "onFailure": "block"
           }
         ]
@@ -90,8 +90,8 @@
         "hooks": [
           {
             "type": "command",
-            "command": "python3 \"$CLAUDE_PROJECT_DIR/scripts/agent-harness/post_edit_checks.py\"",
-            "timeout": 30
+            "command": "\"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness\" claude-hook post-edit || exit 2",
+            "timeout": 60
           }
         ]
       }

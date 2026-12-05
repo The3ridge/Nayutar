@@ -15,9 +15,11 @@ import (
 )
 
 // KindSchema is a compiled LKAL v0.2 schema for one resource kind, holding its
-// spec completion/validation schema, status validation schema, and derived reference rules.
+// optional creation-time meta validation schema, spec completion/validation schema,
+// status validation schema, and derived reference rules.
 type KindSchema struct {
 	raw          *schema.Schema
+	metaSchema   *schema.Schema
 	specSchema   *schema.Schema
 	statusSchema *schema.Schema
 	refRules     []refs.Rule
@@ -81,6 +83,8 @@ func CompileKindSchemaFile(f *lkal.File) (*KindSchema, error) {
 
 	rootFields, hasRootFields := findRecordField(rootRec, "field")
 	var (
+		hasMeta        bool
+		metaFieldRec   lkal.Record
 		hasSpec        bool
 		specFieldRec   lkal.Record
 		hasStatus      bool
@@ -94,6 +98,8 @@ func CompileKindSchemaFile(f *lkal.File) (*KindSchema, error) {
 				if hasFieldKey(fRec, "default") {
 					return nil, errors.New("resource: schema meta cannot declare default")
 				}
+				hasMeta = true
+				metaFieldRec = fRec
 				resolved := derefTypeSpec(fRec, defs)
 				if enumFieldValue(resolved, "type") != "record" {
 					return nil, errors.New("resource: schema meta must have type .record")
@@ -138,6 +144,13 @@ func CompileKindSchemaFile(f *lkal.File) (*KindSchema, error) {
 		}
 	}
 
+	var metaSchema *schema.Schema
+	if hasMeta {
+		metaSchema, err = buildMetaSubschema(data, metaFieldRec)
+		if err != nil {
+			return nil, err
+		}
+	}
 	specSchema, err := buildSpecSubschema(data, hasSpec, specFieldRec)
 	if err != nil {
 		return nil, err
@@ -152,6 +165,7 @@ func CompileKindSchemaFile(f *lkal.File) (*KindSchema, error) {
 
 	return &KindSchema{
 		raw:          baseSchema,
+		metaSchema:   metaSchema,
 		specSchema:   specSchema,
 		statusSchema: statusSchema,
 		refRules:     rules,
@@ -213,6 +227,20 @@ func (k *KindSchema) completeCandidate(cand lkal.Record) (lkal.Record, error) {
 		outFields = append(outFields, lkal.Field{Key: "spec", Value: completedSpec})
 	}
 	return lkal.Record{Fields: outFields}, nil
+}
+
+func (k *KindSchema) validateMeta(doc lkal.Record) error {
+	if k.metaSchema == nil {
+		return nil
+	}
+	var wrapper lkal.Record
+	if metaVal, ok := findValue(doc, "meta"); ok {
+		wrapper = lkal.Record{Fields: []lkal.Field{{Key: "meta", Value: metaVal}}}
+	}
+	if err := k.metaSchema.ValidateValue(wrapper); err != nil {
+		return toMalformedEnvelopeErr(err)
+	}
+	return nil
 }
 
 func (k *KindSchema) validateSpec(doc lkal.Record) error {
@@ -590,6 +618,28 @@ func typeAllows(rec lkal.Record, want string) bool {
 		}
 	}
 	return false
+}
+
+func buildMetaSubschema(data lkal.Record, metaFieldRec lkal.Record) (*schema.Schema, error) {
+	docFields := []lkal.Field{
+		{Key: "lkal-schema", Value: lkal.String("0.2")},
+	}
+	if defRec, ok := findRecordField(data, "def"); ok {
+		docFields = append(docFields, lkal.Field{Key: "def", Value: defRec})
+	}
+	docFields = append(docFields, lkal.Field{
+		Key: "root",
+		Value: lkal.Record{
+			Fields: []lkal.Field{
+				{Key: "field", Value: lkal.Record{
+					Fields: []lkal.Field{
+						{Key: "meta", Value: metaFieldRec},
+					},
+				}},
+			},
+		},
+	})
+	return compileSchemaRecord("meta.schema.lkal", lkal.Record{Fields: docFields})
 }
 
 // buildSpecSubschema compiles an internal schema rooted at { field "spec" { ... } } with .ref

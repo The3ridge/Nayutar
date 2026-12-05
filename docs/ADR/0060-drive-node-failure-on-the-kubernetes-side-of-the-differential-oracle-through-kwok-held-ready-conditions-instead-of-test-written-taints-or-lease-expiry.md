@@ -1,6 +1,6 @@
 ---
 title: Kubernetes 側のノード故障を、テストが書く taint や Lease の失効ではなく、KWOK が保持する Ready 条件で駆動する
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0018", "0041", "0048"]
 ---

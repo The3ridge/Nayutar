@@ -2,6 +2,7 @@ package controller
 
 import (
 	"fmt"
+	"strings"
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
@@ -94,6 +95,11 @@ func ReconcilePlacement(snap PlacementSnapshot) ([]Action, error) {
 			wantEvicted = work.Condition{State: "false", Reason: "Healthy"}
 			hasEvicted = true
 		}
+	}
+
+	if failReasons := normalizeFailureReasons(snap.SpecFailureReasons); len(failReasons) > 0 {
+		wantScheduled = work.Condition{State: "false", Reason: strings.Join(failReasons, ",")}
+		hasEvicted = false
 	}
 
 	var statusOps []patch.Op

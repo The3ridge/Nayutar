@@ -152,10 +152,49 @@ type ControllerScope struct {
 	Tenants         []string
 	ReadOnlySys     []SysResource
 	PrimaryKinds    []GroupKind
+	RefSourceKinds  []GroupKind
 	Writes          []WritePerm
 	OwnershipScopes map[GroupKind]ownership.Scope
 	StatusPrefixes  map[GroupKind][]ownership.Path
 	Bindings        BindingChecker
+}
+
+// Clone returns a deep copy of s so caller mutations cannot affect a stored scope.
+func (s ControllerScope) Clone() ControllerScope {
+	out := ControllerScope{
+		Name:           s.Name,
+		Tenants:        slices.Clone(s.Tenants),
+		ReadOnlySys:    slices.Clone(s.ReadOnlySys),
+		PrimaryKinds:   slices.Clone(s.PrimaryKinds),
+		RefSourceKinds: slices.Clone(s.RefSourceKinds),
+		Writes:         slices.Clone(s.Writes),
+		Bindings:       s.Bindings,
+	}
+	if s.OwnershipScopes != nil {
+		out.OwnershipScopes = make(map[GroupKind]ownership.Scope, len(s.OwnershipScopes))
+		for k, v := range s.OwnershipScopes {
+			if cloned, err := ownership.NewScope(v.Rules()...); err == nil {
+				out.OwnershipScopes[k] = cloned
+			} else {
+				out.OwnershipScopes[k] = v
+			}
+		}
+	}
+	if s.StatusPrefixes != nil {
+		out.StatusPrefixes = make(map[GroupKind][]ownership.Path, len(s.StatusPrefixes))
+		for k, paths := range s.StatusPrefixes {
+			if paths == nil {
+				out.StatusPrefixes[k] = nil
+				continue
+			}
+			cp := make([]ownership.Path, len(paths))
+			for i, p := range paths {
+				cp[i] = slices.Clone(p)
+			}
+			out.StatusPrefixes[k] = cp
+		}
+	}
+	return out
 }
 
 // InScope enforces all four ADR 0038 Decision 2 boundaries fail-closed, returning ErrOutOfScope on any violation.
@@ -328,6 +367,38 @@ func bindingAllows(scope ControllerScope, req Request) bool {
 	return checker.AllowBinding(scope.Name, req)
 }
 
+func checkRefReadPreflight(scope ControllerScope, req Request, source keyspace.Object) error {
+	if err := keyspace.ValidateTenant(req.Tenant); err != nil {
+		return fmt.Errorf("%w: invalid tenant %q: %v", ErrOutOfScope, req.Tenant, err)
+	}
+	inTenant := slices.Contains(scope.Tenants, req.Tenant)
+	if !inTenant {
+		if req.Verb.IsRead() && req.IdentityHash != "" && bindingAllows(scope, req) {
+			return validateReadObjectIdentity(req)
+		}
+		return fmt.Errorf("%w: tenant %q outside controller %q scope", ErrOutOfScope, req.Tenant, scope.Name)
+	}
+	if err := validateReadObjectIdentity(req); err != nil {
+		return err
+	}
+	if err := validateReadObjectIdentity(Request{
+		Tenant:   req.Tenant,
+		Object:   source,
+		Entrance: EntranceNone,
+		Verb:     VerbGet,
+	}); err != nil {
+		return err
+	}
+	if req.IdentityHash != "" && bindingAllows(scope, req) {
+		return nil
+	}
+	srcGK := GroupKind{Group: source.Group, Kind: source.Kind}
+	if !slices.Contains(scope.PrimaryKinds, srcGK) || !slices.Contains(scope.RefSourceKinds, srcGK) {
+		return fmt.Errorf("%w: RefProof source kind %s/%s is not an allowed ref source kind of controller %q", ErrOutOfScope, srcGK.Group, srcGK.Kind, scope.Name)
+	}
+	return nil
+}
+
 func checkRefProof(scope ControllerScope, target keyspace.Object, proof *RefProof) error {
 	if proof == nil {
 		return fmt.Errorf("%w: reading non-primary object %s/%s/%s requires RefProof", ErrOutOfScope, target.Group, target.Kind, target.Name)
@@ -337,8 +408,8 @@ func checkRefProof(scope ControllerScope, target keyspace.Object, proof *RefProo
 			ErrOutOfScope, target.Group, target.Kind, target.Name, proof.Source.Group, proof.Source.Kind, proof.Source.Name)
 	}
 	srcGK := GroupKind{Group: proof.Source.Group, Kind: proof.Source.Kind}
-	if !slices.Contains(scope.PrimaryKinds, srcGK) {
-		return fmt.Errorf("%w: RefProof source kind %s/%s is not a primary kind of controller %q", ErrOutOfScope, srcGK.Group, srcGK.Kind, scope.Name)
+	if !slices.Contains(scope.PrimaryKinds, srcGK) || !slices.Contains(scope.RefSourceKinds, srcGK) {
+		return fmt.Errorf("%w: RefProof source kind %s/%s is not an allowed ref source kind of controller %q", ErrOutOfScope, srcGK.Group, srcGK.Kind, scope.Name)
 	}
 	docObj, err := envelope.Object(proof.SourceDoc)
 	if err != nil || docObj != proof.Source {
@@ -481,9 +552,10 @@ func WorkloadControllerScope(tenants ...string) ControllerScope {
 	unitGK := GroupKind{Group: work.GroupWork, Kind: work.KindUnit}
 	wlGK := GroupKind{Group: work.GroupWork, Kind: work.KindWorkload}
 	return ControllerScope{
-		Name:         "workload",
-		Tenants:      slices.Clone(tenants),
-		PrimaryKinds: []GroupKind{wlGK, unitGK},
+		Name:           "workload",
+		Tenants:        slices.Clone(tenants),
+		PrimaryKinds:   []GroupKind{wlGK, unitGK},
+		RefSourceKinds: []GroupKind{wlGK},
 		Writes: []WritePerm{
 			{Group: work.GroupWork, Kind: work.KindWorkload, Entrance: EntranceStatus, Verb: VerbUpdateStatus},
 			{Group: work.GroupWork, Kind: work.KindWorkload, Entrance: EntranceStatus, Verb: VerbPatchStatus},

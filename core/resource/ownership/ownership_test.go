@@ -2,7 +2,9 @@ package ownership_test
 
 import (
 	"bytes"
+	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -780,5 +782,57 @@ func TestCheckImperativeRetiredSelfOwnedAndCorruptTrieDecode(t *testing.T) {
 		if _, err := ownership.Decode([]byte(tc.raw), docNested); !errors.Is(err, ownership.ErrInvalidInput) {
 			t.Fatalf("Decode(%s) = %v, want K101", tc.name, err)
 		}
+	}
+}
+
+func TestErrorCauseAndUnwrap(t *testing.T) {
+	var nilErr *ownership.Error
+	if nilErr.Error() != "<nil>" || nilErr.Unwrap() != nil {
+		t.Fatalf("nil *Error = (%q, %v)", nilErr.Error(), nilErr.Unwrap())
+	}
+
+	noCause := &ownership.Error{
+		Code:   ownership.CodeIndeterminateOutcome,
+		Detail: "indeterminate transaction outcome",
+	}
+	if got := noCause.Error(); got != "ownership: K502: indeterminate transaction outcome" {
+		t.Fatalf("Error() = %q", got)
+	}
+	if !errors.Is(noCause, ownership.ErrIndeterminateOutcome) {
+		t.Fatal("expected errors.Is(noCause, ErrIndeterminateOutcome) == true")
+	}
+	if errors.Is(noCause, context.DeadlineExceeded) {
+		t.Fatal("expected errors.Is(noCause, DeadlineExceeded) == false")
+	}
+	if u := noCause.Unwrap(); len(u) != 1 || u[0] != ownership.ErrIndeterminateOutcome {
+		t.Fatalf("Unwrap(noCause) = %v, want [ErrIndeterminateOutcome]", u)
+	}
+
+	wrappedCause := fmt.Errorf("txn failed: %w", context.DeadlineExceeded)
+	withCause := &ownership.Error{
+		Code:   ownership.CodeIndeterminateOutcome,
+		Detail: "indeterminate transaction outcome",
+		Cause:  wrappedCause,
+	}
+	if got := withCause.Error(); got != "ownership: K502: indeterminate transaction outcome" {
+		t.Fatalf("Error() with cause = %q", got)
+	}
+	if !errors.Is(withCause, ownership.ErrIndeterminateOutcome) {
+		t.Fatal("expected errors.Is(withCause, ErrIndeterminateOutcome) == true")
+	}
+	if !errors.Is(withCause, context.DeadlineExceeded) {
+		t.Fatal("expected errors.Is(withCause, DeadlineExceeded) == true")
+	}
+	if u := withCause.Unwrap(); len(u) != 2 || u[0] != ownership.ErrIndeterminateOutcome || u[1] != wrappedCause {
+		t.Fatalf("Unwrap(withCause) = %v, want [ErrIndeterminateOutcome, cause]", u)
+	}
+
+	unknownNoCause := &ownership.Error{Code: ownership.Code("K999")}
+	if u := unknownNoCause.Unwrap(); u != nil {
+		t.Fatalf("Unwrap(unknownNoCause) = %v, want nil", u)
+	}
+	unknownWithCause := &ownership.Error{Code: ownership.Code("K999"), Cause: wrappedCause}
+	if !errors.Is(unknownWithCause, context.DeadlineExceeded) {
+		t.Fatal("expected unknown code with cause to unwrap cause")
 	}
 }

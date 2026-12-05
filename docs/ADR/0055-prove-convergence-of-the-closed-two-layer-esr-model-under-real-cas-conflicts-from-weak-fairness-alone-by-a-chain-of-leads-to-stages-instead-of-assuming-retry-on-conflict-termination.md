@@ -1,6 +1,6 @@
 ---
 title: 閉じた 2 層 ESR モデルの収束を、RoC の終了も CAS 成功への公平性も仮定せず、弱公平性だけから leadsTo の段の連鎖で証明する
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0039", "0046", "0053", "0054", "0057", "0067", "0072"]
 ---

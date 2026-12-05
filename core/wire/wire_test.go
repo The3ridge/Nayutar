@@ -238,6 +238,7 @@ type testEnv struct {
 
 type envOpts struct {
 	root          store.Store
+	schemas       resource.Schemas
 	useTLS        bool
 	cacheCfg      watchcache.Config
 	authFn        func(*http.Request) (refs.Principal, error)
@@ -277,10 +278,14 @@ func startTestEnv(t *testing.T, opts envOpts) *testEnv {
 	t.Cleanup(caches.Close)
 
 	clk := &fixedClock{t: time.Date(2026, 6, 1, 12, 0, 0, 0, time.UTC)}
+	schemas := opts.schemas
+	if schemas == nil {
+		schemas = testSchemas(t)
+	}
 	h, err := wire.New(wire.Config{
 		Registry:      reg,
 		Caches:        caches,
-		Schemas:       testSchemas(t),
+		Schemas:       schemas,
 		Authorizer:    opts.authorizer,
 		ScopeResolver: opts.scopeResolver,
 		Authenticate:  opts.authFn,
@@ -1619,12 +1624,16 @@ func TestDoSProtectionBeforeWatchcache(t *testing.T) {
 
 type failingStore struct {
 	store.Store
-	failReads atomic.Bool
+	failReads    atomic.Bool
+	failSysReads atomic.Bool
 }
 
 func (f *failingStore) Get(ctx context.Context, key string, atRev store.Rev) (store.KV, store.Rev, error) {
 	if f.failReads.Load() && strings.HasPrefix(key, "/t/") {
 		return store.KV{}, 0, errors.New("secret-backend-failure on key " + key)
+	}
+	if f.failSysReads.Load() && strings.HasPrefix(key, "/sys/") {
+		return store.KV{}, 0, errors.New("secret-registry-failure on key " + key)
 	}
 	return f.Store.Get(ctx, key, atRev)
 }
@@ -1681,10 +1690,45 @@ func TestInternalErrorRedaction(t *testing.T) {
 		}
 		checkRedacted("Watch corrupt", ws.Err())
 
-		// Store I/O error with sensitive key path -> redacted 500.
+		// Pre-Txn store read I/O errors (/t/ and /sys/) with sensitive key path -> redacted 503 unavailable without K-code.
+		checkRedacted503 := func(label string, err error) {
+			t.Helper()
+			var we503 *wire.Error
+			if !errors.As(err, &we503) {
+				t.Fatalf("%s: expected *wire.Error, got %T (%v)", label, err, err)
+			}
+			if we503.Status != http.StatusServiceUnavailable || we503.Kind != wire.KindUnavailable || we503.Code != "" {
+				t.Fatalf("%s: got status=%d kind=%s code=%q, want 503 unavailable without code", label, we503.Status, we503.Kind, we503.Code)
+			}
+			if we503.Message != "store read unavailable" || we503.Path != "" ||
+				strings.Contains(we503.Error(), "secret-backend-failure") ||
+				strings.Contains(we503.Error(), "secret-registry-failure") {
+				t.Fatalf("%s leaked internal details: %+v", label, we503)
+			}
+		}
+
 		fs.failReads.Store(true)
 		_, err = env.client.Update(ctx, "acme", corruptObj, workloadDoc("corrupt-obj", 2))
-		checkRedacted("PUT backend error", err)
+		checkRedacted503("PUT /t/ read failure", err)
+		fs.failReads.Store(false)
+
+		fs.failSysReads.Store(true)
+		_, err = env.client.Update(ctx, "acme", corruptObj, workloadDoc("corrupt-obj", 2))
+		checkRedacted503("PUT /sys/ registry read failure", err)
+		fs.failSysReads.Store(false)
+
+		// Corrupt tenant registration record -> redacted 500 (never shadowed by ErrReadFailed).
+		if _, _, err := fs.Txn(ctx, nil, []store.Op{{
+			Type:  store.OpPut,
+			Key:   "/sys/tenants/broken",
+			Value: []byte(`{"secret":"corrupt-tenant-record"}`),
+		}}); err != nil {
+			t.Fatalf("inject corrupt tenant: %v", err)
+		}
+		_, err = env.client.Update(ctx, "broken", corruptObj, workloadDoc("corrupt-obj", 2))
+		checkRedacted("PUT corrupt tenant record", err)
+		_, err = env.client.Get(ctx, "broken", corruptObj, 0)
+		checkRedacted("GET corrupt tenant record", err)
 	})
 }
 
