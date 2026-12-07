@@ -1,6 +1,6 @@
 @lkal "0.1"
 
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 id = "nayutar:core/wire-watch-event/0.1"
 version = "0.2.0"
 doc = "Streaming watch event schema."
@@ -89,20 +89,47 @@ def "error" {
 }
 
 root {
+  discriminator = "type"
   field "type" {
     type = .enum
     required = true
     values = [.put, .delete, .bookmark, .error]
   }
-  field "revision" {
-    type = .int
-    min = 0
+  variant "put" {
+    field "revision" {
+      type = .int
+      required = true
+      min = 1
+    }
+    field "object" {
+      type = .record
+      required = true
+      open = true
+    }
   }
-  field "initialEventsEnd" { type = .bool }
-  field "object" {
-    type = .record
-    open = true
+  variant "delete" {
+    field "revision" {
+      type = .int
+      required = true
+      min = 1
+    }
+    field "target" {
+      use = &def/target
+      required = true
+    }
   }
-  field "target" { use = &def/target }
-  field "error" { use = &def/error }
+  variant "bookmark" {
+    field "revision" {
+      type = .int
+      required = true
+      min = 0
+    }
+    field "initialEventsEnd" { type = .bool }
+  }
+  variant "error" {
+    field "error" {
+      use = &def/error
+      required = true
+    }
+  }
 }

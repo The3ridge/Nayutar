@@ -29,7 +29,8 @@ type livenessConfig struct {
 	Self                  string            `json:"self"`
 	Owners                int               `json:"owners"`
 	PeerProbers           int               `json:"peer_probers"`
-	RackProbers           int               `json:"rack_probers"`
+	DomainProbers         int               `json:"domain_probers"`
+	FailureDomainDepth    int               `json:"failure_domain_depth"`
 	WitnessProbers        int               `json:"witness_probers"`
 	MinFailedProbes       int               `json:"min_failed_probes"`
 	RoundTimeout          int64             `json:"round_timeout"`
@@ -55,7 +56,7 @@ type livenessOp struct {
 	Node      string
 	State     string
 	Since     int64
-	Rack      string
+	Topology  []string
 	Evictable bool
 	ModRev    int64
 	From      string
@@ -72,16 +73,20 @@ type livenessOp struct {
 func (o livenessOp) MarshalJSON() ([]byte, error) {
 	switch o.Op {
 	case "observed":
+		topo := o.Topology
+		if topo == nil {
+			topo = []string{}
+		}
 		return json.Marshal(struct {
-			Op        string `json:"op"`
-			Now       int64  `json:"now"`
-			Node      string `json:"node"`
-			State     string `json:"state"`
-			Since     int64  `json:"since"`
-			Rack      string `json:"rack"`
-			Evictable bool   `json:"evictable"`
-			ModRev    int64  `json:"mod_rev"`
-		}{o.Op, o.Now, o.Node, o.State, o.Since, o.Rack, o.Evictable, o.ModRev})
+			Op        string   `json:"op"`
+			Now       int64    `json:"now"`
+			Node      string   `json:"node"`
+			State     string   `json:"state"`
+			Since     int64    `json:"since"`
+			Topology  []string `json:"topology"`
+			Evictable bool     `json:"evictable"`
+			ModRev    int64    `json:"mod_rev"`
+		}{o.Op, o.Now, o.Node, o.State, o.Since, topo, o.Evictable, o.ModRev})
 	case "forgotten", "heartbeat":
 		return json.Marshal(struct {
 			Op   string `json:"op"`
@@ -186,10 +191,17 @@ type livenessResult struct {
 }
 
 var (
-	livenessAggPool  = []string{"a1", "a2", "a3", "a4", "a5", "a6"}
-	livenessNodePool = []string{"n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09", "n10", "n11", "n12"}
-	livenessRackPool = []string{"r1", "r2", "r3", "r4"}
-	livenessStates   = []string{"pending", "ready", "notready"}
+	livenessAggPool      = []string{"a1", "a2", "a3", "a4", "a5", "a6"}
+	livenessNodePool     = []string{"n01", "n02", "n03", "n04", "n05", "n06", "n07", "n08", "n09", "n10", "n11", "n12"}
+	livenessTopologyPool = [][]string{
+		{"z1", "r1", "nv1"},
+		{"z1", "r1", "nv2"},
+		{"z1", "r2", "nv1"},
+		{"z2", "r1", "nv1"},
+		{"z1", "r1"},
+		{"z1"},
+	}
+	livenessStates = []string{"pending", "ready", "notready"}
 )
 
 type trackedRoundInfo struct {
@@ -207,7 +219,14 @@ type livenessProberTarget struct {
 	isNode bool
 }
 
-func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, []string, string) {
+func drtFailureDomain(path []string, depth int) []string {
+	if depth <= 0 || depth >= len(path) {
+		return path
+	}
+	return path[:depth]
+}
+
+func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, [][]string, string) {
 	profile := "normal"
 	switch r := rng.IntN(100); {
 	case r < 8:
@@ -250,11 +269,13 @@ func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, []st
 	}
 	nodes := slices.Clone(livenessNodePool[:numNodes])
 
-	numRacks := 2 + rng.IntN(3) // 2..4 racks
+	var topologies [][]string
 	if profile == "doubted_heal" || profile == "doubted_mid" || profile == "unowned_witness" {
-		numRacks = 2
+		topologies = [][]string{{"z1", "r1"}, {"z2", "r2"}}
+	} else {
+		numTopos := 2 + rng.IntN(len(livenessTopologyPool)-1)
+		topologies = slices.Clone(livenessTopologyPool[:numTopos])
 	}
-	racks := slices.Clone(livenessRackPool[:numRacks])
 
 	firstInterval := 4 + rng.Int64N(1997)
 	minMax := firstInterval + firstInterval/4
@@ -302,7 +323,8 @@ func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, []st
 
 	owners := 1 + rng.IntN(3)
 	peerProbers := rng.IntN(3)
-	rackProbers := rng.IntN(3)
+	domainProbers := rng.IntN(3)
+	failureDomainDepth := rng.IntN(4)
 	witnessProbers := rng.IntN(4) // 0..3
 	minFailedProbes := 1 + rng.IntN(3)
 	roundTimeout := 1 + rng.Int64N(1500)
@@ -318,7 +340,7 @@ func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, []st
 	case "backoff_cap":
 		owners = 1
 		peerProbers = 1
-		rackProbers = 0
+		domainProbers = 0
 		witnessProbers = 0
 		minFailedProbes = 1
 		roundTimeout = 100
@@ -332,7 +354,7 @@ func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, []st
 	case "doubted_heal":
 		owners = 1
 		peerProbers = 2
-		rackProbers = 2
+		domainProbers = 2
 		witnessProbers = 3
 		minFailedProbes = 1 + rng.IntN(2)
 		roundTimeout = 1000
@@ -348,7 +370,7 @@ func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, []st
 	case "doubted_mid":
 		owners = 1
 		peerProbers = 2
-		rackProbers = 0
+		domainProbers = 0
 		witnessProbers = 0
 		minFailedProbes = 1
 		roundTimeout = 5000
@@ -364,7 +386,7 @@ func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, []st
 	case "unowned_witness":
 		owners = 1 + rng.IntN(3)
 		peerProbers = 2
-		rackProbers = 2
+		domainProbers = 2
 		witnessProbers = 1 + rng.IntN(3)
 		minFailedProbes = 1 + rng.IntN(2)
 		roundTimeout = 1000
@@ -380,7 +402,7 @@ func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, []st
 	case "one_or_two_nodes":
 		owners = 1
 		peerProbers = 1
-		rackProbers = 0
+		domainProbers = 0
 		witnessProbers = 0
 		minFailedProbes = 1
 		selfSuspectPct = 30
@@ -399,7 +421,8 @@ func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, []st
 		Self:                  self,
 		Owners:                owners,
 		PeerProbers:           peerProbers,
-		RackProbers:           rackProbers,
+		DomainProbers:         domainProbers,
+		FailureDomainDepth:    failureDomainDepth,
 		WitnessProbers:        witnessProbers,
 		MinFailedProbes:       minFailedProbes,
 		RoundTimeout:          roundTimeout,
@@ -420,7 +443,7 @@ func genLivenessConfig(rng *rand.Rand) (livenessConfig, []string, []string, []st
 			MaxInterval:     maxInterval,
 		},
 	}
-	return cfg, aggs, nodes, racks, profile
+	return cfg, aggs, nodes, topologies, profile
 }
 
 func genLivenessRanked(rng *rand.Rand, nodes, aggs []string, self string, profile string) []livenessRankedEntry {
@@ -564,7 +587,7 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 	rng := rand.New(rand.NewPCG(seed, 0x6c6976656e657373))
 	cases := make([]livenessCase, n)
 	for i := range n {
-		cfg, aggs, nodes, racks, profile := genLivenessConfig(rng)
+		cfg, aggs, nodes, topologies, profile := genLivenessConfig(rng)
 		ranked := genLivenessRanked(rng, nodes, aggs, cfg.Self, profile)
 		tc := livenessCase{
 			ID:     i,
@@ -667,7 +690,7 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 					Node:      node,
 					State:     state,
 					Since:     int64(rng.IntN(5000)),
-					Rack:      racks[stepIdx%len(racks)],
+					Topology:  slices.Clone(topologies[stepIdx%len(topologies)]),
 					Evictable: evictable,
 					ModRev:    modRev,
 				}
@@ -898,7 +921,7 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 				}
 
 			case profile == "large" && stepIdx < initLimit+len(nodes)/2:
-				// Keep a minority of nodes (across racks) heard and healthy so witness probers exist under self-suspicion.
+				// Keep a minority of nodes (across domains) heard and healthy so witness probers exist under self-suspicion.
 				idx := stepIdx - initLimit
 				node := nodes[idx]
 				var opNow int64
@@ -939,7 +962,7 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 						Node:      rnd.node,
 						State:     "ready",
 						Since:     rec.Since,
-						Rack:      rec.Rack,
+						Topology:  slices.Clone(rec.Topology),
 						Evictable: rec.Evictable,
 						ModRev:    modRev,
 					}
@@ -1035,7 +1058,7 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 								Node:      node,
 								State:     prevState,
 								Since:     prev.Since,
-								Rack:      prev.Rack,
+								Topology:  slices.Clone(prev.Topology),
 								Evictable: prev.Evictable,
 								ModRev:    prev.ModRev,
 							}
@@ -1054,7 +1077,7 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 								Node:      node,
 								State:     nextState,
 								Since:     prev.Since,
-								Rack:      prev.Rack,
+								Topology:  slices.Clone(prev.Topology),
 								Evictable: prev.Evictable,
 								ModRev:    prev.ModRev,
 							}
@@ -1066,7 +1089,7 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 								Node:      node,
 								State:     "notready",
 								Since:     int64(rng.IntN(5000)),
-								Rack:      prev.Rack,
+								Topology:  slices.Clone(prev.Topology),
 								Evictable: false,
 								ModRev:    modRev,
 							}
@@ -1083,7 +1106,7 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 								Node:      node,
 								State:     state,
 								Since:     int64(rng.IntN(5000)),
-								Rack:      pick(rng, racks),
+								Topology:  slices.Clone(pick(rng, topologies)),
 								Evictable: evictable,
 								ModRev:    modRev,
 							}
@@ -1105,7 +1128,7 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 							Node:      node,
 							State:     state,
 							Since:     int64(rng.IntN(5000)),
-							Rack:      pick(rng, racks),
+							Topology:  slices.Clone(pick(rng, topologies)),
 							Evictable: evictable,
 							ModRev:    modRev,
 						}
@@ -1279,7 +1302,7 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 				knownRec[op.Node] = detector.Record{
 					State:     st,
 					Since:     op.Since,
-					Rack:      op.Rack,
+					Topology:  slices.Clone(op.Topology),
 					Evictable: op.Evictable,
 					ModRev:    op.ModRev,
 				}
@@ -1410,7 +1433,8 @@ func toDetectorConfig(tc livenessCase) detector.Config {
 		Self:                  tc.Config.Self,
 		Owners:                tc.Config.Owners,
 		PeerProbers:           tc.Config.PeerProbers,
-		RackProbers:           tc.Config.RackProbers,
+		DomainProbers:         tc.Config.DomainProbers,
+		FailureDomainDepth:    tc.Config.FailureDomainDepth,
 		WitnessProbers:        tc.Config.WitnessProbers,
 		MinFailedProbes:       tc.Config.MinFailedProbes,
 		RoundTimeout:          tc.Config.RoundTimeout,
@@ -1478,7 +1502,8 @@ type livenessHooks struct {
 	confirmAggFailWithNodeProbers bool
 	noWitnessesWhenNotSuspended   bool
 	witnessesTrackedOnly          bool
-	rackIncludesSuspected         bool
+	domainIncludesSuspected       bool
+	compareTrailingSegmentOnly    bool
 	aggOnlyConfirmsSuspended      bool
 	evictionWhileSuspended        bool
 	evictionGraceFromZero         bool
@@ -1591,15 +1616,19 @@ func applyLivenessOp(core *detector.Core, o livenessOp, hooks livenessHooks, sha
 			shadow.known[o.Node] = detector.Record{
 				State:     st,
 				Since:     o.Since,
-				Rack:      o.Rack,
+				Topology:  slices.Clone(o.Topology),
 				Evictable: o.Evictable,
 				ModRev:    o.ModRev,
 			}
 		}
+		obsTopology := slices.Clone(o.Topology)
+		if hooks.compareTrailingSegmentOnly && len(obsTopology) > 0 {
+			obsTopology = []string{obsTopology[len(obsTopology)-1]}
+		}
 		core.Observed(o.Now, o.Node, detector.Record{
 			State:     st,
 			Since:     o.Since,
-			Rack:      o.Rack,
+			Topology:  obsTopology,
 			Evictable: o.Evictable,
 			ModRev:    modRev,
 		})
@@ -1766,7 +1795,8 @@ func applyLivenessOp(core *detector.Core, o livenessOp, hooks livenessHooks, sha
 			if hooks.noWitnessesWhenNotSuspended && !core.Suspended() {
 				filtered := acts[:0]
 				for _, a := range acts {
-					if a.Kind == detector.ActProbeRequest && a.ToNode && shadow.known[a.To].Rack != shadow.known[a.Node].Rack {
+					if a.Kind == detector.ActProbeRequest && a.ToNode &&
+						!slices.Equal(drtFailureDomain(shadow.known[a.To].Topology, cfg.FailureDomainDepth), drtFailureDomain(shadow.known[a.Node].Topology, cfg.FailureDomainDepth)) {
 						continue
 					}
 					filtered = append(filtered, a)
@@ -1776,7 +1806,8 @@ func applyLivenessOp(core *detector.Core, o livenessOp, hooks livenessHooks, sha
 			if hooks.witnessesTrackedOnly {
 				filtered := acts[:0]
 				for _, a := range acts {
-					if a.Kind == detector.ActProbeRequest && a.ToNode && shadow.known[a.To].Rack != shadow.known[a.Node].Rack {
+					if a.Kind == detector.ActProbeRequest && a.ToNode &&
+						!slices.Equal(drtFailureDomain(shadow.known[a.To].Topology, cfg.FailureDomainDepth), drtFailureDomain(shadow.known[a.Node].Topology, cfg.FailureDomainDepth)) {
 						if _, tracked := prevSnapTick[a.To]; !tracked {
 							continue
 						}
@@ -1785,7 +1816,7 @@ func applyLivenessOp(core *detector.Core, o livenessOp, hooks livenessHooks, sha
 				}
 				acts = filtered
 			}
-			if hooks.rackIncludesSuspected && cfg.RackProbers > 0 {
+			if hooks.domainIncludesSuspected && cfg.DomainProbers > 0 {
 				snapNodes := snapshotMap(core.Snapshot())
 				opened := make(map[string]uint64)
 				for _, a := range acts {
@@ -1794,9 +1825,9 @@ func applyLivenessOp(core *detector.Core, o livenessOp, hooks livenessHooks, sha
 					}
 				}
 				for node, rid := range opened {
-					targetRack := shadow.known[node].Rack
+					targetDomain := drtFailureDomain(shadow.known[node].Topology, cfg.FailureDomainDepth)
 					for m, rec := range shadow.known {
-						if m == node || rec.Rack != targetRack || rec.State != detector.StateReady {
+						if m == node || !slices.Equal(drtFailureDomain(rec.Topology, cfg.FailureDomainDepth), targetDomain) || rec.State != detector.StateReady {
 							continue
 						}
 						if _, tracked := snapNodes[m]; !tracked {
@@ -2116,7 +2147,7 @@ func runLivenessCase(tc livenessCase, hooks livenessHooks) (livenessResult, erro
 		hooks.roundNotClearedOnModRev || hooks.proposeCurrentModRev ||
 		hooks.confirmAggFailWithNodeProbers || hooks.noWitnessesWhenNotSuspended ||
 		hooks.witnessesTrackedOnly ||
-		hooks.rackIncludesSuspected || hooks.aggOnlyConfirmsSuspended ||
+		hooks.domainIncludesSuspected || hooks.aggOnlyConfirmsSuspended ||
 		hooks.evictionWhileSuspended || hooks.evictionGraceFromZero ||
 		hooks.streakNotResetOnNotReady || hooks.aliveWithoutHeard ||
 		hooks.okAfterFailIgnored || hooks.aliveAfterVoteIgnored ||
@@ -2540,7 +2571,7 @@ func TestLivenessGeneratorCoverage(t *testing.T) {
 						if _, tracked := currNodes[a.To]; !tracked {
 							roundUntrackedNodeAsked[a.Round] = true
 							seen["round/untracked-node-prober"]++
-							if knownObs[a.To].Rack != knownObs[a.Node].Rack {
+							if !slices.Equal(drtFailureDomain(knownObs[a.To].Topology, tc.Config.FailureDomainDepth), drtFailureDomain(knownObs[a.Node].Topology, tc.Config.FailureDomainDepth)) {
 								roundUntrackedWitnessAsked[a.Round] = true
 								seen["round/untracked-witness-prober"]++
 							}
@@ -2574,7 +2605,7 @@ func TestLivenessGeneratorCoverage(t *testing.T) {
 					if prevObs.State != o.State && prevObs.ModRev == o.ModRev {
 						seen["observed/state-change-same-modrev"]++
 					}
-					if prevObs.State == o.State && prevObs.Since == o.Since && prevObs.Rack == o.Rack &&
+					if prevObs.State == o.State && prevObs.Since == o.Since && slices.Equal(prevObs.Topology, o.Topology) &&
 						prevObs.Evictable == o.Evictable && prevObs.ModRev == o.ModRev {
 						seen["observed/repeated-identical"]++
 					}
@@ -3031,7 +3062,9 @@ func TestLivenessDRTCatchesBrokenImplementations(t *testing.T) {
 		{"confirm on aggregator failures although node probers were asked", livenessHooks{confirmAggFailWithNodeProbers: true}},
 		{"no witnesses asked when not suspended", livenessHooks{noWitnessesWhenNotSuspended: true}},
 		{"witnesses drawn from tracked nodes only", livenessHooks{witnessesTrackedOnly: true}},
-		{"rack probers include tracked-and-suspected rack-mates", livenessHooks{rackIncludesSuspected: true}},
+		{"domain probers include tracked-and-suspected domain-mates", livenessHooks{domainIncludesSuspected: true}},
+		{"ignoring FailureDomainDepth", livenessHooks{cfgMutate: func(c *detector.Config) { c.FailureDomainDepth = 0 }}},
+		{"comparing only trailing topology segment", livenessHooks{compareTrailingSegmentOnly: true}},
 		{"aggregator-only round confirms while suspended", livenessHooks{aggOnlyConfirmsSuspended: true}},
 		{"eviction while suspended", livenessHooks{evictionWhileSuspended: true}},
 		{"eviction grace measured from 0 instead of notReadySince", livenessHooks{evictionGraceFromZero: true}},
@@ -3087,12 +3120,13 @@ func TestGenerateLivenessCasesIsDeterministic(t *testing.T) {
 }
 
 func TestLivenessModelRejectsMalformedCase(t *testing.T) {
-	valid := `{"id":0,"config":{"self":"a1","owners":1,"peer_probers":0,"rack_probers":0,"witness_probers":0,"min_failed_probes":1,"round_timeout":100,"retry_interval":100,"max_round_backoff":1000,"eviction_retry_interval":100,"self_suspect_percent":50,"self_suspect_min_nodes":1,"ready_heartbeats":1,"eviction_grace":0,"round_base":0,"phi":{"threshold":8,"max_samples":10,"min_std_dev":100,"acceptable_pause":3000,"first_interval":1000,"max_interval":10000}},"ranked":[],"ops":[{"op":"tick","now":0}]}`
-	const prefix = `{"id":1,"config":{"self":"a1","owners":1,"peer_probers":0,"rack_probers":0,"witness_probers":0,"min_failed_probes":1,"round_timeout":100,"retry_interval":100,"max_round_backoff":1000,"eviction_retry_interval":100,"self_suspect_percent":50,"self_suspect_min_nodes":1,"ready_heartbeats":1,"eviction_grace":0,"round_base":0,"phi":{"threshold":8,"max_samples":10,"min_std_dev":100,"acceptable_pause":3000,"first_interval":1000,"max_interval":10000}},"ranked":[],"ops":[`
+	valid := `{"id":0,"config":{"self":"a1","owners":1,"peer_probers":0,"domain_probers":0,"failure_domain_depth":0,"witness_probers":0,"min_failed_probes":1,"round_timeout":100,"retry_interval":100,"max_round_backoff":1000,"eviction_retry_interval":100,"self_suspect_percent":50,"self_suspect_min_nodes":1,"ready_heartbeats":1,"eviction_grace":0,"round_base":0,"phi":{"threshold":8,"max_samples":10,"min_std_dev":100,"acceptable_pause":3000,"first_interval":1000,"max_interval":10000}},"ranked":[],"ops":[{"op":"tick","now":0}]}`
+	const prefix = `{"id":1,"config":{"self":"a1","owners":1,"peer_probers":0,"domain_probers":0,"failure_domain_depth":0,"witness_probers":0,"min_failed_probes":1,"round_timeout":100,"retry_interval":100,"max_round_backoff":1000,"eviction_retry_interval":100,"self_suspect_percent":50,"self_suspect_min_nodes":1,"ready_heartbeats":1,"eviction_grace":0,"round_base":0,"phi":{"threshold":8,"max_samples":10,"min_std_dev":100,"acceptable_pause":3000,"first_interval":1000,"max_interval":10000}},"ranked":[],"ops":[`
 	for _, badOp := range []string{
 		`{"op":"explode"}`,
 		`{"op":"heartbeat","now":0}`,
-		`{"op":"observed","now":0,"node":"n1","state":"dead","since":0,"rack":"r1","evictable":false,"mod_rev":1}`,
+		`{"op":"observed","now":0,"node":"n1","state":"dead","since":0,"topology":["r1"],"evictable":false,"mod_rev":1}`,
+		`{"op":"observed","now":0,"node":"n1","state":"ready","since":0,"rack":"r1","evictable":false,"mod_rev":1}`,
 		`{"op":"tick","now":-1}`,
 		`{"op":"vote_received","now":0,"from":"b","node":"n1","round":1,"suspect":true}`,
 		`{"op":"budget","granted":[1],"now":0,"window":10,"limit":"1"}`,

@@ -19,6 +19,7 @@ import (
 var (
 	compiledKindSchemas map[ResourceKind]*resource.KindSchema
 
+	defaultRuntimeClass   string
 	defaultBackoffBaseMs  int64
 	defaultBackoffMaxMs   int64
 	defaultBackoffResetMs int64
@@ -39,10 +40,11 @@ func init() {
 	}
 
 	unitSchema := work.UnitSchema().Schema()
-	defaultBackoffBaseMs = mustDefaultInt(unitSchema, "spec/template/backoffBaseMs")
-	defaultBackoffMaxMs = mustDefaultInt(unitSchema, "spec/template/backoffMaxMs")
-	defaultBackoffResetMs = mustDefaultInt(unitSchema, "spec/template/backoffResetMs")
-	defaultMountType = mustDefaultString(unitSchema, "spec/template/mounts/m/type")
+	defaultRuntimeClass = mustDefaultString(unitSchema, "spec/runtimeClass")
+	defaultBackoffBaseMs = mustDefaultInt(unitSchema, "spec/backoffBaseMs")
+	defaultBackoffMaxMs = mustDefaultInt(unitSchema, "spec/backoffMaxMs")
+	defaultBackoffResetMs = mustDefaultInt(unitSchema, "spec/backoffResetMs")
+	defaultMountType = mustDefaultString(unitSchema, "spec/containers/c/mounts/m/type")
 }
 
 func mustDefaultInt(s interface {
@@ -683,9 +685,9 @@ func countDistinctTargets(owner string, hasOwner bool, refList []refIR) int {
 
 // IsCanonicalDoc reports whether doc is a valid Nayutar envelope accepted by ToKRM
 // in canonical fixed-point normal form (omitted empty optional containers, explicit
-// restart and stopGraceMs, no redundant backoff defaults or mount type="bind",
-// unit placement epoch == 1, explicit networkpolicy intraTenant and rule protocols,
-// and canonical Step=10 rule keys/orders).
+// runtimeClass, restart, and stopGraceMs, no redundant backoff defaults or mount
+// type="bind", unit placement epoch == 1, explicit networkpolicy intraTenant and
+// rule protocols, and canonical Step=10 container and rule orders).
 func IsCanonicalDoc(doc lkal.Record) bool {
 	if !uniqueLKALValue(doc) {
 		return false

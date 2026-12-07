@@ -19,13 +19,20 @@ def ScopeWire.resolve : ScopeWire → ControllerScope
   | .placement ts => unitPlacementControllerScope ts
   | .custom s => s
 
-/-- Wire operation for the `esr` DRT suite covering all five Layer 1 controller primitives. -/
+/-- Wire operation for the `esr` DRT suite covering Layer 1 controller primitives,
+    convergence ranks, and projected convergence predicates. -/
 inductive DrtOp where
   | reconcileWorkload (snap : WorkloadSnapshot)
   | reconcilePlacement (snap : PlacementSnapshot)
   | inScope (scope : ScopeWire) (req : Request)
   | scopesDisjoint (scopeA scopeB : ScopeWire)
   | decideRetry (errClass : ErrorClass)
+  | workloadRankOp (tenant : String) (desired : DesiredWorkload) (workload : WorkloadItem) (units : List UnitItem)
+  | placementRankOp (nodes : List NodeCandidate) (units : List UnitItem)
+  | projectedWorkloadMatchedOp (expectedTenant : String) (storeRev : Nat) (tenant : String)
+      (desired : DesiredWorkload) (workload : WorkloadItem) (units : List UnitItem)
+  | projectedPlacementMatchedOp (workloadName : String) (desiredNodes storeNodes : List NodeCandidate)
+      (units : List UnitItem)
 
 /-- Parsed test case for the `esr` DRT suite. -/
 structure Case where
@@ -37,6 +44,9 @@ private def str (j : Json) (field : String) : Except String String := do
 
 private def nat (j : Json) (field : String) : Except String Nat := do
   (← j.getObjVal? field).getNat?
+
+private def int (j : Json) (field : String) : Except String Int := do
+  (← j.getObjVal? field).getInt?
 
 private def bool (j : Json) (field : String) : Except String Bool := do
   (← j.getObjVal? field).getBool?
@@ -205,6 +215,9 @@ private def parseRequest (j : Json) : Except String Request := do
 private def parseKV (j : Json) : Except String (String × String) := do
   return (← str j "key", ← str j "value")
 
+private def parseLeafEntry (j : Json) : Except String (List String × String) := do
+  return (← list j "path" parseStrElem, ← str j "value")
+
 private def parseRefEntry (j : Json) : Except String (String × (String × String)) := do
   return (← str j "key", (← str j "kind", ← str j "name"))
 
@@ -218,19 +231,30 @@ private def parseMountEntry (j : Json) : Except String (String × Mount) := do
   }
   return (k, m)
 
-private def parseTemplate (j : Json) : Except String ContainerTemplate := do
-  return {
+private def parseContainerEntry (j : Json) : Except String (String × ContainerSpec) := do
+  let name ← str j "name"
+  let c : ContainerSpec := {
+    order := ← int j "order"
     image := ← str j "image"
     command := ← list j "command" parseStrElem
     args := ← list j "args" parseStrElem
     env := ← list j "env" parseKV
     mounts := ← list j "mounts" parseMountEntry
     workingDir := ← str j "working_dir"
+  }
+  return (name, c)
+
+private def parseTemplate (j : Json) : Except String UnitTemplate := do
+  return {
+    containers := ← list j "containers" parseContainerEntry
+    runtimeClass := ← str j "runtime_class"
     restart := ← str j "restart"
     stopGraceMs := ← optField j "stop_grace_ms" (fun v => v.getNat?)
     backoffBaseMs := ← optField j "backoff_base_ms" (fun v => v.getNat?)
     backoffMaxMs := ← optField j "backoff_max_ms" (fun v => v.getNat?)
     backoffResetMs := ← optField j "backoff_reset_ms" (fun v => v.getNat?)
+    devices := ← optList j "devices" parseLeafEntry
+    deviceTopology := ← optList j "device_topology" parseLeafEntry
   }
 
 private def parseConditionEntry (j : Json) : Except String (String × Condition) := do
@@ -238,8 +262,22 @@ private def parseConditionEntry (j : Json) : Except String (String × Condition)
   let c : Condition := { state := ← str j "state", reason := ← str j "reason" }
   return (name, c)
 
+private def parseDeviceAllocEntry (j : Json) : Except String (String × DeviceAllocation) := do
+  let k ← str j "key"
+  let alloc : DeviceAllocation := {
+    forNode := ← str j "for_node"
+    forRequest := ← optList j "for_request" parseLeafEntry
+    ids := ← optList j "ids" parseStrElem
+  }
+  return (k, alloc)
+
 private def parsePlacement (j : Json) : Except String Placement := do
-  return { node := ← str j "node", epoch := ← nat j "epoch" }
+  return {
+    node := ← str j "node"
+    epoch := ← nat j "epoch"
+    devices := ← optList j "devices" parseDeviceAllocEntry
+    forTopology := ← optList j "for_topology" parseLeafEntry
+  }
 
 private def parseWorkloadSpec (j : Json) : Except String WorkloadSpec := do
   return {
@@ -268,12 +306,11 @@ private def parseWorkloadItem (j : Json) : Except String WorkloadItem := do
   }
 
 private def parseUnitSpec (j : Json) : Except String UnitSpec := do
-  return {
-    owner := ← list j "owner" parseStrElem
-    template := ← parseTemplate (← j.getObjVal? "template")
-    refs := ← list j "refs" parseRefEntry
-    placement := ← optField j "placement" parsePlacement
-  }
+  let owner ← list j "owner" parseStrElem
+  let tmpl ← parseTemplate (← j.getObjVal? "template")
+  let refs ← list j "refs" parseRefEntry
+  let placement ← optField j "placement" parsePlacement
+  return unitSpecFromTemplate owner tmpl refs placement
 
 private def parseUnitStatus (j : Json) : Except String UnitStatus := do
   return {
@@ -296,6 +333,7 @@ private def parseNodeCandidate (j : Json) : Except String NodeCandidate := do
     name := ← str j "name"
     state := ← parseNodeState (← str j "state")
     evictable := ← bool j "evictable"
+    cordoned := ← bool j "cordoned"
   }
 
 private def parseWorkloadSnapshot (j : Json) : Except String WorkloadSnapshot := do
@@ -312,6 +350,13 @@ private def parsePlacementSnapshot (j : Json) : Except String PlacementSnapshot 
     nodes := ← list j "nodes" parseNodeCandidate
   }
 
+private def parseDesiredWorkload (j : Json) : Except String DesiredWorkload := do
+  return {
+    name := ← str j "name"
+    generation := ← nat j "generation"
+    spec := ← parseWorkloadSpec (← j.getObjVal? "spec")
+  }
+
 private def parseOp (j : Json) : Except String DrtOp := do
   match ← str j "op" with
   | "reconcile_workload" =>
@@ -324,6 +369,30 @@ private def parseOp (j : Json) : Except String DrtOp := do
     return .scopesDisjoint (← parseScopeWire (← j.getObjVal? "scope_a")) (← parseScopeWire (← j.getObjVal? "scope_b"))
   | "decide_retry" =>
     return .decideRetry (← parseErrorClass (← str j "error_class"))
+  | "workload_rank" =>
+    let tenant ← str j "tenant"
+    let desired ← parseDesiredWorkload (← j.getObjVal? "desired")
+    let workload ← parseWorkloadItem (← j.getObjVal? "workload")
+    let units ← list j "units" parseUnitItem
+    return .workloadRankOp tenant desired workload units
+  | "placement_rank" =>
+    let nodes ← list j "nodes" parseNodeCandidate
+    let units ← list j "units" parseUnitItem
+    return .placementRankOp nodes units
+  | "projected_workload_matched" =>
+    let expectedTenant ← str j "expected_tenant"
+    let storeRev ← nat j "store_rev"
+    let tenant ← str j "tenant"
+    let desired ← parseDesiredWorkload (← j.getObjVal? "desired")
+    let workload ← parseWorkloadItem (← j.getObjVal? "workload")
+    let units ← list j "units" parseUnitItem
+    return .projectedWorkloadMatchedOp expectedTenant storeRev tenant desired workload units
+  | "projected_placement_matched" =>
+    let workloadName ← str j "workload_name"
+    let desiredNodes ← list j "desired_nodes" parseNodeCandidate
+    let storeNodes ← list j "store_nodes" parseNodeCandidate
+    let units ← list j "units" parseUnitItem
+    return .projectedPlacementMatchedOp workloadName desiredNodes storeNodes units
   | other => throw s!"unknown esr op: {other}"
 
 /-- Parse one JSON line into an `esr` DRT `Case`. -/
@@ -365,6 +434,113 @@ private def pathLt : List String → List String → Bool
   | a :: as, b :: bs =>
     if a == b then pathLt as bs
     else Esr.strLt a b
+
+private def insertLeafSorted (p : List String × String) :
+    List (List String × String) → List (List String × String)
+  | [] => [p]
+  | q :: qs =>
+    if pathLt p.1 q.1 then p :: q :: qs
+    else q :: insertLeafSorted p qs
+
+private def sortLeaves : List (List String × String) → List (List String × String)
+  | [] => []
+  | p :: ps => insertLeafSorted p (sortLeaves ps)
+
+private def canonLeaves (xs : List (List String × String)) : List (List String × String) :=
+  sortLeaves (Nayutar.Esr.dedupLastPath xs)
+
+private def canonContainerSpec (c : ContainerSpec) : ContainerSpec :=
+  { c with env := canonPairs c.env, mounts := canonPairs c.mounts }
+
+private def canonTemplate (t : UnitTemplate) : UnitTemplate :=
+  { t with
+    containers := (canonPairs t.containers).map (fun (k, c) => (k, canonContainerSpec c))
+    devices := canonLeaves t.devices
+    deviceTopology := canonLeaves t.deviceTopology
+  }
+
+private def canonWorkloadSpec (sp : WorkloadSpec) : WorkloadSpec :=
+  { sp with template := canonTemplate sp.template, refs := canonPairs sp.refs }
+
+private def mkEvalState (tenant : String) (storeRev : Nat) (wl : WorkloadItem)
+    (units : List UnitItem) (nodes : List NodeCandidate) : ClusterState :=
+  {
+    tenant := tenant
+    rev := storeRev
+    workload := wl
+    units := units
+    nodes := nodes
+    history := []
+    wlCacheWlRev := 0
+    wlCacheUnitsRev := 0
+    plCacheUnitsRev := 0
+    plCacheNodesRev := 0
+    wlPc := .idle
+    plPc := .idle
+    wlCrashed := false
+    plCrashed := false
+    wlRocRetries := 0
+    plRocRetries := 0
+    faultsStopped := false
+    envBudget := 0
+    lastActor := none
+    lastRequest := none
+  }
+
+private def rawOwnedUnits (wlName : String) (units : List UnitItem) : List UnitItem :=
+  let ownerRef : List String := [qualifiedWorkload, wlName]
+  units.filter (fun u => u.spec.owner == ownerRef)
+
+private def unitsNoDupBool : List UnitItem → Bool
+  | [] => true
+  | u :: rest => (findUnit rest u.name).isNone && unitsNoDupBool rest
+
+private def validClusterConfigBool (expectedTenant expectedWorkloadName : String) : Bool :=
+  isLabel expectedTenant &&
+  isSubdomain expectedWorkloadName &&
+  decide (expectedWorkloadName.toList.length ≤ maxWorkloadNameLen)
+
+private def validWorkloadSpecBool (sp : WorkloadSpec) : Bool :=
+  decide (sp.replicas ≤ maxWorkloadReplicas) &&
+  validUnitTemplate sp.template &&
+  validSpecMapKeys sp.template sp.refs
+
+private def validUnitOwnedSpecBool (us : UnitSpec) : Bool :=
+  validUnitTemplate us.unitTemplate &&
+  validSpecMapKeys us.unitTemplate us.refs
+
+/-- Computable `Bool` mirror of `ClusterConfig` and `StoreWellFormed` projected onto raw units
+    owned by `expectedWorkloadName` (enforcing `unitsNoDup` before dedup). -/
+private def projectedStoreWellFormedBool (expectedTenant expectedWorkloadName : String)
+    (storeRev : Nat) (tenant : String) (wl : WorkloadItem) (units : List UnitItem) : Bool :=
+  let rawOwned := rawOwnedUnits expectedWorkloadName units
+  validClusterConfigBool expectedTenant expectedWorkloadName &&
+  tenant == expectedTenant &&
+  wl.name == expectedWorkloadName &&
+  decide (1 ≤ wl.revision ∧ wl.revision ≤ storeRev) &&
+  validWorkloadSpecBool wl.spec &&
+  unitsNoDupBool rawOwned &&
+  rawOwned.all (fun u =>
+    decide (1 ≤ u.revision ∧ u.revision ≤ storeRev) &&
+    u.spec.owner == [qualifiedWorkload, expectedWorkloadName] &&
+    validUnitOwnedSpecBool u.spec &&
+    isSubdomain u.name)
+
+/-- Computable `Bool` mirror of `workloadMatched` projected onto owned units. -/
+private def projectedWorkloadMatchedBool (expectedTenant : String) (storeRev : Nat)
+    (tenant : String) (desired : DesiredWorkload) (wl : WorkloadItem)
+    (units : List UnitItem) : Bool :=
+  projectedStoreWellFormedBool expectedTenant desired.name storeRev tenant wl units &&
+  wl.name == desired.name &&
+  wl.generation == desired.generation &&
+  canonWorkloadSpec wl.spec == canonWorkloadSpec desired.spec &&
+  workloadRank desired (mkEvalState tenant storeRev wl (collectOwnedUnits desired.name units) []) == 0
+
+/-- Computable `Bool` mirror of `placementMatched` projected onto owned units. -/
+private def projectedPlacementMatchedBool (workloadName : String)
+    (desiredNodes storeNodes : List NodeCandidate) (units : List UnitItem) : Bool :=
+  storeNodes == desiredNodes &&
+  placementRank desiredNodes (collectOwnedUnits workloadName units) == 0
 
 private def insertPathSorted (p : List String) : List (List String) → List (List String)
   | [] => [p]
@@ -412,22 +588,38 @@ private def optNatToJson : Option Nat → Json
   | none => Json.null
   | some n => toJson n
 
-private def templateToJson (t : ContainerTemplate) : Json :=
+private def containerEntryToJson (p : String × ContainerSpec) : Json :=
   Json.mkObj [
-    ("image", toJson t.image),
-    ("command", Json.arr (t.command.map toJson).toArray),
-    ("args", Json.arr (t.args.map toJson).toArray),
-    ("env", Json.arr ((canonPairs t.env).map kvToJson).toArray),
-    ("mounts", Json.arr ((canonPairs t.mounts).map mountEntryToJson).toArray),
-    ("working_dir", toJson t.workingDir),
+    ("name", toJson p.1),
+    ("order", toJson p.2.order),
+    ("image", toJson p.2.image),
+    ("command", Json.arr (p.2.command.map toJson).toArray),
+    ("args", Json.arr (p.2.args.map toJson).toArray),
+    ("env", Json.arr ((canonPairs p.2.env).map kvToJson).toArray),
+    ("mounts", Json.arr ((canonPairs p.2.mounts).map mountEntryToJson).toArray),
+    ("working_dir", toJson p.2.workingDir)
+  ]
+
+private def leafEntryToJson (p : List String × String) : Json :=
+  Json.mkObj [
+    ("path", pathToJson p.1),
+    ("value", toJson p.2)
+  ]
+
+private def templateToJson (t : UnitTemplate) : Json :=
+  Json.mkObj [
+    ("containers", Json.arr ((canonPairs t.containers).map containerEntryToJson).toArray),
+    ("runtime_class", toJson t.runtimeClass),
     ("restart", toJson t.restart),
     ("stop_grace_ms", optNatToJson t.stopGraceMs),
     ("backoff_base_ms", optNatToJson t.backoffBaseMs),
     ("backoff_max_ms", optNatToJson t.backoffMaxMs),
-    ("backoff_reset_ms", optNatToJson t.backoffResetMs)
+    ("backoff_reset_ms", optNatToJson t.backoffResetMs),
+    ("devices", Json.arr ((canonLeaves t.devices).map leafEntryToJson).toArray),
+    ("device_topology", Json.arr ((canonLeaves t.deviceTopology).map leafEntryToJson).toArray)
   ]
 
-private def optTemplateToJson : Option ContainerTemplate → Json
+private def optTemplateToJson : Option UnitTemplate → Json
   | none => Json.null
   | some t => templateToJson t
 
@@ -446,12 +638,22 @@ private def statusOpToJson (p : String × Condition) : Json :=
     ("reason", toJson p.2.reason)
   ]
 
+private def deviceAllocEntryToJson (p : String × DeviceAllocation) : Json :=
+  Json.mkObj [
+    ("key", toJson p.1),
+    ("for_node", toJson p.2.forNode),
+    ("for_request", Json.arr ((canonLeaves p.2.forRequest).map leafEntryToJson).toArray),
+    ("ids", Json.arr (p.2.ids.map toJson).toArray)
+  ]
+
 private def placementToJson : Option Placement → Json
   | none => Json.null
   | some p =>
     Json.mkObj [
       ("node", toJson p.node),
-      ("epoch", toJson p.epoch)
+      ("epoch", toJson p.epoch),
+      ("devices", Json.arr ((canonPairs p.devices).map deviceAllocEntryToJson).toArray),
+      ("for_topology", Json.arr ((canonLeaves p.forTopology).map leafEntryToJson).toArray)
     ]
 
 private def workloadStatusToJson : Option WorkloadStatus → Json
@@ -480,8 +682,8 @@ private def actionToJson (scope : ControllerScope) (act : Action) : Json :=
   let unitOwner : List String := match act.unitSpec with
     | some us => us.owner
     | none => []
-  let unitTemplate : Option ContainerTemplate := match act.unitSpec with
-    | some us => some us.template
+  let unitTemplate : Option UnitTemplate := match act.unitSpec with
+    | some us => some us.unitTemplate
     | none => none
   let unitRefs : List (String × (String × String)) := match act.unitSpec with
     | some us => canonPairs us.refs
@@ -568,6 +770,43 @@ private def evalOp : DrtOp → Json
       ("error_class", toJson ""),
       ("disposition", toJson (dispositionName (decideRetry errClass))),
       ("actions", Json.arr #[])
+    ]
+  | .workloadRankOp tenant desired wl units =>
+    let owned := collectOwnedUnits desired.name units
+    let specRank := workloadSpecRank desired owned
+    let statusBad := wlStatusBad (mkEvalState tenant 0 wl units [])
+    let totalRank :=
+      if wl.name == desired.name then
+        workloadRank desired (mkEvalState tenant 0 wl owned [])
+      else
+        specRank + statusBad
+    Json.mkObj [
+      ("op", toJson "workload_rank"),
+      ("ok", toJson true),
+      ("workload_spec_rank", toJson specRank),
+      ("workload_status_bad", toJson statusBad),
+      ("workload_rank", toJson totalRank)
+    ]
+  | .placementRankOp nodes units =>
+    Json.mkObj [
+      ("op", toJson "placement_rank"),
+      ("ok", toJson true),
+      ("placement_spec_rank", toJson (placementSpecRank nodes units)),
+      ("placement_status_rank", toJson (placementStatusRank nodes units)),
+      ("placement_rank", toJson (placementRank nodes units))
+    ]
+  | .projectedWorkloadMatchedOp expectedTenant storeRev tenant desired wl units =>
+    let wf := projectedStoreWellFormedBool expectedTenant desired.name storeRev tenant wl units
+    let matched := projectedWorkloadMatchedBool expectedTenant storeRev tenant desired wl units
+    Json.mkObj [
+      ("op", toJson "projected_workload_matched"),
+      ("ok", toJson matched),
+      ("well_formed", toJson wf)
+    ]
+  | .projectedPlacementMatchedOp workloadName desiredNodes storeNodes units =>
+    Json.mkObj [
+      ("op", toJson "projected_placement_matched"),
+      ("ok", toJson (projectedPlacementMatchedBool workloadName desiredNodes storeNodes units))
     ]
 
 /-- Evaluate `c` and render the DRT output JSON object. -/

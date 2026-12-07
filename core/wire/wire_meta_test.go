@@ -9,11 +9,11 @@ import (
 	"testing/synctest"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
-	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 	"github.com/Kaikei-e/Nayutar/core/wire"
@@ -23,17 +23,22 @@ import (
 func TestWorkloadMetaNameBoundWireRoundTrip(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		ctx := context.Background()
-		principal := refs.Principal{Type: "User", ID: "admin"}
+		principal := identity.Principal{Type: "User", ID: "admin"}
 		env := startTestEnv(t, envOpts{
 			schemas: work.Schemas(),
-			authFn: func(*http.Request) (refs.Principal, error) {
+			authFn: func(*http.Request) (identity.Principal, error) {
 				return principal, nil
 			},
 		})
 
+		wlTpl := work.UnitTemplate{
+			Containers: map[string]work.ContainerSpec{
+				"main": {Order: 10, Image: "ghcr.io/example/api:1.0"},
+			},
+		}
 		wlSpec, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
 			Replicas: 2,
-			Template: work.ContainerTemplate{Image: "ghcr.io/example/api:1.0"},
+			Template: wlTpl,
 		})
 		if err != nil {
 			t.Fatalf("EncodeWorkloadSpec: %v", err)
@@ -152,7 +157,7 @@ func TestWorkloadMetaNameBoundWireRoundTrip(t *testing.T) {
 		// Update, Patch, Apply (existing), UpdateStatus, PatchStatus, and Delete succeed over HTTP/2.
 		wlSpec3, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
 			Replicas: 3,
-			Template: work.ContainerTemplate{Image: "ghcr.io/example/api:1.0"},
+			Template: wlTpl,
 		})
 		if err != nil {
 			t.Fatalf("EncodeWorkloadSpec(3): %v", err)
@@ -167,7 +172,7 @@ func TestWorkloadMetaNameBoundWireRoundTrip(t *testing.T) {
 		}
 		wlSpec5, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
 			Replicas: 5,
-			Template: work.ContainerTemplate{Image: "ghcr.io/example/api:1.0"},
+			Template: wlTpl,
 		})
 		if err != nil {
 			t.Fatalf("EncodeWorkloadSpec(5): %v", err)

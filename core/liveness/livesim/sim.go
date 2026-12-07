@@ -32,10 +32,10 @@ const (
 	skewRedrawMaxMS     int64 = 30_000
 )
 
-// NodeConfig configures a simulated node's identity and rack placement.
+// NodeConfig configures a simulated node's identity and topology placement.
 type NodeConfig struct {
-	Name string
-	Rack string
+	Name     string
+	Topology []string
 }
 
 // Config configures a deterministic liveness simulation.
@@ -55,14 +55,14 @@ type Config struct {
 	PingInterval int64
 }
 
-// DefaultConfig returns a standard 5-aggregator, 30-node, 3-rack simulation configuration.
+// DefaultConfig returns a standard 5-aggregator, 30-node, 3-domain simulation configuration.
 func DefaultConfig(seed uint64) Config {
 	aggs := []string{"agg-0", "agg-1", "agg-2", "agg-3", "agg-4"}
 	nodes := make([]NodeConfig, 30)
 	for i := range 30 {
 		nodes[i] = NodeConfig{
-			Name: fmt.Sprintf("node-%02d", i),
-			Rack: fmt.Sprintf("rack-%d", i/10),
+			Name:     fmt.Sprintf("node-%02d", i),
+			Topology: []string{"zone-0", fmt.Sprintf("rack-%d", i/10)},
 		}
 	}
 	return Config{
@@ -135,7 +135,7 @@ type simAgg struct {
 type simNode struct {
 	idx       int32
 	name      string
-	rack      string
+	topology  []string
 	cfg       agent.Config
 	engine    *liveness.NodeEngine
 	startTime int64
@@ -322,7 +322,7 @@ func New(cfg Config) (*Sim, error) {
 
 	initialRecords := make([]liveness.Record, len(nodesSorted))
 	for i, n := range nodesSorted {
-		rec, err := reg.Register(ctx, n.Name, n.Rack, cfg.Epoch)
+		rec, err := reg.Register(ctx, n.Name, n.Topology, cfg.Epoch)
 		if err != nil {
 			return nil, err
 		}
@@ -407,11 +407,11 @@ func New(cfg Config) (*Sim, error) {
 			return nil, err
 		}
 		sn := &simNode{
-			idx:    int32(idx),
-			name:   n.Name,
-			rack:   n.Rack,
-			cfg:    agCfg,
-			engine: eng,
+			idx:      int32(idx),
+			name:     n.Name,
+			topology: slices.Clone(n.Topology),
+			cfg:      agCfg,
+			engine:   eng,
 		}
 		s.nodeList[idx] = sn
 		s.nodes[n.Name] = sn
@@ -950,6 +950,7 @@ func (s *Sim) executeProposals(a *simAgg, props []liveness.Proposal) {
 			deliverAt := max(other.lastStoreDelivery, s.now+s.drawDelay())
 			other.lastStoreDelivery = deliverAt
 			recCopy := updated
+			recCopy.Topology = slices.Clone(updated.Topology)
 			s.nextSeq++
 			s.queue.push(simEvent{
 				time:      deliverAt,

@@ -12,6 +12,9 @@ const TenantsPrefix = "/sys/tenants/"
 // NodesPrefix is the Range/Watch prefix for all node records.
 const NodesPrefix = "/sys/nodes/"
 
+// NodeHealthPrefix is the Range/Watch prefix for all node health records.
+const NodeHealthPrefix = "/sys/node-health/"
+
 // EvictionBudgetKey is the canonical store key for the cluster eviction budget.
 const EvictionBudgetKey = "/sys/liveness/evictions"
 
@@ -41,12 +44,14 @@ const (
 	FamilyNode
 	// FamilyEvictionBudget identifies the cluster-wide eviction budget key.
 	FamilyEvictionBudget
+	// FamilyNodeHealth identifies cluster-wide node health and cordon keys.
+	FamilyNodeHealth
 )
 
 // Object identifies a resource object by group, kind, and name.
 type Object struct{ Group, Kind, Name string }
 
-// Key represents a canonical store key in one of the eight key families.
+// Key represents a canonical store key in one of the nine key families.
 type Key struct {
 	Family       Family
 	Tenant       string
@@ -146,12 +151,20 @@ func (k Key) Encode() (string, error) {
 			return "", fmt.Errorf("%w: unexpected non-zero fields for family %d", ErrInvalid, k.Family)
 		}
 		return EvictionBudgetKey, nil
+	case FamilyNodeHealth:
+		if k.Tenant != "" || k.Object != (Object{}) || k.Source != (Object{}) || k.IdentityHash != "" || k.Version != "" {
+			return "", fmt.Errorf("%w: unexpected non-zero fields for family %d", ErrInvalid, k.Family)
+		}
+		if err := ValidateNode(k.Node); err != nil {
+			return "", err
+		}
+		return NodeHealthPrefix + k.Node, nil
 	default:
 		return "", fmt.Errorf("%w: unknown family %d", ErrInvalid, k.Family)
 	}
 }
 
-// Rel formats k as a tenant-relative store key. It fails for FamilySchema, FamilyTenant, FamilyNode, and FamilyEvictionBudget.
+// Rel formats k as a tenant-relative store key. It fails for FamilySchema, FamilyTenant, FamilyNode, FamilyEvictionBudget, and FamilyNodeHealth.
 func (k Key) Rel() (string, error) {
 	switch k.Family {
 	case FamilyObject:
@@ -162,7 +175,7 @@ func (k Key) Rel() (string, error) {
 		return encodeBackRefRel(k)
 	case FamilyBinding:
 		return encodeBindingRel(k)
-	case FamilySchema, FamilyTenant, FamilyNode, FamilyEvictionBudget:
+	case FamilySchema, FamilyTenant, FamilyNode, FamilyEvictionBudget, FamilyNodeHealth:
 		return "", fmt.Errorf("%w: family %d has no tenant-relative key", ErrInvalid, k.Family)
 	default:
 		return "", fmt.Errorf("%w: unknown family %d", ErrInvalid, k.Family)
@@ -262,6 +275,12 @@ func Parse(key string) (Key, error) {
 			return Key{}, err
 		}
 		return Key{Family: FamilyNode, Node: node}, nil
+	case strings.HasPrefix(key, NodeHealthPrefix):
+		node := key[len(NodeHealthPrefix):]
+		if err := ValidateNode(node); err != nil {
+			return Key{}, err
+		}
+		return Key{Family: FamilyNodeHealth, Node: node}, nil
 	case key == EvictionBudgetKey:
 		return Key{Family: FamilyEvictionBudget}, nil
 	default:

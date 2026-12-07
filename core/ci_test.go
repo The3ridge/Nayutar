@@ -166,7 +166,7 @@ func TestLkalJobDecodesTheDevelopmentDeclaration(t *testing.T) {
 		t.Fatal("ci.yml has no lkal job")
 	}
 	for _, needle := range []string{
-		"go install github.com/Kaikei-e/LKAL/cmd/lkal@v0.2.0",
+		"go install github.com/Kaikei-e/LKAL/cmd/lkal@v0.3.0",
 		"lkal schema check",
 		"lkal check --schema",
 		"name: Decode the development etcd declaration",
@@ -838,14 +838,14 @@ func TestStoreChecksRunAgainstPinnedEtcd(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(job, "go vet -tags etcd ./core/store/... ./core/liveness/... ./core/resource/... ./core/wire/... ./core/controller/...\n") {
-		t.Error("store-etcd job must run go vet with the etcd tag on the store, liveness, resource, wire and controller packages")
+	if !strings.Contains(job, "go vet -tags etcd ./core/store/... ./core/liveness/... ./core/nodehealth/... ./core/resource/... ./core/wire/... ./core/controller/...\n") {
+		t.Error("store-etcd job must run go vet with the etcd tag on the store, liveness, nodehealth, resource, wire and controller packages")
 	}
 	if strings.Contains(job, "go test -count=1 -tags etcd ") {
 		t.Error("store-etcd job must run a single -race test invocation rather than duplicating non-race and -race runs")
 	}
-	if !strings.Contains(job, "go test -race -count=1 -tags etcd ./core/store/... ./core/liveness/ ./core/resource/ ./core/wire/ ./core/controller/\n") {
-		t.Error("store-etcd job must run the store, liveness, resource, wire and controller tests with -race and the etcd tag")
+	if !strings.Contains(job, "go test -race -count=1 -tags etcd ./core/store/... ./core/liveness/ ./core/nodehealth/... ./core/resource/ ./core/wire/ ./core/controller/\n") {
+		t.Error("store-etcd job must run the store, liveness, nodehealth, resource, wire and controller tests with -race and the etcd tag")
 	}
 	if !strings.Contains(drt, `-tags "drt etcd" ./core/drt/etcddrt`) {
 		t.Error("drt workflow must run the etcd differential tests in ./core/drt/etcddrt")
@@ -868,6 +868,7 @@ func TestStoreChecksRunAgainstPinnedEtcd(t *testing.T) {
 		"core/store/tenant/tenant_etcd_test.go":          "//go:build etcd",
 		"core/store/watchcache/watchcache_etcd_test.go":  "//go:build etcd",
 		"core/liveness/registry_etcd_test.go":            "//go:build etcd",
+		"core/nodehealth/registry_etcd_test.go":          "//go:build etcd",
 		"core/resource/objects_etcd_test.go":             "//go:build etcd",
 		"core/wire/wire_etcd_test.go":                    "//go:build etcd",
 		"core/controller/controller_etcd_test.go":        "//go:build etcd",
@@ -912,6 +913,7 @@ func TestStoreChecksRunAgainstPinnedEtcd(t *testing.T) {
 		"core/store/watchcache/manager_test.go":           {"func TestManagerCompaction(", "func TestManagerCompactLaggingCache(", "func TestManagerTenantIsolationAndRelativeKeys("},
 		"core/store/watchcache/watchcache_etcd_test.go":   {"func TestEtcdReadYourWrites(", "func TestEtcdQuietPrefix(", "func TestEtcdFallback(", "func TestEtcdExactRevisions(", "func TestEtcdWatchFromRev(", "func TestEtcdWatchList(", "func TestEtcdBookmarks(", "func TestEtcdTooOld(", "func TestEtcdRelist(", "func TestEtcdStress(", "func TestEtcdLinearizability(", "func TestEtcdLinearizabilityAcrossLeaderFailure(", "func TestEtcdManagerCompaction(", "func TestEtcdManagerLaggingCache("},
 		"core/controller/controller_etcd_test.go":         {"func TestEtcdControllerRoC("},
+		"core/nodehealth/registry_etcd_test.go":           {"func TestEtcdRegistry("},
 		"core/drt/etcddrt/store_etcd_drt_test.go":         {"func TestEtcdStoreMatchesLeanModel("},
 		"core/drt/store_tenant_drt_test.go":               {"func TestTenantViewMatchesLeanModel("},
 		"core/drt/store_drt_test.go": {
@@ -1068,6 +1070,9 @@ func TestNetpolNftablesJobRunsWithoutSkipping(t *testing.T) {
 	if strings.Contains(job, "go test -count=1 -tags nftables") {
 		t.Error("netpol-nftables job must run a single -race test invocation rather than duplicating non-race and -race runs")
 	}
+	if strings.Contains(job, "go test -race -count=1 -tags nftables") {
+		t.Error("netpol-nftables job must precompile outside sudo rather than running go test under sudo")
+	}
 	if strings.Contains(job, "GOCACHE=${RUNNER_TEMP}/go-build") {
 		t.Error("netpol-nftables job must reuse actions/setup-go GOCACHE by compiling outside sudo")
 	}
@@ -1132,9 +1137,16 @@ func TestNodeContainerdJobRunsRaceOnlyOnNodePackage(t *testing.T) {
 		t.Errorf("node-containerd job must run compiled test binary under sudo using %q", wantRun)
 	}
 	compileIdx := strings.Index(job, wantCompile)
+	firstSudoIdx := strings.Index(job, "sudo env")
+	lastSudoIdx := strings.LastIndex(job, "sudo env")
 	runIdx := strings.Index(job, wantRun)
-	if compileIdx < 0 || runIdx <= compileIdx {
-		t.Error("node-containerd job must compile the test binary before running it under sudo")
+	if compileIdx < 0 || firstSudoIdx <= compileIdx || lastSudoIdx <= compileIdx || runIdx <= lastSudoIdx {
+		t.Error("node-containerd job must compile the test binary before sudo and run it under sudo")
+	}
+	const wantGocache = `"GOCACHE=${RUNNER_TEMP}/go-build"`
+	gocacheIdx := strings.Index(job, wantGocache)
+	if gocacheIdx <= lastSudoIdx || gocacheIdx >= runIdx || strings.Count(job, "GOCACHE=") != 1 {
+		t.Errorf("node-containerd job must keep %s isolation on the sudo execution side only", wantGocache)
 	}
 	if strings.Contains(job, "go test -count=1 -tags containerd") {
 		t.Error("node-containerd job must run a single -race test invocation rather than duplicating non-race and -race runs")
@@ -1557,7 +1569,7 @@ func TestAgentInstructionsMatchTheGoAndLeanSplit(t *testing.T) {
 	}
 	for _, needle := range []string{
 		"go test -tags drt ./core/drt/...",
-		"go test -tags etcd ./core/store/... ./core/liveness/ ./core/resource/ ./core/wire/ ./core/controller/",
+		"go test -tags etcd ./core/store/... ./core/liveness/ ./core/nodehealth/... ./core/resource/ ./core/wire/ ./core/controller/",
 		`go test -tags "drt etcd" ./core/drt/...`,
 		"NAYUTAR_ETCD_BIN",
 		"lake comparator",

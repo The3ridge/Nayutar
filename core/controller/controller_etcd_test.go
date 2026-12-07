@@ -15,11 +15,12 @@ import (
 	clientv3 "go.etcd.io/etcd/client/v3"
 
 	"github.com/Kaikei-e/Nayutar/core/controller"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/liveness"
+	"github.com/Kaikei-e/Nayutar/core/nodehealth"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
-	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/etcdstore"
@@ -72,6 +73,7 @@ type etcdCtrlEnv struct {
 	view    tenant.Store
 	objects *resource.Objects
 	nodes   *liveness.Registry
+	health  *nodehealth.Registry
 	backend *controller.ObjectsBackend
 	clock   *sim.FakeClock
 	rand    sim.Rand
@@ -101,14 +103,16 @@ func newEtcdCtrlEnv(t *testing.T, seed uint64) *etcdCtrlEnv {
 		ScopeResolver: testScopeResolver,
 	})
 	nReg := liveness.NewRegistryWithClock(root, clk)
+	hReg := nodehealth.NewRegistryWithClock(root, clk)
 	backend := controller.NewObjectsBackend(map[string]controller.TenantObjects{
 		"acme": {Objects: objs, Store: view},
-	}, nReg)
+	}, nReg, hReg)
 	return &etcdCtrlEnv{
 		root:    root,
 		view:    view,
 		objects: objs,
 		nodes:   nReg,
+		health:  hReg,
 		backend: backend,
 		clock:   clk,
 		rand:    rnd,
@@ -122,7 +126,7 @@ func TestEtcdControllerRoC(t *testing.T) {
 		env := newEtcdCtrlEnv(t, 901)
 
 		for i, name := range []string{"node-a", "node-b"} {
-			rec, err := env.nodes.Register(ctx, name, "rack-1", int64(100+i))
+			rec, err := env.nodes.Register(ctx, name, []string{"rack-1"}, int64(100+i))
 			if err != nil {
 				t.Fatalf("register %s: %v", name, err)
 			}
@@ -134,7 +138,11 @@ func TestEtcdControllerRoC(t *testing.T) {
 		wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "web"}
 		initSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{
 			Replicas: 2,
-			Template: work.ContainerTemplate{Image: "app:v1", Env: map[string]string{"KEEP": "1", "OLD": "1"}},
+			Template: work.UnitTemplate{
+				Containers: map[string]work.ContainerSpec{
+					"main": {Order: 10, Image: "app:v1", Env: map[string]string{"KEEP": "1", "OLD": "1"}},
+				},
+			},
 		})
 		wlDoc, err := env.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(wlObj, 0, initSpec))
 		if err != nil {
@@ -185,8 +193,10 @@ func TestEtcdControllerRoC(t *testing.T) {
 			t.Fatalf("bump web-0 status: %v", err)
 		}
 		v2UnitSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "web"},
-			Template: work.ContainerTemplate{Image: "app:v2", Env: map[string]string{"KEEP": "1"}},
+			Owner: lkal.Ref{work.QualifiedWorkload, "web"},
+			Containers: map[string]work.ContainerSpec{
+				"main": {Order: 10, Image: "app:v2", Env: map[string]string{"KEEP": "1"}},
+			},
 		})
 		out, err := wlClient.CheckThenPrune(ctx, "acme", u0Obj, &staleU0, func(lkal.Record) (lkal.Record, bool, error) {
 			return v2UnitSpec, true, nil
@@ -199,7 +209,11 @@ func TestEtcdControllerRoC(t *testing.T) {
 		curWl, _ := env.objects.Get(ctx, wlObj)
 		nextWlSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{
 			Replicas: 1,
-			Template: work.ContainerTemplate{Image: "app:v2", Env: map[string]string{"KEEP": "1"}},
+			Template: work.UnitTemplate{
+				Containers: map[string]work.ContainerSpec{
+					"main": {Order: 10, Image: "app:v2", Env: map[string]string{"KEEP": "1"}},
+				},
+			},
 		})
 		if _, err := env.objects.Update(ctx, pAdmin, controller.BuildSpecEnvelope(wlObj, controller.EnvelopeRevision(curWl), nextWlSpec)); err != nil {
 			t.Fatalf("update workload (rev %d): %v", controller.EnvelopeRevision(wlDoc), err)
@@ -221,18 +235,18 @@ func TestEtcdControllerRoC(t *testing.T) {
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		peerSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "peer:v1"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("peer:v1"),
 		})
 		mySpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "mine:v2"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("mine:v2"),
 		})
 
 		// CreateOnly race with same principal on real etcd.
 		var sawCAS bool
 		fb := &faultBackend{Backend: env.backend}
-		fb.onApply = func(call int, callCtx context.Context, tn string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+		fb.onApply = func(call int, callCtx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 			if call == 1 {
 				if !opts.CreateOnly {
 					t.Errorf("expected CreateOnly=true on absent target")
@@ -286,12 +300,12 @@ func TestEtcdControllerRoC(t *testing.T) {
 		}
 		u0 := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		v1Spec, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "v1"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v1"),
 		})
 		v2Spec, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "v2"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v2"),
 		})
 		if _, err := env.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(u0, 0, v1Spec), resource.ApplyOptions{}); err != nil {
 			t.Fatalf("seed w-0: %v", err)
@@ -321,7 +335,7 @@ func TestEtcdControllerRoC(t *testing.T) {
 		})
 		k502Backend := controller.NewObjectsBackend(map[string]controller.TenantObjects{
 			"acme": {Objects: k502Objs, Store: wrapped},
-		}, env.nodes)
+		}, env.nodes, env.health)
 		cl, _ := controller.NewScopedClient(controller.ClientConfig{
 			Scope: controller.WorkloadControllerScope("acme"), Principal: pWorkload, Backend: k502Backend,
 			Clock: &instantSimClock{now: env.clock.Now()}, Rand: sim.NewDetRand(923),
@@ -332,7 +346,7 @@ func TestEtcdControllerRoC(t *testing.T) {
 				if derr != nil {
 					return lkal.Record{}, false, derr
 				}
-				if u.Spec.Template.Image == "v2" {
+				if u.Spec.Containers["main"].Image == "v2" {
 					return lkal.Record{}, false, nil
 				}
 			}

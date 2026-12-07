@@ -4,6 +4,7 @@
 package work
 
 import (
+	"cmp"
 	_ "embed"
 	"errors"
 	"fmt"
@@ -13,6 +14,7 @@ import (
 	"github.com/Kaikei-e/LKAL/schema"
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/resource"
+	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 )
@@ -38,6 +40,11 @@ const (
 	ConditionDegraded    = "Degraded"
 	ConditionScheduled   = "Scheduled"
 	ConditionEvicted     = "Evicted"
+
+	// DefaultRuntimeClass is the schema default for spec/runtimeClass.
+	DefaultRuntimeClass = node.DefaultRuntimeClass
+	// MaxContainers is the maximum number of peer containers allowed in a unit.
+	MaxContainers = node.MaxContainers
 )
 
 // Phase represents the status/phase enum of a work.nayutar/unit object.
@@ -61,6 +68,25 @@ func (p Phase) Valid() bool {
 	}
 }
 
+// ContainerState represents the status/containers/<name>/state enum of a work.nayutar/unit object.
+type ContainerState string
+
+const (
+	ContainerStatePending ContainerState = "pending"
+	ContainerStateRunning ContainerState = "running"
+	ContainerStateExited  ContainerState = "exited"
+)
+
+// Valid reports whether s is one of the three defined container states.
+func (s ContainerState) Valid() bool {
+	switch s {
+	case ContainerStatePending, ContainerStateRunning, ContainerStateExited:
+		return true
+	default:
+		return false
+	}
+}
+
 //go:embed workload.schema.lkal
 var workloadSchemaBytes []byte
 
@@ -74,11 +100,11 @@ var secretSchemaBytes []byte
 var configmapSchemaBytes []byte
 
 var (
-	compiledWorkloadSchema  *resource.KindSchema
-	compiledUnitSchema      *resource.KindSchema
-	compiledSecretSchema    *resource.KindSchema
-	compiledConfigMapSchema *resource.KindSchema
-	compiledTemplateSchema  *schema.Schema
+	compiledWorkloadSchema     *resource.KindSchema
+	compiledUnitSchema         *resource.KindSchema
+	compiledSecretSchema       *resource.KindSchema
+	compiledConfigMapSchema    *resource.KindSchema
+	compiledUnitTemplateSchema *schema.Schema
 
 	workloadUnitScope  ownership.Scope
 	placementUnitScope ownership.Scope
@@ -102,60 +128,74 @@ func init() {
 	if err != nil {
 		panic("work: embedded configmap.schema.lkal failed to compile: " + err.Error())
 	}
-	compiledTemplateSchema, err = compileTemplateSubschema("unit.schema.lkal", unitSchemaBytes)
+	compiledUnitTemplateSchema, err = compileUnitTemplateSubschema("workload.schema.lkal", workloadSchemaBytes)
 	if err != nil {
-		panic("work: embedded container-template subschema failed to compile: " + err.Error())
+		panic("work: embedded unit-template subschema failed to compile: " + err.Error())
 	}
 
-	ownerRule, err := ownership.NewExactRule(ownership.Path{"spec", "owner"}, ownership.PermRegular)
-	if err != nil {
-		panic("work: build spec/owner rule: " + err.Error())
+	mustExact := func(seg string) ownership.Rule {
+		r, rerr := ownership.NewExactRule(ownership.Path{"spec", seg}, ownership.PermRegular)
+		if rerr != nil {
+			panic("work: build spec/" + seg + " rule: " + rerr.Error())
+		}
+		return r
 	}
-	templateRule, err := ownership.NewSubtreeRule(ownership.Path{"spec", "template"}, ownership.PermRegular)
-	if err != nil {
-		panic("work: build spec/template rule: " + err.Error())
+	mustSubtree := func(seg string) ownership.Rule {
+		r, rerr := ownership.NewSubtreeRule(ownership.Path{"spec", seg}, ownership.PermRegular)
+		if rerr != nil {
+			panic("work: build spec/" + seg + " rule: " + rerr.Error())
+		}
+		return r
 	}
-	refsRule, err := ownership.NewSubtreeRule(ownership.Path{"spec", "refs"}, ownership.PermRegular)
-	if err != nil {
-		panic("work: build spec/refs rule: " + err.Error())
-	}
-	workloadUnitScope = ownership.MustNewScope(ownerRule, templateRule, refsRule)
 
-	placementRule, err := ownership.NewSubtreeRule(ownership.Path{"spec", "placement"}, ownership.PermRegular)
-	if err != nil {
-		panic("work: build spec/placement rule: " + err.Error())
-	}
-	placementUnitScope = ownership.MustNewScope(placementRule)
+	workloadUnitScope = ownership.MustNewScope(
+		mustExact("owner"),
+		mustSubtree("containers"),
+		mustExact("runtimeClass"),
+		mustExact("restart"),
+		mustExact("stopGraceMs"),
+		mustExact("backoffBaseMs"),
+		mustExact("backoffMaxMs"),
+		mustExact("backoffResetMs"),
+		mustSubtree("devices"),
+		mustSubtree("deviceTopology"),
+		mustSubtree("refs"),
+	)
+	placementUnitScope = ownership.MustNewScope(mustSubtree("placement"))
 }
 
-func compileTemplateSubschema(name string, unitSrc []byte) (*schema.Schema, error) {
-	f, err := lkal.Parse(name, unitSrc)
+func compileUnitTemplateSubschema(name string, workloadSrc []byte) (*schema.Schema, error) {
+	f, err := lkal.Parse(name, workloadSrc)
 	if err != nil {
 		return nil, err
 	}
+	if _, err := schema.CompileFile(f); err != nil {
+		return nil, err
+	}
+	schemaVerVal, err := f.Get("lkal-schema")
+	if err != nil {
+		return nil, err
+	}
+	schemaVer, ok := schemaVerVal.(lkal.String)
+	if !ok {
+		return nil, errors.New("workload schema missing lkal-schema string")
+	}
 	defRec, ok := recordField(f.Data(), "def")
 	if !ok {
-		return nil, errors.New("unit schema missing def block")
+		return nil, errors.New("workload schema missing def block")
 	}
-	mountDef, ok := recordField(defRec, "mount")
+	tmplDef, ok := recordField(defRec, "unit-template")
 	if !ok {
-		return nil, errors.New("unit schema missing def/mount")
-	}
-	tmplDef, ok := recordField(defRec, "container-template")
-	if !ok {
-		return nil, errors.New("unit schema missing def/container-template")
+		return nil, errors.New("workload schema missing def/unit-template")
 	}
 	jf, err := lkal.FromJSON([]byte(`{"$lkal":"0.1"}`))
 	if err != nil {
 		return nil, err
 	}
-	if err := jf.Set("lkal-schema", lkal.String("0.2")); err != nil {
+	if err := jf.Set("lkal-schema", schemaVer); err != nil {
 		return nil, err
 	}
-	if err := jf.Set("def", lkal.Record{Fields: []lkal.Field{
-		{Key: "mount", Value: mountDef},
-		{Key: "container-template", Value: tmplDef},
-	}}); err != nil {
+	if err := jf.Set("def", defRec); err != nil {
 		return nil, err
 	}
 	rootFields := make([]lkal.Field, 0, len(tmplDef.Fields))
@@ -168,7 +208,7 @@ func compileTemplateSubschema(name string, unitSrc []byte) (*schema.Schema, erro
 	if err := jf.Set("root", lkal.Record{Fields: rootFields}); err != nil {
 		return nil, err
 	}
-	return schema.Compile("container-template.schema.lkal", jf.Format())
+	return schema.Compile("unit-template.schema.lkal", jf.Format())
 }
 
 // WorkloadSchema returns the compiled resource.KindSchema for work.nayutar/workload.
@@ -191,6 +231,11 @@ func ConfigMapSchema() *resource.KindSchema {
 	return compiledConfigMapSchema
 }
 
+// UnitTemplateSchema returns the compiled LKAL v0.3 subschema for def "unit-template".
+func UnitTemplateSchema() *schema.Schema {
+	return compiledUnitTemplateSchema
+}
+
 // RegisterSchemas inserts workload, unit, secret, and configmap KindSchemas into dst.
 func RegisterSchemas(dst resource.Schemas) {
 	if dst == nil {
@@ -210,7 +255,7 @@ func Schemas() resource.Schemas {
 }
 
 // WorkloadUnitScope returns the leaf-path ownership scope for the workload controller
-// on work.nayutar/unit objects (spec/owner, spec/template/**, spec/refs/**).
+// on work.nayutar/unit objects.
 func WorkloadUnitScope() ownership.Scope {
 	return workloadUnitScope
 }
@@ -221,7 +266,7 @@ func PlacementUnitScope() ownership.Scope {
 	return placementUnitScope
 }
 
-// Mount aliases node.Mount for single-container mount declarations.
+// Mount aliases node.Mount for container mount declarations.
 type Mount = node.Mount
 
 // Condition mirrors an envelope status/condition entry.
@@ -231,32 +276,79 @@ type Condition struct {
 	Since  string
 }
 
-// ContainerTemplate is the typed representation of def "container-template".
-// Omitted pointer fields and empty Restart allow schema default materialization.
-type ContainerTemplate struct {
-	Image          string
-	Command        []string
-	Args           []string
-	Env            map[string]string
-	Mounts         map[string]Mount
-	WorkingDir     string
+// ContainerSpec is the typed representation of def "container-spec".
+type ContainerSpec struct {
+	Order      int64
+	Image      string
+	Command    []string
+	Args       []string
+	Env        map[string]string
+	Mounts     map[string]Mount
+	WorkingDir string
+}
+
+// OrderedContainer pairs a container name with its ContainerSpec in ascending Order.
+type OrderedContainer struct {
+	Name string
+	Spec ContainerSpec
+}
+
+// UnitTemplate is the typed representation of def "unit-template".
+// Empty RuntimeClass/Restart, nil pointer fields, and empty Devices/DeviceTopology
+// records allow schema default materialization and omit optional fields on encode.
+type UnitTemplate struct {
+	Containers     map[string]ContainerSpec
+	RuntimeClass   string // "", or valid RFC 1123 label (schema default "runc")
 	Restart        string // "", "never", "onFailure", or "always"
 	StopGraceMs    *int64
 	BackoffBaseMs  *int64
 	BackoffMaxMs   *int64
 	BackoffResetMs *int64
+	Devices        lkal.Record
+	DeviceTopology lkal.Record
+}
+
+// DeviceAllocation is the typed representation of def "device-allocation" in spec/placement/devices.
+type DeviceAllocation struct {
+	ForNode    string
+	ForRequest lkal.Record
+	IDs        []string
+}
+
+// Equal reports whether a and b hold the same node, request copy, and ordered ID list.
+func (a DeviceAllocation) Equal(b DeviceAllocation) bool {
+	return a.ForNode == b.ForNode && lkal.Equal(a.ForRequest, b.ForRequest) && slices.Equal(a.IDs, b.IDs)
 }
 
 // Placement is the typed representation of work.nayutar/unit spec/placement.
 type Placement struct {
-	Node  string
-	Epoch int64
+	Node        string
+	Epoch       int64
+	Devices     map[string]DeviceAllocation
+	ForTopology lkal.Record
+}
+
+// Equal reports whether p and other describe the same placement and device allocations.
+func (p Placement) Equal(other Placement) bool {
+	if p.Node != other.Node || p.Epoch != other.Epoch || len(p.Devices) != len(other.Devices) {
+		return false
+	}
+	if !lkal.Equal(p.ForTopology, other.ForTopology) {
+		return false
+	}
+	for k, v := range p.Devices {
+		ov, ok := other.Devices[k]
+		if !ok || !v.Equal(ov) {
+			return false
+		}
+	}
+	return true
 }
 
 // WorkloadSpec is the typed representation of work.nayutar/workload spec.
 type WorkloadSpec struct {
 	Replicas int64
-	Template ContainerTemplate
+	Template UnitTemplate
 	Refs     map[string]lkal.Ref
 }
 
@@ -272,10 +364,57 @@ type WorkloadStatus struct {
 // UnitSpec is the typed representation of work.nayutar/unit spec.
 // Placement == nil represents the unplaced state (spec/placement absent, never {}).
 type UnitSpec struct {
-	Owner     lkal.Ref
-	Template  ContainerTemplate
-	Refs      map[string]lkal.Ref
-	Placement *Placement
+	Owner          lkal.Ref
+	Containers     map[string]ContainerSpec
+	RuntimeClass   string // "", or valid RFC 1123 label (schema default "runc")
+	Restart        string // "", "never", "onFailure", or "always"
+	StopGraceMs    *int64
+	BackoffBaseMs  *int64
+	BackoffMaxMs   *int64
+	BackoffResetMs *int64
+	Devices        lkal.Record
+	DeviceTopology lkal.Record
+	Refs           map[string]lkal.Ref
+	Placement      *Placement
+}
+
+// UnitTemplate returns the unit-level template fields of s.
+func (s UnitSpec) UnitTemplate() UnitTemplate {
+	return UnitTemplate{
+		Containers:     s.Containers,
+		RuntimeClass:   s.RuntimeClass,
+		Restart:        s.Restart,
+		StopGraceMs:    s.StopGraceMs,
+		BackoffBaseMs:  s.BackoffBaseMs,
+		BackoffMaxMs:   s.BackoffMaxMs,
+		BackoffResetMs: s.BackoffResetMs,
+		Devices:        s.Devices,
+		DeviceTopology: s.DeviceTopology,
+	}
+}
+
+// UnitSpecFromTemplate builds a UnitSpec from owner, tmpl, refs, and optional placement.
+func UnitSpecFromTemplate(owner lkal.Ref, tmpl UnitTemplate, refs map[string]lkal.Ref, placement *Placement) UnitSpec {
+	return UnitSpec{
+		Owner:          owner,
+		Containers:     tmpl.Containers,
+		RuntimeClass:   tmpl.RuntimeClass,
+		Restart:        tmpl.Restart,
+		StopGraceMs:    tmpl.StopGraceMs,
+		BackoffBaseMs:  tmpl.BackoffBaseMs,
+		BackoffMaxMs:   tmpl.BackoffMaxMs,
+		BackoffResetMs: tmpl.BackoffResetMs,
+		Devices:        tmpl.Devices,
+		DeviceTopology: tmpl.DeviceTopology,
+		Refs:           refs,
+		Placement:      placement,
+	}
+}
+
+// ContainerStatus is the typed representation of def "container-status" in unit status/containers.
+type ContainerStatus struct {
+	State        ContainerState
+	LastExitCode *int64
 }
 
 // UnitStatus is the typed representation of work.nayutar/unit status.
@@ -286,6 +425,7 @@ type UnitStatus struct {
 	AssignedNode       string
 	RestartCount       *int64
 	LastExitCode       *int64
+	Containers         map[string]ContainerStatus
 }
 
 // SecretSpec is the typed representation of core/secret spec.
@@ -298,29 +438,56 @@ type ConfigMapSpec struct {
 	Data map[string]string
 }
 
-// EncodeContainerTemplate encodes t as a deterministic LKAL record, omitting empty maps
-// to avoid K102 nested empty records and omitting unset defaulted fields.
-func EncodeContainerTemplate(t ContainerTemplate) (lkal.Record, error) {
-	if t.Image == "" {
-		return lkal.Record{}, errors.New("work: template image is required")
+// OrderedContainers validates container count, names, and order uniqueness, returning
+// entries sorted strictly ascending by ContainerSpec.Order.
+func OrderedContainers(containers map[string]ContainerSpec) ([]OrderedContainer, error) {
+	if len(containers) < 1 || len(containers) > MaxContainers {
+		return nil, fmt.Errorf("work: containers count %d must be in 1..%d", len(containers), MaxContainers)
+	}
+	keys := sortedKeys(containers)
+	seenOrders := make(map[int64]string, len(keys))
+	out := make([]OrderedContainer, 0, len(keys))
+	for _, name := range keys {
+		if !isValidRFC1123Label(name) {
+			return nil, fmt.Errorf("work: invalid container name %q", name)
+		}
+		c := containers[name]
+		if prev, dup := seenOrders[c.Order]; dup {
+			return nil, fmt.Errorf("work: container %q %w: order %d duplicates %q", name, orderedset.ErrDuplicateOrder, c.Order, prev)
+		}
+		seenOrders[c.Order] = name
+		out = append(out, OrderedContainer{Name: name, Spec: c})
+	}
+	slices.SortFunc(out, func(a, b OrderedContainer) int {
+		return cmp.Compare(a.Spec.Order, b.Spec.Order)
+	})
+	return out, nil
+}
+
+// EncodeContainerSpec encodes c as a deterministic def "container-spec" LKAL record,
+// omitting empty maps/lists to avoid K102 nested empty records.
+func EncodeContainerSpec(c ContainerSpec) (lkal.Record, error) {
+	if c.Image == "" {
+		return lkal.Record{}, errors.New("work: container image is required")
 	}
 	fields := []lkal.Field{
-		{Key: "image", Value: lkal.String(t.Image)},
+		{Key: orderedset.OrderField, Value: lkal.Int(c.Order)},
+		{Key: "image", Value: lkal.String(c.Image)},
 	}
-	if len(t.Command) > 0 {
-		fields = append(fields, lkal.Field{Key: "command", Value: encodeStringList(t.Command)})
+	if len(c.Command) > 0 {
+		fields = append(fields, lkal.Field{Key: "command", Value: encodeStringList(c.Command)})
 	}
-	if len(t.Args) > 0 {
-		fields = append(fields, lkal.Field{Key: "args", Value: encodeStringList(t.Args)})
+	if len(c.Args) > 0 {
+		fields = append(fields, lkal.Field{Key: "args", Value: encodeStringList(c.Args)})
 	}
-	if len(t.Env) > 0 {
-		fields = append(fields, lkal.Field{Key: "env", Value: encodeStringMap(t.Env)})
+	if len(c.Env) > 0 {
+		fields = append(fields, lkal.Field{Key: "env", Value: encodeStringMap(c.Env)})
 	}
-	if len(t.Mounts) > 0 {
-		mountKeys := sortedKeys(t.Mounts)
+	if len(c.Mounts) > 0 {
+		mountKeys := sortedKeys(c.Mounts)
 		mountFields := make([]lkal.Field, 0, len(mountKeys))
 		for _, k := range mountKeys {
-			m := t.Mounts[k]
+			m := c.Mounts[k]
 			if m.Source == "" || m.Destination == "" {
 				return lkal.Record{}, fmt.Errorf("work: mounts.%s requires non-empty source and destination", k)
 			}
@@ -338,15 +505,177 @@ func EncodeContainerTemplate(t ContainerTemplate) (lkal.Record, error) {
 		}
 		fields = append(fields, lkal.Field{Key: "mounts", Value: lkal.Record{Fields: mountFields}})
 	}
-	if t.WorkingDir != "" {
-		fields = append(fields, lkal.Field{Key: "workingDir", Value: lkal.String(t.WorkingDir)})
+	if c.WorkingDir != "" {
+		fields = append(fields, lkal.Field{Key: "workingDir", Value: lkal.String(c.WorkingDir)})
+	}
+	return lkal.Record{Fields: fields}, nil
+}
+
+// DecodeContainerSpec decodes a single def "container-spec" LKAL record (including order).
+func DecodeContainerSpec(rec lkal.Record) (ContainerSpec, error) {
+	var (
+		hasOrder bool
+		order    int64
+	)
+	bodyFields := make([]lkal.Field, 0, len(rec.Fields))
+	for _, fld := range rec.Fields {
+		if fld.Key == orderedset.OrderField {
+			if hasOrder {
+				return ContainerSpec{}, errors.New("work: duplicate container.order field")
+			}
+			v, ok := fld.Value.(lkal.Int)
+			if !ok {
+				return ContainerSpec{}, errors.New("work: container.order must be an int")
+			}
+			order = int64(v)
+			hasOrder = true
+			continue
+		}
+		bodyFields = append(bodyFields, fld)
+	}
+	if !hasOrder {
+		return ContainerSpec{}, errors.New("work: container missing required field order")
+	}
+	return decodeContainerSpecBody("container", order, lkal.Record{Fields: bodyFields})
+}
+
+func decodeContainerSpecBody(prefix string, order int64, body lkal.Record) (ContainerSpec, error) {
+	var (
+		out      ContainerSpec
+		hasImage bool
+	)
+	out.Order = order
+	for _, fld := range body.Fields {
+		switch fld.Key {
+		case "image":
+			s, ok := fld.Value.(lkal.String)
+			if !ok || string(s) == "" {
+				return ContainerSpec{}, fmt.Errorf("work: %s.image must be a non-empty string", prefix)
+			}
+			out.Image = string(s)
+			hasImage = true
+		case "command":
+			sl, err := decodeStringList(prefix+".command", fld.Value)
+			if err != nil {
+				return ContainerSpec{}, err
+			}
+			out.Command = sl
+		case "args":
+			sl, err := decodeStringList(prefix+".args", fld.Value)
+			if err != nil {
+				return ContainerSpec{}, err
+			}
+			out.Args = sl
+		case "env":
+			em, err := decodeStringMap(prefix+".env", fld.Value)
+			if err != nil {
+				return ContainerSpec{}, err
+			}
+			out.Env = em
+		case "mounts":
+			mRec, ok := fld.Value.(lkal.Record)
+			if !ok {
+				return ContainerSpec{}, fmt.Errorf("work: %s.mounts must be a record", prefix)
+			}
+			if len(mRec.Fields) > 0 {
+				out.Mounts = make(map[string]Mount, len(mRec.Fields))
+				for _, mf := range mRec.Fields {
+					entry, ok := mf.Value.(lkal.Record)
+					if !ok {
+						return ContainerSpec{}, fmt.Errorf("work: %s.mounts.%s must be a record", prefix, mf.Key)
+					}
+					m, err := decodeMount(prefix, mf.Key, entry)
+					if err != nil {
+						return ContainerSpec{}, err
+					}
+					out.Mounts[mf.Key] = m
+				}
+			}
+		case "workingDir":
+			s, ok := fld.Value.(lkal.String)
+			if !ok || string(s) == "" {
+				return ContainerSpec{}, fmt.Errorf("work: %s.workingDir must be a non-empty string", prefix)
+			}
+			out.WorkingDir = string(s)
+		default:
+			return ContainerSpec{}, fmt.Errorf("work: unknown %s field %q", prefix, fld.Key)
+		}
+	}
+	if !hasImage {
+		return ContainerSpec{}, fmt.Errorf("work: %s missing required field image", prefix)
+	}
+	return out, nil
+}
+
+// EncodeContainers encodes containers as a deterministic ordered record set in ascending Order.
+func EncodeContainers(containers map[string]ContainerSpec) (lkal.Record, error) {
+	ordered, err := OrderedContainers(containers)
+	if err != nil {
+		return lkal.Record{}, err
+	}
+	fields := make([]lkal.Field, len(ordered))
+	for i, oc := range ordered {
+		cRec, err := EncodeContainerSpec(oc.Spec)
+		if err != nil {
+			return lkal.Record{}, fmt.Errorf("work: containers.%s: %w", oc.Name, err)
+		}
+		fields[i] = lkal.Field{Key: oc.Name, Value: cRec}
+	}
+	return lkal.Record{Fields: fields}, nil
+}
+
+// DecodeContainers decodes a spec/containers ordered record set using core/resource/orderedset.
+func DecodeContainers(rec lkal.Record) (map[string]ContainerSpec, error) {
+	entries, err := orderedset.Entries(rec)
+	if err != nil {
+		return nil, fmt.Errorf("work: containers: %w", err)
+	}
+	if len(entries) < 1 || len(entries) > MaxContainers {
+		return nil, fmt.Errorf("work: containers count %d must be in 1..%d", len(entries), MaxContainers)
+	}
+	out := make(map[string]ContainerSpec, len(entries))
+	for _, entry := range entries {
+		if !isValidRFC1123Label(entry.Key) {
+			return nil, fmt.Errorf("work: invalid container name %q", entry.Key)
+		}
+		cs, err := decodeContainerSpecBody("containers."+entry.Key, entry.Order, entry.Value)
+		if err != nil {
+			return nil, err
+		}
+		out[entry.Key] = cs
+	}
+	return out, nil
+}
+
+// EncodeUnitTemplate encodes t as a deterministic def "unit-template" LKAL record,
+// omitting unset defaulted fields so schema default materialization applies cleanly.
+func EncodeUnitTemplate(t UnitTemplate) (lkal.Record, error) {
+	fields, err := encodeUnitTemplateFields(t)
+	if err != nil {
+		return lkal.Record{}, err
+	}
+	return lkal.Record{Fields: fields}, nil
+}
+
+func encodeUnitTemplateFields(t UnitTemplate) ([]lkal.Field, error) {
+	containersRec, err := EncodeContainers(t.Containers)
+	if err != nil {
+		return nil, err
+	}
+	fields := make([]lkal.Field, 0, 9)
+	fields = append(fields, lkal.Field{Key: "containers", Value: containersRec})
+	if t.RuntimeClass != "" {
+		if !isValidRFC1123Label(t.RuntimeClass) {
+			return nil, fmt.Errorf("work: invalid runtimeClass %q", t.RuntimeClass)
+		}
+		fields = append(fields, lkal.Field{Key: "runtimeClass", Value: lkal.String(t.RuntimeClass)})
 	}
 	if t.Restart != "" {
 		switch t.Restart {
 		case "never", "onFailure", "always":
 			fields = append(fields, lkal.Field{Key: "restart", Value: lkal.Enum(t.Restart)})
 		default:
-			return lkal.Record{}, fmt.Errorf("work: invalid restart policy %q", t.Restart)
+			return nil, fmt.Errorf("work: invalid restart policy %q", t.Restart)
 		}
 	}
 	if t.StopGraceMs != nil {
@@ -361,117 +690,127 @@ func EncodeContainerTemplate(t ContainerTemplate) (lkal.Record, error) {
 	if t.BackoffResetMs != nil {
 		fields = append(fields, lkal.Field{Key: "backoffResetMs", Value: lkal.Int(*t.BackoffResetMs)})
 	}
-	return lkal.Record{Fields: fields}, nil
+	if len(t.Devices.Fields) > 0 {
+		fields = append(fields, lkal.Field{Key: "devices", Value: cloneRecord(t.Devices)})
+	}
+	if len(t.DeviceTopology.Fields) > 0 {
+		fields = append(fields, lkal.Field{Key: "deviceTopology", Value: cloneRecord(t.DeviceTopology)})
+	}
+	return fields, nil
 }
 
-// DecodeContainerTemplate decodes a container-template LKAL record into ContainerTemplate.
-func DecodeContainerTemplate(rec lkal.Record) (ContainerTemplate, error) {
+// DecodeUnitTemplate decodes a def "unit-template" LKAL record into UnitTemplate.
+func DecodeUnitTemplate(rec lkal.Record) (UnitTemplate, error) {
 	var (
-		out      ContainerTemplate
-		hasImage bool
+		out           UnitTemplate
+		hasContainers bool
 	)
 	for _, fld := range rec.Fields {
-		switch fld.Key {
-		case "image":
-			s, ok := fld.Value.(lkal.String)
-			if !ok || string(s) == "" {
-				return ContainerTemplate{}, errors.New("work: template.image must be a non-empty string")
-			}
-			out.Image = string(s)
-			hasImage = true
-		case "command":
-			sl, err := decodeStringList("template.command", fld.Value)
-			if err != nil {
-				return ContainerTemplate{}, err
-			}
-			out.Command = sl
-		case "args":
-			sl, err := decodeStringList("template.args", fld.Value)
-			if err != nil {
-				return ContainerTemplate{}, err
-			}
-			out.Args = sl
-		case "env":
-			em, err := decodeStringMap("template.env", fld.Value)
-			if err != nil {
-				return ContainerTemplate{}, err
-			}
-			out.Env = em
-		case "mounts":
-			mRec, ok := fld.Value.(lkal.Record)
-			if !ok {
-				return ContainerTemplate{}, errors.New("work: template.mounts must be a record")
-			}
-			if len(mRec.Fields) > 0 {
-				out.Mounts = make(map[string]Mount, len(mRec.Fields))
-				for _, mf := range mRec.Fields {
-					entry, ok := mf.Value.(lkal.Record)
-					if !ok {
-						return ContainerTemplate{}, fmt.Errorf("work: template.mounts.%s must be a record", mf.Key)
-					}
-					m, err := decodeMount(mf.Key, entry)
-					if err != nil {
-						return ContainerTemplate{}, err
-					}
-					out.Mounts[mf.Key] = m
-				}
-			}
-		case "workingDir":
-			s, ok := fld.Value.(lkal.String)
-			if !ok || string(s) == "" {
-				return ContainerTemplate{}, errors.New("work: template.workingDir must be a non-empty string")
-			}
-			out.WorkingDir = string(s)
-		case "restart":
-			e, ok := fld.Value.(lkal.Enum)
-			if !ok {
-				return ContainerTemplate{}, errors.New("work: template.restart must be an enum")
-			}
-			switch string(e) {
-			case "never", "onFailure", "always":
-				out.Restart = string(e)
-			default:
-				return ContainerTemplate{}, fmt.Errorf("work: unknown template.restart %q", string(e))
-			}
-		case "stopGraceMs":
-			v, ok := fld.Value.(lkal.Int)
-			if !ok {
-				return ContainerTemplate{}, errors.New("work: template.stopGraceMs must be an int")
-			}
-			n := int64(v)
-			out.StopGraceMs = &n
-		case "backoffBaseMs":
-			v, ok := fld.Value.(lkal.Int)
-			if !ok {
-				return ContainerTemplate{}, errors.New("work: template.backoffBaseMs must be an int")
-			}
-			n := int64(v)
-			out.BackoffBaseMs = &n
-		case "backoffMaxMs":
-			v, ok := fld.Value.(lkal.Int)
-			if !ok {
-				return ContainerTemplate{}, errors.New("work: template.backoffMaxMs must be an int")
-			}
-			n := int64(v)
-			out.BackoffMaxMs = &n
-		case "backoffResetMs":
-			v, ok := fld.Value.(lkal.Int)
-			if !ok {
-				return ContainerTemplate{}, errors.New("work: template.backoffResetMs must be an int")
-			}
-			n := int64(v)
-			out.BackoffResetMs = &n
-		default:
-			return ContainerTemplate{}, fmt.Errorf("work: unknown template field %q", fld.Key)
+		matched, err := decodeUnitTemplateField("template", &out, &hasContainers, fld)
+		if err != nil {
+			return UnitTemplate{}, err
+		}
+		if !matched {
+			return UnitTemplate{}, fmt.Errorf("work: unknown template field %q", fld.Key)
 		}
 	}
-	if !hasImage {
-		return ContainerTemplate{}, errors.New("work: template missing required field image")
+	if !hasContainers {
+		return UnitTemplate{}, errors.New("work: template missing required field containers")
 	}
 	return out, nil
 }
 
-func decodeMount(name string, rec lkal.Record) (Mount, error) {
+func decodeUnitTemplateField(prefix string, out *UnitTemplate, hasContainers *bool, fld lkal.Field) (bool, error) {
+	switch fld.Key {
+	case "containers":
+		cRec, ok := fld.Value.(lkal.Record)
+		if !ok {
+			return true, fmt.Errorf("work: %s.containers must be a record", prefix)
+		}
+		cs, err := DecodeContainers(cRec)
+		if err != nil {
+			return true, err
+		}
+		out.Containers = cs
+		*hasContainers = true
+		return true, nil
+	case "runtimeClass":
+		s, ok := fld.Value.(lkal.String)
+		if !ok || !isValidRFC1123Label(string(s)) {
+			return true, fmt.Errorf("work: %s.runtimeClass must be a valid RFC 1123 label", prefix)
+		}
+		out.RuntimeClass = string(s)
+		return true, nil
+	case "restart":
+		e, ok := fld.Value.(lkal.Enum)
+		if !ok {
+			return true, fmt.Errorf("work: %s.restart must be an enum", prefix)
+		}
+		switch string(e) {
+		case "never", "onFailure", "always":
+			out.Restart = string(e)
+		default:
+			return true, fmt.Errorf("work: unknown %s.restart %q", prefix, string(e))
+		}
+		return true, nil
+	case "stopGraceMs":
+		v, ok := fld.Value.(lkal.Int)
+		if !ok {
+			return true, fmt.Errorf("work: %s.stopGraceMs must be an int", prefix)
+		}
+		n := int64(v)
+		out.StopGraceMs = &n
+		return true, nil
+	case "backoffBaseMs":
+		v, ok := fld.Value.(lkal.Int)
+		if !ok {
+			return true, fmt.Errorf("work: %s.backoffBaseMs must be an int", prefix)
+		}
+		n := int64(v)
+		out.BackoffBaseMs = &n
+		return true, nil
+	case "backoffMaxMs":
+		v, ok := fld.Value.(lkal.Int)
+		if !ok {
+			return true, fmt.Errorf("work: %s.backoffMaxMs must be an int", prefix)
+		}
+		n := int64(v)
+		out.BackoffMaxMs = &n
+		return true, nil
+	case "backoffResetMs":
+		v, ok := fld.Value.(lkal.Int)
+		if !ok {
+			return true, fmt.Errorf("work: %s.backoffResetMs must be an int", prefix)
+		}
+		n := int64(v)
+		out.BackoffResetMs = &n
+		return true, nil
+	case "devices":
+		dRec, ok := fld.Value.(lkal.Record)
+		if !ok || len(dRec.Fields) == 0 {
+			return true, fmt.Errorf("work: %s.devices must be a non-empty record", prefix)
+		}
+		if len(out.Devices.Fields) > 0 {
+			return true, fmt.Errorf("work: duplicate %s.devices field", prefix)
+		}
+		out.Devices = cloneRecord(dRec)
+		return true, nil
+	case "deviceTopology":
+		dtRec, ok := fld.Value.(lkal.Record)
+		if !ok || len(dtRec.Fields) == 0 {
+			return true, fmt.Errorf("work: %s.deviceTopology must be a non-empty record", prefix)
+		}
+		if len(out.DeviceTopology.Fields) > 0 {
+			return true, fmt.Errorf("work: duplicate %s.deviceTopology field", prefix)
+		}
+		out.DeviceTopology = cloneRecord(dtRec)
+		return true, nil
+	default:
+		return false, nil
+	}
+}
+
+func decodeMount(prefix, name string, rec lkal.Record) (Mount, error) {
 	var (
 		out     Mount
 		hasSrc  bool
@@ -482,68 +821,128 @@ func decodeMount(name string, rec lkal.Record) (Mount, error) {
 		case "source":
 			s, ok := fld.Value.(lkal.String)
 			if !ok || string(s) == "" {
-				return Mount{}, fmt.Errorf("work: template.mounts.%s.source must be a non-empty string", name)
+				return Mount{}, fmt.Errorf("work: %s.mounts.%s.source must be a non-empty string", prefix, name)
 			}
 			out.Source = string(s)
 			hasSrc = true
 		case "destination":
 			s, ok := fld.Value.(lkal.String)
 			if !ok || string(s) == "" {
-				return Mount{}, fmt.Errorf("work: template.mounts.%s.destination must be a non-empty string", name)
+				return Mount{}, fmt.Errorf("work: %s.mounts.%s.destination must be a non-empty string", prefix, name)
 			}
 			out.Destination = string(s)
 			hasDest = true
 		case "type":
 			s, ok := fld.Value.(lkal.String)
 			if !ok || string(s) == "" {
-				return Mount{}, fmt.Errorf("work: template.mounts.%s.type must be a non-empty string", name)
+				return Mount{}, fmt.Errorf("work: %s.mounts.%s.type must be a non-empty string", prefix, name)
 			}
 			out.Type = string(s)
 		case "options":
-			sl, err := decodeStringList("template.mounts."+name+".options", fld.Value)
+			sl, err := decodeStringList(prefix+".mounts."+name+".options", fld.Value)
 			if err != nil {
 				return Mount{}, err
 			}
 			out.Options = sl
 		default:
-			return Mount{}, fmt.Errorf("work: unknown template.mounts.%s field %q", name, fld.Key)
+			return Mount{}, fmt.Errorf("work: unknown %s.mounts.%s field %q", prefix, name, fld.Key)
 		}
 	}
 	if !hasSrc {
-		return Mount{}, fmt.Errorf("work: template.mounts.%s missing required field source", name)
+		return Mount{}, fmt.Errorf("work: %s.mounts.%s missing required field source", prefix, name)
 	}
 	if !hasDest {
-		return Mount{}, fmt.Errorf("work: template.mounts.%s missing required field destination", name)
+		return Mount{}, fmt.Errorf("work: %s.mounts.%s missing required field destination", prefix, name)
 	}
 	return out, nil
 }
 
+const (
+	maxDeviceRequests      = 32
+	maxDeviceAllocationIDs = 64
+)
+
 // EncodePlacement encodes p as a work.nayutar/unit spec/placement record.
 func EncodePlacement(p Placement) (lkal.Record, error) {
-	if !isValidPlacementNodeName(p.Node) {
+	if !isValidRFC1123Label(p.Node) {
 		return lkal.Record{}, fmt.Errorf("work: invalid placement node %q", p.Node)
 	}
 	if p.Epoch < 1 {
 		return lkal.Record{}, fmt.Errorf("work: placement epoch %d must be >= 1", p.Epoch)
 	}
-	return lkal.Record{Fields: []lkal.Field{
+	fields := []lkal.Field{
 		{Key: "node", Value: lkal.String(p.Node)},
 		{Key: "epoch", Value: lkal.Int(p.Epoch)},
-	}}, nil
+	}
+	if len(p.Devices) > 0 {
+		devRec, err := encodePlacementDevices(p.Devices)
+		if err != nil {
+			return lkal.Record{}, err
+		}
+		fields = append(fields, lkal.Field{Key: "devices", Value: devRec})
+	}
+	if len(p.ForTopology.Fields) > 0 {
+		fields = append(fields, lkal.Field{Key: "forTopology", Value: cloneRecord(p.ForTopology)})
+	}
+	return lkal.Record{Fields: fields}, nil
+}
+
+func encodePlacementDevices(devs map[string]DeviceAllocation) (lkal.Record, error) {
+	if len(devs) > maxDeviceRequests {
+		return lkal.Record{}, fmt.Errorf("work: placement.devices count %d exceeds %d", len(devs), maxDeviceRequests)
+	}
+	keys := sortedKeys(devs)
+	fields := make([]lkal.Field, 0, len(keys))
+	for _, req := range keys {
+		if !isValidRFC1123Label(req) {
+			return lkal.Record{}, fmt.Errorf("work: invalid placement.devices key %q", req)
+		}
+		alloc := devs[req]
+		if !isValidRFC1123Label(alloc.ForNode) {
+			return lkal.Record{}, fmt.Errorf("work: invalid placement.devices.%s.forNode %q", req, alloc.ForNode)
+		}
+		if len(alloc.ForRequest.Fields) == 0 {
+			return lkal.Record{}, fmt.Errorf("work: placement.devices.%s.forRequest must be a non-empty record", req)
+		}
+		if len(alloc.IDs) < 1 || len(alloc.IDs) > maxDeviceAllocationIDs {
+			return lkal.Record{}, fmt.Errorf("work: placement.devices.%s.ids count %d must be in 1..%d", req, len(alloc.IDs), maxDeviceAllocationIDs)
+		}
+		seen := make(map[string]struct{}, len(alloc.IDs))
+		for _, id := range alloc.IDs {
+			if !isValidRFC1123Label(id) {
+				return lkal.Record{}, fmt.Errorf("work: invalid placement.devices.%s id %q", req, id)
+			}
+			if _, dup := seen[id]; dup {
+				return lkal.Record{}, fmt.Errorf("work: duplicate placement.devices.%s id %q", req, id)
+			}
+			seen[id] = struct{}{}
+		}
+		fields = append(fields, lkal.Field{
+			Key: req,
+			Value: lkal.Record{Fields: []lkal.Field{
+				{Key: "forNode", Value: lkal.String(alloc.ForNode)},
+				{Key: "forRequest", Value: cloneRecord(alloc.ForRequest)},
+				{Key: "ids", Value: encodeStringList(alloc.IDs)},
+			}},
+		})
+	}
+	return lkal.Record{Fields: fields}, nil
 }
 
 // DecodePlacement decodes a work.nayutar/unit spec/placement record.
 func DecodePlacement(rec lkal.Record) (Placement, error) {
 	var (
-		out      Placement
-		hasNode  bool
-		hasEpoch bool
+		out            Placement
+		hasNode        bool
+		hasEpoch       bool
+		hasDevs        bool
+		hasForTopology bool
 	)
 	for _, fld := range rec.Fields {
 		switch fld.Key {
 		case "node":
 			s, ok := fld.Value.(lkal.String)
-			if !ok || !isValidPlacementNodeName(string(s)) {
+			if !ok || !isValidRFC1123Label(string(s)) {
 				return Placement{}, errors.New("work: placement.node must be a valid RFC 1123 label")
 			}
 			out.Node = string(s)
@@ -555,6 +954,26 @@ func DecodePlacement(rec lkal.Record) (Placement, error) {
 			}
 			out.Epoch = int64(v)
 			hasEpoch = true
+		case "devices":
+			if hasDevs {
+				return Placement{}, errors.New("work: duplicate placement.devices field")
+			}
+			devs, err := decodePlacementDevices(fld.Value)
+			if err != nil {
+				return Placement{}, err
+			}
+			out.Devices = devs
+			hasDevs = true
+		case "forTopology":
+			if hasForTopology {
+				return Placement{}, errors.New("work: duplicate placement.forTopology field")
+			}
+			ftRec, ok := fld.Value.(lkal.Record)
+			if !ok || len(ftRec.Fields) == 0 {
+				return Placement{}, errors.New("work: placement.forTopology must be a non-empty record")
+			}
+			out.ForTopology = cloneRecord(ftRec)
+			hasForTopology = true
 		default:
 			return Placement{}, fmt.Errorf("work: unknown placement field %q", fld.Key)
 		}
@@ -568,9 +987,106 @@ func DecodePlacement(rec lkal.Record) (Placement, error) {
 	return out, nil
 }
 
+func decodePlacementDevices(val lkal.Value) (map[string]DeviceAllocation, error) {
+	rec, ok := val.(lkal.Record)
+	if !ok {
+		return nil, errors.New("work: placement.devices must be a record")
+	}
+	if len(rec.Fields) < 1 || len(rec.Fields) > maxDeviceRequests {
+		return nil, fmt.Errorf("work: placement.devices count %d must be in 1..%d", len(rec.Fields), maxDeviceRequests)
+	}
+	out := make(map[string]DeviceAllocation, len(rec.Fields))
+	for _, fld := range rec.Fields {
+		if !isValidRFC1123Label(fld.Key) {
+			return nil, fmt.Errorf("work: invalid placement.devices key %q", fld.Key)
+		}
+		if _, dup := out[fld.Key]; dup {
+			return nil, fmt.Errorf("work: duplicate placement.devices key %q", fld.Key)
+		}
+		aRec, ok := fld.Value.(lkal.Record)
+		if !ok {
+			return nil, fmt.Errorf("work: placement.devices.%s must be a record", fld.Key)
+		}
+		alloc, err := decodeDeviceAllocation(fld.Key, aRec)
+		if err != nil {
+			return nil, err
+		}
+		out[fld.Key] = alloc
+	}
+	return out, nil
+}
+
+func decodeDeviceAllocation(req string, rec lkal.Record) (DeviceAllocation, error) {
+	var (
+		out     DeviceAllocation
+		hasNode bool
+		hasReq  bool
+		hasIDs  bool
+	)
+	for _, fld := range rec.Fields {
+		switch fld.Key {
+		case "forNode":
+			if hasNode {
+				return DeviceAllocation{}, fmt.Errorf("work: duplicate placement.devices.%s.forNode field", req)
+			}
+			s, ok := fld.Value.(lkal.String)
+			if !ok || !isValidRFC1123Label(string(s)) {
+				return DeviceAllocation{}, fmt.Errorf("work: placement.devices.%s.forNode must be a valid RFC 1123 label", req)
+			}
+			out.ForNode = string(s)
+			hasNode = true
+		case "forRequest":
+			if hasReq {
+				return DeviceAllocation{}, fmt.Errorf("work: duplicate placement.devices.%s.forRequest field", req)
+			}
+			reqRec, ok := fld.Value.(lkal.Record)
+			if !ok || len(reqRec.Fields) == 0 {
+				return DeviceAllocation{}, fmt.Errorf("work: placement.devices.%s.forRequest must be a non-empty record", req)
+			}
+			out.ForRequest = cloneRecord(reqRec)
+			hasReq = true
+		case "ids":
+			if hasIDs {
+				return DeviceAllocation{}, fmt.Errorf("work: duplicate placement.devices.%s.ids field", req)
+			}
+			ids, err := decodeStringList("placement.devices."+req+".ids", fld.Value)
+			if err != nil {
+				return DeviceAllocation{}, err
+			}
+			if len(ids) < 1 || len(ids) > maxDeviceAllocationIDs {
+				return DeviceAllocation{}, fmt.Errorf("work: placement.devices.%s.ids count %d must be in 1..%d", req, len(ids), maxDeviceAllocationIDs)
+			}
+			seen := make(map[string]struct{}, len(ids))
+			for _, id := range ids {
+				if !isValidRFC1123Label(id) {
+					return DeviceAllocation{}, fmt.Errorf("work: invalid placement.devices.%s id %q", req, id)
+				}
+				if _, dup := seen[id]; dup {
+					return DeviceAllocation{}, fmt.Errorf("work: duplicate placement.devices.%s id %q", req, id)
+				}
+				seen[id] = struct{}{}
+			}
+			out.IDs = ids
+			hasIDs = true
+		default:
+			return DeviceAllocation{}, fmt.Errorf("work: unknown placement.devices.%s field %q", req, fld.Key)
+		}
+	}
+	if !hasNode {
+		return DeviceAllocation{}, fmt.Errorf("work: placement.devices.%s missing required field forNode", req)
+	}
+	if !hasReq {
+		return DeviceAllocation{}, fmt.Errorf("work: placement.devices.%s missing required field forRequest", req)
+	}
+	if !hasIDs {
+		return DeviceAllocation{}, fmt.Errorf("work: placement.devices.%s missing required field ids", req)
+	}
+	return out, nil
+}
+
 // EncodeWorkloadSpec encodes s as a deterministic work.nayutar/workload spec record.
 func EncodeWorkloadSpec(s WorkloadSpec) (lkal.Record, error) {
-	tmplRec, err := EncodeContainerTemplate(s.Template)
+	tmplRec, err := EncodeUnitTemplate(s.Template)
 	if err != nil {
 		return lkal.Record{}, err
 	}
@@ -609,7 +1125,7 @@ func DecodeWorkloadSpec(rec lkal.Record) (WorkloadSpec, error) {
 			if !ok {
 				return WorkloadSpec{}, errors.New("work: workload spec.template must be a record")
 			}
-			tmpl, err := DecodeContainerTemplate(tRec)
+			tmpl, err := DecodeUnitTemplate(tRec)
 			if err != nil {
 				return WorkloadSpec{}, err
 			}
@@ -706,15 +1222,15 @@ func DecodeWorkloadStatus(rec lkal.Record) (WorkloadStatus, error) {
 // EncodeUnitSpec encodes s as a deterministic work.nayutar/unit spec record.
 // When s.Placement is nil, spec/placement is omitted (never {}).
 func EncodeUnitSpec(s UnitSpec) (lkal.Record, error) {
-	tmplRec, err := EncodeContainerTemplate(s.Template)
+	tmplFields, err := encodeUnitTemplateFields(s.UnitTemplate())
 	if err != nil {
 		return lkal.Record{}, err
 	}
-	fields := make([]lkal.Field, 0, 4)
+	fields := make([]lkal.Field, 0, len(tmplFields)+3)
 	if len(s.Owner) > 0 {
 		fields = append(fields, lkal.Field{Key: "owner", Value: slices.Clone(s.Owner)})
 	}
-	fields = append(fields, lkal.Field{Key: "template", Value: tmplRec})
+	fields = append(fields, tmplFields...)
 	if len(s.Refs) > 0 {
 		refsRec, err := encodeRefMap(s.Refs)
 		if err != nil {
@@ -735,8 +1251,11 @@ func EncodeUnitSpec(s UnitSpec) (lkal.Record, error) {
 // DecodeUnitSpec decodes a work.nayutar/unit spec record.
 func DecodeUnitSpec(rec lkal.Record) (UnitSpec, error) {
 	var (
-		out         UnitSpec
-		hasTemplate bool
+		owner         lkal.Ref
+		tmpl          UnitTemplate
+		refs          map[string]lkal.Ref
+		placement     *Placement
+		hasContainers bool
 	)
 	for _, fld := range rec.Fields {
 		switch fld.Key {
@@ -745,24 +1264,13 @@ func DecodeUnitSpec(rec lkal.Record) (UnitSpec, error) {
 			if !ok || len(r) == 0 {
 				return UnitSpec{}, errors.New("work: unit spec.owner must be a non-empty ref")
 			}
-			out.Owner = slices.Clone(r)
-		case "template":
-			tRec, ok := fld.Value.(lkal.Record)
-			if !ok {
-				return UnitSpec{}, errors.New("work: unit spec.template must be a record")
-			}
-			tmpl, err := DecodeContainerTemplate(tRec)
-			if err != nil {
-				return UnitSpec{}, err
-			}
-			out.Template = tmpl
-			hasTemplate = true
+			owner = slices.Clone(r)
 		case "refs":
 			rm, err := decodeRefMap("unit spec.refs", fld.Value)
 			if err != nil {
 				return UnitSpec{}, err
 			}
-			out.Refs = rm
+			refs = rm
 		case "placement":
 			pRec, ok := fld.Value.(lkal.Record)
 			if !ok {
@@ -772,15 +1280,21 @@ func DecodeUnitSpec(rec lkal.Record) (UnitSpec, error) {
 			if err != nil {
 				return UnitSpec{}, err
 			}
-			out.Placement = &p
+			placement = &p
 		default:
-			return UnitSpec{}, fmt.Errorf("work: unknown unit spec field %q", fld.Key)
+			matched, err := decodeUnitTemplateField("unit spec", &tmpl, &hasContainers, fld)
+			if err != nil {
+				return UnitSpec{}, err
+			}
+			if !matched {
+				return UnitSpec{}, fmt.Errorf("work: unknown unit spec field %q", fld.Key)
+			}
 		}
 	}
-	if !hasTemplate {
-		return UnitSpec{}, errors.New("work: unit spec missing required field template")
+	if !hasContainers {
+		return UnitSpec{}, errors.New("work: unit spec missing required field containers")
 	}
-	return out, nil
+	return UnitSpecFromTemplate(owner, tmpl, refs, placement), nil
 }
 
 // EncodeUnitStatus encodes s as a deterministic work.nayutar/unit status record.
@@ -788,7 +1302,7 @@ func EncodeUnitStatus(s UnitStatus) (lkal.Record, error) {
 	if s.ObservedGeneration < 0 {
 		return lkal.Record{}, fmt.Errorf("work: observedGeneration %d must be >= 0", s.ObservedGeneration)
 	}
-	fields := make([]lkal.Field, 0, 6)
+	fields := make([]lkal.Field, 0, 7)
 	if s.ObservedGeneration > 0 {
 		fields = append(fields, lkal.Field{Key: "observedGeneration", Value: lkal.Int(s.ObservedGeneration)})
 	}
@@ -806,7 +1320,7 @@ func EncodeUnitStatus(s UnitStatus) (lkal.Record, error) {
 		fields = append(fields, lkal.Field{Key: "phase", Value: lkal.Enum(s.Phase)})
 	}
 	if s.AssignedNode != "" {
-		if !isValidPlacementNodeName(s.AssignedNode) {
+		if !isValidRFC1123Label(s.AssignedNode) {
 			return lkal.Record{}, fmt.Errorf("work: invalid unit status assignedNode %q", s.AssignedNode)
 		}
 		fields = append(fields, lkal.Field{Key: "assignedNode", Value: lkal.String(s.AssignedNode)})
@@ -819,6 +1333,13 @@ func EncodeUnitStatus(s UnitStatus) (lkal.Record, error) {
 	}
 	if s.LastExitCode != nil {
 		fields = append(fields, lkal.Field{Key: "lastExitCode", Value: lkal.Int(*s.LastExitCode)})
+	}
+	if len(s.Containers) > 0 {
+		cRec, err := encodeContainerStatuses(s.Containers)
+		if err != nil {
+			return lkal.Record{}, err
+		}
+		fields = append(fields, lkal.Field{Key: "containers", Value: cRec})
 	}
 	return lkal.Record{Fields: fields}, nil
 }
@@ -852,7 +1373,7 @@ func DecodeUnitStatus(rec lkal.Record) (UnitStatus, error) {
 			out.Phase = p
 		case "assignedNode":
 			s, ok := fld.Value.(lkal.String)
-			if !ok || !isValidPlacementNodeName(string(s)) {
+			if !ok || !isValidRFC1123Label(string(s)) {
 				return UnitStatus{}, errors.New("work: unit status.assignedNode must be a valid RFC 1123 label")
 			}
 			out.AssignedNode = string(s)
@@ -870,9 +1391,90 @@ func DecodeUnitStatus(rec lkal.Record) (UnitStatus, error) {
 			}
 			n := int64(v)
 			out.LastExitCode = &n
+		case "containers":
+			cs, err := decodeContainerStatuses(fld.Value)
+			if err != nil {
+				return UnitStatus{}, err
+			}
+			out.Containers = cs
 		default:
 			return UnitStatus{}, fmt.Errorf("work: unknown unit status field %q", fld.Key)
 		}
+	}
+	return out, nil
+}
+
+func encodeContainerStatuses(m map[string]ContainerStatus) (lkal.Record, error) {
+	keys := sortedKeys(m)
+	fields := make([]lkal.Field, 0, len(keys))
+	for _, k := range keys {
+		if !isValidRFC1123Label(k) {
+			return lkal.Record{}, fmt.Errorf("work: invalid unit status container name %q", k)
+		}
+		cs := m[k]
+		if !cs.State.Valid() {
+			return lkal.Record{}, fmt.Errorf("work: status.containers.%s has invalid state %q", k, cs.State)
+		}
+		cf := []lkal.Field{
+			{Key: "state", Value: lkal.Enum(cs.State)},
+		}
+		if cs.LastExitCode != nil {
+			cf = append(cf, lkal.Field{Key: "lastExitCode", Value: lkal.Int(*cs.LastExitCode)})
+		}
+		fields = append(fields, lkal.Field{Key: k, Value: lkal.Record{Fields: cf}})
+	}
+	return lkal.Record{Fields: fields}, nil
+}
+
+func decodeContainerStatuses(val lkal.Value) (map[string]ContainerStatus, error) {
+	rec, ok := val.(lkal.Record)
+	if !ok {
+		return nil, errors.New("work: unit status.containers must be a record")
+	}
+	if len(rec.Fields) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]ContainerStatus, len(rec.Fields))
+	for _, fld := range rec.Fields {
+		if !isValidRFC1123Label(fld.Key) {
+			return nil, fmt.Errorf("work: invalid unit status container name %q", fld.Key)
+		}
+		cRec, ok := fld.Value.(lkal.Record)
+		if !ok {
+			return nil, fmt.Errorf("work: unit status.containers.%s must be a record", fld.Key)
+		}
+		var (
+			cs       ContainerStatus
+			hasState bool
+		)
+		for _, cf := range cRec.Fields {
+			switch cf.Key {
+			case "state":
+				e, ok := cf.Value.(lkal.Enum)
+				if !ok {
+					return nil, fmt.Errorf("work: unit status.containers.%s.state must be an enum", fld.Key)
+				}
+				st := ContainerState(e)
+				if !st.Valid() {
+					return nil, fmt.Errorf("work: unknown unit status.containers.%s.state %q", fld.Key, string(e))
+				}
+				cs.State = st
+				hasState = true
+			case "lastExitCode":
+				v, ok := cf.Value.(lkal.Int)
+				if !ok {
+					return nil, fmt.Errorf("work: unit status.containers.%s.lastExitCode must be an int", fld.Key)
+				}
+				n := int64(v)
+				cs.LastExitCode = &n
+			default:
+				return nil, fmt.Errorf("work: unknown unit status.containers.%s field %q", fld.Key, cf.Key)
+			}
+		}
+		if !hasState {
+			return nil, fmt.Errorf("work: unit status.containers.%s missing required field state", fld.Key)
+		}
+		out[fld.Key] = cs
 	}
 	return out, nil
 }
@@ -1115,4 +1717,35 @@ func recordField(rec lkal.Record, key string) (lkal.Record, bool) {
 		}
 	}
 	return lkal.Record{}, false
+}
+
+func cloneRecord(rec lkal.Record) lkal.Record {
+	if len(rec.Fields) == 0 {
+		return lkal.Record{}
+	}
+	fields := make([]lkal.Field, len(rec.Fields))
+	for i, f := range rec.Fields {
+		fields[i] = lkal.Field{Key: f.Key, Value: cloneValue(f.Value)}
+	}
+	return lkal.Record{Fields: fields}
+}
+
+func cloneValue(v lkal.Value) lkal.Value {
+	switch val := v.(type) {
+	case lkal.Record:
+		return cloneRecord(val)
+	case lkal.List:
+		if len(val) == 0 {
+			return lkal.List{}
+		}
+		out := make(lkal.List, len(val))
+		for i, el := range val {
+			out[i] = cloneValue(el)
+		}
+		return out
+	case lkal.Ref:
+		return slices.Clone(val)
+	default:
+		return v
+	}
 }

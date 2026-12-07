@@ -74,7 +74,8 @@ private def parseConfig (j : Json) (ranked : List (String × List String)) : Exc
     self := ← str j "self"
     owners := ← nat j "owners"
     peerProbers := ← nat j "peer_probers"
-    rackProbers := ← nat j "rack_probers"
+    domainProbers := ← nat j "domain_probers"
+    failureDomainDepth := ← nat j "failure_domain_depth"
     witnessProbers := ← nat j "witness_probers"
     minFailedProbes := ← nat j "min_failed_probes"
     roundTimeout := ← nat j "round_timeout"
@@ -103,13 +104,13 @@ private def parseOp (j : Json) : Except String DrtOp := do
     let node ← str j "node"
     let state ← parseNodeState (← str j "state")
     let since ← nat j "since"
-    let rack ← str j "rack"
+    let topology ← list j "topology" (fun elem => elem.getStr?)
     let evictable ← bool j "evictable"
     let modRev ← nat j "mod_rev"
     return .detector (.observed now node {
       state := state
       since := since
-      rack := rack
+      topology := topology
       evictable := evictable
       modRev := modRev
     })

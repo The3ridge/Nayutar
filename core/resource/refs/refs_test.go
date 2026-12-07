@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 )
@@ -101,7 +102,7 @@ func TestErrorKindAndErrorFormatting(t *testing.T) {
 	}}
 	if !auth.Authorize(refs.Request{
 		Tenant:       "acme",
-		Principal:    refs.Principal{Type: "User", ID: "alice"},
+		Principal:    identity.Principal{Type: "User", ID: "alice"},
 		Source:       keyspace.Object{Group: "core", Kind: "workload", Name: "web"},
 		SourcePath:   "spec/secret",
 		Target:       keyspace.Object{Group: "core", Kind: "secret", Name: "db"},

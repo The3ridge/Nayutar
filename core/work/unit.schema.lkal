@@ -1,8 +1,8 @@
 @lkal "0.1"
 
-lkal-schema = "0.2"
-id = "nayutar:work.nayutar/unit/0.1"
-version = "0.1.0"
+lkal-schema = "0.3"
+id = "nayutar:work.nayutar/unit/0.3"
+version = "0.3.0"
 doc = "Resource kind schema for work.nayutar/unit."
 
 def "mount" {
@@ -31,8 +31,12 @@ def "mount" {
   }
 }
 
-def "container-template" {
+def "container-spec" {
   type = .record
+  field "order" {
+    type = .int
+    required = true
+  }
   field "image" {
     type = .string
     required = true
@@ -68,34 +72,46 @@ def "container-template" {
     type = .string
     min-length = 1
   }
-  field "restart" {
-    type = .enum
-    default = .onFailure
-    values = [.never, .onFailure, .always]
+}
+
+def "container-name-list" {
+  type = .list
+  min-items = 1
+  max-items = 32
+  unique = true
+  items {
+    type = .string
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
   }
-  field "stopGraceMs" {
-    type = .int
-    default = 10000
-    min = 0
-    max = 3600000
+}
+
+def "device-allocation" {
+  type = .record
+  field "forNode" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
   }
-  field "backoffBaseMs" {
-    type = .int
-    default = 1000
-    min = 1
-    max = 3600000
+  field "forRequest" {
+    required = true
+    use = &def/device-request
   }
-  field "backoffMaxMs" {
-    type = .int
-    default = 300000
-    min = 1
-    max = 86400000
-  }
-  field "backoffResetMs" {
-    type = .int
-    default = 60000
-    min = 0
-    max = 86400000
+  field "ids" {
+    type = .list
+    required = true
+    min-items = 1
+    max-items = 64
+    unique = true
+    items {
+      type = .string
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
   }
 }
 
@@ -113,6 +129,265 @@ def "placement" {
     required = true
     min = 1
   }
+  field "devices" {
+    type = .map
+    min-entries = 1
+    max-entries = 32
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    value { use = &def/device-allocation }
+  }
+  field "forTopology" {
+    type = .map
+    min-entries = 1
+    max-entries = 16
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    value { use = &def/device-topology-constraint }
+  }
+}
+
+def "bytes-quantity" {
+  type = .quantity
+  unit-scales {
+    B = 1
+    Ki = 1024
+    Mi = 1048576
+    Gi = 1073741824
+    Ti = 1099511627776
+  }
+  min = 1Mi
+  max = 64Ti
+}
+
+def "bandwidth-quantity" {
+  type = .quantity
+  unit-scales {
+    Mbps = 1
+    Gbps = 1000
+    Tbps = 1000000
+  }
+  min-exclusive = 0Mbps
+  max = 100Tbps
+}
+
+def "attr-constraint" {
+  type = .record
+  discriminator = "type"
+  field "type" {
+    type = .enum
+    required = true
+    values = [.bytes, .bandwidth, .int, .decimal, .string, .bool]
+  }
+  variant "bytes" {
+    field "min" { use = &def/bytes-quantity }
+    field "minExclusive" { use = &def/bytes-quantity }
+    field "max" { use = &def/bytes-quantity }
+    field "maxExclusive" { use = &def/bytes-quantity }
+    at-least-one "bound" = ["min", "minExclusive", "max", "maxExclusive"]
+    at-most-one "lower" = ["min", "minExclusive"]
+    at-most-one "upper" = ["max", "maxExclusive"]
+    non-decreasing "min-max" = ["min", "max"]
+    non-decreasing "min-max-excl" = ["min", "maxExclusive"]
+    non-decreasing "min-excl-max" = ["minExclusive", "max"]
+    non-decreasing "min-excl-max-excl" = ["minExclusive", "maxExclusive"]
+  }
+  variant "bandwidth" {
+    field "min" { use = &def/bandwidth-quantity }
+    field "minExclusive" { use = &def/bandwidth-quantity }
+    field "max" { use = &def/bandwidth-quantity }
+    field "maxExclusive" { use = &def/bandwidth-quantity }
+    at-least-one "bound" = ["min", "minExclusive", "max", "maxExclusive"]
+    at-most-one "lower" = ["min", "minExclusive"]
+    at-most-one "upper" = ["max", "maxExclusive"]
+    non-decreasing "min-max" = ["min", "max"]
+    non-decreasing "min-max-excl" = ["min", "maxExclusive"]
+    non-decreasing "min-excl-max" = ["minExclusive", "max"]
+    non-decreasing "min-excl-max-excl" = ["minExclusive", "maxExclusive"]
+  }
+  variant "int" {
+    field "min" { type = .int }
+    field "max" { type = .int }
+    field "in" {
+      type = .list
+      min-items = 1
+      max-items = 32
+      unique = true
+      items { type = .int }
+    }
+    at-least-one "pred" = ["min", "max", "in"]
+    at-most-one "min-or-in" = ["min", "in"]
+    at-most-one "max-or-in" = ["max", "in"]
+    non-decreasing "min-max" = ["min", "max"]
+  }
+  variant "decimal" {
+    field "min" { type = .decimal }
+    field "minExclusive" { type = .decimal }
+    field "max" { type = .decimal }
+    field "maxExclusive" { type = .decimal }
+    at-least-one "bound" = ["min", "minExclusive", "max", "maxExclusive"]
+    at-most-one "lower" = ["min", "minExclusive"]
+    at-most-one "upper" = ["max", "maxExclusive"]
+    non-decreasing "min-max" = ["min", "max"]
+    non-decreasing "min-max-excl" = ["min", "maxExclusive"]
+    non-decreasing "min-excl-max" = ["minExclusive", "max"]
+    non-decreasing "min-excl-max-excl" = ["minExclusive", "maxExclusive"]
+  }
+  variant "string" {
+    field "equals" {
+      type = .string
+      min-length = 1
+      max-length = 128
+    }
+    field "in" {
+      type = .list
+      min-items = 1
+      max-items = 32
+      unique = true
+      items {
+        type = .string
+        min-length = 1
+        max-length = 128
+      }
+    }
+    at-least-one "pred" = ["equals", "in"]
+    at-most-one "pred-excl" = ["equals", "in"]
+  }
+  variant "bool" {
+    field "equals" {
+      type = .bool
+      required = true
+    }
+  }
+}
+
+def "device-slice" {
+  type = .record
+  field "memory" { use = &def/bytes-quantity }
+  field "compute" {
+    type = .decimal
+    min-exclusive = 0.0
+    max = 1.0
+  }
+  at-least-one "dim" = ["memory", "compute"]
+}
+
+def "device-time-sliced" {
+  type = .record
+  field "maxClients" {
+    type = .int
+    required = true
+    min = 2
+    max = 64
+  }
+  field "containers" {
+    required = true
+    use = &def/container-name-list
+  }
+}
+
+def "device-fractional" {
+  type = .record
+  field "share" {
+    type = .decimal
+    required = true
+    min-exclusive = 0.0
+    max-exclusive = 1.0
+  }
+  field "containers" {
+    required = true
+    use = &def/container-name-list
+  }
+}
+
+def "device-request" {
+  type = .record
+  field "class" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+  }
+  field "count" {
+    type = .int
+    default = 1
+    min = 1
+    max = 64
+  }
+  field "attributes" {
+    type = .map
+    min-entries = 1
+    max-entries = 32
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[A-Za-z]([A-Za-z0-9._-]*[A-Za-z0-9])?"
+    }
+    value { use = &def/attr-constraint }
+  }
+  field "profile" {
+    type = .string
+    min-length = 1
+    max-length = 63
+    pattern = "[A-Za-z0-9][A-Za-z0-9._-]*"
+  }
+  field "slice" { use = &def/device-slice }
+  field "container" {
+    type = .string
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+  }
+  field "timeSliced" { use = &def/device-time-sliced }
+  field "fractional" { use = &def/device-fractional }
+  at-most-one "partition" = ["profile", "slice"]
+  at-least-one "binding" = ["container", "timeSliced", "fractional"]
+  at-most-one "sharing" = ["container", "timeSliced", "fractional"]
+  at-most-one "slice-fractional" = ["slice", "fractional"]
+}
+
+def "device-topology-constraint" {
+  type = .record
+  field "requests" {
+    type = .list
+    required = true
+    min-items = 2
+    max-items = 32
+    unique = true
+    items {
+      type = .string
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+  }
+  field "relation" {
+    type = .enum
+    required = true
+    values = [.same, .distinct]
+  }
+  field "level" {
+    type = .enum
+    required = true
+    values = [.numa, .pcie-root, .interconnect]
+  }
+}
+
+def "container-status" {
+  type = .record
+  field "state" {
+    type = .enum
+    required = true
+    values = [.pending, .running, .exited]
+  }
+  field "lastExitCode" { type = .int }
 }
 
 root {
@@ -123,10 +398,56 @@ root {
       type = .ref
       targets = [&workload.work.nayutar]
     }
-    field "template" {
+    field "containers" {
+      type = .map
       required = true
-      use = &def/container-template
+      min-entries = 1
+      max-entries = 32
+      unique-by = ["order"]
+      key {
+        min-length = 1
+        max-length = 63
+        pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+      }
+      value { use = &def/container-spec }
     }
+    field "runtimeClass" {
+      type = .string
+      default = "runc"
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    field "restart" {
+      type = .enum
+      default = .onFailure
+      values = [.never, .onFailure, .always]
+    }
+    field "stopGraceMs" {
+      type = .int
+      default = 10000
+      min = 0
+      max = 3600000
+    }
+    field "backoffBaseMs" {
+      type = .int
+      default = 1000
+      min = 1
+      max = 3600000
+    }
+    field "backoffMaxMs" {
+      type = .int
+      default = 300000
+      min = 1
+      max = 86400000
+    }
+    field "backoffResetMs" {
+      type = .int
+      default = 60000
+      min = 0
+      max = 86400000
+    }
+    non-decreasing "backoff" = ["backoffBaseMs", "backoffMaxMs"]
     field "refs" {
       type = .map
       key {
@@ -140,6 +461,44 @@ root {
       }
     }
     field "placement" { use = &def/placement }
+    field "devices" {
+      type = .map
+      min-entries = 1
+      max-entries = 32
+      key {
+        min-length = 1
+        max-length = 63
+        pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+      }
+      value { use = &def/device-request }
+    }
+    field "deviceTopology" {
+      type = .map
+      min-entries = 1
+      max-entries = 16
+      key {
+        min-length = 1
+        max-length = 63
+        pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+      }
+      value { use = &def/device-topology-constraint }
+    }
+    key-ref "device-exclusive-container" {
+      from = "devices/*/container"
+      to = "containers"
+    }
+    key-ref "device-timesliced-containers" {
+      from = "devices/*/timeSliced/containers"
+      to = "containers"
+    }
+    key-ref "device-fractional-containers" {
+      from = "devices/*/fractional/containers"
+      to = "containers"
+    }
+    key-ref "topology-requests" {
+      from = "deviceTopology/*/requests"
+      to = "devices"
+    }
   }
   field "status" {
     type = .record
@@ -157,8 +516,15 @@ root {
       type = .int
       min = 0
     }
-    field "lastExitCode" {
-      type = .int
+    field "lastExitCode" { type = .int }
+    field "containers" {
+      type = .map
+      key {
+        min-length = 1
+        max-length = 63
+        pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+      }
+      value { use = &def/container-status }
     }
   }
 }

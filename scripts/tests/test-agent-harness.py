@@ -1469,7 +1469,7 @@ sys.exit(0)
                 cwd=real_lkal_dir,
             )
             check(
-                "real lkal v0.2 integration validates paired dev.lkal against dev.schema.lkal",
+                "real lkal v0.3 integration validates paired dev.lkal against dev.schema.lkal",
                 real_schema_ok.returncode == 0,
                 real_schema_ok.stderr.strip(),
             )
@@ -1480,7 +1480,7 @@ sys.exit(0)
                 cwd=real_lkal_dir,
             )
             check(
-                "real lkal v0.2 integration rejects schema violation in paired dev.lkal",
+                "real lkal v0.3 integration rejects schema violation in paired dev.lkal",
                 real_schema_bad.returncode == 2 and "L5" in real_schema_bad.stderr,
                 real_schema_bad.stderr.strip(),
             )

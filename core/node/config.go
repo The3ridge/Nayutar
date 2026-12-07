@@ -13,6 +13,7 @@ import (
 	"github.com/Kaikei-e/LKAL/schema"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
+	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 )
 
@@ -29,7 +30,7 @@ func init() {
 	compiledNodeSchema = s
 }
 
-// Schema returns the compiled embedded LKAL v0.2 schema for lk-node configurations.
+// Schema returns the compiled embedded LKAL v0.3 schema for lk-node configurations.
 func Schema() *schema.Schema {
 	return compiledNodeSchema
 }
@@ -65,25 +66,43 @@ type NetpolConfig struct {
 	NftBin     string
 }
 
-// UnitSpec describes one managed container unit and its lifecycle parameters.
-type UnitSpec struct {
-	ID         string
-	Tenant     string
+// UnitContainerSpec describes one peer container within a UnitSpec.
+type UnitContainerSpec struct {
+	Name       string
+	Order      int64
 	Image      string
 	Command    []string
 	Args       []string
 	Env        []string
 	Mounts     []Mount
 	WorkingDir string
-	Lifecycle  lifecycle.Spec
+	CDIDevices []string
+}
+
+// UnitSpec describes one managed multi-container unit and its lifecycle parameters.
+type UnitSpec struct {
+	ID           string
+	Tenant       string
+	RuntimeClass string
+	Containers   []UnitContainerSpec // strictly ascending by Order
+	Lifecycle    lifecycle.Spec
+}
+
+// DeviceCatalogEntry maps one node-local abstract device ID to its class and qualified CDI name.
+type DeviceCatalogEntry struct {
+	Class   string
+	CDIName string
 }
 
 // Config is the validated, default-completed configuration for lk-node.
 type Config struct {
-	Containerd ContainerdConfig
-	CNI        CNIConfig
-	Unit       UnitSpec
-	Netpol     *NetpolConfig
+	Containerd    ContainerdConfig
+	CNI           CNIConfig
+	Runtimes      map[string]string
+	CDISpecDirs   []string
+	DeviceCatalog map[string]DeviceCatalogEntry
+	Unit          UnitSpec
+	Netpol        *NetpolConfig
 }
 
 // DecodeConfig parses, completes defaults, validates against Schema(), and decodes an LKAL config.
@@ -164,6 +183,38 @@ func DecodeConfig(name string, src []byte) (Config, error) {
 		cfg.CNI.Ranges[i] = nr.rc
 	}
 
+	if rtRec, ok := recordField(root, "runtimes"); ok {
+		cfg.Runtimes = make(map[string]string, len(rtRec.Fields))
+		for _, rf := range rtRec.Fields {
+			cfg.Runtimes[rf.Key] = string(rf.Value.(lkal.String))
+		}
+	} else {
+		cfg.Runtimes = map[string]string{
+			DefaultRuntimeClass: DefaultRuntimeShim,
+		}
+	}
+
+	if cdiRec, ok := recordField(root, "cdi"); ok {
+		specDirs := optionalStringList(cdiRec, "specDirs")
+		for _, dir := range specDirs {
+			if !filepath.IsAbs(dir) || filepath.Clean(dir) != dir {
+				return Config{}, fmt.Errorf("validate %s: cdi.specDirs entry %q must be a clean absolute path", name, dir)
+			}
+		}
+		cfg.CDISpecDirs = specDirs
+	}
+
+	if catRec, ok := recordField(root, "deviceCatalog"); ok {
+		cfg.DeviceCatalog = make(map[string]DeviceCatalogEntry, len(catRec.Fields))
+		for _, df := range catRec.Fields {
+			entryRec := df.Value.(lkal.Record)
+			cfg.DeviceCatalog[df.Key] = DeviceCatalogEntry{
+				Class:   mustStringField(entryRec, "class"),
+				CDIName: mustStringField(entryRec, "cdiName"),
+			}
+		}
+	}
+
 	restartName := mustEnumField(unitRec, "restart")
 	policy, err := parseRestartPolicy(restartName)
 	if err != nil {
@@ -206,8 +257,54 @@ func DecodeConfig(name string, src []byte) (Config, error) {
 		}
 	}
 
+	runtimeClass := mustStringField(unitRec, "runtimeClass")
+	if _, err := ResolveRuntime(cfg.Runtimes, runtimeClass); err != nil {
+		return Config{}, fmt.Errorf("validate %s: unit.runtimeClass: %w", name, err)
+	}
+
+	containersRec, _ := recordField(unitRec, "containers")
+	entries, err := orderedset.Entries(containersRec)
+	if err != nil {
+		return Config{}, fmt.Errorf("validate %s: unit.containers: %w", name, err)
+	}
+	containers := make([]UnitContainerSpec, len(entries))
+	for i, entry := range entries {
+		cSpec, err := decodeUnitContainer(name, entry)
+		if err != nil {
+			return Config{}, err
+		}
+		containers[i] = cSpec
+	}
+
+	lc := lifecycle.Spec{
+		RestartPolicy:  policy,
+		StopGraceMs:    mustIntField(unitRec, "stopGraceMs"),
+		BackoffBaseMs:  mustIntField(unitRec, "backoffBaseMs"),
+		BackoffMaxMs:   mustIntField(unitRec, "backoffMaxMs"),
+		BackoffResetMs: mustIntField(unitRec, "backoffResetMs"),
+		CNICount:       2, // loopback followed by bridge + host-local
+		ContainerCount: len(containers),
+	}
+	if err := lc.Validate(); err != nil {
+		return Config{}, fmt.Errorf("validate %s: %w", name, err)
+	}
+
+	cfg.Unit = UnitSpec{
+		ID:           unitID,
+		Tenant:       unitTenant,
+		RuntimeClass: runtimeClass,
+		Containers:   containers,
+		Lifecycle:    lc,
+	}
+	return cfg, nil
+}
+
+func decodeUnitContainer(cfgName string, entry orderedset.Entry) (UnitContainerSpec, error) {
+	cRec := entry.Value
+	cname := entry.Key
+
 	var mounts []Mount
-	if mountRec, ok := recordField(unitRec, "mounts"); ok && len(mountRec.Fields) > 0 {
+	if mountRec, ok := recordField(cRec, "mounts"); ok && len(mountRec.Fields) > 0 {
 		type namedMount struct {
 			name string
 			m    Mount
@@ -222,13 +319,13 @@ func DecodeConfig(name string, src []byte) (Config, error) {
 				Options:     optionalStringList(mRec, "options"),
 			}
 			if !strings.HasPrefix(m.Destination, "/") || filepath.Clean(m.Destination) != m.Destination {
-				return Config{}, fmt.Errorf("validate %s: unit.mounts.%s.destination %q must be a clean absolute path", name, mf.Key, m.Destination)
+				return UnitContainerSpec{}, fmt.Errorf("validate %s: unit.containers.%s.mounts.%s.destination %q must be a clean absolute path", cfgName, cname, mf.Key, m.Destination)
 			}
 			if filepath.Clean(m.Destination) == "/" {
-				return Config{}, fmt.Errorf("validate %s: unit.mounts.%s.destination must not be root \"/\"", name, mf.Key)
+				return UnitContainerSpec{}, fmt.Errorf("validate %s: unit.containers.%s.mounts.%s.destination must not be root \"/\"", cfgName, cname, mf.Key)
 			}
 			if m.Type == "bind" && (!filepath.IsAbs(m.Source) || filepath.Clean(m.Source) != m.Source) {
-				return Config{}, fmt.Errorf("validate %s: unit.mounts.%s.source %q must be a clean absolute path for bind mount", name, mf.Key, m.Source)
+				return UnitContainerSpec{}, fmt.Errorf("validate %s: unit.containers.%s.mounts.%s.source %q must be a clean absolute path for bind mount", cfgName, cname, mf.Key, m.Source)
 			}
 			namedMounts = append(namedMounts, namedMount{name: mf.Key, m: m})
 		}
@@ -241,13 +338,13 @@ func DecodeConfig(name string, src []byte) (Config, error) {
 		}
 	}
 
-	workingDir := optionalStringField(unitRec, "workingDir")
+	workingDir := optionalStringField(cRec, "workingDir")
 	if workingDir != "" && (!strings.HasPrefix(workingDir, "/") || filepath.Clean(workingDir) != workingDir) {
-		return Config{}, fmt.Errorf("validate %s: unit.workingDir %q must be a clean absolute path", name, workingDir)
+		return UnitContainerSpec{}, fmt.Errorf("validate %s: unit.containers.%s.workingDir %q must be a clean absolute path", cfgName, cname, workingDir)
 	}
 
 	var env []string
-	if envRec, ok := recordField(unitRec, "env"); ok && len(envRec.Fields) > 0 {
+	if envRec, ok := recordField(cRec, "env"); ok && len(envRec.Fields) > 0 {
 		env = make([]string, 0, len(envRec.Fields))
 		for _, ef := range envRec.Fields {
 			env = append(env, ef.Key+"="+string(ef.Value.(lkal.String)))
@@ -255,30 +352,72 @@ func DecodeConfig(name string, src []byte) (Config, error) {
 		slices.Sort(env)
 	}
 
-	lc := lifecycle.Spec{
-		RestartPolicy:  policy,
-		StopGraceMs:    mustIntField(unitRec, "stopGraceMs"),
-		BackoffBaseMs:  mustIntField(unitRec, "backoffBaseMs"),
-		BackoffMaxMs:   mustIntField(unitRec, "backoffMaxMs"),
-		BackoffResetMs: mustIntField(unitRec, "backoffResetMs"),
-		CNICount:       2, // loopback followed by bridge + host-local
-	}
-	if err := lc.Validate(); err != nil {
-		return Config{}, fmt.Errorf("validate %s: %w", name, err)
+	cdiDevices := optionalStringList(cRec, "cdiDevices")
+	for _, dev := range cdiDevices {
+		if !IsQualifiedCDIDevice(dev) {
+			return UnitContainerSpec{}, fmt.Errorf("validate %s: unit.containers.%s.cdiDevices entry %q is not a qualified CDI device name", cfgName, cname, dev)
+		}
 	}
 
-	cfg.Unit = UnitSpec{
-		ID:         unitID,
-		Tenant:     unitTenant,
-		Image:      mustStringField(unitRec, "image"),
-		Command:    optionalStringList(unitRec, "command"),
-		Args:       optionalStringList(unitRec, "args"),
+	return UnitContainerSpec{
+		Name:       cname,
+		Order:      entry.Order,
+		Image:      mustStringField(cRec, "image"),
+		Command:    optionalStringList(cRec, "command"),
+		Args:       optionalStringList(cRec, "args"),
 		Env:        env,
 		Mounts:     mounts,
 		WorkingDir: workingDir,
-		Lifecycle:  lc,
+		CDIDevices: cdiDevices,
+	}, nil
+}
+
+// IsQualifiedCDIDevice reports whether dev matches the qualified CDI device grammar <vendor>/<class>=<name>.
+func IsQualifiedCDIDevice(dev string) bool {
+	if len(dev) < 5 || len(dev) > 253 {
+		return false
 	}
-	return cfg, nil
+	qualifier, name, ok := strings.Cut(dev, "=")
+	if !ok {
+		return false
+	}
+	vendor, class, ok := strings.Cut(qualifier, "/")
+	if !ok || strings.Contains(class, "/") {
+		return false
+	}
+	return isValidCDIVendorOrClass(vendor) && isValidCDIVendorOrClass(class) && isValidCDIDeviceName(name)
+}
+
+func isValidCDIVendorOrClass(s string) bool {
+	if len(s) == 0 || !isASCIILetter(s[0]) {
+		return false
+	}
+	if len(s) > 1 && !isASCIIAlphaNum(s[len(s)-1]) {
+		return false
+	}
+	for i := 1; i < len(s)-1; i++ {
+		b := s[i]
+		if !isASCIIAlphaNum(b) && b != '.' && b != '-' && b != '_' {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidCDIDeviceName(s string) bool {
+	if len(s) == 0 || !isASCIIAlphaNum(s[0]) {
+		return false
+	}
+	if len(s) > 1 && !isASCIIAlphaNum(s[len(s)-1]) {
+		return false
+	}
+	for i := 1; i < len(s)-1; i++ {
+		b := s[i]
+		if !isASCIIAlphaNum(b) && b != '.' && b != '-' && b != '_' && b != ':' {
+			return false
+		}
+	}
+	return true
 }
 
 func validateCNIRange(rc CNIRangeConfig) error {

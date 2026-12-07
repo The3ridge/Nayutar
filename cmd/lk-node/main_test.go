@@ -30,6 +30,7 @@ func TestRunMainFlagAndConfigValidationErrors(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		disk := sim.NewMemDisk()
 		deps := defaultDeps()
+		deps.checkCgroupV2 = func() error { return nil }
 		deps.disk = disk
 
 		var stdout, stderr bytes.Buffer
@@ -47,7 +48,7 @@ func TestRunMainFlagAndConfigValidationErrors(t *testing.T) {
 		writeMemFile(t, disk, badCfg, `@lkal "0.1"
 containerd {}
 cni {}
-unit { id = "u1", image = "img:1" }
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }
 `)
 		stdout.Reset()
 		stderr.Reset()
@@ -70,8 +71,11 @@ containerd {}
 cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
 unit {
   id = "job-1"
-  image = "oci.local/job:v1"
   restart = .never
+  containers "main" {
+    order = 10
+    image = "oci.local/job:v1"
+  }
 }
 `)
 			f := nodesim.DefaultFaults()
@@ -81,6 +85,7 @@ unit {
 			world := nodesim.NewWorld(node.RealClock(), 2, f)
 			closed := false
 			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
 				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
 					return context.WithCancel(p)
 				},
@@ -102,8 +107,9 @@ unit {
 			if err := world.AssertClean(); err != nil {
 				t.Fatal(err)
 			}
-			if !strings.Contains(stdout.String(), "unit=job-1 phase=stopped restarts=0 exited=true exitCode=42") {
-				t.Fatalf("unexpected stdout: %s", stdout.String())
+			wantStdout := "unit=job-1 phase=stopped restarts=0 exited=true exitCode=42\ncontainer=main exited=true exitCode=42\n"
+			if stdout.String() != wantStdout {
+				t.Fatalf("stdout = %q, want %q", stdout.String(), wantStdout)
 			}
 		})
 	})
@@ -117,9 +123,12 @@ containerd {}
 cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
 unit {
   id = "srv-1"
-  image = "oci.local/srv:v1"
   restart = .always
   stopGraceMs = 1000
+  containers "main" {
+    order = 10
+    image = "oci.local/srv:v1"
+  }
 }
 `)
 			f := nodesim.DefaultFaults()
@@ -131,6 +140,7 @@ unit {
 			defer cancel()
 
 			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
 				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
 					return context.WithCancel(p)
 				},
@@ -161,7 +171,10 @@ containerd {}
 cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
 unit {
   id = "broken-1"
-  image = "oci.local/broken:v1"
+  containers "main" {
+    order = 10
+    image = "oci.local/broken:v1"
+  }
 }
 `)
 			f := nodesim.DefaultFaults()
@@ -169,6 +182,7 @@ unit {
 			f.LeakIPBeforeStep1Fail = true
 			world := nodesim.NewWorld(node.RealClock(), 2, f)
 			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
 				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
 					return context.WithCancel(p)
 				},
@@ -209,8 +223,11 @@ cni { ranges "r0" { subnet = "10.40.0.0/24", gateway = "10.40.0.1" } }
 unit {
   id = "alpha-1"
   tenant = "alpha"
-  image = "oci.local/app:v1"
   restart = .never
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
 }
 netpol {
   policyFile = "/sim/netpol.lkal"
@@ -226,6 +243,7 @@ netpol {
 			var appliedBeforeAdapters bool
 
 			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
 				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
 					return context.WithCancel(p)
 				},
@@ -281,7 +299,10 @@ cni { ranges "r0" { subnet = "10.40.0.0/24", gateway = "10.40.0.1" } }
 unit {
   id = "alpha-1"
   tenant = "alpha"
-  image = "oci.local/app:v1"
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
 }
 netpol {
   policyFile = "/sim/netpol.lkal"
@@ -289,6 +310,7 @@ netpol {
 `)
 			adaptersCalled := false
 			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
 				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
 					return context.WithCancel(p)
 				},
@@ -332,7 +354,10 @@ cni { ranges "r0" { subnet = "10.40.0.0/24", gateway = "10.40.0.1" } }
 unit {
   id = "alpha-1"
   tenant = "alpha"
-  image = "oci.local/app:v1"
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
 }
 netpol {
   policyFile = "/sim/netpol.lkal"
@@ -343,6 +368,7 @@ netpol {
 			fakeNft := &netpol.FakeNftRunner{}
 			adaptersCalled := false
 			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
 				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
 					return context.WithCancel(p)
 				},
@@ -382,7 +408,10 @@ cni { ranges "r0" { subnet = "10.99.0.0/24", gateway = "10.99.0.1" } }
 unit {
   id = "alpha-1"
   tenant = "alpha"
-  image = "oci.local/app:v1"
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
 }
 netpol {
   policyFile = "/sim/netpol.lkal"
@@ -391,6 +420,7 @@ netpol {
 			fakeNft := &netpol.FakeNftRunner{}
 			adaptersCalled := false
 			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
 				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
 					return context.WithCancel(p)
 				},
@@ -432,7 +462,10 @@ containerd {}
 cni { ranges "r0" { subnet = "10.40.0.0/25", gateway = "10.40.0.1" } }
 unit {
   id = "plain-1"
-  image = "oci.local/app:v1"
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
 }
 netpol {
   policyFile = "/sim/netpol.lkal"
@@ -441,6 +474,7 @@ netpol {
 			fakeNft := &netpol.FakeNftRunner{}
 			adaptersCalled := false
 			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
 				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
 					return context.WithCancel(p)
 				},
@@ -482,8 +516,11 @@ containerd {}
 cni { ranges "r0" { subnet = "10.99.0.0/24", gateway = "10.99.0.1" } }
 unit {
   id = "plain-1"
-  image = "oci.local/app:v1"
   restart = .never
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
 }
 netpol {
   policyFile = "/sim/netpol.lkal"
@@ -495,6 +532,7 @@ netpol {
 			}
 			world := nodesim.NewWorld(node.RealClock(), 2, f)
 			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
 				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
 					return context.WithCancel(p)
 				},
@@ -524,12 +562,16 @@ cni { ranges "r0" { subnet = "10.40.0.0/24", gateway = "10.40.0.1" } }
 unit {
   id = "alpha-1"
   tenant = "alpha"
-  image = "oci.local/app:v1"
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
 }
 `)
 		adaptersCalled := false
 		netpolBuilt := false
 		deps := runtimeDeps{
+			checkCgroupV2: func() error { return nil },
 			signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
 				return context.WithCancel(p)
 			},
@@ -557,4 +599,328 @@ unit {
 			t.Fatalf("unexpected stderr: %s", stderr.String())
 		}
 	})
+
+	t.Run("two_container_clean_completion_and_summary", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			disk := sim.NewMemDisk()
+			const cfgPath = "/sim/two-clean.lkal"
+			writeMemFile(t, disk, cfgPath, `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
+unit {
+  id = "pair-ok"
+  restart = .never
+  containers "beta" {
+    order = 20
+    image = "oci.local/beta:v1"
+  }
+  containers "alpha" {
+    order = 10
+    image = "oci.local/alpha:v1"
+  }
+}
+`)
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, spec node.ContainerSpec) nodesim.TaskScript {
+				if spec.Name == "alpha" {
+					return nodesim.TaskScript{RunDuration: 20 * time.Millisecond, ExitCode: 0}
+				}
+				return nodesim.TaskScript{RunDuration: 60 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return world, world, world, nil, nil
+				},
+				clock: node.RealClock(),
+				disk:  disk,
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := runMain(context.Background(), []string{"-config", cfgPath}, &stdout, &stderr, deps)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr=%s)", code, stderr.String())
+			}
+			wantStdout := strings.Join([]string{
+				"unit=pair-ok phase=stopped restarts=0 exited=true exitCode=0",
+				"container=alpha exited=true exitCode=0",
+				"container=beta exited=true exitCode=0",
+				"",
+			}, "\n")
+			if stdout.String() != wantStdout {
+				t.Fatalf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("two_container_onFailure_restart_summary", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			disk := sim.NewMemDisk()
+			const cfgPath = "/sim/two-restart.lkal"
+			writeMemFile(t, disk, cfgPath, `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
+unit {
+  id = "pair-rs"
+  restart = .onFailure
+  backoffBaseMs = 100
+  backoffMaxMs = 200
+  containers "beta" {
+    order = 20
+    image = "oci.local/beta:v1"
+  }
+  containers "alpha" {
+    order = 10
+    image = "oci.local/alpha:v1"
+  }
+}
+`)
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(attempt int, spec node.ContainerSpec) nodesim.TaskScript {
+				if attempt == 0 && spec.Name == "beta" {
+					return nodesim.TaskScript{RunDuration: 30 * time.Millisecond, ExitCode: 2}
+				}
+				if attempt == 0 {
+					return nodesim.TaskScript{RunDuration: 0}
+				}
+				return nodesim.TaskScript{RunDuration: 20 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return world, world, world, nil, nil
+				},
+				clock: node.RealClock(),
+				disk:  disk,
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := runMain(context.Background(), []string{"-config", cfgPath}, &stdout, &stderr, deps)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr=%s)", code, stderr.String())
+			}
+			wantStdout := strings.Join([]string{
+				"unit=pair-rs phase=stopped restarts=1 exited=true exitCode=0",
+				"container=alpha exited=true exitCode=0",
+				"container=beta exited=true exitCode=0",
+				"",
+			}, "\n")
+			if stdout.String() != wantStdout {
+				t.Fatalf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("multi_container_stdout_prints_summary_then_containers_in_ascending_order", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			disk := sim.NewMemDisk()
+			const cfgPath = "/sim/multi.lkal"
+			writeMemFile(t, disk, cfgPath, `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
+unit {
+  id = "multi-1"
+  restart = .never
+  containers "second" {
+    order = 20
+    image = "oci.local/second:v1"
+  }
+  containers "first" {
+    order = 10
+    image = "oci.local/first:v1"
+  }
+  containers "third" {
+    order = 30
+    image = "oci.local/third:v1"
+  }
+}
+`)
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, spec node.ContainerSpec) nodesim.TaskScript {
+				switch spec.Name {
+				case "first":
+					return nodesim.TaskScript{RunDuration: 20 * time.Millisecond, ExitCode: 0}
+				case "second":
+					return nodesim.TaskScript{RunDuration: 50 * time.Millisecond, ExitCode: 7}
+				default:
+					return nodesim.TaskScript{RunDuration: 0}
+				}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return world, world, world, nil, nil
+				},
+				clock: node.RealClock(),
+				disk:  disk,
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := runMain(context.Background(), []string{"-config", cfgPath}, &stdout, &stderr, deps)
+			if code != 7 {
+				t.Fatalf("exit code = %d, want 7 (stderr=%s)", code, stderr.String())
+			}
+			wantStdout := strings.Join([]string{
+				"unit=multi-1 phase=stopped restarts=0 exited=true exitCode=7",
+				"container=first exited=true exitCode=0",
+				"container=second exited=true exitCode=7",
+				"container=third exited=true exitCode=143",
+				"",
+			}, "\n")
+			if stdout.String() != wantStdout {
+				t.Fatalf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("unknown_runtime_class_rejected_before_adapters", func(t *testing.T) {
+		disk := sim.NewMemDisk()
+		writeMemFile(t, disk, "/sim/bad-rt.lkal", `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
+unit {
+  id = "bad-rt-1"
+  runtimeClass = "kata"
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
+}
+`)
+		adaptersCalled := false
+		deps := runtimeDeps{
+			checkCgroupV2: func() error { return nil },
+			signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+				return context.WithCancel(p)
+			},
+			buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+				adaptersCalled = true
+				return nil, nil, nil, nil, nil
+			},
+			clock: node.RealClock(),
+			disk:  disk,
+		}
+		var stdout, stderr bytes.Buffer
+		code := runMain(context.Background(), []string{"-config", "/sim/bad-rt.lkal"}, &stdout, &stderr, deps)
+		if code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if adaptersCalled {
+			t.Fatal("buildAdapters must not be called when runtimeClass is unknown")
+		}
+		if !strings.Contains(stderr.String(), "unknown runtimeClass") {
+			t.Fatalf("unexpected stderr: %s", stderr.String())
+		}
+	})
+
+	t.Run("stop_during_restart_starting_exits_zero_and_reports_not_exited", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			disk := sim.NewMemDisk()
+			const cfgPath = "/sim/restart-stop.lkal"
+			writeMemFile(t, disk, cfgPath, `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
+unit {
+  id = "rs-stop"
+  restart = .onFailure
+  backoffBaseMs = 100
+  backoffMaxMs = 200
+  containers "a" {
+    order = 10
+    image = "oci.local/a:v1"
+  }
+  containers "b" {
+    order = 20
+    image = "oci.local/b:v1"
+  }
+}
+`)
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(attempt int, spec node.ContainerSpec) nodesim.TaskScript {
+				if attempt == 0 && spec.Name == "b" {
+					return nodesim.TaskScript{RunDuration: 30 * time.Millisecond, ExitCode: 7}
+				}
+				return nodesim.TaskScript{RunDuration: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+
+			rt := &cancelOnSecondCreateRuntime{
+				Runtime:    world,
+				targetName: "a",
+				cancel:     cancel,
+			}
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return rt, world, world, nil, nil
+				},
+				clock: node.RealClock(),
+				disk:  disk,
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := runMain(ctx, []string{"-config", cfgPath}, &stdout, &stderr, deps)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+			wantStdout := strings.Join([]string{
+				"unit=rs-stop phase=stopped restarts=1 exited=false exitCode=0",
+				"container=a exited=false exitCode=0",
+				"container=b exited=false exitCode=0",
+				"",
+			}, "\n")
+			if stdout.String() != wantStdout {
+				t.Fatalf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+
+type cancelOnSecondCreateRuntime struct {
+	node.Runtime
+	targetName string
+	creates    int
+	cancel     context.CancelFunc
+}
+
+func (r *cancelOnSecondCreateRuntime) CreateContainer(ctx context.Context, spec node.ContainerSpec) error {
+	if err := r.Runtime.CreateContainer(ctx, spec); err != nil {
+		return err
+	}
+	if spec.Name == r.targetName {
+		r.creates++
+		if r.creates == 2 {
+			r.cancel()
+		}
+	}
+	return nil
 }

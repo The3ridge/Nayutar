@@ -135,21 +135,25 @@ var (
 		"fromKRM-oracleProject/refTarget",
 	}
 
-	kmTenants       = []string{"alpha", "beta-1", "prod", "t0", "team-west"}
-	kmBadTenants    = []string{"", "Bad", "a_b", "-lead", "trail-", "a.b", "a/b"}
-	kmObjNames      = []string{"web", "api-v1", "worker-0", "db", "cfg", "allow-web"}
-	kmImages        = []string{"ghcr.io/example/app:1.0", "busybox:1.36", "registry.local/svc@sha256:abcdef"}
-	kmCIDRs         = []string{"10.0.0.0/24", "192.168.1.10/32", "2001:db8::/32", "fd00::1/128"}
-	kmBadCIDRs      = []string{"10.0.0.1/24", "10.0.0.0/33", "256.0.0.0/8", "10.0.0.0", "2001:db8::1/64", "2001::db8::/64"}
-	kmEnvKeys       = []string{"PORT", "LOG_LEVEL", "APP_ENV", "MODE", "_INTERNAL"}
-	kmDataKeys      = []string{"db.url", "token", "app_cfg", "cert-pem", "key1"}
-	kmMountKeys     = []string{"data", "cache-dir", "cfg.vol", "logs_0"}
-	kmNodes         = []string{"node-0", "node-1", "worker-a"}
-	kmDottedNodes   = []string{"ip-10-0-0-1.ec2.internal", "worker-0.us-east.cluster.local", "k8s.node.1"}
-	kmSecretPlain   = []string{"", "secret", "admin", "p@ss!word", "日本語"}
-	kmBadBase64     = []string{"hunter2!", "abc", "AB==", "YWRt\naW4=", "===="}
-	kmNonUTF8Base64 = []string{"//4=", "gA==", "/+8="}
-	kmUIDs          = []string{
+	kmTenants               = []string{"alpha", "beta-1", "prod", "t0", "team-west"}
+	kmBadTenants            = []string{"", "Bad", "a_b", "-lead", "trail-", "a.b", "a/b"}
+	kmObjNames              = []string{"web", "api-v1", "worker-0", "db", "cfg", "allow-web"}
+	kmContainerNames        = []string{"app", "web", "sidecar", "worker", "proxy", "api", "metrics", "logger"}
+	kmRuntimeClasses        = []string{"kata", "gvisor", "crun"}
+	kmDottedRuntimeClasses  = []string{"kata.v2", "runtime.kata.v2", "gvisor.runsc.v1"}
+	kmInvalidRuntimeClasses = []string{"Bad_RC!", "kata..v2", "-lead", "trail."}
+	kmImages                = []string{"ghcr.io/example/app:1.0", "busybox:1.36", "registry.local/svc@sha256:abcdef"}
+	kmCIDRs                 = []string{"10.0.0.0/24", "192.168.1.10/32", "2001:db8::/32", "fd00::1/128"}
+	kmBadCIDRs              = []string{"10.0.0.1/24", "10.0.0.0/33", "256.0.0.0/8", "10.0.0.0", "2001:db8::1/64", "2001::db8::/64"}
+	kmEnvKeys               = []string{"PORT", "LOG_LEVEL", "APP_ENV", "MODE", "_INTERNAL"}
+	kmDataKeys              = []string{"db.url", "token", "app_cfg", "cert-pem", "key1"}
+	kmMountKeys             = []string{"data", "cache-dir", "cfg.vol", "logs_0"}
+	kmNodes                 = []string{"node-0", "node-1", "worker-a"}
+	kmDottedNodes           = []string{"ip-10-0-0-1.ec2.internal", "worker-0.us-east.cluster.local", "k8s.node.1"}
+	kmSecretPlain           = []string{"", "secret", "admin", "p@ss!word", "日本語"}
+	kmBadBase64             = []string{"hunter2!", "abc", "AB==", "YWRt\naW4=", "===="}
+	kmNonUTF8Base64         = []string{"//4=", "gA==", "/+8="}
+	kmUIDs                  = []string{
 		"01234567-89ab-cdef-0123-456789abcdef",
 		"fedcba98-7654-3210-fedc-ba9876543210",
 		"aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee",
@@ -262,48 +266,102 @@ func genKMConditions(rng *rand.Rand) lkal.Record {
 	return envShuffleRecord(rng, lkal.Record{Fields: fields})
 }
 
-func genKMTemplateAndRefs(rng *rand.Rand, requireAlwaysRestart bool) (lkal.Record, lkal.Record, bool) {
-	tf := []lkal.Field{envField("image", lkal.String(pick(rng, kmImages)))}
-	if chance(rng, 40) {
-		tf = append(tf, envField("command", lkal.List{lkal.String("/bin/app")}))
-	}
-	if chance(rng, 40) {
-		tf = append(tf, envField("args", lkal.List{lkal.String("--serve"), lkal.String("8080")}))
-	}
-	usedEnv := map[string]bool{}
-	if chance(rng, 60) {
-		n := 1 + rng.IntN(2)
-		keys := slices.Clone(kmEnvKeys)
-		rng.Shuffle(len(keys), func(i, j int) { keys[i], keys[j] = keys[j], keys[i] })
-		ef := make([]lkal.Field, 0, n)
+func genKMContainerNames(rng *rand.Rand, n int) []string {
+	if n > len(kmContainerNames) {
+		names := make([]string, n)
 		for i := range n {
-			usedEnv[keys[i]] = true
-			ef = append(ef, envField(keys[i], lkal.String(pick(rng, []string{"8080", "info", "prod", ""}))))
+			names[i] = fmt.Sprintf("peer-%02d", n-i)
 		}
-		tf = append(tf, envField("env", envShuffleRecord(rng, lkal.Record{Fields: ef})))
+		return names
 	}
-	if chance(rng, 55) {
-		n := 1 + rng.IntN(2)
-		mkeys := slices.Clone(kmMountKeys)
-		rng.Shuffle(len(mkeys), func(i, j int) { mkeys[i], mkeys[j] = mkeys[j], mkeys[i] })
-		mf := make([]lkal.Field, 0, n)
-		for i := range n {
-			mRec := []lkal.Field{
-				envField("source", lkal.String(fmt.Sprintf("/var/lib/%s", mkeys[i]))),
-				envField("destination", lkal.String(fmt.Sprintf("/mnt/%s", mkeys[i]))),
+	pool := slices.Clone(kmContainerNames)
+	rng.Shuffle(len(pool), func(i, j int) { pool[i], pool[j] = pool[j], pool[i] })
+	return pool[:n]
+}
+
+func genKMUnitTemplateAndRefs(rng *rand.Rand, requireAlwaysRestart bool) ([]lkal.Field, lkal.Record, bool, []string) {
+	n := 1 + rng.IntN(4)
+	if chance(rng, 4) {
+		n = 32
+	}
+	cNames := genKMContainerNames(rng, n)
+	shareVol := n >= 2 && n <= 4 && chance(rng, 55)
+
+	cFields := make([]lkal.Field, 0, n)
+	usedEnv0 := map[string]bool{}
+	for i, cName := range cNames {
+		cf := []lkal.Field{
+			envField("order", lkal.Int(orderedset.Step*int64(i+1))),
+			envField("image", lkal.String(pick(rng, kmImages))),
+		}
+		if n <= 4 {
+			if chance(rng, 35) {
+				cf = append(cf, envField("command", lkal.List{lkal.String("/bin/app")}))
+			}
+			if chance(rng, 35) {
+				cf = append(cf, envField("args", lkal.List{lkal.String("--serve"), lkal.String("8080")}))
+			}
+			if chance(rng, 55) {
+				ne := 1 + rng.IntN(2)
+				keys := slices.Clone(kmEnvKeys)
+				rng.Shuffle(len(keys), func(a, b int) { keys[a], keys[b] = keys[b], keys[a] })
+				ef := make([]lkal.Field, 0, ne)
+				for j := range ne {
+					if i == 0 {
+						usedEnv0[keys[j]] = true
+					}
+					ef = append(ef, envField(keys[j], lkal.String(pick(rng, []string{"8080", "info", "prod", ""}))))
+				}
+				cf = append(cf, envField("env", envShuffleRecord(rng, lkal.Record{Fields: ef})))
+			}
+			var mf []lkal.Field
+			if shareVol && (i == 0 || i == 1) {
+				mRec := []lkal.Field{
+					envField("source", lkal.String("/var/lib/shared")),
+					envField("destination", lkal.String(fmt.Sprintf("/mnt/shared-%d", i))),
+				}
+				if i == 1 {
+					mRec = append(mRec, envField("options", lkal.List{lkal.String("ro")}))
+				}
+				mf = append(mf, envField("shared-vol", envShuffleRecord(rng, lkal.Record{Fields: mRec})))
+			}
+			if chance(rng, 45) {
+				nm := 1 + rng.IntN(2)
+				mkeys := slices.Clone(kmMountKeys)
+				rng.Shuffle(len(mkeys), func(a, b int) { mkeys[a], mkeys[b] = mkeys[b], mkeys[a] })
+				for j := range nm {
+					mk := fmt.Sprintf("%s-%d", mkeys[j], i)
+					mRec := []lkal.Field{
+						envField("source", lkal.String(fmt.Sprintf("/var/lib/%s", mk))),
+						envField("destination", lkal.String(fmt.Sprintf("/mnt/%s", mk))),
+					}
+					if chance(rng, 30) {
+						mRec = append(mRec, envField("type", lkal.String("bind")))
+					}
+					if chance(rng, 50) {
+						mRec = append(mRec, envField("options", lkal.List{lkal.String("ro")}))
+					}
+					mf = append(mf, envField(mk, envShuffleRecord(rng, lkal.Record{Fields: mRec})))
+				}
+			}
+			if len(mf) > 0 {
+				cf = append(cf, envField("mounts", envShuffleRecord(rng, lkal.Record{Fields: mf})))
 			}
 			if chance(rng, 30) {
-				mRec = append(mRec, envField("type", lkal.String("bind")))
+				cf = append(cf, envField("workingDir", lkal.String("/app")))
 			}
-			if chance(rng, 50) {
-				mRec = append(mRec, envField("options", lkal.List{lkal.String("ro")}))
-			}
-			mf = append(mf, envField(mkeys[i], envShuffleRecord(rng, lkal.Record{Fields: mRec})))
 		}
-		tf = append(tf, envField("mounts", envShuffleRecord(rng, lkal.Record{Fields: mf})))
+		cFields = append(cFields, envField(cName, envShuffleRecord(rng, lkal.Record{Fields: cf})))
 	}
-	if chance(rng, 35) {
-		tf = append(tf, envField("workingDir", lkal.String("/app")))
+
+	tf := []lkal.Field{
+		envField("containers", envShuffleRecord(rng, lkal.Record{Fields: cFields})),
+	}
+	switch rng.IntN(3) {
+	case 0:
+		tf = append(tf, envField("runtimeClass", lkal.String("runc")))
+	case 1:
+		tf = append(tf, envField("runtimeClass", lkal.String(pick(rng, kmRuntimeClasses))))
 	}
 	if requireAlwaysRestart {
 		tf = append(tf, envField("restart", lkal.Enum("always")))
@@ -325,12 +383,12 @@ func genKMTemplateAndRefs(rng *rand.Rand, requireAlwaysRestart bool) (lkal.Recor
 
 	var refsRec lkal.Record
 	hasRefs := false
-	if chance(rng, 60) {
+	if n == 1 && chance(rng, 65) {
 		rfields := []lkal.Field{}
-		if !usedEnv["DB_PASS"] {
+		if !usedEnv0["DB_PASS"] {
 			rfields = append(rfields, envField("DB_PASS", lkal.Ref{"secret", "db-creds", "spec", "data", "password"}))
 		}
-		if chance(rng, 65) && !usedEnv["APP_CONF"] {
+		if chance(rng, 65) && !usedEnv0["APP_CONF"] {
 			rfields = append(rfields, envField("APP_CONF", lkal.Ref{"configmap", "app-cfg", "spec", "data", "mode"}))
 		}
 		if chance(rng, 60) {
@@ -342,17 +400,17 @@ func genKMTemplateAndRefs(rng *rand.Rand, requireAlwaysRestart bool) (lkal.Recor
 			hasRefs = true
 		}
 	}
-	return envShuffleRecord(rng, lkal.Record{Fields: tf}), refsRec, hasRefs
+	return tf, refsRec, hasRefs, cNames
 }
 
 func genValidEnvelope(rng *rand.Rand, kind k8smap.ResourceKind) lkal.Record {
 	name := pick(rng, kmObjNames)
 	switch kind {
 	case k8smap.KindWorkload:
-		tmpl, refsRec, hasRefs := genKMTemplateAndRefs(rng, true)
+		tf, refsRec, hasRefs, _ := genKMUnitTemplateAndRefs(rng, true)
 		sf := []lkal.Field{
 			envField("replicas", lkal.Int(int64(rng.IntN(5)))),
-			envField("template", tmpl),
+			envField("template", envShuffleRecord(rng, lkal.Record{Fields: tf})),
 		}
 		if hasRefs {
 			sf = append(sf, envField("refs", refsRec))
@@ -375,8 +433,7 @@ func genValidEnvelope(rng *rand.Rand, kind k8smap.ResourceKind) lkal.Record {
 		return envShuffleRecord(rng, lkal.Record{Fields: top})
 
 	case k8smap.KindUnit:
-		tmpl, refsRec, hasRefs := genKMTemplateAndRefs(rng, false)
-		sf := []lkal.Field{envField("template", tmpl)}
+		sf, refsRec, hasRefs, cNames := genKMUnitTemplateAndRefs(rng, false)
 		if hasRefs {
 			sf = append(sf, envField("refs", refsRec))
 		}
@@ -390,19 +447,64 @@ func genValidEnvelope(rng *rand.Rand, kind k8smap.ResourceKind) lkal.Record {
 			envField("meta", genKMEnvelopeMeta(rng, "work.nayutar", "unit", name)),
 			envField("spec", envShuffleRecord(rng, lkal.Record{Fields: sf})),
 		}
-		if chance(rng, 55) {
+		if chance(rng, 65) {
 			stf := []lkal.Field{}
+			phase := ""
 			if chance(rng, 85) {
-				stf = append(stf, envField("phase", lkal.Enum(pick(rng, []string{"pending", "running", "succeeded", "failed"}))))
+				phase = pick(rng, []string{"pending", "running", "succeeded", "failed"})
+				stf = append(stf, envField("phase", lkal.Enum(phase)))
 			}
 			if chance(rng, 50) {
 				stf = append(stf, envField("observedGeneration", lkal.Int(1)))
 			}
-			if chance(rng, 55) {
-				stf = append(stf, envField("restartCount", lkal.Int(int64(rng.IntN(4)))))
-			}
-			if chance(rng, 65) {
-				stf = append(stf, envField("lastExitCode", lkal.Int(int64(rng.IntN(3)))))
+			if chance(rng, 75) {
+				m := min(len(cNames), 4)
+				csFields := make([]lkal.Field, 0, m)
+				allZeroExited := true
+				var singleExit int64
+				singleHasExit := false
+				forceAllZero := phase == "succeeded" && m > 1 && chance(rng, 60)
+				for i := range m {
+					if forceAllZero {
+						csFields = append(csFields, envField(cNames[i], envShuffleRecord(rng, envRec(
+							envField("state", lkal.Enum("exited")),
+							envField("lastExitCode", lkal.Int(0)),
+						))))
+						continue
+					}
+					st := pick(rng, []string{"pending", "running", "exited"})
+					cf := []lkal.Field{envField("state", lkal.Enum(st))}
+					hasCode := false
+					var code int64
+					if st == "exited" {
+						hasCode = true
+						code = int64(rng.IntN(3))
+						cf = append(cf, envField("lastExitCode", lkal.Int(code)))
+					} else if chance(rng, 45) {
+						hasCode = true
+						code = int64(1 + rng.IntN(3))
+						cf = append(cf, envField("lastExitCode", lkal.Int(code)))
+					}
+					if st != "exited" || !hasCode || code != 0 {
+						allZeroExited = false
+					}
+					if m == 1 {
+						singleHasExit = hasCode
+						singleExit = code
+					}
+					csFields = append(csFields, envField(cNames[i], envShuffleRecord(rng, lkal.Record{Fields: cf})))
+				}
+				stf = append(stf, envField("containers", envShuffleRecord(rng, lkal.Record{Fields: csFields})))
+				if chance(rng, 60) {
+					stf = append(stf, envField("restartCount", lkal.Int(int64(rng.IntN(4)))))
+				}
+				if m == 1 {
+					if singleHasExit {
+						stf = append(stf, envField("lastExitCode", lkal.Int(singleExit)))
+					}
+				} else if phase == "succeeded" && allZeroExited {
+					stf = append(stf, envField("lastExitCode", lkal.Int(0)))
+				}
 			}
 			if chance(rng, 50) {
 				stf = append(stf, envField("condition", genKMConditions(rng)))
@@ -583,37 +685,142 @@ func genIndependentKRM(rng *rand.Rand, kind k8smap.ResourceKind, mode k8smap.Mod
 		return arr
 	}
 
-	genKrmPodSpec := func(isPod bool) k8smap.KrmObject {
-		cName := "main"
-		if oracle && chance(rng, 45) {
-			cName = pick(rng, []string{"app", "web", "sidecar"})
+	genKrmPodSpec := func(isPod bool) (k8smap.KrmObject, []string) {
+		n := 1 + rng.IntN(4)
+		if chance(rng, 4) {
+			n = 32
 		}
-		cFields := []k8smap.KrmField{
-			krmFld("name", k8smap.KrmString(cName)),
-			krmFld("image", k8smap.KrmString(pick(rng, kmImages))),
-		}
-		var envArr k8smap.KrmArray
-		if chance(rng, 50) {
-			// Omitted EnvVar.value (krmDefaults -> "") accepted in BOTH modes!
-			envArr = append(envArr, krmObj(krmFld("name", k8smap.KrmString("EMPTY_ENV"))))
-		}
-		if chance(rng, 50) {
-			envArr = append(envArr, krmObj(
-				krmFld("name", k8smap.KrmString("MODE")),
-				krmFld("value", k8smap.KrmString("prod")),
-			))
-		}
-		if oracle && chance(rng, 45) {
-			envArr = append(envArr, krmObj(
-				krmFld("name", k8smap.KrmString("EXPANDED")),
-				krmFld("value", k8smap.KrmString("$(MODE)/v1")),
-			))
-		}
-		if len(envArr) > 0 {
-			cFields = append(cFields, krmFld("env", envArr))
+		cNames := genKMContainerNames(rng, n)
+		shareVol := n >= 2 && n <= 4 && chance(rng, 55)
+		cArr := make(k8smap.KrmArray, 0, n)
+		for i, cName := range cNames {
+			cFields := []k8smap.KrmField{
+				krmFld("name", k8smap.KrmString(cName)),
+				krmFld("image", k8smap.KrmString(pick(rng, kmImages))),
+			}
+			if n <= 4 {
+				var envArr k8smap.KrmArray
+				if chance(rng, 45) {
+					envArr = append(envArr, krmObj(krmFld("name", k8smap.KrmString("EMPTY_ENV"))))
+				}
+				if chance(rng, 45) {
+					envArr = append(envArr, krmObj(
+						krmFld("name", k8smap.KrmString("MODE")),
+						krmFld("value", k8smap.KrmString("prod")),
+					))
+				}
+				if oracle && chance(rng, 35) {
+					envArr = append(envArr, krmObj(
+						krmFld("name", k8smap.KrmString("EXPANDED")),
+						krmFld("value", k8smap.KrmString("$(MODE)/v1")),
+					))
+				}
+				if n == 1 && chance(rng, 35) {
+					envArr = append(envArr, krmObj(
+						krmFld("name", k8smap.KrmString("DB_PASS")),
+						krmFld("valueFrom", krmObj(krmFld("secretKeyRef", krmObj(
+							krmFld("name", k8smap.KrmString("db-creds")),
+							krmFld("key", k8smap.KrmString("pw")),
+						)))),
+					))
+				} else if n > 1 && oracle && i == 0 && chance(rng, 45) {
+					switch rng.IntN(4) {
+					case 0:
+						envArr = append(envArr, krmObj(
+							krmFld("name", k8smap.KrmString("DB_PASS")),
+							krmFld("valueFrom", krmObj(krmFld("secretKeyRef", krmObj(
+								krmFld("name", k8smap.KrmString("db-creds")),
+								krmFld("key", k8smap.KrmString("pw")),
+							)))),
+						))
+					case 1:
+						envArr = append(envArr, krmObj(
+							krmFld("name", k8smap.KrmString("CFG_MODE")),
+							krmFld("valueFrom", krmObj(krmFld("configMapKeyRef", krmObj(
+								krmFld("name", k8smap.KrmString("app-cfg")),
+								krmFld("key", k8smap.KrmString("mode")),
+								krmFld("optional", k8smap.KrmBool(true)),
+							)))),
+						))
+					case 2:
+						envArr = append(envArr, krmObj(
+							krmFld("name", k8smap.KrmString("POD_NAME")),
+							krmFld("valueFrom", krmObj(krmFld("fieldRef", krmObj(
+								krmFld("fieldPath", k8smap.KrmString("metadata.name")),
+							)))),
+						))
+					default:
+						envArr = append(envArr, krmObj(
+							krmFld("name", k8smap.KrmString("CPU_LIM")),
+							krmFld("valueFrom", krmObj(krmFld("resourceFieldRef", krmObj(
+								krmFld("resource", k8smap.KrmString("limits.cpu")),
+								krmFld("divisor", k8smap.KrmString("1m")),
+							)))),
+						))
+					}
+				}
+				if len(envArr) > 0 {
+					cFields = append(cFields, krmFld("env", envArr))
+				}
+				if n > 1 && oracle && i == 1 && chance(rng, 40) {
+					if chance(rng, 50) {
+						cFields = append(cFields, krmFld("envFrom", k8smap.KrmArray{
+							krmObj(
+								krmFld("prefix", k8smap.KrmString("CM_")),
+								krmFld("configMapRef", krmObj(krmFld("name", k8smap.KrmString("shared-cfg")))),
+							),
+						}))
+					} else {
+						cFields = append(cFields, krmFld("envFrom", k8smap.KrmArray{
+							krmObj(
+								krmFld("configMapRef", krmObj(krmFld("name", k8smap.KrmString("shared-cfg")))),
+							),
+						}))
+					}
+				}
+				if shareVol && (i == 0 || i == 1) {
+					vm := []k8smap.KrmField{
+						krmFld("name", k8smap.KrmString("shared-vol")),
+						krmFld("mountPath", k8smap.KrmString(fmt.Sprintf("/mnt/shared-%d", i))),
+					}
+					if i == 1 {
+						vm = append(vm, krmFld("readOnly", k8smap.KrmBool(true)))
+					}
+					cFields = append(cFields, krmFld("volumeMounts", k8smap.KrmArray{k8smap.KrmObject{Fields: vm}}))
+				}
+				if oracle && i == 0 && chance(rng, 25) {
+					cFields = append(cFields, krmFld("ports", k8smap.KrmArray{krmObj(krmFld("containerPort", k8smap.KrmInt(8080)))}))
+				}
+				if oracle && i == 0 && chance(rng, 25) {
+					cFields = append(cFields, krmFld("resources", krmObj(
+						krmFld("limits", krmObj(krmFld("nvidia.com/gpu", k8smap.KrmString("1")))),
+					)))
+				}
+			}
+			cArr = append(cArr, k8smap.KrmObject{Fields: cFields})
 		}
 		specFields := []k8smap.KrmField{
-			krmFld("containers", k8smap.KrmArray{k8smap.KrmObject{Fields: cFields}}),
+			krmFld("containers", cArr),
+		}
+		if shareVol {
+			specFields = append(specFields, krmFld("volumes", k8smap.KrmArray{
+				krmObj(
+					krmFld("name", k8smap.KrmString("shared-vol")),
+					krmFld("hostPath", krmObj(krmFld("path", k8smap.KrmString("/var/lib/shared")))),
+				),
+			}))
+		}
+		switch rng.IntN(5) {
+		case 0:
+			specFields = append(specFields, krmFld("runtimeClassName", k8smap.KrmString(pick(rng, kmRuntimeClasses))))
+		case 1:
+			if oracle {
+				specFields = append(specFields, krmFld("runtimeClassName", k8smap.KrmString("runc")))
+			}
+		case 2:
+			if oracle {
+				specFields = append(specFields, krmFld("runtimeClassName", k8smap.KrmString(pick(rng, kmDottedRuntimeClasses))))
+			}
 		}
 		if isPod {
 			switch rng.IntN(4) {
@@ -624,7 +831,6 @@ func genIndependentKRM(rng *rand.Rand, kind k8smap.ResourceKind, mode k8smap.Mod
 			case 2:
 				specFields = append(specFields, krmFld("restartPolicy", k8smap.KrmString("Never")))
 			default:
-				// Omit restartPolicy -> krmDefaults "Always"
 			}
 		} else if chance(rng, 50) {
 			specFields = append(specFields, krmFld("restartPolicy", k8smap.KrmString("Always")))
@@ -646,10 +852,27 @@ func genIndependentKRM(rng *rand.Rand, kind k8smap.ResourceKind, mode k8smap.Mod
 				}
 			}
 		}
-		if oracle && chance(rng, 40) {
+		if oracle && chance(rng, 35) {
 			specFields = append(specFields, krmFld("serviceAccountName", k8smap.KrmString("default")))
 		}
-		return k8smap.KrmObject{Fields: specFields}
+		if oracle && chance(rng, 25) {
+			specFields = append(specFields, krmFld("initContainers", k8smap.KrmArray{}))
+		}
+		if oracle && chance(rng, 25) {
+			specFields = append(specFields, krmFld("ephemeralContainers", k8smap.KrmArray{}))
+		}
+		if oracle && chance(rng, 25) {
+			specFields = append(specFields, krmFld("shareProcessNamespace", k8smap.KrmBool(true)))
+		}
+		if oracle && chance(rng, 25) {
+			specFields = append(specFields, krmFld("resourceClaims", k8smap.KrmArray{
+				krmObj(
+					krmFld("name", k8smap.KrmString("gpu")),
+					krmFld("resourceClaimName", k8smap.KrmString("gpu-claim")),
+				),
+			}))
+		}
+		return k8smap.KrmObject{Fields: specFields}, cNames
 	}
 
 	var obj k8smap.KrmObject
@@ -676,7 +899,8 @@ func genIndependentKRM(rng *rand.Rand, kind k8smap.ResourceKind, mode k8smap.Mod
 				includeTmplMeta = false
 			}
 		}
-		tmplFields := []k8smap.KrmField{krmFld("spec", genKrmPodSpec(false))}
+		podSpec, _ := genKrmPodSpec(false)
+		tmplFields := []k8smap.KrmField{krmFld("spec", podSpec)}
 		if includeTmplMeta {
 			tmplFields = append(tmplFields, krmFld("metadata", krmObj(krmFld("labels", tmplLabels))))
 		}
@@ -725,13 +949,14 @@ func genIndependentKRM(rng *rand.Rand, kind k8smap.ResourceKind, mode k8smap.Mod
 				metaFields = append(metaFields, krmFld("ownerReferences", k8smap.KrmArray{}))
 			}
 		}
+		podSpec, cNames := genKrmPodSpec(true)
 		top := []k8smap.KrmField{
 			krmFld("apiVersion", k8smap.KrmString("v1")),
 			krmFld("kind", k8smap.KrmString("Pod")),
 			krmFld("metadata", k8smap.KrmObject{Fields: metaFields}),
-			krmFld("spec", genKrmPodSpec(true)),
+			krmFld("spec", podSpec),
 		}
-		if chance(rng, 70) {
+		if chance(rng, 75) {
 			phases := []string{"Pending", "Running", "Succeeded", "Failed"}
 			if oracle {
 				phases = append(phases, "Unknown")
@@ -744,33 +969,48 @@ func genIndependentKRM(rng *rand.Rand, kind k8smap.ResourceKind, mode k8smap.Mod
 			if chance(rng, 55) {
 				stf = append(stf, krmFld("conditions", genKrmConds()))
 			}
-			if chance(rng, 70) {
-				csName := "main"
-				if oracle && chance(rng, 40) {
-					csName = "app"
-				}
-				csf := []k8smap.KrmField{krmFld("name", k8smap.KrmString(csName))}
-				terminal := phase == "Succeeded" || phase == "Failed"
-				hasRC := chance(rng, 60)
-				if hasRC {
-					csf = append(csf, krmFld("restartCount", k8smap.KrmInt(int64(rng.IntN(4)))))
-				}
-				if terminal {
-					csf = append(csf, krmFld("state", krmObj(krmFld("terminated", krmObj(krmFld("exitCode", k8smap.KrmInt(int64(rng.IntN(2)))))))))
-					if oracle && chance(rng, 50) {
-						csf = append(csf, krmFld("lastState", krmObj(krmFld("terminated", krmObj(krmFld("exitCode", k8smap.KrmInt(137)))))))
+			if chance(rng, 75) {
+				m := min(len(cNames), 4)
+				csArr := make(k8smap.KrmArray, 0, m)
+				sharedRC := int64(rng.IntN(4))
+				hasRC := chance(rng, 65)
+				diffRC := oracle && m >= 2 && chance(rng, 45)
+				allZeroSucceeded := phase == "Succeeded" && m >= 2 && chance(rng, 60)
+				for i := range m {
+					csf := []k8smap.KrmField{krmFld("name", k8smap.KrmString(cNames[i]))}
+					if diffRC {
+						csf = append(csf, krmFld("restartCount", k8smap.KrmInt(int64(i+1))))
+					} else if hasRC {
+						csf = append(csf, krmFld("restartCount", k8smap.KrmInt(sharedRC)))
 					}
-				} else {
-					if chance(rng, 70) || !hasRC {
-						csf = append(csf, krmFld("lastState", krmObj(krmFld("terminated", krmObj(krmFld("exitCode", k8smap.KrmInt(int64(1+rng.IntN(3)))))))))
-					} else if oracle && chance(rng, 50) {
-						csf = append(csf, krmFld("lastState", krmObj()))
+					if allZeroSucceeded {
+						csf = append(csf, krmFld("state", krmObj(krmFld("terminated", krmObj(krmFld("exitCode", k8smap.KrmInt(0)))))))
+					} else {
+						switch rng.IntN(3) {
+						case 0:
+							csf = append(csf, krmFld("state", krmObj(krmFld("terminated", krmObj(krmFld("exitCode", k8smap.KrmInt(int64(rng.IntN(3)))))))))
+							if oracle && chance(rng, 40) {
+								csf = append(csf, krmFld("lastState", krmObj(krmFld("terminated", krmObj(krmFld("exitCode", k8smap.KrmInt(137)))))))
+							}
+						case 1:
+							csf = append(csf, krmFld("state", krmObj(krmFld("running", krmObj()))))
+							if chance(rng, 50) {
+								csf = append(csf, krmFld("lastState", krmObj(krmFld("terminated", krmObj(krmFld("exitCode", k8smap.KrmInt(int64(1+rng.IntN(3)))))))))
+							}
+						default:
+							if chance(rng, 50) {
+								csf = append(csf, krmFld("state", krmObj(krmFld("waiting", krmObj()))))
+							}
+							if chance(rng, 50) {
+								csf = append(csf, krmFld("lastState", krmObj(krmFld("terminated", krmObj(krmFld("exitCode", k8smap.KrmInt(int64(1+rng.IntN(3)))))))))
+							} else if oracle && chance(rng, 40) {
+								csf = append(csf, krmFld("lastState", krmObj()))
+							}
+						}
 					}
-					if oracle && chance(rng, 50) {
-						csf = append(csf, krmFld("state", krmObj(krmFld("running", krmObj()))))
-					}
+					csArr = append(csArr, k8smap.KrmObject{Fields: csf})
 				}
-				stf = append(stf, krmFld("containerStatuses", k8smap.KrmArray{k8smap.KrmObject{Fields: csf}}))
+				stf = append(stf, krmFld("containerStatuses", csArr))
 			}
 			top = append(top, krmFld("status", k8smap.KrmObject{Fields: stf}))
 		}
@@ -960,7 +1200,7 @@ func genToKRMFailureCase(rng *rand.Rand, id int, outcome string) k8sMapCase {
 		return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "meta", meta)}
 
 	case "unsupportedFeature":
-		switch rng.IntN(16) {
+		switch rng.IntN(28) {
 		case 0:
 			doc := genValidEnvelope(rng, k8smap.KindWorkload)
 			sp, _ := envGetRecord(doc, "spec")
@@ -970,18 +1210,22 @@ func genToKRMFailureCase(rng *rand.Rand, id int, outcome string) k8sMapCase {
 		case 1:
 			doc := genValidEnvelope(rng, k8smap.KindUnit)
 			sp, _ := envGetRecord(doc, "spec")
-			tm, _ := envGetRecord(sp, "template")
-			tm = envSetField(tm, "stopGraceMs", lkal.Int(1500))
-			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
+			sp = envSetField(sp, "stopGraceMs", lkal.Int(1500))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", sp)}
 		case 2:
 			doc := genValidEnvelope(rng, k8smap.KindWorkload)
 			sp, _ := envGetRecord(doc, "spec")
 			tm, _ := envGetRecord(sp, "template")
-			tm = envSetField(tm, "mounts", envRec(envField("m", envRec(
-				envField("source", lkal.String("/src")),
-				envField("destination", lkal.String("/dst")),
-				envField("type", lkal.String("tmpfs")),
-			))))
+			cs := envRec(envField("app", envRec(
+				envField("order", lkal.Int(10)),
+				envField("image", lkal.String("busybox:1.36")),
+				envField("mounts", envRec(envField("m", envRec(
+					envField("source", lkal.String("/src")),
+					envField("destination", lkal.String("/dst")),
+					envField("type", lkal.String("tmpfs")),
+				)))),
+			)))
+			tm = envSetField(tm, "containers", cs)
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
 		case 3:
 			doc := genValidEnvelope(rng, k8smap.KindNetworkPolicy)
@@ -1002,40 +1246,38 @@ func genToKRMFailureCase(rng *rand.Rand, id int, outcome string) k8sMapCase {
 		case 5:
 			doc := genValidEnvelope(rng, k8smap.KindUnit)
 			sp, _ := envGetRecord(doc, "spec")
+			sp = envSetField(sp, "containers", envRec(envField("app", envRec(
+				envField("order", lkal.Int(10)),
+				envField("image", lkal.String("busybox:1.36")),
+			))))
 			sp = envSetField(sp, "refs", envRec(envField("bad", lkal.Ref{"secret", "s1", "spec", "other"})))
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", sp)}
 		case 6:
-			// Workload with omitted restart (completes to .onFailure -> rejected).
 			doc := genValidEnvelope(rng, k8smap.KindWorkload)
 			sp, _ := envGetRecord(doc, "spec")
 			tm, _ := envGetRecord(sp, "template")
 			tm = envDropField(tm, "restart")
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
 		case 7:
-			// Workload with name > 63 chars.
 			doc := genValidEnvelope(rng, k8smap.KindWorkload)
 			meta, _ := envGetRecord(doc, "meta")
 			meta = envSetField(meta, "name", lkal.String(strings.Repeat("a", 64)))
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "meta", meta)}
 		case 8:
-			// Unit with spec/owner.
 			doc := genValidEnvelope(rng, k8smap.KindUnit)
 			sp, _ := envGetRecord(doc, "spec")
 			sp = envSetField(sp, "owner", lkal.Ref{"workload.work.nayutar", "web"})
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", sp)}
 		case 9:
-			// Unit with placement epoch != 1.
 			doc := genValidEnvelope(rng, k8smap.KindUnit)
 			sp, _ := envGetRecord(doc, "spec")
 			sp = envSetField(sp, "placement", envRec(envField("node", lkal.String("node-0")), envField("epoch", lkal.Int(5))))
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", sp)}
 		case 10:
-			// Workload with status/desiredUnits.
 			doc := genValidEnvelope(rng, k8smap.KindWorkload)
 			st := envRec(envField("desiredUnits", lkal.Int(2)))
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "status", st)}
 		case 11:
-			// Unit with status/phase = .stopped or status/assignedNode.
 			doc := genValidEnvelope(rng, k8smap.KindUnit)
 			st := envRec(envField("phase", lkal.Enum("stopped")))
 			if chance(rng, 50) {
@@ -1043,7 +1285,6 @@ func genToKRMFailureCase(rng *rand.Rand, id int, outcome string) k8sMapCase {
 			}
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "status", st)}
 		case 12:
-			// NetworkPolicy with non-canonical rule key or non-Step=10 order.
 			doc := genValidEnvelope(rng, k8smap.KindNetworkPolicy)
 			rKey := "web"
 			ord := int64(10)
@@ -1061,23 +1302,232 @@ func genToKRMFailureCase(rng *rand.Rand, id int, outcome string) k8sMapCase {
 			)
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", sp)}
 		case 13:
-			// Env value containing $(.
 			doc := genValidEnvelope(rng, k8smap.KindUnit)
 			sp, _ := envGetRecord(doc, "spec")
-			tm, _ := envGetRecord(sp, "template")
-			tm = envSetField(tm, "env", envRec(envField("X", lkal.String("$(Y)"))))
-			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
+			cs := envRec(envField("app", envRec(
+				envField("order", lkal.Int(10)),
+				envField("image", lkal.String("busybox:1.36")),
+				envField("env", envRec(envField("X", lkal.String("$(Y)")))),
+			)))
+			sp = envSetField(sp, "containers", cs)
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", sp)}
 		case 14:
-			// Secret/ConfigMap with status.
 			doc := genValidEnvelope(rng, pick(rng, []k8smap.ResourceKind{k8smap.KindSecret, k8smap.KindConfigMap}))
 			st := envRec(envField("observedGeneration", lkal.Int(1)))
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "status", st)}
-		default:
-			// meta/labels value > 63 bytes.
+		case 15:
 			doc := genValidEnvelope(rng, k8smap.KindConfigMap)
 			meta, _ := envGetRecord(doc, "meta")
 			meta = envSetField(meta, "labels", envRec(envField("k", lkal.String(strings.Repeat("v", 64)))))
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "meta", meta)}
+		case 16:
+			nonCanon := envRec(
+				envField("a", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))),
+				envField("b", envRec(envField("order", lkal.Int(30)), envField("image", lkal.String("busybox:1.36")))),
+			)
+			if chance(rng, 50) {
+				nonCanon = envRec(envField("a", envRec(envField("order", lkal.Int(5)), envField("image", lkal.String("busybox:1.36")))))
+			}
+			if chance(rng, 50) {
+				doc := genValidEnvelope(rng, k8smap.KindUnit)
+				sp, _ := envGetRecord(doc, "spec")
+				sp = envDropField(sp, "refs")
+				sp = envSetField(sp, "containers", nonCanon)
+				return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envDropField(envSetField(doc, "spec", sp), "status")}
+			}
+			doc := genValidEnvelope(rng, k8smap.KindWorkload)
+			sp, _ := envGetRecord(doc, "spec")
+			sp = envDropField(sp, "refs")
+			tm, _ := envGetRecord(sp, "template")
+			tm = envSetField(tm, "containers", nonCanon)
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
+		case 17:
+			conflict := envRec(
+				envField("a", envRec(
+					envField("order", lkal.Int(10)),
+					envField("image", lkal.String("busybox:1.36")),
+					envField("mounts", envRec(envField("shared", envRec(
+						envField("source", lkal.String("/var/lib/one")),
+						envField("destination", lkal.String("/mnt/a")),
+					)))),
+				)),
+				envField("b", envRec(
+					envField("order", lkal.Int(20)),
+					envField("image", lkal.String("busybox:1.36")),
+					envField("mounts", envRec(envField("shared", envRec(
+						envField("source", lkal.String("/var/lib/two")),
+						envField("destination", lkal.String("/mnt/b")),
+					)))),
+				)),
+			)
+			if chance(rng, 50) {
+				doc := genValidEnvelope(rng, k8smap.KindUnit)
+				sp, _ := envGetRecord(doc, "spec")
+				sp = envDropField(sp, "refs")
+				sp = envSetField(sp, "containers", conflict)
+				return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envDropField(envSetField(doc, "spec", sp), "status")}
+			}
+			doc := genValidEnvelope(rng, k8smap.KindWorkload)
+			sp, _ := envGetRecord(doc, "spec")
+			sp = envDropField(sp, "refs")
+			tm, _ := envGetRecord(sp, "template")
+			tm = envSetField(tm, "containers", conflict)
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
+		case 18:
+			two := envRec(
+				envField("a", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))),
+				envField("b", envRec(envField("order", lkal.Int(20)), envField("image", lkal.String("busybox:1.36")))),
+			)
+			refsMap := envRec(envField("DB_PASS", lkal.Ref{"secret", "db-creds", "spec", "data", "password"}))
+			if chance(rng, 50) {
+				doc := genValidEnvelope(rng, k8smap.KindUnit)
+				sp, _ := envGetRecord(doc, "spec")
+				sp = envSetField(sp, "containers", two)
+				sp = envSetField(sp, "refs", refsMap)
+				return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envDropField(envSetField(doc, "spec", sp), "status")}
+			}
+			doc := genValidEnvelope(rng, k8smap.KindWorkload)
+			sp, _ := envGetRecord(doc, "spec")
+			tm, _ := envGetRecord(sp, "template")
+			tm = envSetField(tm, "containers", two)
+			sp = envSetField(sp, "template", tm)
+			sp = envSetField(sp, "refs", refsMap)
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", sp)}
+		case 19:
+			doc := genValidEnvelope(rng, k8smap.KindUnit)
+			st := envRec(
+				envField("phase", lkal.Enum("failed")),
+				envField("containers", envRec(envField("app", envRec(envField("state", lkal.Enum("exited")))))),
+			)
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "status", st)}
+		case 20:
+			doc := genValidEnvelope(rng, k8smap.KindUnit)
+			csf := make([]lkal.Field, 33)
+			for i := range 33 {
+				csf[i] = envField(fmt.Sprintf("c-%02d", i), envRec(envField("state", lkal.Enum("running"))))
+			}
+			st := envRec(
+				envField("phase", lkal.Enum("running")),
+				envField("containers", lkal.Record{Fields: csf}),
+			)
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "status", st)}
+		case 21:
+			doc := genValidEnvelope(rng, k8smap.KindUnit)
+			sp, _ := envGetRecord(doc, "spec")
+			sp = envDropField(sp, "refs")
+			sp = envSetField(sp, "containers", envRec(envField("app", envRec(
+				envField("order", lkal.Int(10)),
+				envField("image", lkal.String("busybox:1.36")),
+			))))
+			sp = envSetField(sp, "devices", envRec(envField("gpu", envRec(
+				envField("class", lkal.String("gpu")),
+				envField("count", lkal.Int(1)),
+				envField("container", lkal.String("app")),
+			))))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envDropField(envSetField(doc, "spec", sp), "status")}
+		case 22:
+			doc := genValidEnvelope(rng, k8smap.KindUnit)
+			sp, _ := envGetRecord(doc, "spec")
+			sp = envDropField(sp, "refs")
+			sp = envSetField(sp, "containers", envRec(envField("app", envRec(
+				envField("order", lkal.Int(10)),
+				envField("image", lkal.String("busybox:1.36")),
+			))))
+			sp = envSetField(sp, "devices", envRec(
+				envField("gpu0", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))),
+				envField("nic0", envRec(envField("class", lkal.String("nic")), envField("container", lkal.String("app")))),
+			))
+			sp = envSetField(sp, "deviceTopology", envRec(envField("colocate", envRec(
+				envField("requests", lkal.List{lkal.String("gpu0"), lkal.String("nic0")}),
+				envField("relation", lkal.Enum("same")),
+				envField("level", lkal.Enum("numa")),
+			))))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envDropField(envSetField(doc, "spec", sp), "status")}
+		case 23:
+			doc := genValidEnvelope(rng, k8smap.KindUnit)
+			sp, _ := envGetRecord(doc, "spec")
+			sp = envDropField(sp, "devices")
+			sp = envDropField(sp, "deviceTopology")
+			sp = envSetField(sp, "placement", envRec(
+				envField("node", lkal.String("node-0")),
+				envField("epoch", lkal.Int(1)),
+				envField("devices", envRec(envField("gpu", envRec(
+					envField("forNode", lkal.String("node-0")),
+					envField("forRequest", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))),
+					envField("ids", lkal.List{lkal.String("gpu0")}),
+				)))),
+			))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envDropField(envSetField(doc, "spec", sp), "status")}
+		case 24:
+			doc := genValidEnvelope(rng, k8smap.KindWorkload)
+			sp, _ := envGetRecord(doc, "spec")
+			sp = envDropField(sp, "refs")
+			tm, _ := envGetRecord(sp, "template")
+			tm = envSetField(tm, "restart", lkal.Enum("always"))
+			tm = envSetField(tm, "containers", envRec(envField("app", envRec(
+				envField("order", lkal.Int(10)),
+				envField("image", lkal.String("busybox:1.36")),
+			))))
+			tm = envSetField(tm, "devices", envRec(envField("gpu", envRec(
+				envField("class", lkal.String("gpu")),
+				envField("container", lkal.String("app")),
+			))))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
+		case 25:
+			doc := genValidEnvelope(rng, k8smap.KindWorkload)
+			sp, _ := envGetRecord(doc, "spec")
+			sp = envDropField(sp, "refs")
+			tm, _ := envGetRecord(sp, "template")
+			tm = envSetField(tm, "restart", lkal.Enum("always"))
+			tm = envSetField(tm, "containers", envRec(envField("app", envRec(
+				envField("order", lkal.Int(10)),
+				envField("image", lkal.String("busybox:1.36")),
+			))))
+			tm = envSetField(tm, "devices", envRec(
+				envField("gpu0", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))),
+				envField("nic0", envRec(envField("class", lkal.String("nic")), envField("container", lkal.String("app")))),
+			))
+			tm = envSetField(tm, "deviceTopology", envRec(envField("colocate", envRec(
+				envField("requests", lkal.List{lkal.String("gpu0"), lkal.String("nic0")}),
+				envField("relation", lkal.Enum("same")),
+				envField("level", lkal.Enum("pcie-root")),
+			))))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
+		case 26:
+			doc := genValidEnvelope(rng, k8smap.KindUnit)
+			sp, _ := envGetRecord(doc, "spec")
+			sp = envDropField(sp, "devices")
+			sp = envDropField(sp, "deviceTopology")
+			sp = envSetField(sp, "placement", envRec(
+				envField("node", lkal.String("node-0")),
+				envField("epoch", lkal.Int(1)),
+				envField("forTopology", envRec(envField("colocate", envRec(
+					envField("requests", lkal.List{lkal.String("gpu0"), lkal.String("nic0")}),
+					envField("relation", lkal.Enum("same")),
+					envField("level", lkal.Enum("numa")),
+				)))),
+			))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envDropField(envSetField(doc, "spec", sp), "status")}
+		default:
+			doc := genValidEnvelope(rng, k8smap.KindUnit)
+			sp, _ := envGetRecord(doc, "spec")
+			sp = envDropField(sp, "devices")
+			sp = envDropField(sp, "deviceTopology")
+			sp = envSetField(sp, "placement", envRec(
+				envField("node", lkal.String("node-0")),
+				envField("epoch", lkal.Int(1)),
+				envField("devices", envRec(envField("gpu", envRec(
+					envField("forNode", lkal.String("node-0")),
+					envField("forRequest", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))),
+					envField("ids", lkal.List{lkal.String("gpu0")}),
+				)))),
+				envField("forTopology", envRec(envField("colocate", envRec(
+					envField("requests", lkal.List{lkal.String("gpu0"), lkal.String("nic0")}),
+					envField("relation", lkal.Enum("same")),
+					envField("level", lkal.Enum("pcie-root")),
+				)))),
+			))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envDropField(envSetField(doc, "spec", sp), "status")}
 		}
 
 	case "refTarget":
@@ -1104,7 +1554,7 @@ func genToKRMFailureCase(rng *rand.Rand, id int, outcome string) k8sMapCase {
 		}
 
 	default: // malformed
-		switch rng.IntN(7) {
+		switch rng.IntN(10) {
 		case 0:
 			doc := genValidEnvelope(rng, k8smap.KindConfigMap)
 			doc.Fields = append(doc.Fields, envField("extra", lkal.Int(1)), envField("extra", lkal.Int(2)))
@@ -1141,16 +1591,63 @@ func genToKRMFailureCase(rng *rand.Rand, id int, outcome string) k8sMapCase {
 			doc := genValidEnvelope(rng, k8smap.KindWorkload)
 			sp, _ := envGetRecord(doc, "spec")
 			tm, _ := envGetRecord(sp, "template")
-			tm = envSetField(tm, "mounts", envRec(
-				envField("m1", envRec(envField("source", lkal.String("/a")), envField("destination", lkal.String("/dup")))),
-				envField("m2", envRec(envField("source", lkal.String("/b")), envField("destination", lkal.String("/dup")))),
-			))
+			cs := envRec(envField("app", envRec(
+				envField("order", lkal.Int(10)),
+				envField("image", lkal.String("busybox:1.36")),
+				envField("mounts", envRec(
+					envField("m1", envRec(envField("source", lkal.String("/a")), envField("destination", lkal.String("/dup")))),
+					envField("m2", envRec(envField("source", lkal.String("/b")), envField("destination", lkal.String("/dup")))),
+				)),
+			)))
+			tm = envSetField(tm, "containers", cs)
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
-		default:
+		case 6:
 			doc := genValidEnvelope(rng, k8smap.KindConfigMap)
 			meta, _ := envGetRecord(doc, "meta")
 			meta = envSetField(meta, "group", lkal.String("core"))
 			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "meta", meta)}
+		case 7:
+			if chance(rng, 50) {
+				doc := genValidEnvelope(rng, k8smap.KindUnit)
+				sp, _ := envGetRecord(doc, "spec")
+				sp = envSetField(sp, "backoffBaseMs", lkal.Int(5000))
+				sp = envSetField(sp, "backoffMaxMs", lkal.Int(1000))
+				return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", sp)}
+			}
+			doc := genValidEnvelope(rng, k8smap.KindWorkload)
+			sp, _ := envGetRecord(doc, "spec")
+			tm, _ := envGetRecord(sp, "template")
+			tm = envSetField(tm, "backoffBaseMs", lkal.Int(5000))
+			tm = envSetField(tm, "backoffMaxMs", lkal.Int(1000))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
+		case 8:
+			if chance(rng, 50) {
+				doc := genValidEnvelope(rng, k8smap.KindUnit)
+				sp, _ := envGetRecord(doc, "spec")
+				sp = envDropField(sp, "backoffMaxMs")
+				sp = envSetField(sp, "backoffBaseMs", lkal.Int(500000))
+				return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", sp)}
+			}
+			doc := genValidEnvelope(rng, k8smap.KindWorkload)
+			sp, _ := envGetRecord(doc, "spec")
+			tm, _ := envGetRecord(sp, "template")
+			tm = envDropField(tm, "backoffMaxMs")
+			tm = envSetField(tm, "backoffBaseMs", lkal.Int(500000))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
+		default:
+			if chance(rng, 50) {
+				doc := genValidEnvelope(rng, k8smap.KindUnit)
+				sp, _ := envGetRecord(doc, "spec")
+				sp = envDropField(sp, "backoffBaseMs")
+				sp = envSetField(sp, "backoffMaxMs", lkal.Int(500))
+				return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", sp)}
+			}
+			doc := genValidEnvelope(rng, k8smap.KindWorkload)
+			sp, _ := envGetRecord(doc, "spec")
+			tm, _ := envGetRecord(sp, "template")
+			tm = envDropField(tm, "backoffBaseMs")
+			tm = envSetField(tm, "backoffMaxMs", lkal.Int(500))
+			return k8sMapCase{ID: id, Op: "toKRM", Tenant: tenant, Doc: envSetField(doc, "spec", envSetField(sp, "template", tm))}
 		}
 	}
 }
@@ -1238,22 +1735,23 @@ func genFromKRMFailureCase(rng *rand.Rand, id int, mode k8smap.Mode, outcome str
 
 	case "unsupportedFeature":
 		if mode == k8smap.ModeStrict {
-			switch rng.IntN(10) {
+			switch rng.IntN(19) {
 			case 0:
-				// Explicit annotations in strict mode (also exercised by fromKRMAllowStrictAnnotations hook).
 				obj := genValidKRM(rng, pick(rng, genAllKinds()), false)
 				m, _ := obj.Get("metadata")
 				mo := krmSetField(m.(k8smap.KrmObject), "annotations", krmObj(krmFld("example.io/note", k8smap.KrmString("x"))))
 				return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmSetField(obj, "metadata", mo)}
 			case 1:
-				// Custom container name != "main".
 				obj := krmObj(
 					krmFld("apiVersion", k8smap.KrmString("v1")),
 					krmFld("kind", k8smap.KrmString("Pod")),
 					krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p1")), krmFld("namespace", k8smap.KrmString("alpha")))),
-					krmFld("spec", krmObj(krmFld("containers", k8smap.KrmArray{
-						krmObj(krmFld("name", k8smap.KrmString("app")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
-					}))),
+					krmFld("spec", krmObj(
+						krmFld("runtimeClassName", k8smap.KrmString("runc")),
+						krmFld("containers", k8smap.KrmArray{
+							krmObj(krmFld("name", k8smap.KrmString("app")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+						}),
+					)),
 				)
 				return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
 			case 2:
@@ -1311,22 +1809,159 @@ func genFromKRMFailureCase(rng *rand.Rand, id int, mode k8smap.Mode, outcome str
 					krmFld("spec", krmObj(krmFld("containers", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("main")), krmFld("image", k8smap.KrmString("busybox:1.36")))}))),
 				)
 				return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
+			case 6:
+				var vf k8smap.KrmObject
+				envName := "DB_PASS"
+				switch rng.IntN(4) {
+				case 0:
+					vf = krmObj(krmFld("secretKeyRef", krmObj(
+						krmFld("name", k8smap.KrmString("db-creds")),
+						krmFld("key", k8smap.KrmString("pw")),
+					)))
+				case 1:
+					envName = "CFG_MODE"
+					vf = krmObj(krmFld("configMapKeyRef", krmObj(
+						krmFld("name", k8smap.KrmString("app-cfg")),
+						krmFld("key", k8smap.KrmString("mode")),
+					)))
+				case 2:
+					envName = "POD_NAME"
+					vf = krmObj(krmFld("fieldRef", krmObj(
+						krmFld("fieldPath", k8smap.KrmString("metadata.name")),
+					)))
+				default:
+					envName = "CPU_LIM"
+					vf = krmObj(krmFld("resourceFieldRef", krmObj(
+						krmFld("resource", k8smap.KrmString("limits.cpu")),
+					)))
+				}
+				obj := krmObj(
+					krmFld("apiVersion", k8smap.KrmString("v1")),
+					krmFld("kind", k8smap.KrmString("Pod")),
+					krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p1")), krmFld("namespace", k8smap.KrmString("alpha")))),
+					krmFld("spec", krmObj(krmFld("containers", k8smap.KrmArray{
+						krmObj(
+							krmFld("name", k8smap.KrmString("a")),
+							krmFld("image", k8smap.KrmString("busybox:1.36")),
+							krmFld("env", k8smap.KrmArray{
+								krmObj(
+									krmFld("name", k8smap.KrmString(envName)),
+									krmFld("valueFrom", vf),
+								),
+							}),
+						),
+						krmObj(krmFld("name", k8smap.KrmString("b")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+					}))),
+				)
+				return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
+			case 7:
+				efEntry := krmObj(krmFld("configMapRef", krmObj(krmFld("name", k8smap.KrmString("cfg")))))
+				if chance(rng, 50) {
+					efEntry = krmObj(krmFld("secretRef", krmObj(krmFld("name", k8smap.KrmString("sec")))))
+				}
+				obj := krmObj(
+					krmFld("apiVersion", k8smap.KrmString("v1")),
+					krmFld("kind", k8smap.KrmString("Pod")),
+					krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p1")), krmFld("namespace", k8smap.KrmString("alpha")))),
+					krmFld("spec", krmObj(krmFld("containers", k8smap.KrmArray{
+						krmObj(krmFld("name", k8smap.KrmString("a")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+						krmObj(
+							krmFld("name", k8smap.KrmString("b")),
+							krmFld("image", k8smap.KrmString("busybox:1.36")),
+							krmFld("envFrom", k8smap.KrmArray{efEntry}),
+						),
+					}))),
+				)
+				return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
+			case 8:
+				obj := krmObj(
+					krmFld("apiVersion", k8smap.KrmString("v1")),
+					krmFld("kind", k8smap.KrmString("Pod")),
+					krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p1")), krmFld("namespace", k8smap.KrmString("alpha")))),
+					krmFld("spec", krmObj(krmFld("containers", k8smap.KrmArray{
+						krmObj(krmFld("name", k8smap.KrmString("a")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+						krmObj(krmFld("name", k8smap.KrmString("b")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+					}))),
+					krmFld("status", krmObj(
+						krmFld("phase", k8smap.KrmString("Running")),
+						krmFld("containerStatuses", k8smap.KrmArray{
+							krmObj(krmFld("name", k8smap.KrmString("a")), krmFld("restartCount", k8smap.KrmInt(1)), krmFld("state", krmObj(krmFld("running", krmObj())))),
+							krmObj(krmFld("name", k8smap.KrmString("b")), krmFld("restartCount", k8smap.KrmInt(2)), krmFld("state", krmObj(krmFld("running", krmObj())))),
+						}),
+					)),
+				)
+				return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
+			case 9:
+				obj := genValidKRM(rng, k8smap.KindUnit, false)
+				sp, _ := obj.Get("spec")
+				key := pick(rng, []string{"initContainers", "ephemeralContainers"})
+				spObj := krmSetField(sp.(k8smap.KrmObject), key, k8smap.KrmArray{})
+				return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmSetField(obj, "spec", spObj)}
+			case 10:
+				obj := krmObj(
+					krmFld("apiVersion", k8smap.KrmString("v1")),
+					krmFld("kind", k8smap.KrmString("Pod")),
+					krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p1")), krmFld("namespace", k8smap.KrmString("alpha")))),
+					krmFld("spec", krmObj(
+						krmFld("runtimeClassName", k8smap.KrmString(pick(rng, kmDottedRuntimeClasses))),
+						krmFld("containers", k8smap.KrmArray{
+							krmObj(krmFld("name", k8smap.KrmString("app")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+						}),
+					)),
+				)
+				return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
+			case 11:
+				obj := krmObj(
+					krmFld("apiVersion", k8smap.KrmString("v1")),
+					krmFld("kind", k8smap.KrmString("Pod")),
+					krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p1")), krmFld("namespace", k8smap.KrmString("alpha")))),
+					krmFld("spec", krmObj(
+						krmFld("resourceClaims", k8smap.KrmArray{
+							krmObj(
+								krmFld("name", k8smap.KrmString("gpu")),
+								krmFld("resourceClaimName", k8smap.KrmString("gpu-claim")),
+							),
+						}),
+						krmFld("containers", k8smap.KrmArray{
+							krmObj(krmFld("name", k8smap.KrmString("app")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+						}),
+					)),
+				)
+				return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
+			case 12:
+				obj := krmObj(
+					krmFld("apiVersion", k8smap.KrmString("v1")),
+					krmFld("kind", k8smap.KrmString("Pod")),
+					krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p1")), krmFld("namespace", k8smap.KrmString("alpha")))),
+					krmFld("spec", krmObj(
+						krmFld("containers", k8smap.KrmArray{
+							krmObj(
+								krmFld("name", k8smap.KrmString("app")),
+								krmFld("image", k8smap.KrmString("busybox:1.36")),
+								krmFld("resources", krmObj(
+									krmFld("limits", krmObj(krmFld("nvidia.com/gpu", k8smap.KrmString("1")))),
+								)),
+							),
+						}),
+					)),
+				)
+				return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
 			}
 		}
-		switch rng.IntN(6) {
+		switch rng.IntN(8) {
 		case 0:
-			// Two containers fail-closed in both strict and oracleProject modes.
+			cs := make(k8smap.KrmArray, 33)
+			for i := range 33 {
+				cs[i] = krmObj(krmFld("name", k8smap.KrmString(fmt.Sprintf("c-%02d", i))), krmFld("image", k8smap.KrmString("busybox:1.36")))
+			}
 			obj := krmObj(
 				krmFld("apiVersion", k8smap.KrmString("v1")),
 				krmFld("kind", k8smap.KrmString("Pod")),
 				krmFld("metadata", krmObj(
-					krmFld("name", k8smap.KrmString("multi")),
+					krmFld("name", k8smap.KrmString("many-c")),
 					krmFld("namespace", k8smap.KrmString("alpha")),
 				)),
-				krmFld("spec", krmObj(krmFld("containers", k8smap.KrmArray{
-					krmObj(krmFld("name", k8smap.KrmString("c1")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
-					krmObj(krmFld("name", k8smap.KrmString("c2")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
-				}))),
+				krmFld("spec", krmObj(krmFld("containers", cs))),
 			)
 			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
 		case 1:
@@ -1417,14 +2052,41 @@ func genFromKRMFailureCase(rng *rand.Rand, id int, mode k8smap.Mode, outcome str
 				)),
 			)
 			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
-		default:
-			// Non-empty initContainers fail-closed in both modes.
+		case 5:
 			obj := genValidKRM(rng, k8smap.KindUnit, false)
 			sp, _ := obj.Get("spec")
 			spObj := krmSetField(sp.(k8smap.KrmObject), "initContainers", k8smap.KrmArray{
 				krmObj(krmFld("name", k8smap.KrmString("init")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
 			})
 			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmSetField(obj, "spec", spObj)}
+		case 6:
+			obj := genValidKRM(rng, k8smap.KindUnit, false)
+			sp, _ := obj.Get("spec")
+			spObj := krmSetField(sp.(k8smap.KrmObject), "ephemeralContainers", k8smap.KrmArray{
+				krmObj(krmFld("name", k8smap.KrmString("dbg")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+			})
+			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmSetField(obj, "spec", spObj)}
+		default:
+			cs := make(k8smap.KrmArray, 33)
+			for i := range 33 {
+				cs[i] = krmObj(
+					krmFld("name", k8smap.KrmString(fmt.Sprintf("c-%02d", i))),
+					krmFld("state", krmObj(krmFld("running", krmObj()))),
+				)
+			}
+			obj := krmObj(
+				krmFld("apiVersion", k8smap.KrmString("v1")),
+				krmFld("kind", k8smap.KrmString("Pod")),
+				krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("many-cs")), krmFld("namespace", k8smap.KrmString("alpha")))),
+				krmFld("spec", krmObj(krmFld("containers", k8smap.KrmArray{
+					krmObj(krmFld("name", k8smap.KrmString("app")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+				}))),
+				krmFld("status", krmObj(
+					krmFld("phase", k8smap.KrmString("Running")),
+					krmFld("containerStatuses", cs),
+				)),
+			)
+			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
 		}
 
 	case "refTarget":
@@ -1457,7 +2119,7 @@ func genFromKRMFailureCase(rng *rand.Rand, id int, mode k8smap.Mode, outcome str
 		return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
 
 	default: // malformed
-		switch rng.IntN(13) {
+		switch rng.IntN(17) {
 		case 0:
 			obj := genValidKRM(rng, k8smap.KindSecret, false)
 			obj.Fields = append(obj.Fields, krmFld("dup", k8smap.KrmInt(1)), krmFld("dup", k8smap.KrmInt(2)))
@@ -1589,8 +2251,7 @@ func genFromKRMFailureCase(rng *rand.Rand, id int, mode k8smap.Mode, outcome str
 				)),
 			)
 			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
-		default:
-			// Malformed lastTransitionTime on a custom condition type must still return malformed.
+		case 12:
 			obj := genValidKRM(rng, k8smap.KindUnit, false)
 			obj = krmSetField(obj, "status", krmObj(krmFld("conditions", k8smap.KrmArray{
 				krmObj(
@@ -1601,6 +2262,48 @@ func genFromKRMFailureCase(rng *rand.Rand, id int, mode k8smap.Mode, outcome str
 				),
 			})))
 			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: obj}
+		case 13:
+			obj := krmObj(
+				krmFld("apiVersion", k8smap.KrmString("v1")),
+				krmFld("kind", k8smap.KrmString("Pod")),
+				krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p-empty")), krmFld("namespace", k8smap.KrmString("alpha")))),
+				krmFld("spec", krmObj(krmFld("containers", k8smap.KrmArray{}))),
+			)
+			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
+		case 14:
+			obj := krmObj(
+				krmFld("apiVersion", k8smap.KrmString("v1")),
+				krmFld("kind", k8smap.KrmString("Pod")),
+				krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p-dup")), krmFld("namespace", k8smap.KrmString("alpha")))),
+				krmFld("spec", krmObj(krmFld("containers", k8smap.KrmArray{
+					krmObj(krmFld("name", k8smap.KrmString("dup")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+					krmObj(krmFld("name", k8smap.KrmString("dup")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+				}))),
+			)
+			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
+		case 15:
+			obj := krmObj(
+				krmFld("apiVersion", k8smap.KrmString("v1")),
+				krmFld("kind", k8smap.KrmString("Pod")),
+				krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p-badrc")), krmFld("namespace", k8smap.KrmString("alpha")))),
+				krmFld("spec", krmObj(
+					krmFld("runtimeClassName", k8smap.KrmString(pick(rng, kmInvalidRuntimeClasses))),
+					krmFld("containers", k8smap.KrmArray{
+						krmObj(krmFld("name", k8smap.KrmString("app")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+					}),
+				)),
+			)
+			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
+		default:
+			obj := krmObj(
+				krmFld("apiVersion", k8smap.KrmString("v1")),
+				krmFld("kind", k8smap.KrmString("Pod")),
+				krmFld("metadata", krmObj(krmFld("name", k8smap.KrmString("p-badname")), krmFld("namespace", k8smap.KrmString("alpha")))),
+				krmFld("spec", krmObj(krmFld("containers", k8smap.KrmArray{
+					krmObj(krmFld("name", k8smap.KrmString("Bad_Name")), krmFld("image", k8smap.KrmString("busybox:1.36"))),
+				}))),
+			)
+			return k8sMapCase{ID: id, Op: "fromKRM", Mode: mode, Krm: krmShuffleObject(rng, obj)}
 		}
 	}
 }
@@ -1646,13 +2349,723 @@ func genK8sMapBucketCase(rng *rand.Rand, id int, bucket string) k8sMapCase {
 	}
 }
 
+func k8sMapPinnedEdgeCases(startID int) []k8sMapCase {
+	id := startID
+	nextID := func() int {
+		v := id
+		id++
+		return v
+	}
+	unitDoc := func(specFields []lkal.Field, status *lkal.Record) lkal.Record {
+		top := []lkal.Field{
+			envField("meta", envRec(
+				envField("group", lkal.String("work.nayutar")),
+				envField("kind", lkal.String("unit")),
+				envField("name", lkal.String("demo")),
+			)),
+			envField("spec", lkal.Record{Fields: specFields}),
+		}
+		if status != nil {
+			top = append(top, envField("status", *status))
+		}
+		return lkal.Record{Fields: top}
+	}
+	podObj := func(specFields []k8smap.KrmField, status *k8smap.KrmObject) k8smap.KrmObject {
+		top := []k8smap.KrmField{
+			krmFld("apiVersion", k8smap.KrmString("v1")),
+			krmFld("kind", k8smap.KrmString("Pod")),
+			krmFld("metadata", krmObj(
+				krmFld("name", k8smap.KrmString("demo")),
+				krmFld("namespace", k8smap.KrmString("alpha")),
+			)),
+			krmFld("spec", k8smap.KrmObject{Fields: specFields}),
+		}
+		if status != nil {
+			top = append(top, krmFld("status", *status))
+		}
+		return k8smap.KrmObject{Fields: top}
+	}
+	rsObj := func(podSpecFields []k8smap.KrmField) k8smap.KrmObject {
+		return krmObj(
+			krmFld("apiVersion", k8smap.KrmString("apps/v1")),
+			krmFld("kind", k8smap.KrmString("ReplicaSet")),
+			krmFld("metadata", krmObj(
+				krmFld("name", k8smap.KrmString("demo")),
+				krmFld("namespace", k8smap.KrmString("alpha")),
+			)),
+			krmFld("spec", krmObj(
+				krmFld("replicas", k8smap.KrmInt(2)),
+				krmFld("selector", krmObj(krmFld("matchLabels", krmObj(krmFld("nayutar.io/workload", k8smap.KrmString("demo")))))),
+				krmFld("template", krmObj(
+					krmFld("metadata", krmObj(krmFld("labels", krmObj(krmFld("nayutar.io/workload", k8smap.KrmString("demo")))))),
+					krmFld("spec", k8smap.KrmObject{Fields: podSpecFields}),
+				)),
+			)),
+		)
+	}
+	mc := func(name, image string, extra ...k8smap.KrmField) k8smap.KrmObject {
+		f := []k8smap.KrmField{
+			krmFld("name", k8smap.KrmString(name)),
+			krmFld("image", k8smap.KrmString(image)),
+		}
+		f = append(f, extra...)
+		return k8smap.KrmObject{Fields: f}
+	}
+
+	c32LKAL := make([]lkal.Field, 32)
+	c32KRM := make(k8smap.KrmArray, 32)
+	for i := range 32 {
+		name := fmt.Sprintf("peer-%02d", 32-i)
+		c32LKAL[i] = envField(name, envRec(
+			envField("order", lkal.Int(orderedset.Step*int64(i+1))),
+			envField("image", lkal.String("busybox:1.36")),
+		))
+		c32KRM[i] = mc(name, "busybox:1.36")
+	}
+	c33LKAL := append(slices.Clone(c32LKAL), envField("peer-33", envRec(
+		envField("order", lkal.Int(330)),
+		envField("image", lkal.String("busybox:1.36")),
+	)))
+	c33KRM := make(k8smap.KrmArray, 33)
+	for i := range 33 {
+		c33KRM[i] = mc(fmt.Sprintf("c-%02d", i), "busybox:1.36")
+	}
+	c33DupKRM := slices.Clone(c33KRM)
+	c33DupKRM[32] = mc("c-00", "busybox:1.36")
+
+	cs33KRM := make(k8smap.KrmArray, 33)
+	cs33LKAL := make([]lkal.Field, 33)
+	for i := range 33 {
+		name := fmt.Sprintf("c-%02d", i)
+		cs33KRM[i] = krmObj(krmFld("name", k8smap.KrmString(name)), krmFld("state", krmObj(krmFld("running", krmObj()))))
+		cs33LKAL[i] = envField(name, envRec(envField("state", lkal.Enum("running"))))
+	}
+
+	twoLKAL := envRec(
+		envField("zeta", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))),
+		envField("alpha", envRec(envField("order", lkal.Int(20)), envField("image", lkal.String("busybox:1.36")))),
+	)
+	sharedLKAL := envRec(
+		envField("writer", envRec(
+			envField("order", lkal.Int(10)),
+			envField("image", lkal.String("busybox:1.36")),
+			envField("mounts", envRec(
+				envField("shared-vol", envRec(envField("source", lkal.String("/var/lib/shared")), envField("destination", lkal.String("/out")))),
+				envField("z-vol", envRec(envField("source", lkal.String("/var/lib/z")), envField("destination", lkal.String("/z")))),
+			)),
+		)),
+		envField("reader", envRec(
+			envField("order", lkal.Int(20)),
+			envField("image", lkal.String("busybox:1.36")),
+			envField("mounts", envRec(
+				envField("shared-vol", envRec(envField("source", lkal.String("/var/lib/shared")), envField("destination", lkal.String("/in")), envField("options", lkal.List{lkal.String("ro")}))),
+				envField("a-vol", envRec(envField("source", lkal.String("/var/lib/a")), envField("destination", lkal.String("/a")))),
+			)),
+		)),
+	)
+	conflictLKAL := envRec(
+		envField("a", envRec(
+			envField("order", lkal.Int(10)),
+			envField("image", lkal.String("busybox:1.36")),
+			envField("mounts", envRec(envField("shared", envRec(envField("source", lkal.String("/var/lib/one")), envField("destination", lkal.String("/mnt/a")))))),
+		)),
+		envField("b", envRec(
+			envField("order", lkal.Int(20)),
+			envField("image", lkal.String("busybox:1.36")),
+			envField("mounts", envRec(envField("shared", envRec(envField("source", lkal.String("/var/lib/two")), envField("destination", lkal.String("/mnt/b")))))),
+		)),
+	)
+	nonCanonOrder := envRec(
+		envField("a", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))),
+		envField("b", envRec(envField("order", lkal.Int(30)), envField("image", lkal.String("busybox:1.36")))),
+	)
+	dupOrder := envRec(
+		envField("a", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))),
+		envField("b", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))),
+	)
+	refsMap := envRec(envField("DB_PASS", lkal.Ref{"secret", "db-creds", "spec", "data", "password"}))
+	refs33 := make([]lkal.Field, 33)
+	for i := range 33 {
+		refs33[i] = envField(fmt.Sprintf("r%d", i), lkal.Ref{"secret", fmt.Sprintf("s-%d", i)})
+	}
+
+	defectiveMultiPod := podObj([]k8smap.KrmField{
+		krmFld("runtimeClassName", k8smap.KrmString("runc")),
+		krmFld("shareProcessNamespace", k8smap.KrmBool(true)),
+		krmFld("hostNetwork", k8smap.KrmBool(true)),
+		krmFld("hostPID", k8smap.KrmBool(true)),
+		krmFld("hostIPC", k8smap.KrmBool(true)),
+		krmFld("hostUsers", k8smap.KrmBool(false)),
+		krmFld("containers", k8smap.KrmArray{
+			mc("zeta", "busybox:1.36", krmFld("ports", k8smap.KrmArray{krmObj(krmFld("containerPort", k8smap.KrmInt(8080)))})),
+			mc("alpha", "busybox:1.36", krmFld("resources", krmObj(krmFld("limits", krmObj(krmFld("cpu", k8smap.KrmString("100m"))))))),
+		}),
+	}, &k8smap.KrmObject{Fields: []k8smap.KrmField{
+		krmFld("phase", k8smap.KrmString("Running")),
+		krmFld("containerStatuses", k8smap.KrmArray{
+			krmObj(krmFld("name", k8smap.KrmString("zeta")), krmFld("restartCount", k8smap.KrmInt(1)), krmFld("state", krmObj(krmFld("running", krmObj())))),
+			krmObj(krmFld("name", k8smap.KrmString("alpha")), krmFld("restartCount", k8smap.KrmInt(4)), krmFld("state", krmObj(krmFld("running", krmObj())))),
+		}),
+	}})
+
+	partialRCPod := podObj([]k8smap.KrmField{
+		krmFld("containers", k8smap.KrmArray{mc("a", "busybox:1.36"), mc("b", "busybox:1.36")}),
+	}, &k8smap.KrmObject{Fields: []k8smap.KrmField{
+		krmFld("phase", k8smap.KrmString("Running")),
+		krmFld("containerStatuses", k8smap.KrmArray{
+			krmObj(krmFld("name", k8smap.KrmString("a")), krmFld("restartCount", k8smap.KrmInt(1)), krmFld("state", krmObj(krmFld("running", krmObj())))),
+			krmObj(krmFld("name", k8smap.KrmString("b")), krmFld("state", krmObj(krmFld("running", krmObj())))),
+		}),
+	}})
+
+	twoWithRefsPod := podObj([]k8smap.KrmField{
+		krmFld("containers", k8smap.KrmArray{
+			mc("a", "busybox:1.36", krmFld("env", k8smap.KrmArray{
+				krmObj(
+					krmFld("name", k8smap.KrmString("SECRET_VAL")),
+					krmFld("valueFrom", krmObj(krmFld("secretKeyRef", krmObj(
+						krmFld("name", k8smap.KrmString("my-sec")),
+						krmFld("key", k8smap.KrmString("k")),
+					)))),
+				),
+			})),
+			mc("b", "busybox:1.36", krmFld("envFrom", k8smap.KrmArray{
+				krmObj(krmFld("configMapRef", krmObj(krmFld("name", k8smap.KrmString("my-cm"))))),
+			})),
+		}),
+	}, nil)
+
+	twoWithCrossTenantRefPod := podObj([]k8smap.KrmField{
+		krmFld("containers", k8smap.KrmArray{
+			mc("a", "busybox:1.36", krmFld("env", k8smap.KrmArray{
+				krmObj(
+					krmFld("name", k8smap.KrmString("SECRET_VAL")),
+					krmFld("valueFrom", krmObj(krmFld("secretKeyRef", krmObj(
+						krmFld("namespace", k8smap.KrmString("other")),
+						krmFld("name", k8smap.KrmString("my-sec")),
+						krmFld("key", k8smap.KrmString("k")),
+					)))),
+				),
+			})),
+			mc("b", "busybox:1.36"),
+		}),
+	}, nil)
+
+	unusedVolPod := podObj([]k8smap.KrmField{
+		krmFld("volumes", k8smap.KrmArray{
+			krmObj(krmFld("name", k8smap.KrmString("unused")), krmFld("hostPath", krmObj(krmFld("path", k8smap.KrmString("/tmp/u"))))),
+		}),
+		krmFld("containers", k8smap.KrmArray{mc("a", "busybox:1.36"), mc("b", "busybox:1.36")}),
+	}, nil)
+
+	runcPod := podObj([]k8smap.KrmField{
+		krmFld("runtimeClassName", k8smap.KrmString("runc")),
+		krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")}),
+	}, nil)
+	runcRS := rsObj([]k8smap.KrmField{
+		krmFld("runtimeClassName", k8smap.KrmString("runc")),
+		krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")}),
+	})
+
+	statusMixed := envRec(
+		envField("phase", lkal.Enum("running")),
+		envField("restartCount", lkal.Int(2)),
+		envField("containers", envRec(
+			envField("zeta", envRec(envField("state", lkal.Enum("exited")), envField("lastExitCode", lkal.Int(0)))),
+			envField("alpha", envRec(envField("state", lkal.Enum("running")))),
+		)),
+	)
+	statusSucceeded := envRec(
+		envField("phase", lkal.Enum("succeeded")),
+		envField("lastExitCode", lkal.Int(0)),
+		envField("restartCount", lkal.Int(0)),
+		envField("containers", envRec(
+			envField("zeta", envRec(envField("state", lkal.Enum("exited")), envField("lastExitCode", lkal.Int(0)))),
+			envField("alpha", envRec(envField("state", lkal.Enum("exited")), envField("lastExitCode", lkal.Int(0)))),
+		)),
+	)
+	statusExitedNoCode := envRec(
+		envField("phase", lkal.Enum("failed")),
+		envField("containers", envRec(
+			envField("zeta", envRec(envField("state", lkal.Enum("exited")))),
+		)),
+	)
+	statusRCNoContainers := envRec(
+		envField("phase", lkal.Enum("running")),
+		envField("restartCount", lkal.Int(1)),
+	)
+	statusBadMultiExit := envRec(
+		envField("phase", lkal.Enum("running")),
+		envField("lastExitCode", lkal.Int(0)),
+		envField("containers", envRec(
+			envField("zeta", envRec(envField("state", lkal.Enum("exited")), envField("lastExitCode", lkal.Int(0)))),
+			envField("alpha", envRec(envField("state", lkal.Enum("exited")), envField("lastExitCode", lkal.Int(0)))),
+		)),
+	)
+	status33 := envRec(
+		envField("phase", lkal.Enum("running")),
+		envField("containers", lkal.Record{Fields: cs33LKAL}),
+	)
+
+	return []k8sMapCase{
+		// Valid 32 containers (toKRM & fromKRM), shared volumes, runtimeClass variants, multi-container status
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", lkal.Record{Fields: c32LKAL})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("containers", c32KRM)}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", sharedLKAL), envField("runtimeClass", lkal.String("kata"))}, &statusMixed)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL), envField("runtimeClass", lkal.String("runc"))}, &statusSucceeded)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL)}, nil)},
+		// ToKRM rejections
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", lkal.Record{})}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", lkal.Record{Fields: c33LKAL})}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", nonCanonOrder)}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", dupOrder)}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", conflictLKAL)}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL), envField("refs", refsMap)}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL), envField("refs", lkal.Record{Fields: refs33})}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL)}, &statusExitedNoCode)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL)}, &statusRCNoContainers)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL)}, &statusBadMultiExit)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL)}, &status33)},
+		// FromKRM rejections & oracle projections
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("containers", k8smap.KrmArray{})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("containers", c33KRM)}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{krmFld("containers", c33KRM)}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("containers", c33DupKRM)}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("containers", k8smap.KrmArray{mc("dup", "busybox:1.36"), mc("dup", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: runcPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: runcPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: runcRS},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: runcRS},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("runtimeClassName", k8smap.KrmNull{}), krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("runtimeClassName", k8smap.KrmString("")), krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("runtimeClassName", k8smap.KrmString("kata.v2")), krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{krmFld("runtimeClassName", k8smap.KrmString("kata.v2")), krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("runtimeClassName", k8smap.KrmString("Bad_RC!")), krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{krmFld("runtimeClassName", k8smap.KrmString("kata..v2")), krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("initContainers", k8smap.KrmArray{mc("i", "busybox:1.36")}), krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{krmFld("initContainers", k8smap.KrmArray{}), krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("ephemeralContainers", k8smap.KrmArray{mc("e", "busybox:1.36")}), krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{krmFld("ephemeralContainers", k8smap.KrmArray{}), krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: twoWithRefsPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: twoWithRefsPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: twoWithCrossTenantRefPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: twoWithCrossTenantRefPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: unusedVolPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: unusedVolPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: defectiveMultiPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: defectiveMultiPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: partialRCPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: partialRCPod},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, &k8smap.KrmObject{Fields: []k8smap.KrmField{krmFld("phase", k8smap.KrmString("Running")), krmFld("containerStatuses", cs33KRM)}})},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")})}, &k8smap.KrmObject{Fields: []k8smap.KrmField{krmFld("phase", k8smap.KrmString("Running")), krmFld("containerStatuses", k8smap.KrmArray{})}})},
+		// Additional parity stress cases
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL)}, &lkal.Record{Fields: []lkal.Field{envField("phase", lkal.Enum("running")), envField("containers", lkal.Record{})}})},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL)}, &lkal.Record{Fields: []lkal.Field{envField("phase", lkal.Enum("running")), envField("restartCount", lkal.Int(0)), envField("containers", lkal.Record{})}})},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("volumes", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("tmp")), krmFld("emptyDir", krmObj()))}),
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36", krmFld("volumeMounts", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("tmp")), krmFld("mountPath", k8smap.KrmString("/tmp")))})),
+				mc("b", "busybox:1.36", krmFld("volumeMounts", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("tmp")), krmFld("mountPath", k8smap.KrmString("/tmp")))})),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36", krmFld("envFrom", k8smap.KrmArray{
+					krmObj(krmFld("prefix", k8smap.KrmString("CM_")), krmFld("configMapRef", krmObj(krmFld("name", k8smap.KrmString("cm")), krmFld("optional", k8smap.KrmBool(true))))),
+				})),
+				mc("b", "busybox:1.36"),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36", krmFld("env", k8smap.KrmArray{
+					krmObj(krmFld("name", k8smap.KrmString("POD_NAME")), krmFld("valueFrom", krmObj(krmFld("fieldRef", krmObj(krmFld("fieldPath", k8smap.KrmString("metadata.name"))))))),
+				})),
+				mc("b", "busybox:1.36"),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36", krmFld("env", k8smap.KrmArray{
+					krmObj(krmFld("name", k8smap.KrmString("POD_NAME")), krmFld("valueFrom", krmObj(krmFld("fieldRef", krmObj(krmFld("fieldPath", k8smap.KrmString("metadata.name"))))))),
+				})),
+				mc("b", "busybox:1.36"),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36", krmFld("env", k8smap.KrmArray{
+					krmObj(krmFld("name", k8smap.KrmString("CFG_KEY")), krmFld("valueFrom", krmObj(krmFld("configMapKeyRef", krmObj(krmFld("name", k8smap.KrmString("cfg")), krmFld("key", k8smap.KrmString("k"))))))),
+				})),
+				mc("b", "busybox:1.36"),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36", krmFld("env", k8smap.KrmArray{
+					krmObj(krmFld("name", k8smap.KrmString("CFG_KEY")), krmFld("valueFrom", krmObj(krmFld("configMapKeyRef", krmObj(krmFld("name", k8smap.KrmString("cfg")), krmFld("key", k8smap.KrmString("k")), krmFld("optional", k8smap.KrmBool(true))))))),
+				})),
+				mc("b", "busybox:1.36"),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36", krmFld("env", k8smap.KrmArray{
+					krmObj(krmFld("name", k8smap.KrmString("CPU_LIM")), krmFld("valueFrom", krmObj(krmFld("resourceFieldRef", krmObj(krmFld("resource", k8smap.KrmString("limits.cpu")), krmFld("divisor", k8smap.KrmString("1m"))))))),
+				})),
+				mc("b", "busybox:1.36"),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36", krmFld("env", k8smap.KrmArray{
+					krmObj(krmFld("name", k8smap.KrmString("CPU_LIM")), krmFld("valueFrom", krmObj(krmFld("resourceFieldRef", krmObj(krmFld("resource", k8smap.KrmString("limits.cpu")), krmFld("divisor", k8smap.KrmInt(1))))))),
+				})),
+				mc("b", "busybox:1.36"),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36"),
+				mc("b", "busybox:1.36", krmFld("envFrom", k8smap.KrmArray{
+					krmObj(krmFld("configMapRef", krmObj(krmFld("name", k8smap.KrmString("cfg"))))),
+				})),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36"),
+				mc("b", "busybox:1.36", krmFld("envFrom", k8smap.KrmArray{
+					krmObj(krmFld("configMapRef", krmObj(krmFld("name", k8smap.KrmString("cfg"))))),
+					krmObj(krmFld("secretRef", krmObj(krmFld("name", k8smap.KrmString("sec")), krmFld("optional", k8smap.KrmBool(true))))),
+				})),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36", krmFld("env", k8smap.KrmArray{
+					krmObj(krmFld("name", k8smap.KrmString("BAD_FR")), krmFld("valueFrom", krmObj(krmFld("fieldRef", krmObj(krmFld("fieldPath", k8smap.KrmInt(1))))))),
+				})),
+				mc("b", "busybox:1.36"),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36"),
+				mc("b", "busybox:1.36", krmFld("envFrom", k8smap.KrmArray{krmObj()})),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{mc("a", "busybox:1.36")}),
+		}, &k8smap.KrmObject{Fields: []k8smap.KrmField{
+			krmFld("phase", k8smap.KrmString("Pending")),
+			krmFld("containerStatuses", k8smap.KrmArray{
+				krmObj(krmFld("name", k8smap.KrmString("a")), krmFld("state", krmObj())),
+			}),
+		}})},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{mc("a", "busybox:1.36")}),
+		}, &k8smap.KrmObject{Fields: []k8smap.KrmField{
+			krmFld("phase", k8smap.KrmString("Pending")),
+			krmFld("containerStatuses", k8smap.KrmArray{
+				krmObj(krmFld("name", k8smap.KrmString("a")), krmFld("state", krmObj(krmFld("waiting", krmObj(krmFld("reason", k8smap.KrmString("ErrImagePull"))))))),
+			}),
+		}})},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{mc("a", "busybox:1.36"), mc("b", "busybox:1.36")}),
+		}, &k8smap.KrmObject{Fields: []k8smap.KrmField{
+			krmFld("phase", k8smap.KrmString("Running")),
+			krmFld("containerStatuses", k8smap.KrmArray{
+				krmObj(krmFld("name", k8smap.KrmString("a")), krmFld("state", krmObj(krmFld("running", krmObj())))),
+				krmObj(krmFld("name", k8smap.KrmString("b")), krmFld("restartCount", k8smap.KrmInt(0)), krmFld("state", krmObj(krmFld("running", krmObj())))),
+			}),
+		}})},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{mc("a", "busybox:1.36"), mc("b", "busybox:1.36")}),
+		}, &k8smap.KrmObject{Fields: []k8smap.KrmField{
+			krmFld("phase", k8smap.KrmString("Running")),
+			krmFld("containerStatuses", k8smap.KrmArray{
+				krmObj(krmFld("name", k8smap.KrmString("a")), krmFld("state", krmObj(krmFld("running", krmObj())))),
+				krmObj(krmFld("name", k8smap.KrmString("b")), krmFld("restartCount", k8smap.KrmInt(0)), krmFld("state", krmObj(krmFld("running", krmObj())))),
+			}),
+		}})},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{
+			krmFld("hostNetwork", k8smap.KrmBool(true)),
+			krmFld("containers", k8smap.KrmArray{}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{
+			krmFld("volumes", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("shared")), krmFld("hostPath", krmObj(krmFld("path", k8smap.KrmString("/data")))))}),
+			krmFld("containers", k8smap.KrmArray{
+				mc("a", "busybox:1.36", krmFld("volumeMounts", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("shared")), krmFld("mountPath", k8smap.KrmString("/same")))})),
+				mc("b", "busybox:1.36", krmFld("volumeMounts", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("shared")), krmFld("mountPath", k8smap.KrmString("/same")))})),
+			}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: rsObj([]k8smap.KrmField{
+			krmFld("runtimeClassName", k8smap.KrmString("kata")),
+			krmFld("containers", k8smap.KrmArray{mc("zeta", "busybox:1.36"), mc("alpha", "busybox:1.36")}),
+		})},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: envRec(
+			envField("meta", envRec(
+				envField("group", lkal.String("net.nayutar")),
+				envField("kind", lkal.String("networkpolicy")),
+				envField("name", lkal.String("allow-icmp")),
+			)),
+			envField("spec", envRec(
+				envField("intraTenant", lkal.Enum("deny")),
+				envField("rules", envRec(envField("ingress-0", envRec(
+					envField("order", lkal.Int(10)),
+					envField("direction", lkal.Enum("ingress")),
+					envField("peerTenant", lkal.String("beta-1")),
+					envField("protocol", lkal.Enum("icmp")),
+				)))),
+			)),
+		)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: envRec(
+			envField("meta", envRec(
+				envField("group", lkal.String("work.nayutar")),
+				envField("kind", lkal.String("workload")),
+				envField("name", lkal.String("wl-non-always")),
+			)),
+			envField("spec", envRec(
+				envField("replicas", lkal.Int(2)),
+				envField("template", envRec(
+					envField("containers", twoLKAL),
+					envField("restart", lkal.Enum("onFailure")),
+				)),
+			)),
+		)},
+		// Device subtrees on units and workloads (schema-valid -> unsupportedFeature).
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("devices", envRec(envField("gpu", envRec(
+				envField("class", lkal.String("gpu")),
+				envField("count", lkal.Int(1)),
+				envField("attributes", envRec(
+					envField("vram", envRec(envField("type", lkal.Enum("bytes")), envField("min", lkal.Quantity{Number: "16", Unit: "Gi"}))),
+					envField("ecc", envRec(envField("type", lkal.Enum("bool")), envField("equals", lkal.Bool(true)))),
+				)),
+				envField("slice", envRec(envField("compute", lkal.Decimal("0.5")))),
+				envField("container", lkal.String("app")),
+			)))),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("devices", envRec(
+				envField("gpu0", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))),
+				envField("nic0", envRec(envField("class", lkal.String("nic")), envField("container", lkal.String("app")))),
+			)),
+			envField("deviceTopology", envRec(envField("colocate", envRec(
+				envField("requests", lkal.List{lkal.String("gpu0"), lkal.String("nic0")}),
+				envField("relation", lkal.Enum("same")),
+				envField("level", lkal.Enum("numa")),
+			)))),
+		}, nil)},
+		// Unit with spec/placement/devices WITHOUT spec/devices -> unsupportedFeature.
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("placement", envRec(
+				envField("node", lkal.String("node-0")),
+				envField("epoch", lkal.Int(1)),
+				envField("devices", envRec(envField("gpu", envRec(
+					envField("forNode", lkal.String("node-0")),
+					envField("forRequest", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))),
+					envField("ids", lkal.List{lkal.String("gpu0")}),
+				)))),
+			)),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("devices", envRec(envField("gpu", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))))),
+			envField("placement", envRec(
+				envField("node", lkal.String("node-0")),
+				envField("epoch", lkal.Int(1)),
+				envField("devices", envRec(envField("gpu", envRec(
+					envField("forNode", lkal.String("node-0")),
+					envField("forRequest", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))),
+					envField("ids", lkal.List{lkal.String("gpu0")}),
+				)))),
+			)),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("placement", envRec(
+				envField("node", lkal.String("node-0")),
+				envField("epoch", lkal.Int(1)),
+				envField("forTopology", envRec(envField("colocate", envRec(
+					envField("requests", lkal.List{lkal.String("gpu0"), lkal.String("nic0")}),
+					envField("relation", lkal.Enum("same")),
+					envField("level", lkal.Enum("numa")),
+				)))),
+			)),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("placement", envRec(
+				envField("node", lkal.String("node-0")),
+				envField("epoch", lkal.Int(1)),
+				envField("devices", envRec(envField("gpu", envRec(
+					envField("forNode", lkal.String("node-0")),
+					envField("forRequest", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))),
+					envField("ids", lkal.List{lkal.String("gpu0")}),
+				)))),
+				envField("forTopology", envRec(envField("colocate", envRec(
+					envField("requests", lkal.List{lkal.String("gpu0"), lkal.String("nic0")}),
+					envField("relation", lkal.Enum("same")),
+					envField("level", lkal.Enum("pcie-root")),
+				)))),
+			)),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: envRec(
+			envField("meta", envRec(
+				envField("group", lkal.String("work.nayutar")),
+				envField("kind", lkal.String("workload")),
+				envField("name", lkal.String("wl-dev")),
+			)),
+			envField("spec", envRec(
+				envField("replicas", lkal.Int(1)),
+				envField("template", envRec(
+					envField("restart", lkal.Enum("always")),
+					envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+					envField("devices", envRec(envField("gpu", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))))),
+				)),
+			)),
+		)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: envRec(
+			envField("meta", envRec(
+				envField("group", lkal.String("work.nayutar")),
+				envField("kind", lkal.String("workload")),
+				envField("name", lkal.String("wl-topo")),
+			)),
+			envField("spec", envRec(
+				envField("replicas", lkal.Int(1)),
+				envField("template", envRec(
+					envField("restart", lkal.Enum("always")),
+					envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+					envField("devices", envRec(
+						envField("gpu0", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))),
+						envField("nic0", envRec(envField("class", lkal.String("nic")), envField("container", lkal.String("app")))),
+					)),
+					envField("deviceTopology", envRec(envField("colocate", envRec(
+						envField("requests", lkal.List{lkal.String("gpu0"), lkal.String("nic0")}),
+						envField("relation", lkal.Enum("same")),
+						envField("level", lkal.Enum("pcie-root")),
+					)))),
+				)),
+			)),
+		)},
+		// Backoff non-decreasing rule (explicit and one-sided post-completion) + error precedence.
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("backoffBaseMs", lkal.Int(5000)),
+			envField("backoffMaxMs", lkal.Int(1000)),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("backoffBaseMs", lkal.Int(500000)),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("backoffMaxMs", lkal.Int(500)),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("backoffBaseMs", lkal.Int(500000)),
+			envField("devices", envRec(envField("gpu", envRec(envField("class", lkal.String("gpu")), envField("container", lkal.String("app")))))),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("backoffBaseMs", lkal.Int(500000)),
+			envField("placement", envRec(
+				envField("node", lkal.String("node-0")),
+				envField("epoch", lkal.Int(1)),
+				envField("forTopology", envRec(envField("colocate", envRec(
+					envField("requests", lkal.List{lkal.String("gpu0"), lkal.String("nic0")}),
+					envField("relation", lkal.Enum("same")),
+					envField("level", lkal.Enum("numa")),
+				)))),
+			)),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("backoffBaseMs", lkal.Int(500000)),
+			envField("refs", envRec(envField("bad", lkal.Ref{"unit.work.nayutar", "u1"}))),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{
+			envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+			envField("backoffBaseMs", lkal.Int(5000)),
+			envField("backoffMaxMs", lkal.Int(1000)),
+			envField("refs", envRec(envField("bad", lkal.Ref{"unit.work.nayutar", "u1"}))),
+		}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: envRec(
+			envField("meta", envRec(
+				envField("group", lkal.String("work.nayutar")),
+				envField("kind", lkal.String("workload")),
+				envField("name", lkal.String("wl-backoff-inv")),
+			)),
+			envField("spec", envRec(
+				envField("replicas", lkal.Int(1)),
+				envField("template", envRec(
+					envField("restart", lkal.Enum("always")),
+					envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+					envField("backoffBaseMs", lkal.Int(5000)),
+					envField("backoffMaxMs", lkal.Int(1000)),
+				)),
+			)),
+		)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: envRec(
+			envField("meta", envRec(
+				envField("group", lkal.String("work.nayutar")),
+				envField("kind", lkal.String("workload")),
+				envField("name", lkal.String("wl-backoff-500k")),
+			)),
+			envField("spec", envRec(
+				envField("replicas", lkal.Int(1)),
+				envField("template", envRec(
+					envField("restart", lkal.Enum("always")),
+					envField("containers", envRec(envField("app", envRec(envField("order", lkal.Int(10)), envField("image", lkal.String("busybox:1.36")))))),
+					envField("backoffBaseMs", lkal.Int(500000)),
+				)),
+			)),
+		)},
+		// KRM resourceClaims and containers[].resources in both modes for Pod and ReplicaSet.
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{
+			krmFld("resourceClaims", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("gpu")), krmFld("resourceClaimName", k8smap.KrmString("gpu-claim")))}),
+			krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("resourceClaims", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("gpu")), krmFld("resourceClaimName", k8smap.KrmString("gpu-claim")))}),
+			krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: rsObj([]k8smap.KrmField{
+			krmFld("resourceClaims", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("gpu")), krmFld("resourceClaimName", k8smap.KrmString("gpu-claim")))}),
+			krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")}),
+		})},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: rsObj([]k8smap.KrmField{
+			krmFld("resourceClaims", k8smap.KrmArray{krmObj(krmFld("name", k8smap.KrmString("gpu")), krmFld("resourceClaimName", k8smap.KrmString("gpu-claim")))}),
+			krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36")}),
+		})},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36", krmFld("resources", krmObj(krmFld("limits", krmObj(krmFld("nvidia.com/gpu", k8smap.KrmString("1")))))))}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: podObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36", krmFld("resources", krmObj(krmFld("limits", krmObj(krmFld("nvidia.com/gpu", k8smap.KrmString("1")))))))}),
+		}, nil)},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: rsObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36", krmFld("resources", krmObj(krmFld("limits", krmObj(krmFld("nvidia.com/gpu", k8smap.KrmString("1")))))))}),
+		})},
+		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeOracleProject, Krm: rsObj([]k8smap.KrmField{
+			krmFld("containers", k8smap.KrmArray{mc("app", "busybox:1.36", krmFld("resources", krmObj(krmFld("limits", krmObj(krmFld("nvidia.com/gpu", k8smap.KrmString("1")))))))}),
+		})},
+	}
+}
+
 func generateK8sMapCases(seed uint64, count int) []k8sMapCase {
 	rng := rand.New(rand.NewPCG(seed, seed^0x4b38534d41505f31))
 	cases := make([]k8sMapCase, 0, count)
 	kinds := genAllKinds()
 
-	// Guarantee every kind appears in ok cases early (including independent KRM shapes),
-	// plus every required outcome bucket.
+	pinned := k8sMapPinnedEdgeCases(3*len(kinds) + len(k8sMapRequiredBuckets))
+
 	for i := 0; i < count; i++ {
 		if i < len(kinds) {
 			cases = append(cases, k8sMapCase{
@@ -1681,10 +3094,17 @@ func generateK8sMapCases(seed uint64, count int) []k8sMapCase {
 			})
 			continue
 		}
-		bucket := k8sMapRequiredBuckets[(i-3*len(kinds))%len(k8sMapRequiredBuckets)]
-		if i >= 3*len(kinds)+len(k8sMapRequiredBuckets) {
-			bucket = pick(rng, k8sMapRequiredBuckets)
+		if i < 3*len(kinds)+len(k8sMapRequiredBuckets) {
+			bucket := k8sMapRequiredBuckets[i-3*len(kinds)]
+			cases = append(cases, genK8sMapBucketCase(rng, i, bucket))
+			continue
 		}
+		pIdx := i - (3*len(kinds) + len(k8sMapRequiredBuckets))
+		if pIdx < len(pinned) {
+			cases = append(cases, pinned[pIdx])
+			continue
+		}
+		bucket := pick(rng, k8sMapRequiredBuckets)
 		cases = append(cases, genK8sMapBucketCase(rng, i, bucket))
 	}
 	return cases
@@ -1744,22 +3164,91 @@ func k8sMapErrName(err error) (string, error) {
 }
 
 type k8sMapHooks struct {
-	toKRMForgetBaseline           bool
-	toKRMAllowMetaNamespace       bool
-	toKRMWrongStopGraceDiv        bool
-	toKRMAllowICMP                bool
-	toKRMAllowWorkloadNonAlways   bool
-	fromKRMLeakNamespace          bool
-	fromKRMAllowStrictAnnotations bool
-	fromKRMForgetDroppedFields    bool
-	fromKRMAllowNonEmptyPodSel    bool
-	fromKRMAllowSCTP              bool
-	fromKRMAllowNamedPort         bool
-	fromKRMAllowIPBlockExcept     bool
-	fromKRMAllowTwoContainers     bool
-	fromKRMAllowDupKey            bool
-	fromKRMForgetDefaultRestart   bool
-	fromKRMAllowNonMainContainer  bool
+	toKRMForgetBaseline                  bool
+	toKRMAllowMetaNamespace              bool
+	toKRMWrongStopGraceDiv               bool
+	toKRMAllowICMP                       bool
+	toKRMAllowWorkloadNonAlways          bool
+	toKRMAllow33Containers               bool
+	toKRMAllowNonStep10Order             bool
+	toKRMDropRuntimeClass                bool
+	toKRMEmitRuncRuntimeClass            bool
+	toKRMIgnoreConflictingSharedVol      bool
+	toKRMAllowRefsWithTwoContainers      bool
+	fromKRMLeakNamespace                 bool
+	fromKRMAllowStrictAnnotations        bool
+	fromKRMForgetDroppedFields           bool
+	fromKRMAllowNonEmptyPodSel           bool
+	fromKRMAllowSCTP                     bool
+	fromKRMAllowNamedPort                bool
+	fromKRMAllowIPBlockExcept            bool
+	fromKRMAllowTwoContainers            bool
+	fromKRMAllow33Containers             bool
+	fromKRMIgnoreDupContainerNames       bool
+	fromKRMAllowDupKey                   bool
+	fromKRMForgetDefaultRestart          bool
+	fromKRMAllowNonMainContainer         bool
+	fromKRMDottedRuntimeClassAsMalformed bool
+	fromKRMRejectMultiValueFromInOracle  bool
+}
+
+func rewriteEnvelopeContainers(doc lkal.Record, fn func(lkal.Record) lkal.Record) lkal.Record {
+	sp, ok := envGetRecord(doc, "spec")
+	if !ok {
+		return doc
+	}
+	if cs, ok := envGetRecord(sp, "containers"); ok {
+		return envSetField(doc, "spec", envSetField(sp, "containers", fn(cs)))
+	}
+	if tm, ok := envGetRecord(sp, "template"); ok {
+		if cs, ok := envGetRecord(tm, "containers"); ok {
+			return envSetField(doc, "spec", envSetField(sp, "template", envSetField(tm, "containers", fn(cs))))
+		}
+	}
+	return doc
+}
+
+func rewriteKrmPodSpec(obj k8smap.KrmObject, fn func(k8smap.KrmObject) k8smap.KrmObject) k8smap.KrmObject {
+	kVal, ok := obj.Get("kind")
+	if !ok {
+		return obj
+	}
+	kind, ok := kVal.(k8smap.KrmString)
+	if !ok {
+		return obj
+	}
+	spVal, ok := obj.Get("spec")
+	if !ok {
+		return obj
+	}
+	spObj, ok := spVal.(k8smap.KrmObject)
+	if !ok {
+		return obj
+	}
+	switch string(kind) {
+	case "Pod":
+		return krmSetField(obj, "spec", fn(spObj))
+	case "ReplicaSet":
+		tmVal, ok := spObj.Get("template")
+		if !ok {
+			return obj
+		}
+		tmObj, ok := tmVal.(k8smap.KrmObject)
+		if !ok {
+			return obj
+		}
+		pspVal, ok := tmObj.Get("spec")
+		if !ok {
+			return obj
+		}
+		pspObj, ok := pspVal.(k8smap.KrmObject)
+		if !ok {
+			return obj
+		}
+		return krmSetField(obj, "spec", krmSetField(spObj, "template", krmSetField(tmObj, "spec", fn(pspObj))))
+	default:
+		return obj
+	}
 }
 
 func dedupKrmObject(o k8smap.KrmObject) k8smap.KrmObject {
@@ -1824,6 +3313,107 @@ func runK8sMapCase(tc k8sMapCase, hooks k8sMapHooks) (k8sMapResult, error) {
 				}
 			}
 		}
+		if hooks.toKRMAllow33Containers {
+			doc = rewriteEnvelopeContainers(doc, func(cs lkal.Record) lkal.Record {
+				if len(cs.Fields) <= 32 {
+					return cs
+				}
+				es, err := orderedset.Entries(cs)
+				if err != nil || len(es) <= 32 {
+					return cs
+				}
+				fields := make([]lkal.Field, 32)
+				for i := range 32 {
+					fields[i] = envField(es[i].Key, envSetField(es[i].Value, "order", lkal.Int(es[i].Order)))
+				}
+				return lkal.Record{Fields: fields}
+			})
+		}
+		if hooks.toKRMAllowNonStep10Order {
+			doc = rewriteEnvelopeContainers(doc, func(cs lkal.Record) lkal.Record {
+				es, err := orderedset.Entries(cs)
+				if err != nil {
+					return cs
+				}
+				needsFix := false
+				for i, e := range es {
+					if e.Order != orderedset.Step*int64(i+1) {
+						needsFix = true
+						break
+					}
+				}
+				if !needsFix {
+					return cs
+				}
+				fields := make([]lkal.Field, len(es))
+				for i, e := range es {
+					fields[i] = envField(e.Key, envSetField(e.Value, "order", lkal.Int(orderedset.Step*int64(i+1))))
+				}
+				return lkal.Record{Fields: fields}
+			})
+		}
+		if hooks.toKRMIgnoreConflictingSharedVol {
+			doc = rewriteEnvelopeContainers(doc, func(cs lkal.Record) lkal.Record {
+				es, err := orderedset.Entries(cs)
+				if err != nil {
+					return cs
+				}
+				firstSrc := map[string]string{}
+				changed := false
+				fields := make([]lkal.Field, len(es))
+				for i, e := range es {
+					cRec := envCloneRecord(e.Value)
+					if mRec, ok := envGetRecord(cRec, "mounts"); ok {
+						mClone := envCloneRecord(mRec)
+						for j, mf := range mClone.Fields {
+							mr, ok := mf.Value.(lkal.Record)
+							if !ok {
+								continue
+							}
+							sv, ok := envGetField(mr, "source")
+							if !ok {
+								continue
+							}
+							src, ok := sv.(lkal.String)
+							if !ok {
+								continue
+							}
+							if prev, exists := firstSrc[mf.Key]; exists {
+								if prev != string(src) {
+									mClone.Fields[j].Value = envSetField(mr, "source", lkal.String(prev))
+									changed = true
+								}
+							} else {
+								firstSrc[mf.Key] = string(src)
+							}
+						}
+						cRec = envSetField(cRec, "mounts", mClone)
+					}
+					fields[i] = envField(e.Key, cRec)
+				}
+				if !changed {
+					return cs
+				}
+				return lkal.Record{Fields: fields}
+			})
+		}
+		if hooks.toKRMAllowRefsWithTwoContainers {
+			if sp, ok := envGetRecord(doc, "spec"); ok {
+				if refRec, hasRefs := envGetRecord(sp, "refs"); hasRefs && len(refRec.Fields) > 0 {
+					cCount := 0
+					if cs, ok := envGetRecord(sp, "containers"); ok {
+						cCount = len(cs.Fields)
+					} else if tm, ok := envGetRecord(sp, "template"); ok {
+						if cs, ok := envGetRecord(tm, "containers"); ok {
+							cCount = len(cs.Fields)
+						}
+					}
+					if cCount > 1 {
+						doc = envSetField(doc, "spec", envDropField(sp, "refs"))
+					}
+				}
+			}
+		}
 		out, err := k8smap.ToKRM(tc.Tenant, doc)
 		if err != nil {
 			errName, mapErr := k8sMapErrName(err)
@@ -1835,6 +3425,19 @@ func runK8sMapCase(tc k8sMapCase, hooks k8sMapHooks) (k8sMapResult, error) {
 		}
 		if hooks.toKRMForgetBaseline {
 			out.Baseline = nil
+		}
+		if hooks.toKRMDropRuntimeClass {
+			out.Primary = rewriteKrmPodSpec(out.Primary, func(psp k8smap.KrmObject) k8smap.KrmObject {
+				return krmDropField(psp, "runtimeClassName")
+			})
+		}
+		if hooks.toKRMEmitRuncRuntimeClass {
+			out.Primary = rewriteKrmPodSpec(out.Primary, func(psp k8smap.KrmObject) k8smap.KrmObject {
+				if _, has := psp.Get("runtimeClassName"); !has {
+					return krmSetField(psp, "runtimeClassName", k8smap.KrmString("runc"))
+				}
+				return psp
+			})
 		}
 		if hooks.toKRMWrongStopGraceDiv {
 			if sp, ok := out.Primary.Get("spec"); ok {
@@ -1918,8 +3521,71 @@ func runK8sMapCase(tc k8sMapCase, hooks k8sMapHooks) (k8sMapResult, error) {
 				}
 			}
 		}
+		if hooks.fromKRMAllow33Containers {
+			krm = rewriteKrmPodSpec(krm, func(psp k8smap.KrmObject) k8smap.KrmObject {
+				if cs, ok := psp.Get("containers"); ok {
+					if arr, ok := cs.(k8smap.KrmArray); ok && len(arr) > 32 {
+						return krmSetField(psp, "containers", slices.Clone(arr[:32]))
+					}
+				}
+				return psp
+			})
+		}
+		if hooks.fromKRMIgnoreDupContainerNames {
+			krm = rewriteKrmPodSpec(krm, func(psp k8smap.KrmObject) k8smap.KrmObject {
+				cs, ok := psp.Get("containers")
+				if !ok {
+					return psp
+				}
+				arr, ok := cs.(k8smap.KrmArray)
+				if !ok {
+					return psp
+				}
+				seen := map[string]bool{}
+				changed := false
+				out := make(k8smap.KrmArray, len(arr))
+				for i, elem := range arr {
+					out[i] = elem
+					co, ok := elem.(k8smap.KrmObject)
+					if !ok {
+						continue
+					}
+					nv, ok := co.Get("name")
+					if !ok {
+						continue
+					}
+					ns, ok := nv.(k8smap.KrmString)
+					if !ok {
+						continue
+					}
+					name := string(ns)
+					if seen[name] {
+						newName := fmt.Sprintf("%s-dup-%d", name, i)
+						out[i] = krmSetField(co, "name", k8smap.KrmString(newName))
+						seen[newName] = true
+						changed = true
+					} else {
+						seen[name] = true
+					}
+				}
+				if !changed {
+					return psp
+				}
+				return krmSetField(psp, "containers", out)
+			})
+		}
 		if hooks.fromKRMAllowSCTP || hooks.fromKRMAllowNamedPort || hooks.fromKRMAllowIPBlockExcept {
 			krm = sabotageNetpolKRM(krm, hooks)
+		}
+		if hooks.fromKRMDottedRuntimeClassAsMalformed {
+			krm = rewriteKrmPodSpec(krm, func(psp k8smap.KrmObject) k8smap.KrmObject {
+				if rc, ok := psp.Get("runtimeClassName"); ok {
+					if rcs, ok := rc.(k8smap.KrmString); ok && strings.Contains(string(rcs), ".") {
+						return krmSetField(psp, "runtimeClassName", k8smap.KrmString("Bad_RC!"))
+					}
+				}
+				return psp
+			})
 		}
 		out, err := k8smap.FromKRM(mode, krm)
 		if err != nil {
@@ -1929,6 +3595,36 @@ func runK8sMapCase(tc k8sMapCase, hooks k8sMapHooks) (k8sMapResult, error) {
 			}
 			res.Err = errName
 			return res, nil
+		}
+		if hooks.fromKRMRejectMultiValueFromInOracle && mode == k8smap.ModeOracleProject {
+			if psp, ok := krmPodSpec(krm); ok {
+				if cv, ok := psp.Get("containers"); ok {
+					if cArr, ok := cv.(k8smap.KrmArray); ok && len(cArr) >= 2 {
+						for _, elem := range cArr {
+							co, ok := elem.(k8smap.KrmObject)
+							if !ok {
+								continue
+							}
+							ev, ok := co.Get("env")
+							if !ok {
+								continue
+							}
+							ea, ok := ev.(k8smap.KrmArray)
+							if !ok {
+								continue
+							}
+							for _, ee := range ea {
+								if eo, ok := ee.(k8smap.KrmObject); ok {
+									if _, has := eo.Get("valueFrom"); has {
+										res.Err = "unsupportedFeature"
+										return res, nil
+									}
+								}
+							}
+						}
+					}
+				}
+			}
 		}
 		if hooks.fromKRMLeakNamespace {
 			if meta, ok := envGetRecord(out.Doc, "meta"); ok {
@@ -2339,28 +4035,674 @@ func TestK8sMapMatchesLeanModel(t *testing.T) {
 	}
 }
 
+func krmPodSpec(obj k8smap.KrmObject) (k8smap.KrmObject, bool) {
+	kVal, ok := obj.Get("kind")
+	if !ok {
+		return k8smap.KrmObject{}, false
+	}
+	spVal, ok := obj.Get("spec")
+	if !ok {
+		return k8smap.KrmObject{}, false
+	}
+	spObj, ok := spVal.(k8smap.KrmObject)
+	if !ok {
+		return k8smap.KrmObject{}, false
+	}
+	if kVal == k8smap.KrmString("Pod") {
+		return spObj, true
+	}
+	if kVal == k8smap.KrmString("ReplicaSet") {
+		if tmVal, ok := spObj.Get("template"); ok {
+			if tmObj, ok := tmVal.(k8smap.KrmObject); ok {
+				if pspVal, ok := tmObj.Get("spec"); ok {
+					if pspObj, ok := pspVal.(k8smap.KrmObject); ok {
+						return pspObj, true
+					}
+				}
+			}
+		}
+	}
+	return k8smap.KrmObject{}, false
+}
+
+func docContainerTemplate(doc lkal.Record) (lkal.Record, lkal.Record, bool, bool) {
+	sp, hasSpec := envGetRecord(doc, "spec")
+	if !hasSpec {
+		return lkal.Record{}, lkal.Record{}, false, false
+	}
+	if cs, ok := envGetRecord(sp, "containers"); ok {
+		return sp, cs, true, true
+	}
+	if tm, ok := envGetRecord(sp, "template"); ok {
+		if cs, ok := envGetRecord(tm, "containers"); ok {
+			return tm, cs, true, true
+		}
+		return tm, lkal.Record{}, true, false
+	}
+	return lkal.Record{}, lkal.Record{}, false, false
+}
+
+func hasSharedHostPathKRM(podSpec k8smap.KrmObject, cArr k8smap.KrmArray) bool {
+	if len(cArr) < 2 {
+		return false
+	}
+	volsVal, ok := podSpec.Get("volumes")
+	if !ok {
+		return false
+	}
+	volsArr, ok := volsVal.(k8smap.KrmArray)
+	if !ok {
+		return false
+	}
+	hostPathVols := map[string]bool{}
+	for _, elem := range volsArr {
+		vo, ok := elem.(k8smap.KrmObject)
+		if !ok {
+			continue
+		}
+		nv, ok := vo.Get("name")
+		if !ok {
+			continue
+		}
+		ns, ok := nv.(k8smap.KrmString)
+		if !ok {
+			continue
+		}
+		if _, hasHP := vo.Get("hostPath"); hasHP {
+			hostPathVols[string(ns)] = true
+		}
+	}
+	if len(hostPathVols) == 0 {
+		return false
+	}
+	mountUsers := map[string]int{}
+	for _, elem := range cArr {
+		co, ok := elem.(k8smap.KrmObject)
+		if !ok {
+			continue
+		}
+		vmv, ok := co.Get("volumeMounts")
+		if !ok {
+			continue
+		}
+		vma, ok := vmv.(k8smap.KrmArray)
+		if !ok {
+			continue
+		}
+		seenInContainer := map[string]bool{}
+		for _, ve := range vma {
+			vmo, ok := ve.(k8smap.KrmObject)
+			if !ok {
+				continue
+			}
+			nv, ok := vmo.Get("name")
+			if !ok {
+				continue
+			}
+			ns, ok := nv.(k8smap.KrmString)
+			if !ok {
+				continue
+			}
+			vName := string(ns)
+			if hostPathVols[vName] && !seenInContainer[vName] {
+				seenInContainer[vName] = true
+				mountUsers[vName]++
+				if mountUsers[vName] >= 2 {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+func hasMultiContainerRefDropped(cArr k8smap.KrmArray, dropped []string) bool {
+	if len(cArr) < 2 || len(dropped) == 0 {
+		return false
+	}
+	for i, elem := range cArr {
+		co, ok := elem.(k8smap.KrmObject)
+		if !ok {
+			continue
+		}
+		cPrefix := fmt.Sprintf(".containers[%d]", i)
+		if _, has := co.Get("envFrom"); has {
+			want := cPrefix + ".envFrom"
+			for _, df := range dropped {
+				if strings.HasSuffix(df, want) {
+					return true
+				}
+			}
+		}
+		if ev, ok := co.Get("env"); ok {
+			if ea, ok := ev.(k8smap.KrmArray); ok {
+				for _, ee := range ea {
+					eo, ok := ee.(k8smap.KrmObject)
+					if !ok {
+						continue
+					}
+					if _, has := eo.Get("valueFrom"); !has {
+						continue
+					}
+					envNV, ok := eo.Get("name")
+					if !ok {
+						continue
+					}
+					envNS, ok := envNV.(k8smap.KrmString)
+					if !ok {
+						continue
+					}
+					want := cPrefix + ".env." + string(envNS)
+					for _, df := range dropped {
+						if strings.HasSuffix(df, want) {
+							return true
+						}
+					}
+				}
+			}
+		}
+	}
+	return false
+}
+
+func krmHasDifferingRestartCount(csArr k8smap.KrmArray) bool {
+	if len(csArr) < 2 {
+		return false
+	}
+	seenRC := map[int64]bool{}
+	hasPresent := false
+	hasAbsent := false
+	for _, elem := range csArr {
+		co, ok := elem.(k8smap.KrmObject)
+		if !ok {
+			continue
+		}
+		rv, ok := co.Get("restartCount")
+		if !ok {
+			hasAbsent = true
+			continue
+		}
+		if ri, ok := rv.(k8smap.KrmInt); ok {
+			hasPresent = true
+			seenRC[int64(ri)] = true
+		}
+	}
+	return len(seenRC) > 1 || (hasPresent && hasAbsent)
+}
+
+func k8sMapCoverageTags(tc k8sMapCase, res k8sMapResult) []string {
+	var tags []string
+	if tc.Op == "toKRM" {
+		sp, hasSpec := envGetRecord(tc.Doc, "spec")
+		tmplRec, cRec, hasTmpl, hasC := docContainerTemplate(tc.Doc)
+		if res.OK {
+			if res.Baseline != nil {
+				tags = append(tags, "toKRM/ok-baseline")
+			}
+			if hasC {
+				n := len(cRec.Fields)
+				if n >= 2 && n <= 4 {
+					tags = append(tags, "valid/toKRM-multi-container")
+				}
+				if n == 32 {
+					tags = append(tags, "valid/toKRM-32-containers")
+				}
+				seenVol := map[string]string{}
+				for _, cf := range cRec.Fields {
+					cr, ok := cf.Value.(lkal.Record)
+					if !ok {
+						continue
+					}
+					mr, ok := envGetRecord(cr, "mounts")
+					if !ok {
+						continue
+					}
+					for _, mf := range mr.Fields {
+						mv, ok := mf.Value.(lkal.Record)
+						if !ok {
+							continue
+						}
+						sv, ok := envGetField(mv, "source")
+						if !ok {
+							continue
+						}
+						src, ok := sv.(lkal.String)
+						if !ok {
+							continue
+						}
+						if prev, dup := seenVol[mf.Key]; dup && prev == string(src) {
+							tags = append(tags, "valid/toKRM-shared-hostPath")
+						}
+						seenVol[mf.Key] = string(src)
+					}
+				}
+			}
+			if hasTmpl {
+				outPodSpec, hasOutPodSpec := krmPodSpec(res.Primary)
+				rcVal, hasRC := envGetField(tmplRec, "runtimeClass")
+				if !hasRC {
+					if hasOutPodSpec {
+						if _, emitted := outPodSpec.Get("runtimeClassName"); !emitted {
+							tags = append(tags, "valid/runtimeClass-absent")
+						}
+					}
+				} else if rcVal == lkal.String("runc") {
+					if hasOutPodSpec {
+						if _, emitted := outPodSpec.Get("runtimeClassName"); !emitted {
+							tags = append(tags, "valid/runtimeClass-runc")
+						}
+					}
+				} else if rcStr, ok := rcVal.(lkal.String); ok && hasOutPodSpec {
+					if emitted, ok := outPodSpec.Get("runtimeClassName"); ok && emitted == k8smap.KrmString(rcStr) {
+						tags = append(tags, "valid/toKRM-runtimeClass-custom")
+					}
+				}
+			}
+			if st, ok := envGetRecord(tc.Doc, "status"); ok {
+				if cs, ok := envGetRecord(st, "containers"); ok && len(cs.Fields) > 0 {
+					tags = append(tags, "valid/unit-status-containers")
+				}
+			}
+		} else {
+			if hasC && len(cRec.Fields) == 0 && res.Err == "malformed" {
+				tags = append(tags, "fail/toKRM-0-containers")
+			}
+			if hasC && len(cRec.Fields) == 33 && res.Err == "malformed" {
+				tags = append(tags, "fail/toKRM-33-containers")
+			}
+			if hasC && res.Err == "unsupportedFeature" {
+				if es, err := orderedset.Entries(cRec); err == nil {
+					for i, e := range es {
+						if e.Order != orderedset.Step*int64(i+1) {
+							tags = append(tags, "fail/non-step10-order")
+							break
+						}
+					}
+					seenVol := map[string]string{}
+					for _, e := range es {
+						if mr, ok := envGetRecord(e.Value, "mounts"); ok {
+							for _, mf := range mr.Fields {
+								if mv, ok := mf.Value.(lkal.Record); ok {
+									if sv, ok := envGetField(mv, "source"); ok {
+										if src, ok := sv.(lkal.String); ok {
+											if prev, exists := seenVol[mf.Key]; exists && prev != string(src) {
+												tags = append(tags, "fail/conflicting-shared-volume")
+											} else {
+												seenVol[mf.Key] = string(src)
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+				if hasSpec && len(cRec.Fields) >= 2 {
+					if rr, ok := envGetRecord(sp, "refs"); ok && len(rr.Fields) > 0 {
+						tags = append(tags, "fail/refs-multi-container-toKRM")
+					}
+				}
+			}
+			if st, ok := envGetRecord(tc.Doc, "status"); ok && res.Err == "unsupportedFeature" {
+				if cs, ok := envGetRecord(st, "containers"); ok {
+					if len(cs.Fields) == 33 {
+						tags = append(tags, "fail/toKRM-33-containerStatuses")
+					}
+					for _, cf := range cs.Fields {
+						if cr, ok := cf.Value.(lkal.Record); ok {
+							sv, _ := envGetField(cr, "state")
+							_, hasLE := envGetField(cr, "lastExitCode")
+							if sv == lkal.Enum("exited") && !hasLE {
+								tags = append(tags, "fail/exited-without-exitCode")
+							}
+						}
+					}
+				}
+			}
+		}
+		return tags
+	}
+
+	podSpec, hasPodSpec := krmPodSpec(tc.Krm)
+	var cArr k8smap.KrmArray
+	hasCArr := false
+	if hasPodSpec {
+		if cv, ok := podSpec.Get("containers"); ok {
+			if arr, ok := cv.(k8smap.KrmArray); ok {
+				cArr, hasCArr = arr, true
+			}
+		}
+	}
+	if res.OK {
+		if len(res.DroppedFields) > 0 {
+			tags = append(tags, "fromKRM-oracleProject/ok-dropped")
+		}
+		if hasCArr {
+			if len(cArr) >= 2 && len(cArr) <= 4 {
+				tags = append(tags, "valid/fromKRM-multi-container")
+			}
+			if len(cArr) == 32 {
+				tags = append(tags, "valid/fromKRM-32-containers")
+			}
+			if hasSharedHostPathKRM(podSpec, cArr) {
+				tags = append(tags, "valid/fromKRM-shared-hostPath")
+			}
+		}
+		if hasPodSpec {
+			if rc, has := podSpec.Get("runtimeClassName"); has {
+				if rcStr, ok := rc.(k8smap.KrmString); ok && rcStr != "" && rcStr != "runc" {
+					if outTmpl, _, hasOutTmpl, _ := docContainerTemplate(res.Doc); hasOutTmpl {
+						if gotRC, ok := envGetField(outTmpl, "runtimeClass"); ok && gotRC == lkal.String(rcStr) {
+							tags = append(tags, "valid/fromKRM-runtimeClass-custom")
+						}
+					}
+				}
+				if rc == k8smap.KrmString("runc") && tc.Mode == k8smap.ModeOracleProject {
+					for _, df := range res.DroppedFields {
+						if strings.HasSuffix(df, ".runtimeClassName") {
+							tags = append(tags, "fail/explicit-runc-oracle")
+							break
+						}
+					}
+				}
+				if rcStr, ok := rc.(k8smap.KrmString); ok && strings.Contains(string(rcStr), ".") && tc.Mode == k8smap.ModeOracleProject {
+					for _, df := range res.DroppedFields {
+						if strings.HasSuffix(df, ".runtimeClassName") {
+							tags = append(tags, "fail/dotted-runtimeClass-oracle")
+							break
+						}
+					}
+				}
+			}
+		}
+		if tc.Mode == k8smap.ModeOracleProject && hasCArr && hasMultiContainerRefDropped(cArr, res.DroppedFields) {
+			tags = append(tags, "fail/refs-multi-container-fromKRM-oracle")
+		}
+		if tc.Mode == k8smap.ModeOracleProject && hasCArr && len(cArr) >= 2 {
+			for i, elem := range cArr {
+				co, ok := elem.(k8smap.KrmObject)
+				if !ok {
+					continue
+				}
+				cPrefix := fmt.Sprintf(".containers[%d]", i)
+				if efv, ok := co.Get("envFrom"); ok {
+					if efa, ok := efv.(k8smap.KrmArray); ok {
+						hasNoPfx := false
+						for _, efElem := range efa {
+							if efo, ok := efElem.(k8smap.KrmObject); ok {
+								if _, hasPfx := efo.Get("prefix"); !hasPfx {
+									hasNoPfx = true
+									break
+								}
+							}
+						}
+						if hasNoPfx {
+							for _, df := range res.DroppedFields {
+								if strings.HasSuffix(df, cPrefix+".envFrom") {
+									tags = append(tags, "fail/envFrom-no-prefix-multi-oracle")
+									break
+								}
+							}
+						}
+					}
+				}
+				if ev, ok := co.Get("env"); ok {
+					if ea, ok := ev.(k8smap.KrmArray); ok {
+						for _, ee := range ea {
+							eo, ok := ee.(k8smap.KrmObject)
+							if !ok {
+								continue
+							}
+							vfv, hasVF := eo.Get("valueFrom")
+							if !hasVF {
+								continue
+							}
+							vfo, ok := vfv.(k8smap.KrmObject)
+							if !ok {
+								continue
+							}
+							envNV, ok := eo.Get("name")
+							if !ok {
+								continue
+							}
+							envNS, ok := envNV.(k8smap.KrmString)
+							if !ok {
+								continue
+							}
+							want := cPrefix + ".env." + string(envNS)
+							droppedEnv := false
+							for _, df := range res.DroppedFields {
+								if strings.HasSuffix(df, want) {
+									droppedEnv = true
+									break
+								}
+							}
+							if !droppedEnv {
+								continue
+							}
+							for _, srcKey := range []string{"configMapKeyRef", "secretKeyRef", "fieldRef", "resourceFieldRef"} {
+								if _, hasSrc := vfo.Get(srcKey); hasSrc {
+									tags = append(tags, "fail/valueFrom-multi-"+srcKey+"-oracle")
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if stVal, ok := tc.Krm.Get("status"); ok {
+			if stObj, ok := stVal.(k8smap.KrmObject); ok {
+				if csv, ok := stObj.Get("containerStatuses"); ok {
+					if csArr, ok := csv.(k8smap.KrmArray); ok {
+						if len(csArr) >= 2 {
+							tags = append(tags, "valid/pod-multi-containerStatuses")
+						}
+						if tc.Mode == k8smap.ModeOracleProject && krmHasDifferingRestartCount(csArr) {
+							for _, df := range res.DroppedFields {
+								if strings.HasPrefix(df, "status.containerStatuses.") && strings.HasSuffix(df, ".restartCount") {
+									tags = append(tags, "fail/differing-restartCount-oracle")
+									break
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+	} else {
+		if hasCArr && len(cArr) == 0 && res.Err == "malformed" {
+			tags = append(tags, "fail/fromKRM-0-containers")
+		}
+		if hasCArr && len(cArr) == 33 && res.Err == "unsupportedFeature" {
+			tags = append(tags, "fail/fromKRM-33-containers")
+		}
+		if hasCArr && res.Err == "malformed" {
+			seen := map[string]bool{}
+			for _, elem := range cArr {
+				if co, ok := elem.(k8smap.KrmObject); ok {
+					if nv, ok := co.Get("name"); ok {
+						if ns, ok := nv.(k8smap.KrmString); ok {
+							if seen[string(ns)] {
+								tags = append(tags, "fail/dup-container-names")
+							}
+							seen[string(ns)] = true
+						}
+					}
+				}
+			}
+		}
+		if hasPodSpec && res.Err == "malformed" {
+			if rc, has := podSpec.Get("runtimeClassName"); has {
+				if rcStr, ok := rc.(k8smap.KrmString); ok && slices.Contains(kmInvalidRuntimeClasses, string(rcStr)) {
+					tags = append(tags, "fail/invalid-runtimeClass-malformed")
+				}
+			}
+		}
+		if hasPodSpec && res.Err == "unsupportedFeature" {
+			if _, has := podSpec.Get("initContainers"); has {
+				tags = append(tags, "fail/initContainers")
+			}
+			if _, has := podSpec.Get("ephemeralContainers"); has {
+				tags = append(tags, "fail/ephemeralContainers")
+			}
+			if rc, has := podSpec.Get("runtimeClassName"); has && rc == k8smap.KrmString("runc") && tc.Mode == k8smap.ModeStrict {
+				tags = append(tags, "fail/explicit-runc-strict")
+			}
+			if rc, has := podSpec.Get("runtimeClassName"); has && tc.Mode == k8smap.ModeStrict {
+				if rcStr, ok := rc.(k8smap.KrmString); ok && strings.Contains(string(rcStr), ".") {
+					tags = append(tags, "fail/dotted-runtimeClass-strict")
+				}
+			}
+			if hasCArr && len(cArr) >= 2 && tc.Mode == k8smap.ModeStrict {
+				for _, elem := range cArr {
+					co, ok := elem.(k8smap.KrmObject)
+					if !ok {
+						continue
+					}
+					if efv, has := co.Get("envFrom"); has {
+						tags = append(tags, "fail/refs-multi-container-fromKRM-strict")
+						if efa, ok := efv.(k8smap.KrmArray); ok {
+							for _, efElem := range efa {
+								if efo, ok := efElem.(k8smap.KrmObject); ok {
+									if _, hasPfx := efo.Get("prefix"); !hasPfx {
+										tags = append(tags, "fail/envFrom-no-prefix-multi-strict")
+										break
+									}
+								}
+							}
+						}
+					}
+					if ev, ok := co.Get("env"); ok {
+						if ea, ok := ev.(k8smap.KrmArray); ok {
+							for _, ee := range ea {
+								if eo, ok := ee.(k8smap.KrmObject); ok {
+									if vfv, has := eo.Get("valueFrom"); has {
+										tags = append(tags, "fail/refs-multi-container-fromKRM-strict")
+										if vfo, ok := vfv.(k8smap.KrmObject); ok {
+											for _, srcKey := range []string{"configMapKeyRef", "secretKeyRef", "fieldRef", "resourceFieldRef"} {
+												if _, hasSrc := vfo.Get(srcKey); hasSrc {
+													tags = append(tags, "fail/valueFrom-multi-"+srcKey+"-strict")
+												}
+											}
+										}
+									}
+								}
+							}
+						}
+					}
+				}
+			}
+		}
+		if stVal, ok := tc.Krm.Get("status"); ok && res.Err == "unsupportedFeature" {
+			if stObj, ok := stVal.(k8smap.KrmObject); ok {
+				if csv, ok := stObj.Get("containerStatuses"); ok {
+					if csArr, ok := csv.(k8smap.KrmArray); ok {
+						if len(csArr) == 33 {
+							tags = append(tags, "fail/fromKRM-33-containerStatuses")
+						}
+						if tc.Mode == k8smap.ModeStrict && krmHasDifferingRestartCount(csArr) {
+							tags = append(tags, "fail/differing-restartCount-strict")
+						}
+					}
+				}
+			}
+		}
+	}
+	return tags
+}
+
+var k8sMapExpectedCoverageTags = []string{
+	"toKRM/ok-baseline",
+	"fromKRM-oracleProject/ok-dropped",
+	"valid/toKRM-multi-container",
+	"valid/toKRM-32-containers",
+	"valid/fromKRM-multi-container",
+	"valid/fromKRM-32-containers",
+	"valid/runtimeClass-absent",
+	"valid/runtimeClass-runc",
+	"valid/toKRM-runtimeClass-custom",
+	"valid/fromKRM-runtimeClass-custom",
+	"valid/toKRM-shared-hostPath",
+	"valid/fromKRM-shared-hostPath",
+	"valid/unit-status-containers",
+	"valid/pod-multi-containerStatuses",
+	"fail/toKRM-0-containers",
+	"fail/fromKRM-0-containers",
+	"fail/toKRM-33-containers",
+	"fail/fromKRM-33-containers",
+	"fail/dup-container-names",
+	"fail/initContainers",
+	"fail/ephemeralContainers",
+	"fail/explicit-runc-strict",
+	"fail/explicit-runc-oracle",
+	"fail/dotted-runtimeClass-strict",
+	"fail/dotted-runtimeClass-oracle",
+	"fail/invalid-runtimeClass-malformed",
+	"fail/non-step10-order",
+	"fail/conflicting-shared-volume",
+	"fail/refs-multi-container-toKRM",
+	"fail/refs-multi-container-fromKRM-strict",
+	"fail/refs-multi-container-fromKRM-oracle",
+	"fail/envFrom-no-prefix-multi-strict",
+	"fail/envFrom-no-prefix-multi-oracle",
+	"fail/valueFrom-multi-configMapKeyRef-strict",
+	"fail/valueFrom-multi-configMapKeyRef-oracle",
+	"fail/valueFrom-multi-secretKeyRef-strict",
+	"fail/valueFrom-multi-secretKeyRef-oracle",
+	"fail/valueFrom-multi-fieldRef-strict",
+	"fail/valueFrom-multi-fieldRef-oracle",
+	"fail/valueFrom-multi-resourceFieldRef-strict",
+	"fail/valueFrom-multi-resourceFieldRef-oracle",
+	"fail/toKRM-33-containerStatuses",
+	"fail/fromKRM-33-containerStatuses",
+	"fail/differing-restartCount-strict",
+	"fail/differing-restartCount-oracle",
+	"fail/exited-without-exitCode",
+}
+
+func formatK8sMapCoverage(seen map[string]int, keys []string) string {
+	parts := make([]string, 0, len(keys))
+	for _, k := range keys {
+		parts = append(parts, fmt.Sprintf("%s=%d", k, seen[k]))
+	}
+	return strings.Join(parts, " ")
+}
+
 func TestK8sMapCasesReachEveryOutcome(t *testing.T) {
-	cases := generateK8sMapCases(1, 600)
+	cases := generateK8sMapCases(1, 1000)
 	_, _, results := leanK8sMapResults(t, cases)
 
 	seen := map[string]int{}
 	for i, tc := range cases {
 		res := results[i]
 		seen[k8sMapBucketKey(tc, res)]++
-		if res.OK {
-			if tc.Op == "toKRM" && res.Baseline != nil {
-				seen["toKRM/ok-baseline"]++
+		tags := k8sMapCoverageTags(tc, res)
+		for _, tag := range tags {
+			seen[tag]++
+		}
+		if slices.Contains(tags, "valid/toKRM-runtimeClass-custom") {
+			inTmpl, _, _, _ := docContainerTemplate(tc.Doc)
+			wantRC, _ := envGetField(inTmpl, "runtimeClass")
+			rt, err := k8smap.FromKRM(k8smap.ModeStrict, res.Primary)
+			if err != nil {
+				t.Fatalf("case %d custom runtimeClass round-trip FromKRM failed: %v", tc.ID, err)
 			}
-			if tc.Op == "fromKRM" && len(res.DroppedFields) > 0 {
-				seen["fromKRM-oracleProject/ok-dropped"]++
+			if len(rt.DroppedFields) != 0 || rt.Tenant != tc.Tenant {
+				t.Fatalf("case %d custom runtimeClass round-trip mismatch: tenant=%q want=%q dropped=%v", tc.ID, rt.Tenant, tc.Tenant, rt.DroppedFields)
 			}
+			outTmpl, _, ok, _ := docContainerTemplate(rt.Doc)
+			gotRC, hasGotRC := envGetField(outTmpl, "runtimeClass")
+			if !ok || !hasGotRC || gotRC != wantRC {
+				t.Fatalf("case %d custom runtimeClass round-trip got %v, want %v", tc.ID, gotRC, wantRC)
+			}
+			seen["valid/runtimeClass-custom-roundtrip"]++
 		}
 	}
 
-	expected := append(slices.Clone(k8sMapRequiredBuckets),
-		"toKRM/ok-baseline",
-		"fromKRM-oracleProject/ok-dropped",
-	)
+	coverageKeys := append(slices.Clone(k8sMapExpectedCoverageTags), "valid/runtimeClass-custom-roundtrip")
+	t.Logf("coverage (1000 cases, seed=1): %s", formatK8sMapCoverage(seen, coverageKeys))
+
+	expected := append(slices.Clone(k8sMapRequiredBuckets), coverageKeys...)
 	var missing []string
 	for _, outcome := range expected {
 		if seen[outcome] == 0 {
@@ -2629,6 +4971,12 @@ func k8sMapBrokenVariants() []struct {
 		{"toKRM wrong stopGraceMs division", k8sMapHooks{toKRMWrongStopGraceDiv: true}},
 		{"toKRM allow icmp rule", k8sMapHooks{toKRMAllowICMP: true}},
 		{"toKRM allow workload non-always restart", k8sMapHooks{toKRMAllowWorkloadNonAlways: true}},
+		{"toKRM allow 33 containers", k8sMapHooks{toKRMAllow33Containers: true}},
+		{"toKRM allow non-step-10 container order", k8sMapHooks{toKRMAllowNonStep10Order: true}},
+		{"toKRM drop runtimeClass", k8sMapHooks{toKRMDropRuntimeClass: true}},
+		{"toKRM emit runtimeClassName runc", k8sMapHooks{toKRMEmitRuncRuntimeClass: true}},
+		{"toKRM ignore conflicting shared volume source", k8sMapHooks{toKRMIgnoreConflictingSharedVol: true}},
+		{"toKRM allow refs with 2 containers", k8sMapHooks{toKRMAllowRefsWithTwoContainers: true}},
 		{"fromKRM leak meta/namespace", k8sMapHooks{fromKRMLeakNamespace: true}},
 		{"fromKRM allow annotations in strict mode", k8sMapHooks{fromKRMAllowStrictAnnotations: true}},
 		{"fromKRM forget droppedFields", k8sMapHooks{fromKRMForgetDroppedFields: true}},
@@ -2636,10 +4984,14 @@ func k8sMapBrokenVariants() []struct {
 		{"fromKRM allow SCTP", k8sMapHooks{fromKRMAllowSCTP: true}},
 		{"fromKRM allow named port", k8sMapHooks{fromKRMAllowNamedPort: true}},
 		{"fromKRM allow ipBlock.except", k8sMapHooks{fromKRMAllowIPBlockExcept: true}},
-		{"fromKRM allow two containers", k8sMapHooks{fromKRMAllowTwoContainers: true}},
+		{"fromKRM keep only the first container", k8sMapHooks{fromKRMAllowTwoContainers: true}},
+		{"fromKRM allow 33 containers", k8sMapHooks{fromKRMAllow33Containers: true}},
+		{"fromKRM ignore duplicate container names", k8sMapHooks{fromKRMIgnoreDupContainerNames: true}},
 		{"fromKRM allow duplicate KRM key", k8sMapHooks{fromKRMAllowDupKey: true}},
 		{"fromKRM forget krmDefaults restart", k8sMapHooks{fromKRMForgetDefaultRestart: true}},
-		{"fromKRM allow non-main container name in strict", k8sMapHooks{fromKRMAllowNonMainContainer: true}},
+		{"fromKRM rename a single container to main in strict", k8sMapHooks{fromKRMAllowNonMainContainer: true}},
+		{"fromKRM classify dotted runtimeClassName as malformed", k8sMapHooks{fromKRMDottedRuntimeClassAsMalformed: true}},
+		{"fromKRM reject multi-container valueFrom in oracle mode", k8sMapHooks{fromKRMRejectMultiValueFromInOracle: true}},
 	}
 }
 
@@ -2691,33 +5043,25 @@ func TestK8sMapWireCodecAndHooksLocal(t *testing.T) {
 		}
 		baseResults[i] = res
 		seen[k8sMapBucketKey(tc, res)]++
-		if res.OK {
-			if tc.Op == "toKRM" {
-				raw, err := json.Marshal(wireKrmValue{res.Primary})
-				if err != nil {
-					t.Fatalf("case %d marshal primary: %v", tc.ID, err)
-				}
-				dec, err := decodeWireKrmObject(raw)
-				if err != nil {
-					t.Fatalf("case %d decode primary: %v", tc.ID, err)
-				}
-				if !k8smap.KrmEqual(res.Primary, dec) {
-					t.Fatalf("case %d primary wire roundtrip mismatch", tc.ID)
-				}
-				if res.Baseline != nil {
-					seen["toKRM/ok-baseline"]++
-				}
+		for _, tag := range k8sMapCoverageTags(tc, res) {
+			seen[tag]++
+		}
+		if res.OK && tc.Op == "toKRM" {
+			raw, err := json.Marshal(wireKrmValue{res.Primary})
+			if err != nil {
+				t.Fatalf("case %d marshal primary: %v", tc.ID, err)
 			}
-			if tc.Op == "fromKRM" && len(res.DroppedFields) > 0 {
-				seen["fromKRM-oracleProject/ok-dropped"]++
+			dec, err := decodeWireKrmObject(raw)
+			if err != nil {
+				t.Fatalf("case %d decode primary: %v", tc.ID, err)
+			}
+			if !k8smap.KrmEqual(res.Primary, dec) {
+				t.Fatalf("case %d primary wire roundtrip mismatch", tc.ID)
 			}
 		}
 	}
 
-	expected := append(slices.Clone(k8sMapRequiredBuckets),
-		"toKRM/ok-baseline",
-		"fromKRM-oracleProject/ok-dropped",
-	)
+	expected := append(slices.Clone(k8sMapRequiredBuckets), k8sMapExpectedCoverageTags...)
 	for _, outcome := range expected {
 		if seen[outcome] == 0 {
 			t.Errorf("local generator missed outcome bucket %q", outcome)

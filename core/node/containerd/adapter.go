@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"slices"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"syscall"
@@ -15,12 +17,15 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/containerd/containerd/v2/client"
+	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/core/leases"
+	ctrdcdi "github.com/containerd/containerd/v2/pkg/cdi"
 	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/containerd/errdefs"
 	"github.com/opencontainers/runtime-spec/specs-go"
+	"tags.cncf.io/container-device-interface/pkg/cdi"
 )
 
 const (
@@ -30,11 +35,10 @@ const (
 	DefaultNamespace = "nayutar"
 	// DefaultSnapshotter is the default containerd snapshotter.
 	DefaultSnapshotter = "overlayfs"
-	// DefaultRuntimeName is the containerd v2 runc shim runtime identifier.
-	DefaultRuntimeName = "io.containerd.runc.v2"
 
 	defaultCleanupTimeout = 30 * time.Second
 	defaultLeaseTTL       = 5 * time.Minute
+	runcV2GroupAnnotation = "io.containerd.runc.v2.group"
 )
 
 // Config configures the containerd v2.3 Runtime adapter.
@@ -42,7 +46,8 @@ type Config struct {
 	Address        string
 	Namespace      string
 	Snapshotter    string
-	RuntimeName    string
+	Runtimes       map[string]string
+	CDISpecDirs    []string
 	CleanupTimeout time.Duration
 	IOCreator      cio.Creator
 	Clock          sim.Clock
@@ -58,9 +63,14 @@ func (c Config) withDefaults() Config {
 	if c.Snapshotter == "" {
 		c.Snapshotter = DefaultSnapshotter
 	}
-	if c.RuntimeName == "" {
-		c.RuntimeName = DefaultRuntimeName
+	if c.Runtimes == nil {
+		c.Runtimes = map[string]string{
+			node.DefaultRuntimeClass: node.DefaultRuntimeShim,
+		}
+	} else {
+		c.Runtimes = maps.Clone(c.Runtimes)
 	}
+	c.CDISpecDirs = slices.Clone(c.CDISpecDirs)
 	if c.CleanupTimeout <= 0 {
 		c.CleanupTimeout = defaultCleanupTimeout
 	}
@@ -73,33 +83,85 @@ func (c Config) withDefaults() Config {
 	return c
 }
 
+func validateRuntimes(runtimes map[string]string) error {
+	if len(runtimes) == 0 {
+		return errors.New("containerd: runtimes allowlist must be non-empty")
+	}
+	for k, v := range runtimes {
+		if k == "" || v == "" {
+			return fmt.Errorf("containerd: invalid runtime allowlist entry %q -> %q", k, v)
+		}
+	}
+	return nil
+}
+
+func validateCDISpecDirs(dirs []string) error {
+	for _, dir := range dirs {
+		if dir == "" {
+			return errors.New("containerd: cdi spec dir must be non-empty")
+		}
+	}
+	return nil
+}
+
+func configureCDI(dirs []string) error {
+	if len(dirs) == 0 {
+		return nil
+	}
+	if err := cdi.Configure(cdi.WithSpecDirs(dirs...)); err != nil {
+		return fmt.Errorf("containerd: configure CDI spec dirs: %w", err)
+	}
+	return nil
+}
+
 // Adapter implements node.Runtime directly on top of containerd's v2 Go client.
 type Adapter struct {
-	client  *client.Client
-	cfg     Config
-	mu      sync.Mutex
-	tasks   map[string]client.Task
-	snapSeq atomic.Uint64
+	client            *client.Client
+	cfg               Config
+	mu                sync.Mutex
+	tasks             map[string]client.Task
+	snapSeq           atomic.Uint64
+	createContainerFn func(ctx context.Context, spec node.ContainerSpec, runtimeName string) error
 }
 
 // New dials containerd at cfg.Address and returns a ready Adapter.
 func New(cfg Config) (*Adapter, error) {
 	cfg = cfg.withDefaults()
+	if err := validateRuntimes(cfg.Runtimes); err != nil {
+		return nil, err
+	}
+	if err := validateCDISpecDirs(cfg.CDISpecDirs); err != nil {
+		return nil, err
+	}
 	c, err := client.New(cfg.Address, client.WithDefaultNamespace(cfg.Namespace))
 	if err != nil {
 		return nil, fmt.Errorf("containerd: dial %s: %w", cfg.Address, err)
 	}
-	return NewWithClient(c, cfg), nil
+	a, err := NewWithClient(c, cfg)
+	if err != nil {
+		_ = c.Close()
+		return nil, err
+	}
+	return a, nil
 }
 
 // NewWithClient wraps an existing *client.Client with cfg.
-func NewWithClient(c *client.Client, cfg Config) *Adapter {
+func NewWithClient(c *client.Client, cfg Config) (*Adapter, error) {
 	cfg = cfg.withDefaults()
+	if err := validateRuntimes(cfg.Runtimes); err != nil {
+		return nil, err
+	}
+	if err := validateCDISpecDirs(cfg.CDISpecDirs); err != nil {
+		return nil, err
+	}
+	if err := configureCDI(cfg.CDISpecDirs); err != nil {
+		return nil, err
+	}
 	return &Adapter{
 		client: c,
 		cfg:    cfg,
 		tasks:  make(map[string]client.Task),
-	}
+	}, nil
 }
 
 // Client returns the underlying containerd v2 client.
@@ -202,8 +264,8 @@ func (a *Adapter) EnsureImage(ctx context.Context, ref string) error {
 	return nil
 }
 
-// BuildSpecOpts constructs the OCI runtime spec options for spec against img.
-func BuildSpecOpts(img client.Image, spec node.ContainerSpec) []oci.SpecOpts {
+// BuildSpecOpts constructs the OCI runtime spec options for spec against img and shimRuntime.
+func BuildSpecOpts(img client.Image, spec node.ContainerSpec, shimRuntime string) []oci.SpecOpts {
 	opts := []oci.SpecOpts{oci.WithImageConfig(img)}
 	if len(spec.Command) > 0 || len(spec.Args) > 0 {
 		args := make([]string, 0, len(spec.Command)+len(spec.Args))
@@ -239,7 +301,44 @@ func BuildSpecOpts(img client.Image, spec node.ContainerSpec) []oci.SpecOpts {
 			Path: spec.NetnsPath,
 		}))
 	}
+	if shimRuntime == node.DefaultRuntimeShim && spec.UnitID != "" {
+		opts = append(opts, oci.WithAnnotations(map[string]string{
+			runcV2GroupAnnotation: spec.UnitID,
+		}))
+	}
+	// CDI must stay last so later SpecOpts cannot overwrite or reset CDI-injected env, mounts, or hooks.
+	if len(spec.CDIDevices) > 0 {
+		opts = append(opts, withCDIDevices(spec.CDIDevices))
+	}
 	return opts
+}
+
+func withCDIDevices(devices []string) oci.SpecOpts {
+	inject := ctrdcdi.WithCDIDevices(slices.Clone(devices)...)
+	return func(ctx context.Context, client oci.Client, c *containers.Container, s *oci.Spec) error {
+		if err := inject(ctx, client, c, s); err != nil {
+			return fmt.Errorf("%w: %w", node.ErrCDIDeviceUnresolved, err)
+		}
+		return nil
+	}
+}
+
+func precheckCDIDevices(devices []string) error {
+	if len(devices) == 0 {
+		return nil
+	}
+	cache := cdi.GetDefaultCache()
+	_ = cache.Refresh()
+	var unresolved []string
+	for _, dev := range devices {
+		if cache.GetDevice(dev) == nil {
+			unresolved = append(unresolved, dev)
+		}
+	}
+	if len(unresolved) > 0 {
+		return fmt.Errorf("%w: unresolvable CDI devices %s", node.ErrCDIDeviceUnresolved, strings.Join(unresolved, ", "))
+	}
+	return nil
 }
 
 // CreateContainer creates a containerd container and snapshot under a temporary GC lease.
@@ -247,6 +346,20 @@ func (a *Adapter) CreateContainer(ctx context.Context, spec node.ContainerSpec) 
 	if spec.ID == "" {
 		return errors.New("containerd: container ID must be non-empty")
 	}
+	runtimeName, err := node.ResolveRuntime(a.cfg.Runtimes, spec.RuntimeClass)
+	if err != nil {
+		return err
+	}
+	if err := precheckCDIDevices(spec.CDIDevices); err != nil {
+		return err
+	}
+	if a.createContainerFn != nil {
+		return a.createContainerFn(ctx, spec, runtimeName)
+	}
+	return a.createContainerInDaemon(ctx, spec, runtimeName)
+}
+
+func (a *Adapter) createContainerInDaemon(ctx context.Context, spec node.ContainerSpec, runtimeName string) error {
 	leaseCtx, release, err := a.withTempLease(ctx)
 	if err != nil {
 		return err
@@ -268,12 +381,12 @@ func (a *Adapter) CreateContainer(ctx context.Context, spec node.ContainerSpec) 
 	}
 
 	snapKey := fmt.Sprintf("%s-snap-%d", spec.ID, a.snapSeq.Add(1))
-	specOpts := BuildSpecOpts(img, spec)
+	specOpts := BuildSpecOpts(img, spec, runtimeName)
 	_, err = a.client.NewContainer(leaseCtx, spec.ID,
 		client.WithImage(img),
 		client.WithSnapshotter(a.cfg.Snapshotter),
 		client.WithNewSnapshot(snapKey, img),
-		client.WithRuntime(a.cfg.RuntimeName, nil),
+		client.WithRuntime(runtimeName, nil),
 		client.WithNewSpec(specOpts...),
 	)
 	if err != nil {

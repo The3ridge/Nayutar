@@ -611,7 +611,7 @@ func ProjectNayutarListObjects(items []CanonicalObject) ([]CanonicalObject, erro
 // NormalizeK8sExpiryError maps an observed Kubernetes watch termination status to
 // the shared expiry comparison token.
 func NormalizeK8sExpiryError(code int, reason string) CanonicalError {
-	if code == 410 && (reason == "Expired" || reason == "Gone" || reason == "") {
+	if code == 410 && reason == "Expired" {
 		return CanonicalError{HTTPStatus: code, Category: "expired"}
 	}
 	return CanonicalError{

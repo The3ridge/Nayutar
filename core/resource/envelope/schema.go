@@ -20,7 +20,7 @@ func init() {
 	envelopeSchema = s
 }
 
-// Schema returns the compiled LKAL v0.2 schema describing the common resource envelope.
+// Schema returns the compiled LKAL v0.3 schema describing the common resource envelope.
 func Schema() *schema.Schema {
 	return envelopeSchema
 }

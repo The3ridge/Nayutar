@@ -93,6 +93,33 @@ func shuffleKrm(rng *rand.Rand, v KrmValue) KrmValue {
 }
 
 func sampleWorkloadDoc() lkal.Record {
+	containers, err := orderedset.FromKeyedSlice([]lkal.Record{
+		rec(
+			fld("name", lkal.String("web")),
+			fld("image", lkal.String("registry.example/web:1.0")),
+			fld("command", lkal.List{lkal.String("/bin/web")}),
+			fld("args", lkal.List{lkal.String("--port"), lkal.String("8080")}),
+			fld("env", rec(
+				fld("LOG_LEVEL", lkal.String("info")),
+				fld("MODE", lkal.String("prod")),
+			)),
+			fld("mounts", rec(
+				fld("cfg", rec(
+					fld("source", lkal.String("/var/lib/cfg")),
+					fld("destination", lkal.String("/etc/app")),
+					fld("options", lkal.List{lkal.String("ro")}),
+				)),
+				fld("data", rec(
+					fld("source", lkal.String("/var/lib/data")),
+					fld("destination", lkal.String("/data")),
+				)),
+			)),
+			fld("workingDir", lkal.String("/app")),
+		),
+	}, "name")
+	if err != nil {
+		panic(err)
+	}
 	return rec(
 		fld("meta", rec(
 			fld("group", lkal.String("work.nayutar")),
@@ -106,25 +133,8 @@ func sampleWorkloadDoc() lkal.Record {
 		fld("spec", rec(
 			fld("replicas", lkal.Int(2)),
 			fld("template", rec(
-				fld("image", lkal.String("registry.example/web:1.0")),
-				fld("command", lkal.List{lkal.String("/bin/web")}),
-				fld("args", lkal.List{lkal.String("--port"), lkal.String("8080")}),
-				fld("env", rec(
-					fld("LOG_LEVEL", lkal.String("info")),
-					fld("MODE", lkal.String("prod")),
-				)),
-				fld("mounts", rec(
-					fld("cfg", rec(
-						fld("source", lkal.String("/var/lib/cfg")),
-						fld("destination", lkal.String("/etc/app")),
-						fld("options", lkal.List{lkal.String("ro")}),
-					)),
-					fld("data", rec(
-						fld("source", lkal.String("/var/lib/data")),
-						fld("destination", lkal.String("/data")),
-					)),
-				)),
-				fld("workingDir", lkal.String("/app")),
+				fld("containers", containers),
+				fld("runtimeClass", lkal.String("runc")),
 				fld("restart", lkal.Enum("always")),
 				fld("stopGraceMs", lkal.Int(15000)),
 			)),
@@ -156,6 +166,16 @@ func sampleWorkloadDoc() lkal.Record {
 }
 
 func sampleUnitDoc() lkal.Record {
+	containers, err := orderedset.FromKeyedSlice([]lkal.Record{
+		rec(
+			fld("name", lkal.String("web")),
+			fld("image", lkal.String("registry.example/web:1.0")),
+			fld("env", rec(fld("FOO", lkal.String("bar")))),
+		),
+	}, "name")
+	if err != nil {
+		panic(err)
+	}
 	return rec(
 		fld("meta", rec(
 			fld("group", lkal.String("work.nayutar")),
@@ -167,12 +187,10 @@ func sampleUnitDoc() lkal.Record {
 			fld("revision", lkal.Int(7)),
 		)),
 		fld("spec", rec(
-			fld("template", rec(
-				fld("image", lkal.String("registry.example/web:1.0")),
-				fld("env", rec(fld("FOO", lkal.String("bar")))),
-				fld("restart", lkal.Enum("onFailure")),
-				fld("stopGraceMs", lkal.Int(10000)),
-			)),
+			fld("containers", containers),
+			fld("runtimeClass", lkal.String("runc")),
+			fld("restart", lkal.Enum("onFailure")),
+			fld("stopGraceMs", lkal.Int(10000)),
 			fld("refs", rec(
 				fld("TOKEN", lkal.Ref{"secret", "api-tok", "spec", "data", "token"}),
 			)),
@@ -186,6 +204,12 @@ func sampleUnitDoc() lkal.Record {
 			fld("phase", lkal.Enum("running")),
 			fld("restartCount", lkal.Int(1)),
 			fld("lastExitCode", lkal.Int(137)),
+			fld("containers", rec(
+				fld("web", rec(
+					fld("state", lkal.Enum("running")),
+					fld("lastExitCode", lkal.Int(137)),
+				)),
+			)),
 			fld("condition", rec(
 				fld("Ready", rec(
 					fld("state", lkal.Enum("true")),
@@ -535,11 +559,13 @@ func TestModeStrictVsOracleProject(t *testing.T) {
 	if !hasOwner || !lkal.Equal(ownerVal, lkal.Ref{"workload.work.nayutar", "web"}) {
 		t.Fatalf("projected owner = %#v (present=%v), want &workload.work.nayutar/web", ownerVal, hasOwner)
 	}
-	tmplRec, _ := getLKALRecord(specRec, "template")
-	if r, _ := getLKALField(tmplRec, "restart"); r != lkal.Enum("always") {
+	if rc, _ := getLKALField(specRec, "runtimeClass"); rc != lkal.String("runc") {
+		t.Fatalf("projected runtimeClass = %#v, want runc from krmDefaults", rc)
+	}
+	if r, _ := getLKALField(specRec, "restart"); r != lkal.Enum("always") {
 		t.Fatalf("projected restart = %#v, want .always from krmDefaults", r)
 	}
-	if sg, _ := getLKALField(tmplRec, "stopGraceMs"); sg != lkal.Int(30000) {
+	if sg, _ := getLKALField(specRec, "stopGraceMs"); sg != lkal.Int(30000) {
 		t.Fatalf("projected stopGraceMs = %#v, want 30000 from krmDefaults", sg)
 	}
 	// Because proj.Doc carries spec/owner, ToKRM must reject it fail-closed.
@@ -636,19 +662,20 @@ func TestADR0047Decisions(t *testing.T) {
 			t.Fatalf("DroppedFields = %v, want empty", res.DroppedFields)
 		}
 		specRec, _ := getLKALRecord(res.Doc, "spec")
-		tmplRec, _ := getLKALRecord(specRec, "template")
-		if r, _ := getLKALField(tmplRec, "restart"); r != lkal.Enum("always") {
+		if rc, _ := getLKALField(specRec, "runtimeClass"); rc != lkal.String("runc") {
+			t.Fatalf("runtimeClass = %#v, want runc", rc)
+		}
+		if r, _ := getLKALField(specRec, "restart"); r != lkal.Enum("always") {
 			t.Fatalf("restart = %#v, want .always", r)
 		}
-		if sg, _ := getLKALField(tmplRec, "stopGraceMs"); sg != lkal.Int(30000) {
+		if sg, _ := getLKALField(specRec, "stopGraceMs"); sg != lkal.Int(30000) {
 			t.Fatalf("stopGraceMs = %#v, want 30000", sg)
 		}
-		envRec, _ := getLKALRecord(tmplRec, "env")
-		if ev, ok := getLKALField(envRec, "EMPTY_VAR"); !ok || ev != lkal.String("") {
+		if ev, ok := lkalField(res.Doc, "spec", "containers", "main", "env", "EMPTY_VAR"); !ok || ev != lkal.String("") {
 			t.Fatalf("EMPTY_VAR = %#v (ok=%v), want empty string", ev, ok)
 		}
 
-		// Unit omitting restart & stopGraceMs gets Nayutar schema defaults (.onFailure, 10000ms) emitted explicitly in KRM.
+		// Unit omitting restart, stopGraceMs, and runtimeClass gets Nayutar schema defaults (.onFailure, 10000ms, omitted runtimeClassName).
 		minimalUnit := rec(
 			fld("meta", rec(
 				fld("group", lkal.String("work.nayutar")),
@@ -656,7 +683,9 @@ func TestADR0047Decisions(t *testing.T) {
 				fld("name", lkal.String("u1")),
 			)),
 			fld("spec", rec(
-				fld("template", rec(fld("image", lkal.String("img:1")))),
+				fld("containers", rec(
+					fld("app", rec(fld("order", lkal.Int(10)), fld("image", lkal.String("img:1")))),
+				)),
 			)),
 		)
 		out, err := ToKRM("t1", minimalUnit)
@@ -671,9 +700,12 @@ func TestADR0047Decisions(t *testing.T) {
 		if tg, _ := spObj.Get("terminationGracePeriodSeconds"); tg != KrmInt(10) {
 			t.Fatalf("terminationGracePeriodSeconds = %#v, want 10", tg)
 		}
+		if _, hasRC := spObj.Get("runtimeClassName"); hasRC {
+			t.Fatal("default runtimeClass runc must omit runtimeClassName in KRM")
+		}
 	})
 
-	t.Run("D2 custom selector, template labels, and container name", func(t *testing.T) {
+	t.Run("D2 custom selector, template labels, and preserved real container name", func(t *testing.T) {
 		customSel := kobj(kfld("app", KrmString("web")))
 		customMeta := kobj(kfld("labels", kobj(kfld("app", KrmString("web")))))
 		rs := baseRS("web", customSel, &customMeta, []KrmField{
@@ -689,10 +721,12 @@ func TestADR0047Decisions(t *testing.T) {
 		want := []string{
 			"spec.selector.matchLabels",
 			"spec.template.metadata.labels",
-			"spec.template.spec.containers[0].name",
 		}
 		if !slices.Equal(proj.DroppedFields, want) {
 			t.Fatalf("DroppedFields = %v, want %v", proj.DroppedFields, want)
+		}
+		if img, ok := lkalField(proj.Doc, "spec", "template", "containers", "app", "image"); !ok || img != lkal.String("img:1") {
+			t.Fatalf("preserved container app image = %#v (ok=%v), want img:1", img, ok)
 		}
 
 		// Missing template.metadata entirely must also fail strict and record spec.template.metadata.labels in oracleProject.
@@ -812,23 +846,21 @@ func TestADR0047Decisions(t *testing.T) {
 		if !slices.Equal(proj.DroppedFields, []string{"spec.containers[0].env.DERIVED"}) {
 			t.Fatalf("DroppedFields = %v", proj.DroppedFields)
 		}
-		specRec, _ := getLKALRecord(proj.Doc, "spec")
-		tmplRec, _ := getLKALRecord(specRec, "template")
-		envRec, _ := getLKALRecord(tmplRec, "env")
-		if _, stillThere := getLKALField(envRec, "DERIVED"); stillThere {
+		if _, stillThere := lkalField(proj.Doc, "spec", "containers", "main", "env", "DERIVED"); stillThere {
 			t.Fatal("DERIVED env var should have been omitted")
 		}
-		if v, _ := getLKALField(envRec, "BASE"); v != lkal.String("ok") {
+		if v, _ := lkalField(proj.Doc, "spec", "containers", "main", "env", "BASE"); v != lkal.String("ok") {
 			t.Fatalf("BASE = %#v, want ok", v)
 		}
 
 		// ToKRM must also reject env containing $(.
 		unitWithExp := rec(
 			fld("meta", rec(fld("group", lkal.String("work.nayutar")), fld("kind", lkal.String("unit")), fld("name", lkal.String("u1")))),
-			fld("spec", rec(fld("template", rec(
+			fld("spec", rec(fld("containers", rec(fld("main", rec(
+				fld("order", lkal.Int(10)),
 				fld("image", lkal.String("img:1")),
 				fld("env", rec(fld("X", lkal.String("$(Y)")))),
-			)))),
+			)))))),
 		)
 		if _, err := ToKRM("t1", unitWithExp); !errors.Is(err, ErrSentinelUnsupportedFeature) {
 			t.Fatalf("ToKRM $(Y) error = %v, want ErrUnsupportedFeature", err)
@@ -1040,13 +1072,16 @@ func TestADR0047Decisions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("Succeeded oracle failed: %v", err)
 		}
-		wantSuccDrop := []string{"status.containerStatuses[0].lastState", "status.containerStatuses[0].state.terminated.reason"}
+		wantSuccDrop := []string{"status.containerStatuses.main.lastState", "status.containerStatuses.main.state.terminated.reason"}
 		if !slices.Equal(projSucc.DroppedFields, wantSuccDrop) {
 			t.Fatalf("Succeeded DroppedFields = %v, want %v", projSucc.DroppedFields, wantSuccDrop)
 		}
 		stSucc, _ := getLKALRecord(projSucc.Doc, "status")
 		if ec, _ := getLKALField(stSucc, "lastExitCode"); ec != lkal.Int(0) {
 			t.Fatalf("Succeeded lastExitCode = %#v, want 0", ec)
+		}
+		if cs, ok := lkalField(projSucc.Doc, "status", "containers", "main", "state"); !ok || cs != lkal.Enum("exited") {
+			t.Fatalf("Succeeded container state = %#v (ok=%v), want .exited", cs, ok)
 		}
 		krmSucc, err := ToKRM(projSucc.Tenant, projSucc.Doc)
 		if err != nil {
@@ -1071,20 +1106,21 @@ func TestADR0047Decisions(t *testing.T) {
 		}
 
 		// ToKRM rejects desiredUnits, .stopped, and assignedNode.
+		oneContainer := rec(fld("main", rec(fld("order", lkal.Int(10)), fld("image", lkal.String("img:1")))))
 		badStatusDocs := []lkal.Record{
 			rec(
 				fld("meta", rec(fld("group", lkal.String("work.nayutar")), fld("kind", lkal.String("workload")), fld("name", lkal.String("w1")))),
-				fld("spec", rec(fld("replicas", lkal.Int(1)), fld("template", rec(fld("image", lkal.String("img:1")), fld("restart", lkal.Enum("always")))))),
+				fld("spec", rec(fld("replicas", lkal.Int(1)), fld("template", rec(fld("containers", oneContainer), fld("restart", lkal.Enum("always")))))),
 				fld("status", rec(fld("desiredUnits", lkal.Int(1)))),
 			),
 			rec(
 				fld("meta", rec(fld("group", lkal.String("work.nayutar")), fld("kind", lkal.String("unit")), fld("name", lkal.String("u1")))),
-				fld("spec", rec(fld("template", rec(fld("image", lkal.String("img:1")))))),
+				fld("spec", rec(fld("containers", oneContainer))),
 				fld("status", rec(fld("phase", lkal.Enum("stopped")))),
 			),
 			rec(
 				fld("meta", rec(fld("group", lkal.String("work.nayutar")), fld("kind", lkal.String("unit")), fld("name", lkal.String("u1")))),
-				fld("spec", rec(fld("template", rec(fld("image", lkal.String("img:1")))))),
+				fld("spec", rec(fld("containers", oneContainer))),
 				fld("status", rec(fld("assignedNode", lkal.String("node-1")))),
 			),
 		}
@@ -1096,10 +1132,11 @@ func TestADR0047Decisions(t *testing.T) {
 	})
 
 	t.Run("D4 & D6 ToKRM validity gate and compiled schema defaults", func(t *testing.T) {
+		oneContainer := rec(fld("main", rec(fld("order", lkal.Int(10)), fld("image", lkal.String("img:1")))))
 		// Workload without explicit restart completes to .onFailure -> rejected by ToKRM!
 		wlDefaultRestart := rec(
 			fld("meta", rec(fld("group", lkal.String("work.nayutar")), fld("kind", lkal.String("workload")), fld("name", lkal.String("w1")))),
-			fld("spec", rec(fld("replicas", lkal.Int(1)), fld("template", rec(fld("image", lkal.String("img:1")))))),
+			fld("spec", rec(fld("replicas", lkal.Int(1)), fld("template", rec(fld("containers", oneContainer))))),
 		)
 		if _, err := ToKRM("t1", wlDefaultRestart); !errors.Is(err, ErrSentinelUnsupportedFeature) {
 			t.Fatalf("workload default restart ToKRM = %v, want ErrUnsupportedFeature", err)
@@ -1109,7 +1146,7 @@ func TestADR0047Decisions(t *testing.T) {
 		longName := strings.Repeat("a", 64)
 		wlLongName := rec(
 			fld("meta", rec(fld("group", lkal.String("work.nayutar")), fld("kind", lkal.String("workload")), fld("name", lkal.String(longName)))),
-			fld("spec", rec(fld("replicas", lkal.Int(1)), fld("template", rec(fld("image", lkal.String("img:1")), fld("restart", lkal.Enum("always")))))),
+			fld("spec", rec(fld("replicas", lkal.Int(1)), fld("template", rec(fld("containers", oneContainer), fld("restart", lkal.Enum("always")))))),
 		)
 		if _, err := ToKRM("t1", wlLongName); !errors.Is(err, ErrSentinelUnsupportedFeature) {
 			t.Fatalf("workload >63 name ToKRM = %v, want ErrUnsupportedFeature", err)
@@ -1127,7 +1164,7 @@ func TestADR0047Decisions(t *testing.T) {
 		unitEpoch5 := rec(
 			fld("meta", rec(fld("group", lkal.String("work.nayutar")), fld("kind", lkal.String("unit")), fld("name", lkal.String("u1")))),
 			fld("spec", rec(
-				fld("template", rec(fld("image", lkal.String("img:1")))),
+				fld("containers", oneContainer),
 				fld("placement", rec(fld("node", lkal.String("n1")), fld("epoch", lkal.Int(5)))),
 			)),
 		)
@@ -1138,12 +1175,12 @@ func TestADR0047Decisions(t *testing.T) {
 		// Unit with schema-default backoff values -> ACCEPTED by ToKRM!
 		unitDefaultBackoff := rec(
 			fld("meta", rec(fld("group", lkal.String("work.nayutar")), fld("kind", lkal.String("unit")), fld("name", lkal.String("u1")))),
-			fld("spec", rec(fld("template", rec(
-				fld("image", lkal.String("img:1")),
+			fld("spec", rec(
+				fld("containers", oneContainer),
 				fld("backoffBaseMs", lkal.Int(1000)),
 				fld("backoffMaxMs", lkal.Int(300000)),
 				fld("backoffResetMs", lkal.Int(60000)),
-			)))),
+			)),
 		)
 		if _, err := ToKRM("t1", unitDefaultBackoff); err != nil {
 			t.Fatalf("unit default backoff ToKRM failed: %v", err)
@@ -1221,7 +1258,7 @@ func TestADR0047Decisions(t *testing.T) {
 			}
 		}
 
-		// Pod containerStatuses edge cases: custom name, empty lastState, no restartCount/exitCode, Failed phase.
+		// Pod containerStatuses edge cases: real container name, empty lastState, ready dropped, Failed phase.
 		csNoMetrics := kobj(
 			kfld("phase", KrmString("Running")),
 			kfld("containerStatuses", KrmArray{kobj(
@@ -1241,15 +1278,17 @@ func TestADR0047Decisions(t *testing.T) {
 			t.Fatalf("podNoMetrics oracle failed: %v", err)
 		}
 		wantNMDrop := []string{
-			"status.containerStatuses[0].lastState",
-			"status.containerStatuses[0].name",
-			"status.containerStatuses[0].ready",
+			"status.containerStatuses.app.lastState",
+			"status.containerStatuses.app.ready",
 		}
 		if !slices.Equal(projNM.DroppedFields, wantNMDrop) {
 			t.Fatalf("podNoMetrics DroppedFields = %v, want %v", projNM.DroppedFields, wantNMDrop)
 		}
+		if st, ok := lkalField(projNM.Doc, "status", "containers", "app", "state"); !ok || st != lkal.Enum("pending") {
+			t.Fatalf("podNoMetrics app state = %#v (ok=%v), want .pending", st, ok)
+		}
 
-		// Running Pod with restartCount + empty lastState + running state: keeps restartCount, drops state & empty lastState.
+		// Running Pod with restartCount + empty lastState + running state: maps running state and restartCount, drops empty lastState.
 		csRunning := kobj(
 			kfld("phase", KrmString("Running")),
 			kfld("containerStatuses", KrmArray{kobj(
@@ -1266,9 +1305,12 @@ func TestADR0047Decisions(t *testing.T) {
 		if err != nil {
 			t.Fatalf("podRunning oracle failed: %v", err)
 		}
-		wantRunDrop := []string{"status.containerStatuses[0].lastState", "status.containerStatuses[0].state"}
+		wantRunDrop := []string{"status.containerStatuses.main.lastState"}
 		if !slices.Equal(projRun.DroppedFields, wantRunDrop) {
 			t.Fatalf("podRunning DroppedFields = %v, want %v", projRun.DroppedFields, wantRunDrop)
+		}
+		if st, ok := lkalField(projRun.Doc, "status", "containers", "main", "state"); !ok || st != lkal.Enum("running") {
+			t.Fatalf("podRunning main state = %#v (ok=%v), want .running", st, ok)
 		}
 
 		// Failed Pod with state.terminated.exitCode=7 round-trips cleanly.
@@ -1604,8 +1646,9 @@ func TestADR0047Decisions(t *testing.T) {
 			}
 		}
 
-		// Pod terminationGracePeriodSeconds=3601 + custom container name -> ErrMalformed in both modes.
+		// Pod terminationGracePeriodSeconds=3601 + unsupported hostNetwork -> ErrMalformed in both modes.
 		podBadGrace := basePod(nil, []KrmField{
+			kfld("hostNetwork", KrmBool(true)),
 			kfld("terminationGracePeriodSeconds", KrmInt(3601)),
 			kfld("containers", KrmArray{kobj(kfld("name", KrmString("app")), kfld("image", KrmString("img:1")))}),
 		}, nil)
@@ -1615,9 +1658,10 @@ func TestADR0047Decisions(t *testing.T) {
 			}
 		}
 
-		// Pod containerStatuses[0].restartCount=-1 + custom containerStatus name -> ErrMalformed in both modes.
+		// Pod containerStatuses[0].restartCount=-1 + unsupported ready field -> ErrMalformed in both modes.
 		stNegRC := kobj(kfld("containerStatuses", KrmArray{kobj(
 			kfld("name", KrmString("app")),
+			kfld("ready", KrmBool(true)),
 			kfld("restartCount", KrmInt(-1)),
 		)}))
 		podNegRC := basePod(nil, []KrmField{
@@ -1647,10 +1691,11 @@ func TestADR0047Decisions(t *testing.T) {
 		unitL508Collision := rec(
 			fld("meta", rec(fld("group", lkal.String("work.nayutar")), fld("kind", lkal.String("unit")), fld("name", lkal.String("u1")))),
 			fld("spec", rec(
-				fld("template", rec(
+				fld("containers", rec(fld("main", rec(
+					fld("order", lkal.Int(10)),
 					fld("image", lkal.String("img:1")),
 					fld("env", rec(fld("FOO", lkal.String("val")))),
-				)),
+				)))),
 				fld("refs", rec(
 					fld("FOO", lkal.Ref{"unit.work.nayutar", "u2", "spec", "data", "x"}),
 				)),
@@ -1663,7 +1708,7 @@ func TestADR0047Decisions(t *testing.T) {
 		// 3.2: unit status/assignedNode with dots fails Phase 2 schema (ErrMalformed), valid label fails Phase 4 (ErrUnsupportedFeature).
 		unitDottedAssigned := rec(
 			fld("meta", rec(fld("group", lkal.String("work.nayutar")), fld("kind", lkal.String("unit")), fld("name", lkal.String("u1")))),
-			fld("spec", rec(fld("template", rec(fld("image", lkal.String("img:1")))))),
+			fld("spec", rec(fld("containers", rec(fld("main", rec(fld("order", lkal.Int(10)), fld("image", lkal.String("img:1")))))))),
 			fld("status", rec(fld("assignedNode", lkal.String("ip-10-0-0-1.ec2.internal")))),
 		)
 		if _, err := ToKRM("t1", unitDottedAssigned); !errors.Is(err, ErrSentinelMalformed) {
@@ -1787,15 +1832,18 @@ func TestFailClosedRejections(t *testing.T) {
 				name: "zero containers",
 				mode: ModeStrict,
 				krm:  basePod(kfld("containers", KrmArray{})),
-				want: ErrSentinelUnsupportedFeature,
+				want: ErrSentinelMalformed,
 			},
 			{
-				name: "two containers",
+				name: "33 containers",
 				mode: ModeOracleProject,
-				krm: basePod(kfld("containers", KrmArray{
-					kobj(kfld("name", KrmString("c1")), kfld("image", KrmString("img:1"))),
-					kobj(kfld("name", KrmString("c2")), kfld("image", KrmString("img:2"))),
-				})),
+				krm: func() KrmObject {
+					cs := make(KrmArray, 33)
+					for i := range 33 {
+						cs[i] = kobj(kfld("name", KrmString("c-"+strconv.Itoa(i))), kfld("image", KrmString("img:1")))
+					}
+					return basePod(kfld("containers", cs))
+				}(),
 				want: ErrSentinelUnsupportedFeature,
 			},
 			{
@@ -2085,10 +2133,8 @@ func TestFailClosedRejections(t *testing.T) {
 						fld("name", lkal.String("u1")),
 					)),
 					fld("spec", rec(
-						fld("template", rec(
-							fld("image", lkal.String("img:1")),
-							fld("stopGraceMs", lkal.Int(1500)),
-						)),
+						fld("containers", rec(fld("main", rec(fld("order", lkal.Int(10)), fld("image", lkal.String("img:1")))))),
+						fld("stopGraceMs", lkal.Int(1500)),
 					)),
 				),
 				want: ErrSentinelUnsupportedFeature,
@@ -2103,10 +2149,8 @@ func TestFailClosedRejections(t *testing.T) {
 						fld("name", lkal.String("u1")),
 					)),
 					fld("spec", rec(
-						fld("template", rec(
-							fld("image", lkal.String("img:1")),
-							fld("backoffBaseMs", lkal.Int(500)),
-						)),
+						fld("containers", rec(fld("main", rec(fld("order", lkal.Int(10)), fld("image", lkal.String("img:1")))))),
+						fld("backoffBaseMs", lkal.Int(500)),
 					)),
 				),
 				want: ErrSentinelUnsupportedFeature,
@@ -2144,7 +2188,7 @@ func TestFailClosedRejections(t *testing.T) {
 						fld("name", lkal.String("u1")),
 					)),
 					fld("spec", rec(
-						fld("template", rec(fld("image", lkal.String("img:1")))),
+						fld("containers", rec(fld("main", rec(fld("order", lkal.Int(10)), fld("image", lkal.String("img:1")))))),
 						fld("refs", rec(fld("BAD", lkal.Ref{"networkpolicy.net.nayutar", "p1"}))),
 					)),
 				),

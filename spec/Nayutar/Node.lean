@@ -2,21 +2,21 @@ set_option autoImplicit false
 
 namespace Nayutar.Node
 
-/-- Restart policy controlling whether a container unit restarts after its task exits. -/
+/-- Restart policy controlling whether a unit restarts after a container task exits. -/
 inductive RestartPolicy where
   | never
   | onFailure
   | always
   deriving Repr, DecidableEq
 
-/-- Whether a task exiting with `exitCode` restarts under `policy`. -/
+/-- Whether a task exiting with `exitCode` triggers a unit restart under `policy`. -/
 def shouldRestart (policy : RestartPolicy) (exitCode : Nat) : Bool :=
   match policy with
   | .always => true
   | .onFailure => exitCode != 0
   | .never => false
 
-/-- Immutable lifecycle parameters for one container unit in integer milliseconds. -/
+/-- Immutable lifecycle parameters for one multi-container unit in integer milliseconds. -/
 structure Spec where
   restartPolicy : RestartPolicy
   stopGraceMs : Nat
@@ -24,6 +24,7 @@ structure Spec where
   backoffMaxMs : Nat
   backoffResetMs : Nat
   cniCount : Nat
+  containerCount : Nat
   deriving Repr, DecidableEq
 
 /-- Minimum of two natural numbers. -/
@@ -42,7 +43,7 @@ def backoffMs (baseMs maxMs attempt : Nat) : Nat :=
   if baseMs == 0 || maxMs == 0 then 0
   else backoffLoop maxMs attempt (natMin baseMs maxMs)
 
-/-- Lifecycle phase of one container unit. -/
+/-- Lifecycle phase of one unit. -/
 inductive Phase where
   | init
   | starting
@@ -58,89 +59,167 @@ def isTeardownPhase : Phase → Bool
   | .stopping | .rollingBack => true
   | _ => false
 
-/-- External resources currently held (or attempted for CNI) by one unit. -/
-structure Resources where
-  netnsCreated : Bool := false
-  cniAdded : Nat := 0
+/-- Whether `p` is a teardown or backoff phase (`stopping`, `rollingBack`, or `backoff`). -/
+def isTeardownOrBackoff : Phase → Bool
+  | .stopping | .rollingBack | .backoff => true
+  | _ => false
+
+/-- Per-container lifecycle resources and exit observation for one peer slot. -/
+structure ContainerSlot where
   imageReady : Bool := false
   containerCreated : Bool := false
   taskCreated : Bool := false
   taskRunning : Bool := false
   stopSent : Bool := false
   killSent : Bool := false
+  hasExited : Bool := false
+  lastExitCode : Nat := 0
+  stopSentAtMs : Nat := 0
   deriving Repr, DecidableEq
 
-/-- Whether zero external resources are held. -/
-def Resources.empty (r : Resources) : Bool :=
-  !r.netnsCreated &&
-  r.cniAdded == 0 &&
-  !r.imageReady &&
-  !r.containerCreated &&
-  !r.taskCreated &&
-  !r.taskRunning &&
-  !r.stopSent &&
-  !r.killSent
+/-- Whether zero external resources are held by one container slot. -/
+def ContainerSlot.resourcesEmpty (c : ContainerSlot) : Bool :=
+  !c.imageReady &&
+  !c.containerCreated &&
+  !c.taskCreated &&
+  !c.taskRunning &&
+  !c.stopSent &&
+  !c.killSent
 
-/-- Complete pure lifecycle state of one container unit. -/
+/-- Complete pure lifecycle state of one multi-container unit. -/
 structure State where
   phase : Phase := .init
   desiredRunning : Bool := false
-  resources : Resources := {}
+  netnsCreated : Bool := false
+  cniAdded : Nat := 0
+  containers : List ContainerSlot := []
   failed : Bool := false
   cleanupErrors : Nat := 0
   restartCount : Nat := 0
   backoffAttempt : Nat := 0
   hasExited : Bool := false
   lastExitCode : Nat := 0
+  exitRecordedForCycle : Bool := false
   startedAtMs : Nat := 0
-  stopSentAtMs : Nat := 0
   nextStartAtMs : Nat := 0
   deriving Repr, DecidableEq
 
-/-- Initial idle unit state with zero held resources. -/
-def State.init : State := {}
+/-- Initial idle unit state with `containerCount` empty peer container slots. -/
+def initState (containerCount : Nat) : State :=
+  { containers := List.replicate containerCount {} }
+
+/-- Whether zero external resources are held by the unit and all of its container slots. -/
+def resourcesEmpty (s : State) : Bool :=
+  !s.netnsCreated &&
+  s.cniAdded == 0 &&
+  s.containers.all ContainerSlot.resourcesEmpty
+
+/-- Helper for `findFirstIdx`. -/
+def findFirstIdxAux (p : ContainerSlot → Bool) : Nat → List ContainerSlot → Option Nat
+  | _, [] => none
+  | i, c :: rest => if p c then some i else findFirstIdxAux p (i + 1) rest
+
+/-- Smallest index `i` in `cs` whose slot satisfies `p`, if any. -/
+def findFirstIdx (cs : List ContainerSlot) (p : ContainerSlot → Bool) : Option Nat :=
+  findFirstIdxAux p 0 cs
+
+/-- Helper for `findLastIdx`. -/
+def findLastIdxAux (p : ContainerSlot → Bool) : Nat → List ContainerSlot → Option Nat → Option Nat
+  | _, [], best => best
+  | i, c :: rest, best => findLastIdxAux p (i + 1) rest (if p c then some i else best)
+
+/-- Largest index `i` in `cs` whose slot satisfies `p`, if any. -/
+def findLastIdx (cs : List ContainerSlot) (p : ContainerSlot → Bool) : Option Nat :=
+  findLastIdxAux p 0 cs none
+
+/-- Update slot `idx` in `cs` with `f`; out-of-range indices leave `cs` unchanged. -/
+def updateSlot : List ContainerSlot → Nat → (ContainerSlot → ContainerSlot) → List ContainerSlot
+  | [], _, _ => []
+  | c :: rest, 0, f => f c :: rest
+  | c :: rest, idx + 1, f => c :: updateSlot rest idx f
+
+/-- Clear `imageReady` on every slot that does not hold a created container. -/
+def clearUncreatedImages (cs : List ContainerSlot) : List ContainerSlot :=
+  cs.map fun c => if !c.containerCreated then { c with imageReady := false } else c
+
+/-- Decidable resource dependency hierarchy check for one container slot. -/
+def slotHierarchyOk (spec : Spec) (s : State) (c : ContainerSlot) : Bool :=
+  (!c.killSent || c.stopSent) &&
+  (!c.stopSent || c.taskCreated) &&
+  (!c.taskRunning || c.taskCreated) &&
+  (!c.taskCreated || c.containerCreated) &&
+  (!c.containerCreated || c.imageReady) &&
+  (!c.imageReady || (s.netnsCreated && s.cniAdded == spec.cniCount))
 
 /-- Decidable check of the resource dependency hierarchy and phase invariant. -/
 def wellFormed (spec : Spec) (s : State) : Bool :=
-  let r := s.resources
   let hier :=
-    (!r.killSent || r.stopSent) &&
-    (!r.stopSent || r.taskCreated) &&
-    (!r.taskRunning || r.taskCreated) &&
-    (!r.taskCreated || r.containerCreated) &&
-    (!r.containerCreated || r.imageReady) &&
-    (!r.imageReady || (r.netnsCreated && r.cniAdded == spec.cniCount)) &&
-    decide (r.cniAdded ≤ spec.cniCount) &&
-    (r.cniAdded == 0 || r.netnsCreated)
+    decide (spec.containerCount ≥ 1) &&
+    (s.containers.length == spec.containerCount) &&
+    s.containers.all (slotHierarchyOk spec s) &&
+    decide (s.cniAdded ≤ spec.cniCount) &&
+    (s.cniAdded == 0 || s.netnsCreated)
   let phaseOk :=
     match s.phase with
-    | .init | .stopped => r.empty && !s.desiredRunning
-    | .starting => s.desiredRunning && !r.taskRunning && !r.taskCreated
-    | .running => r.taskRunning
-    | .backoff => s.desiredRunning && !r.taskRunning && r.imageReady
-    | .stopping | .rollingBack => !s.desiredRunning && r.netnsCreated
+    | .init =>
+      resourcesEmpty s && !s.desiredRunning &&
+      s.containers.all (fun c => !c.hasExited)
+    | .stopped =>
+      resourcesEmpty s && !s.desiredRunning
+    | .starting =>
+      s.desiredRunning &&
+      s.containers.all (fun c => (!c.taskCreated || c.taskRunning) && !c.hasExited) &&
+      s.containers.any (fun c => !c.taskCreated)
+    | .running =>
+      s.containers.any (fun c => c.taskRunning) &&
+      s.containers.all (fun c =>
+        c.taskCreated && (c.taskRunning || (c.hasExited && c.lastExitCode == 0)))
+    | .backoff =>
+      s.desiredRunning &&
+      s.containers.all (fun c => c.imageReady)
+    | .stopping | .rollingBack =>
+      !s.desiredRunning && s.netnsCreated
   hier && phaseOk
 
-/-- Resource dependency hierarchy invariant for a unit resource stack. -/
-def Hierarchy (spec : Spec) (r : Resources) : Prop :=
-  (r.killSent = true → r.stopSent = true) ∧
-  (r.stopSent = true → r.taskCreated = true) ∧
-  (r.taskRunning = true → r.taskCreated = true) ∧
-  (r.taskCreated = true → r.containerCreated = true) ∧
-  (r.containerCreated = true → r.imageReady = true) ∧
-  (r.imageReady = true → r.netnsCreated = true ∧ r.cniAdded = spec.cniCount) ∧
-  r.cniAdded ≤ spec.cniCount ∧
-  (r.cniAdded > 0 → r.netnsCreated = true)
+/-- Resource dependency hierarchy invariant for one container slot. -/
+def SlotHierarchy (spec : Spec) (s : State) (c : ContainerSlot) : Prop :=
+  (c.killSent = true → c.stopSent = true) ∧
+  (c.stopSent = true → c.taskCreated = true) ∧
+  (c.taskRunning = true → c.taskCreated = true) ∧
+  (c.taskCreated = true → c.containerCreated = true) ∧
+  (c.containerCreated = true → c.imageReady = true) ∧
+  (c.imageReady = true → s.netnsCreated = true ∧ s.cniAdded = spec.cniCount)
+
+/-- Resource dependency hierarchy invariant for the unit and all of its container slots. -/
+def Hierarchy (spec : Spec) (s : State) : Prop :=
+  spec.containerCount ≥ 1 ∧
+  s.containers.length = spec.containerCount ∧
+  (∀ c ∈ s.containers, SlotHierarchy spec s c) ∧
+  s.cniAdded ≤ spec.cniCount ∧
+  (s.cniAdded > 0 → s.netnsCreated = true)
 
 /-- Full well-formedness invariant combining the resource hierarchy and phase constraints. -/
 def WellFormed (spec : Spec) (s : State) : Prop :=
-  Hierarchy spec s.resources ∧
+  Hierarchy spec s ∧
   match s.phase with
-  | .init | .stopped => s.resources.empty = true ∧ s.desiredRunning = false
-  | .starting => s.desiredRunning = true ∧ s.resources.taskRunning = false ∧ s.resources.taskCreated = false
-  | .running => s.resources.taskRunning = true
-  | .backoff => s.desiredRunning = true ∧ s.resources.taskRunning = false ∧ s.resources.imageReady = true
-  | .stopping | .rollingBack => s.desiredRunning = false ∧ s.resources.netnsCreated = true
+  | .init =>
+      resourcesEmpty s = true ∧ s.desiredRunning = false ∧
+      (∀ c ∈ s.containers, c.hasExited = false)
+  | .stopped =>
+      resourcesEmpty s = true ∧ s.desiredRunning = false
+  | .starting =>
+      s.desiredRunning = true ∧
+      (∀ c ∈ s.containers, (c.taskCreated = true → c.taskRunning = true) ∧ c.hasExited = false) ∧
+      (∃ c ∈ s.containers, c.taskCreated = false)
+  | .running =>
+      (∃ c ∈ s.containers, c.taskRunning = true) ∧
+      (∀ c ∈ s.containers, c.taskCreated = true ∧
+        (c.taskRunning = false → c.hasExited = true ∧ c.lastExitCode = 0))
+  | .backoff =>
+      s.desiredRunning = true ∧
+      (∀ c ∈ s.containers, c.imageReady = true)
+  | .stopping | .rollingBack =>
+      s.desiredRunning = false ∧ s.netnsCreated = true
 
 /-- Next external action selected by `nextStep`. -/
 inductive Action where
@@ -148,13 +227,13 @@ inductive Action where
   | wait (waitUntilMs : Nat)
   | createNetns
   | addCNI (cniIndex : Nat)
-  | ensureImage
-  | createContainer
-  | startTask
-  | termTask
-  | killTask
-  | deleteTask
-  | deleteContainer
+  | ensureImage (containerIndex : Nat)
+  | createContainer (containerIndex : Nat)
+  | startTask (containerIndex : Nat)
+  | termTask (containerIndex : Nat)
+  | killTask (containerIndex : Nat)
+  | deleteTask (containerIndex : Nat)
+  | deleteContainer (containerIndex : Nat)
   | delCNI (cniIndex : Nat)
   | removeNetns
   deriving Repr, DecidableEq
@@ -163,44 +242,68 @@ inductive Action where
 def graceElapsed (nowMs sentAtMs graceMs : Nat) : Bool :=
   decide (nowMs ≥ sentAtMs ∧ nowMs - sentAtMs ≥ graceMs)
 
-/-- Stop-task escalation sub-step (`SIGTERM` -> grace wait -> `SIGKILL`). -/
-def stopTaskAction (spec : Spec) (s : State) (nowMs : Nat) : Action :=
-  if !s.resources.stopSent then
-    .termTask
-  else if !s.resources.killSent then
-    if graceElapsed nowMs s.stopSentAtMs spec.stopGraceMs then
-      .killTask
+/-- Stop-task escalation sub-step (`SIGTERM` -> grace wait -> `SIGKILL`) for container `idx`. -/
+def stopTaskAction (spec : Spec) (c : ContainerSlot) (idx nowMs : Nat) : Action :=
+  if !c.stopSent then
+    .termTask idx
+  else if !c.killSent then
+    if graceElapsed nowMs c.stopSentAtMs spec.stopGraceMs then
+      .killTask idx
     else
-      .wait (s.stopSentAtMs + spec.stopGraceMs)
+      .wait (c.stopSentAtMs + spec.stopGraceMs)
   else
     .wait 0
 
 /-- Next external action required for `s` at monotonic timestamp `nowMs`. -/
 def nextStep (spec : Spec) (s : State) (nowMs : Nat) : Action :=
-  let r := s.resources
   match s.phase with
   | .init | .stopped => .none
   | .running => .wait 0
   | .starting =>
-    if !r.netnsCreated then .createNetns
-    else if r.cniAdded < spec.cniCount then .addCNI r.cniAdded
-    else if !r.imageReady then .ensureImage
-    else if !r.containerCreated then .createContainer
-    else if !r.taskCreated then .startTask
-    else .wait 0
+    if !s.netnsCreated then .createNetns
+    else if s.cniAdded < spec.cniCount then .addCNI s.cniAdded
+    else
+      match findFirstIdx s.containers (fun c => !c.imageReady) with
+      | some idx => .ensureImage idx
+      | none =>
+        match findFirstIdx s.containers (fun c => !c.containerCreated) with
+        | some idx => .createContainer idx
+        | none =>
+          match findFirstIdx s.containers (fun c => !c.taskCreated) with
+          | some idx => .startTask idx
+          | none => .wait 0
   | .backoff =>
-    if r.taskRunning then stopTaskAction spec s nowMs
-    else if r.taskCreated then .deleteTask
-    else if r.containerCreated then .deleteContainer
-    else if nowMs < s.nextStartAtMs then .wait s.nextStartAtMs
-    else .createContainer
+    match findLastIdx s.containers (fun c => c.taskRunning) with
+    | some idx =>
+      match s.containers[idx]? with
+      | some c => stopTaskAction spec c idx nowMs
+      | none => .none
+    | none =>
+      match findLastIdx s.containers (fun c => c.taskCreated) with
+      | some idx => .deleteTask idx
+      | none =>
+        match findLastIdx s.containers (fun c => c.containerCreated) with
+        | some idx => .deleteContainer idx
+        | none =>
+          if nowMs < s.nextStartAtMs then .wait s.nextStartAtMs
+          else if s.containers.isEmpty then .none
+          else .createContainer 0
   | .stopping | .rollingBack =>
-    if r.taskRunning then stopTaskAction spec s nowMs
-    else if r.taskCreated then .deleteTask
-    else if r.containerCreated then .deleteContainer
-    else if r.cniAdded > 0 then .delCNI (r.cniAdded - 1)
-    else if r.netnsCreated then .removeNetns
-    else .none
+    match findLastIdx s.containers (fun c => c.taskRunning) with
+    | some idx =>
+      match s.containers[idx]? with
+      | some c => stopTaskAction spec c idx nowMs
+      | none => .none
+    | none =>
+      match findLastIdx s.containers (fun c => c.taskCreated) with
+      | some idx => .deleteTask idx
+      | none =>
+        match findLastIdx s.containers (fun c => c.containerCreated) with
+        | some idx => .deleteContainer idx
+        | none =>
+          if s.cniAdded > 0 then .delCNI (s.cniAdded - 1)
+          else if s.netnsCreated then .removeNetns
+          else .none
 
 /-- Kind of discrete observation fed into `applyEvent`. -/
 inductive EventKind where
@@ -230,20 +333,23 @@ structure Event where
   kind : EventKind
   nowMs : Nat := 0
   cniIndex : Nat := 0
+  containerIndex : Nat := 0
   exitCode : Nat := 0
   ok : Bool := false
   deriving Repr, DecidableEq
 
-/-- Guard for container creation in initial startup or after backoff expires. -/
-def canCreateContainer (spec : Spec) (s : State) (nowMs : Nat) : Bool :=
-  let r := s.resources
-  if !r.netnsCreated || r.cniAdded != spec.cniCount || !r.imageReady ||
-    r.containerCreated || r.taskCreated || r.taskRunning then
+/-- Guard for creating container `idx` in initial startup or after backoff expires. -/
+def canCreateContainer (spec : Spec) (s : State) (idx nowMs : Nat) : Bool :=
+  if !s.netnsCreated || s.cniAdded != spec.cniCount ||
+    !s.containers.all (fun c => c.imageReady && !c.taskCreated && !c.taskRunning) then
+    false
+  else if findFirstIdx s.containers (fun c => !c.containerCreated) != some idx then
     false
   else if s.phase == .starting then
     true
   else
-    s.phase == .backoff && decide (nowMs ≥ s.nextStartAtMs)
+    s.phase == .backoff && idx == 0 && s.containers.all (fun c => !c.containerCreated) &&
+      decide (nowMs ≥ s.nextStartAtMs)
 
 /-- Deterministic single-event transition; invalid or stale events are no-ops. -/
 def applyEvent (spec : Spec) (s : State) (ev : Event) : State :=
@@ -252,158 +358,273 @@ def applyEvent (spec : Spec) (s : State) (ev : Event) : State :=
   else
     match ev.kind with
     | .startRequested =>
-      if s.phase != .init then s
+      if s.phase != .init || spec.containerCount == 0 ||
+        s.containers.length != spec.containerCount then s
       else { s with desiredRunning := true, phase := .starting }
     | .stopRequested =>
       match s.phase with
       | .init =>
         { s with desiredRunning := false, phase := .stopped }
       | .starting =>
-        if s.resources.empty then
+        if resourcesEmpty s then
           { s with desiredRunning := false, phase := .stopped }
         else
-          let r' :=
-            if !s.resources.containerCreated then { s.resources with imageReady := false }
-            else s.resources
-          { s with desiredRunning := false, resources := r', phase := .stopping }
+          { s with
+            desiredRunning := false
+            containers := clearUncreatedImages s.containers
+            phase := .stopping
+          }
       | .running =>
         { s with desiredRunning := false, phase := .stopping }
       | .backoff =>
-        let r' :=
-          if !s.resources.containerCreated then { s.resources with imageReady := false }
-          else s.resources
-        { s with desiredRunning := false, resources := r', phase := .stopping }
+        { s with
+          desiredRunning := false
+          containers := clearUncreatedImages s.containers
+          phase := .stopping
+        }
       | _ => s
     | .netnsCreated =>
-      if s.phase != .starting || !s.resources.empty then s
-      else { s with resources := { s.resources with netnsCreated := true } }
+      if s.phase != .starting || !resourcesEmpty s then s
+      else { s with netnsCreated := true }
     | .netnsCreateFailed =>
-      if s.phase != .starting || !s.resources.empty then s
+      if s.phase != .starting || !resourcesEmpty s then s
       else { s with failed := true, desiredRunning := false, phase := .stopped }
     | .cniAdded =>
-      if s.phase != .starting || !s.resources.netnsCreated || s.resources.imageReady ||
-        s.resources.containerCreated || s.resources.taskCreated || s.resources.taskRunning then s
-      else if decide (s.resources.cniAdded ≥ spec.cniCount) || ev.cniIndex != s.resources.cniAdded then s
-      else { s with resources := { s.resources with cniAdded := s.resources.cniAdded + 1 } }
+      if s.phase != .starting || !s.netnsCreated ||
+        !s.containers.all ContainerSlot.resourcesEmpty then s
+      else if decide (s.cniAdded ≥ spec.cniCount) || ev.cniIndex != s.cniAdded then s
+      else { s with cniAdded := s.cniAdded + 1 }
     | .cniAddFailed =>
-      if s.phase != .starting || !s.resources.netnsCreated || s.resources.imageReady ||
-        s.resources.containerCreated || s.resources.taskCreated || s.resources.taskRunning then s
-      else if decide (s.resources.cniAdded ≥ spec.cniCount) || ev.cniIndex != s.resources.cniAdded then s
+      if s.phase != .starting || !s.netnsCreated ||
+        !s.containers.all ContainerSlot.resourcesEmpty then s
+      else if decide (s.cniAdded ≥ spec.cniCount) || ev.cniIndex != s.cniAdded then s
       else
         { s with
-          resources := { s.resources with cniAdded := s.resources.cniAdded + 1 }
+          cniAdded := s.cniAdded + 1
           failed := true
           desiredRunning := false
           phase := .rollingBack
         }
     | .imageReady =>
-      if s.phase != .starting || !s.resources.netnsCreated || s.resources.cniAdded != spec.cniCount ||
-        s.resources.imageReady || s.resources.containerCreated || s.resources.taskCreated || s.resources.taskRunning then s
-      else { s with resources := { s.resources with imageReady := true } }
-    | .imageFailed =>
-      if s.phase != .starting || !s.resources.netnsCreated || s.resources.cniAdded != spec.cniCount ||
-        s.resources.imageReady || s.resources.containerCreated || s.resources.taskCreated || s.resources.taskRunning then s
-      else { s with failed := true, desiredRunning := false, phase := .rollingBack }
-    | .containerCreated =>
-      if !canCreateContainer spec s ev.nowMs then s
-      else { s with resources := { s.resources with containerCreated := true }, phase := .starting }
-    | .containerCreateFailed =>
-      if !canCreateContainer spec s ev.nowMs then s
+      if s.phase != .starting || !s.netnsCreated || s.cniAdded != spec.cniCount ||
+        !s.containers.all (fun c => !c.containerCreated && !c.taskCreated && !c.taskRunning) then s
+      else if findFirstIdx s.containers (fun c => !c.imageReady) != some ev.containerIndex then s
       else
         { s with
-          resources := { s.resources with imageReady := false }
+          containers := updateSlot s.containers ev.containerIndex (fun c =>
+            { c with imageReady := true })
+        }
+    | .imageFailed =>
+      if s.phase != .starting || !s.netnsCreated || s.cniAdded != spec.cniCount ||
+        !s.containers.all (fun c => !c.containerCreated && !c.taskCreated && !c.taskRunning) then s
+      else if findFirstIdx s.containers (fun c => !c.imageReady) != some ev.containerIndex then s
+      else
+        { s with
+          containers := clearUncreatedImages s.containers
+          failed := true
+          desiredRunning := false
+          phase := .rollingBack
+        }
+    | .containerCreated =>
+      if !canCreateContainer spec s ev.containerIndex ev.nowMs then s
+      else
+        let baseCs :=
+          if s.phase == .backoff then
+            s.containers.map (fun c => { c with hasExited := false, lastExitCode := 0 })
+          else
+            s.containers
+        let cs' := updateSlot baseCs ev.containerIndex (fun c => { c with containerCreated := true })
+        { s with
+          containers := cs'
+          hasExited := if s.phase == .backoff then false else s.hasExited
+          lastExitCode := if s.phase == .backoff then 0 else s.lastExitCode
+          exitRecordedForCycle := if s.phase == .backoff then false else s.exitRecordedForCycle
+          phase := .starting
+        }
+    | .containerCreateFailed =>
+      if !canCreateContainer spec s ev.containerIndex ev.nowMs then s
+      else
+        { s with
+          containers := clearUncreatedImages s.containers
           failed := true
           desiredRunning := false
           phase := .rollingBack
         }
     | .taskStarted =>
-      if s.phase != .starting || !s.resources.containerCreated || s.resources.taskCreated || s.resources.taskRunning then s
+      if s.phase != .starting || !s.containers.all (fun c => c.containerCreated) then s
+      else if findFirstIdx s.containers (fun c => !c.taskCreated) != some ev.containerIndex then s
       else
-        let attempt' := if s.hasExited then s.backoffAttempt + 1 else s.backoffAttempt
-        { s with
-          backoffAttempt := attempt'
-          resources := { s.resources with taskCreated := true, taskRunning := true }
-          startedAtMs := ev.nowMs
-          phase := .running
-        }
-    | .taskStartFailed =>
-      if s.phase != .starting || !s.resources.containerCreated || s.resources.taskCreated || s.resources.taskRunning then s
-      else { s with failed := true, desiredRunning := false, phase := .rollingBack }
-    | .termSent =>
-      if !isTeardownPhase s.phase || !s.resources.taskRunning || s.resources.stopSent then s
-      else { s with resources := { s.resources with stopSent := true }, stopSentAtMs := ev.nowMs }
-    | .killSent =>
-      if !isTeardownPhase s.phase || !s.resources.taskRunning || !s.resources.stopSent || s.resources.killSent then s
-      else if !graceElapsed ev.nowMs s.stopSentAtMs spec.stopGraceMs then s
-      else { s with resources := { s.resources with killSent := true } }
-    | .taskExited =>
-      if !s.resources.taskRunning then s
-      else if s.phase != .running && !isTeardownPhase s.phase then s
-      else
-        let attempt' :=
-          if graceElapsed ev.nowMs s.startedAtMs spec.backoffResetMs then 0
-          else s.backoffAttempt
-        let base :=
-          { s with
-            resources := { s.resources with taskRunning := false }
-            hasExited := true
-            lastExitCode := ev.exitCode
-            backoffAttempt := attempt'
-          }
-        if s.phase == .running then
-          if s.desiredRunning && shouldRestart spec.restartPolicy ev.exitCode then
-            let delay := backoffMs spec.backoffBaseMs spec.backoffMaxMs attempt'
-            { base with
-              nextStartAtMs := ev.nowMs + delay
-              restartCount := s.restartCount + 1
-              phase := .backoff
-            }
+        match s.containers[ev.containerIndex]? with
+        | none => s
+        | some c =>
+          if c.taskRunning then s
           else
-            { base with desiredRunning := false, phase := .stopping }
+            let cs' := updateSlot s.containers ev.containerIndex (fun slot =>
+              { slot with taskCreated := true, taskRunning := true })
+            if cs'.all (fun slot => slot.taskCreated) then
+              let attempt' := if s.restartCount > 0 then s.backoffAttempt + 1 else s.backoffAttempt
+              { s with
+                containers := cs'
+                backoffAttempt := attempt'
+                startedAtMs := ev.nowMs
+                exitRecordedForCycle := false
+                phase := .running
+              }
+            else
+              { s with containers := cs' }
+    | .taskStartFailed =>
+      if s.phase != .starting || !s.containers.all (fun c => c.containerCreated) then s
+      else if findFirstIdx s.containers (fun c => !c.taskCreated) != some ev.containerIndex then s
+      else
+        match s.containers[ev.containerIndex]? with
+        | none => s
+        | some c =>
+          if c.taskRunning then s
+          else { s with failed := true, desiredRunning := false, phase := .rollingBack }
+    | .termSent =>
+      if !isTeardownOrBackoff s.phase then s
+      else if findLastIdx s.containers (fun c => c.taskRunning) != some ev.containerIndex then s
+      else
+        match s.containers[ev.containerIndex]? with
+        | none => s
+        | some c =>
+          if !c.taskRunning || c.stopSent then s
+          else
+            { s with
+              containers := updateSlot s.containers ev.containerIndex (fun slot =>
+                { slot with stopSent := true, stopSentAtMs := ev.nowMs })
+            }
+    | .killSent =>
+      if !isTeardownOrBackoff s.phase then s
+      else if findLastIdx s.containers (fun c => c.taskRunning) != some ev.containerIndex then s
+      else
+        match s.containers[ev.containerIndex]? with
+        | none => s
+        | some c =>
+          if !c.taskRunning || !c.stopSent || c.killSent then s
+          else if !graceElapsed ev.nowMs c.stopSentAtMs spec.stopGraceMs then s
+          else
+            { s with
+              containers := updateSlot s.containers ev.containerIndex (fun slot =>
+                { slot with killSent := true })
+            }
+    | .taskExited =>
+      match s.containers[ev.containerIndex]? with
+      | none => s
+      | some c =>
+        if !c.taskRunning then s
         else
-          base
+          let cs' := updateSlot s.containers ev.containerIndex (fun slot =>
+            { slot with taskRunning := false, hasExited := true, lastExitCode := ev.exitCode })
+          match s.phase with
+          | .starting =>
+            { s with
+              containers := clearUncreatedImages cs'
+              hasExited := true
+              lastExitCode := ev.exitCode
+              exitRecordedForCycle := true
+              failed := true
+              desiredRunning := false
+              phase := .rollingBack
+            }
+          | .running =>
+            if s.desiredRunning && shouldRestart spec.restartPolicy ev.exitCode then
+              let attempt' :=
+                if graceElapsed ev.nowMs s.startedAtMs spec.backoffResetMs then 0
+                else s.backoffAttempt
+              let delay := backoffMs spec.backoffBaseMs spec.backoffMaxMs attempt'
+              { s with
+                containers := cs'
+                hasExited := true
+                lastExitCode := ev.exitCode
+                exitRecordedForCycle := true
+                backoffAttempt := attempt'
+                nextStartAtMs := ev.nowMs + delay
+                restartCount := s.restartCount + 1
+                phase := .backoff
+              }
+            else if ev.exitCode != 0 then
+              { s with
+                containers := cs'
+                hasExited := true
+                lastExitCode := ev.exitCode
+                exitRecordedForCycle := true
+                desiredRunning := false
+                phase := .stopping
+              }
+            else if cs'.any (fun slot => slot.taskRunning) then
+              { s with containers := cs' }
+            else
+              { s with
+                containers := cs'
+                hasExited := true
+                lastExitCode := 0
+                exitRecordedForCycle := true
+                desiredRunning := false
+                phase := .stopping
+              }
+          | .stopping | .rollingBack | .backoff =>
+            if s.exitRecordedForCycle then
+              { s with containers := cs' }
+            else if ev.exitCode != 0 then
+              { s with
+                containers := cs'
+                hasExited := true
+                lastExitCode := ev.exitCode
+                exitRecordedForCycle := true
+              }
+            else
+              { s with
+                containers := cs'
+                hasExited := true
+                lastExitCode := 0
+              }
+          | .init | .stopped => s
     | .taskDeleted =>
-      if s.phase != .backoff && !isTeardownPhase s.phase then s
-      else if s.resources.taskRunning || !s.resources.taskCreated then s
+      if !isTeardownOrBackoff s.phase then s
+      else if s.containers.any (fun c => c.taskRunning) then s
+      else if findLastIdx s.containers (fun c => c.taskCreated) != some ev.containerIndex then s
       else
         { s with
-          resources := { s.resources with taskCreated := false, stopSent := false, killSent := false }
+          containers := updateSlot s.containers ev.containerIndex (fun slot =>
+            { slot with taskCreated := false, stopSent := false, killSent := false })
           cleanupErrors := if ev.ok then s.cleanupErrors else s.cleanupErrors + 1
         }
     | .containerDeleted =>
-      if s.phase != .backoff && !isTeardownPhase s.phase then s
-      else if s.resources.taskRunning || s.resources.taskCreated || !s.resources.containerCreated then s
+      if !isTeardownOrBackoff s.phase then s
+      else if s.containers.any (fun c => c.taskRunning || c.taskCreated) then s
+      else if findLastIdx s.containers (fun c => c.containerCreated) != some ev.containerIndex then s
       else
         { s with
-          resources :=
-            { s.resources with
+          containers := updateSlot s.containers ev.containerIndex (fun slot =>
+            { slot with
               containerCreated := false
-              imageReady := if isTeardownPhase s.phase then false else s.resources.imageReady
-            }
+              imageReady := if isTeardownPhase s.phase then false else slot.imageReady
+            })
           cleanupErrors := if ev.ok then s.cleanupErrors else s.cleanupErrors + 1
         }
     | .cniDeleted =>
       if !isTeardownPhase s.phase then s
-      else if s.resources.taskRunning || s.resources.taskCreated || s.resources.containerCreated ||
-        s.resources.imageReady || s.resources.cniAdded == 0 || ev.cniIndex != s.resources.cniAdded - 1 then s
+      else if !s.containers.all ContainerSlot.resourcesEmpty then s
+      else if s.cniAdded == 0 || ev.cniIndex != s.cniAdded - 1 then s
       else
         { s with
-          resources := { s.resources with cniAdded := s.resources.cniAdded - 1 }
+          cniAdded := s.cniAdded - 1
           cleanupErrors := if ev.ok then s.cleanupErrors else s.cleanupErrors + 1
         }
     | .netnsRemoved =>
       if !isTeardownPhase s.phase then s
-      else if s.resources.taskRunning || s.resources.taskCreated || s.resources.stopSent || s.resources.killSent ||
-        s.resources.containerCreated || s.resources.imageReady || s.resources.cniAdded != 0 || !s.resources.netnsCreated then s
+      else if !s.containers.all ContainerSlot.resourcesEmpty then s
+      else if s.cniAdded != 0 || !s.netnsCreated then s
       else
         { s with
-          resources := { s.resources with netnsCreated := false }
+          netnsCreated := false
           cleanupErrors := if ev.ok then s.cleanupErrors else s.cleanupErrors + 1
           phase := .stopped
         }
 
-/-- Fold a list of events starting from `State.init`. -/
+/-- Fold a list of events starting from `initState spec.containerCount`. -/
 def run (spec : Spec) (evs : List Event) : State :=
-  evs.foldl (applyEvent spec) State.init
+  evs.foldl (applyEvent spec) (initState spec.containerCount)
 
 end Nayutar.Node

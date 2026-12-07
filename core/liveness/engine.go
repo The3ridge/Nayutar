@@ -27,7 +27,7 @@ const (
 	MsgVoteRequest
 	// MsgVote replies to a MsgVoteRequest with the peer's suspicion and liveness verdict.
 	MsgVote
-	// MsgProbeRequest asks a peer aggregator or rack-mate node to probe a target node.
+	// MsgProbeRequest asks a peer aggregator or domain-mate node to probe a target node.
 	MsgProbeRequest
 	// MsgProbeResult reports the outcome of a relayed indirect probe.
 	MsgProbeResult
@@ -139,7 +139,7 @@ func (e *AggregatorEngine) Observed(now int64, rec Record) {
 	e.core.Observed(now, rec.Node, detector.Record{
 		State:     rec.State,
 		Since:     rec.Since,
-		Rack:      rec.Rack,
+		Topology:  slices.Clone(rec.Topology),
 		Evictable: rec.Evictable,
 		ModRev:    int64(rec.ModRev),
 	})

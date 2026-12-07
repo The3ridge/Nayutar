@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
@@ -88,7 +89,7 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 
 		names := []string{"alpha", "beta", "gamma", "delta"}
 		for _, n := range names {
-			if _, err := objs.Create(ctx, refs.Principal{}, workloadCand(n, 2)); err != nil {
+			if _, err := objs.Create(ctx, identity.Principal{}, workloadCand(n, 2)); err != nil {
 				t.Fatalf("Create(%s): %v", n, err)
 			}
 		}
@@ -120,7 +121,7 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 		if len(p1.Items) != 2 || p1.Continue == "" {
 			t.Fatalf("page1 = (%d items, cont=%q)", len(p1.Items), p1.Continue)
 		}
-		if _, err := objs.Create(ctx, refs.Principal{}, workloadCand("epsilon", 1)); err != nil {
+		if _, err := objs.Create(ctx, identity.Principal{}, workloadCand("epsilon", 1)); err != nil {
 			t.Fatalf("Create(epsilon): %v", err)
 		}
 		p2, err := objs.List(ctx, "core", "workload", resource.ListOptions{
@@ -181,7 +182,7 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 				)),
 			)),
 		)
-		created, err := objs.Create(ctx, refs.Principal{}, cand)
+		created, err := objs.Create(ctx, identity.Principal{}, cand)
 		if err != nil {
 			t.Fatalf("Create: %v", err)
 		}
@@ -189,7 +190,7 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 		rev1 := getIntField(meta1, "revision")
 
 		// Patch with meta/revision test + labels with slash key + spec update.
-		patched1, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{
+		patched1, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{
 			{Kind: patch.OpTest, Path: "meta/revision", Value: lkal.Int(rev1)},
 			{Kind: patch.OpSet, Path: "meta/labels", Value: rec(f("app.example.com/name", lkal.String("web")))},
 			{Kind: patch.OpSet, Path: "spec/ratio", Value: lkal.Decimal("1.50")},
@@ -209,7 +210,7 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 		if err != nil {
 			t.Fatal(err)
 		}
-		noop, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{
+		noop, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{
 			{Kind: patch.OpTest, Path: "spec/ratio", Value: lkal.Decimal("1.50")},
 			{Kind: patch.OpSet, Path: "spec/ratio", Value: lkal.Decimal("1.500")},
 		})
@@ -225,7 +226,7 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 		}
 
 		// Deleting spec/replicas re-completes default = 3 (changing 5 -> 3 and bumping generation).
-		afterDelDefault, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{
+		afterDelDefault, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{
 			{Kind: patch.OpDel, Path: "spec/replicas"},
 		})
 		if err != nil {
@@ -242,7 +243,7 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 
 		// Deleting spec/replicas again when already at default 3 is a no-op (no Txn, no gen bump).
 		curBefore, _ = st.CurrentRev(ctx)
-		if _, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{{Kind: patch.OpDel, Path: "spec/replicas"}}); err != nil {
+		if _, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{{Kind: patch.OpDel, Path: "spec/replicas"}}); err != nil {
 			t.Fatalf("Patch(del default replicas noop): %v", err)
 		}
 		if curAfter, _ = st.CurrentRev(ctx); curAfter != curBefore {
@@ -250,7 +251,7 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 		}
 
 		// Deleting parent record spec/probe removes probe without recreating its defaulted child.
-		afterDelProbe, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{
+		afterDelProbe, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{
 			{Kind: patch.OpDel, Path: "spec/probe"},
 		})
 		if err != nil {
@@ -262,7 +263,7 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 		}
 
 		// Atomic ordered-set order swap in one Patch without intermediate duplicate-order collision.
-		afterSwap, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{
+		afterSwap, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{
 			{Kind: patch.OpSet, Path: "spec/plugin/a/order", Value: lkal.Int(20)},
 			{Kind: patch.OpSet, Path: "spec/plugin/b/order", Value: lkal.Int(10)},
 		})
@@ -280,14 +281,14 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 		}
 
 		// Duplicate order after patch completion -> envelope.ErrMalformed.
-		if _, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{
+		if _, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{
 			{Kind: patch.OpSet, Path: "spec/plugin/a/order", Value: lkal.Int(10)},
 		}); !errors.Is(err, envelope.ErrMalformed) {
 			t.Fatalf("Patch(duplicate order) = %v, want envelope.ErrMalformed", err)
 		}
 
 		// Stale revision test -> patch.ErrConflict.
-		if _, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{
+		if _, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{
 			{Kind: patch.OpTest, Path: "meta/revision", Value: lkal.Int(rev1)},
 			{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(9)},
 		}); !errors.Is(err, patch.ErrConflict) {
@@ -352,7 +353,7 @@ func checkObjectsPatchAndList(t *testing.T, newStore func(*testing.T) tenant.Sto
 		}
 
 		// Cross-entrance rejection.
-		if _, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{{Kind: patch.OpDel, Path: "status"}}); !errors.Is(err, patch.ErrForbidden) {
+		if _, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{{Kind: patch.OpDel, Path: "status"}}); !errors.Is(err, patch.ErrForbidden) {
 			t.Fatalf("Patch(del status) = %v, want patch.ErrForbidden", err)
 		}
 		if _, err := objs.PatchStatus(ctx, obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(1)}}); !errors.Is(err, patch.ErrForbidden) {
@@ -546,42 +547,42 @@ func TestObjectsPatchErrorsFencingAndCAS(t *testing.T) {
 	objs := resource.NewObjects(st, cfg)
 
 	obj := keyspace.Object{Group: "core", Kind: "workload", Name: "item"}
-	if _, err := objs.Create(ctx, refs.Principal{}, workloadCand("item", 2)); err != nil {
+	if _, err := objs.Create(ctx, identity.Principal{}, workloadCand("item", 2)); err != nil {
 		t.Fatal(err)
 	}
 
 	// Invalid object -> envelope.ErrMalformed.
 	badObj := keyspace.Object{Group: "core", Kind: "BadKind", Name: "item"}
-	if _, err := objs.Patch(ctx, refs.Principal{}, badObj, nil); !errors.Is(err, envelope.ErrMalformed) {
+	if _, err := objs.Patch(ctx, identity.Principal{}, badObj, nil); !errors.Is(err, envelope.ErrMalformed) {
 		t.Fatalf("Patch(bad obj) = %v, want envelope.ErrMalformed", err)
 	}
 	// Malformed ops -> patch.ErrMalformed.
-	if _, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{{Kind: patch.OpDel, Path: "spec/a", Value: lkal.Int(1)}}); !errors.Is(err, patch.ErrMalformed) {
+	if _, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{{Kind: patch.OpDel, Path: "spec/a", Value: lkal.Int(1)}}); !errors.Is(err, patch.ErrMalformed) {
 		t.Fatalf("Patch(bad ops) = %v, want patch.ErrMalformed", err)
 	}
 	// Invalid LKAL value inside op -> patch.ErrMalformed.
-	if _, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/bad", Value: lkal.List{lkal.Int(1), lkal.String("a")}}}); !errors.Is(err, patch.ErrMalformed) {
+	if _, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/bad", Value: lkal.List{lkal.Int(1), lkal.String("a")}}}); !errors.Is(err, patch.ErrMalformed) {
 		t.Fatalf("Patch(mixed list) = %v, want patch.ErrMalformed", err)
 	}
 	// Unknown kind -> envelope.ErrMalformed.
 	unknownObj := keyspace.Object{Group: "core", Kind: "unknown", Name: "item"}
-	if _, err := objs.Patch(ctx, refs.Principal{}, unknownObj, nil); !errors.Is(err, envelope.ErrMalformed) {
+	if _, err := objs.Patch(ctx, identity.Principal{}, unknownObj, nil); !errors.Is(err, envelope.ErrMalformed) {
 		t.Fatalf("Patch(unknown kind) = %v, want envelope.ErrMalformed", err)
 	}
 	// Missing object -> resource.ErrNotFound.
 	missingObj := keyspace.Object{Group: "core", Kind: "workload", Name: "missing"}
-	if _, err := objs.Patch(ctx, refs.Principal{}, missingObj, nil); !errors.Is(err, resource.ErrNotFound) {
+	if _, err := objs.Patch(ctx, identity.Principal{}, missingObj, nil); !errors.Is(err, resource.ErrNotFound) {
 		t.Fatalf("Patch(missing) = %v, want ErrNotFound", err)
 	}
 	// Missing field for del -> patch.ErrNotFound.
-	if _, err := objs.Patch(ctx, refs.Principal{}, obj, []patch.Op{{Kind: patch.OpDel, Path: "spec/nope"}}); !errors.Is(err, patch.ErrNotFound) {
+	if _, err := objs.Patch(ctx, identity.Principal{}, obj, []patch.Op{{Kind: patch.OpDel, Path: "spec/nope"}}); !errors.Is(err, patch.ErrNotFound) {
 		t.Fatalf("Patch(del missing) = %v, want patch.ErrNotFound", err)
 	}
 
 	// Concurrent modification during CAS -> envelope.ErrConflict.
 	casStore := &conflictOnceStore{Store: st}
 	casObjs := resource.NewObjects(casStore, cfg)
-	if _, err := casObjs.Patch(ctx, refs.Principal{}, obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(8)}}); !errors.Is(err, envelope.ErrConflict) {
+	if _, err := casObjs.Patch(ctx, identity.Principal{}, obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(8)}}); !errors.Is(err, envelope.ErrConflict) {
 		t.Fatalf("Patch(CAS conflict) = %v, want envelope.ErrConflict", err)
 	}
 
@@ -596,7 +597,7 @@ func TestObjectsPatchErrorsFencingAndCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	oldObjs := resource.NewObjects(vOld, cfg)
-	if _, err := oldObjs.Create(ctx, refs.Principal{}, workloadCand("fenced", 1)); err != nil {
+	if _, err := oldObjs.Create(ctx, identity.Principal{}, workloadCand("fenced", 1)); err != nil {
 		t.Fatal(err)
 	}
 	if err := reg.Delete(ctx, "alpha"); err != nil {
@@ -610,11 +611,11 @@ func TestObjectsPatchErrorsFencingAndCAS(t *testing.T) {
 		t.Fatal(err)
 	}
 	newObjs := resource.NewObjects(vNew, cfg)
-	if _, err := newObjs.Create(ctx, refs.Principal{}, workloadCand("fenced", 1)); err != nil {
+	if _, err := newObjs.Create(ctx, identity.Principal{}, workloadCand("fenced", 1)); err != nil {
 		t.Fatal(err)
 	}
 	fencedObj := keyspace.Object{Group: "core", Kind: "workload", Name: "fenced"}
-	if _, err := oldObjs.Patch(ctx, refs.Principal{}, fencedObj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(9)}}); !errors.Is(err, tenant.ErrFenced) {
+	if _, err := oldObjs.Patch(ctx, identity.Principal{}, fencedObj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(9)}}); !errors.Is(err, tenant.ErrFenced) {
 		t.Fatalf("Patch on fenced view = %v, want tenant.ErrFenced", err)
 	}
 	if _, err := oldObjs.PatchStatus(ctx, fencedObj, []patch.Op{{Kind: patch.OpSet, Path: "status/phase", Value: lkal.String("Ready")}}); !errors.Is(err, tenant.ErrFenced) {

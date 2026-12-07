@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
@@ -685,7 +686,6 @@ lkal-schema = "0.2"
 root {
   field "spec" {
     type = .record
-    default {}
     field "replicas" {
       type = .int
       min = 0
@@ -816,9 +816,12 @@ root {
 		t.Fatalf("idempotent Update generation = %d, want 1", getIntField(reMeta, "generation"))
 	}
 
-	// Omitting spec completely also materializes spec default {} and nested defaults.
-	noSpecCand := rec(f("meta", rec(f("kind", lkal.String("workload")), f("name", lkal.String("bare")))))
-	bareCreated, err := objs.Create(ctx, testPrincipal, noSpecCand)
+	// An empty spec record materializes nested scalar defaults.
+	emptySpecCand := rec(
+		f("meta", rec(f("kind", lkal.String("workload")), f("name", lkal.String("bare")))),
+		f("spec", rec()),
+	)
+	bareCreated, err := objs.Create(ctx, testPrincipal, emptySpecCand)
 	if err != nil {
 		t.Fatalf("Create(bare): %v", err)
 	}
@@ -1329,7 +1332,7 @@ root {
 	cfg, _ := testObjectsConfig()
 	cfg.Tenant = "acme"
 	cfg.Authorizer = auth
-	cfg.ScopeResolver = func(p refs.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+	cfg.ScopeResolver = func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 		return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
 	}
 	cfg.Schemas = resource.Schemas{

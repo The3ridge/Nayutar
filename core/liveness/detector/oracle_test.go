@@ -127,11 +127,18 @@ func refRotate(cands []string, node string) []string {
 	return cands
 }
 
-func (r *refCore) rackProbers(node string, now int64) []string {
-	target := r.known[node]
+func refFailureDomain(path []string, depth int) []string {
+	if depth <= 0 || depth >= len(path) {
+		return path
+	}
+	return path[:depth]
+}
+
+func (r *refCore) domainProbers(node string, now int64) []string {
+	targetDomain := refFailureDomain(r.known[node].Topology, r.cfg.FailureDomainDepth)
 	var cands []string
 	for m, rec := range r.known {
-		if m != node && rec.Rack == target.Rack && rec.State == StateReady {
+		if m != node && slices.Equal(refFailureDomain(rec.Topology, r.cfg.FailureDomainDepth), targetDomain) && rec.State == StateReady {
 			if tr := r.tracks[m]; tr != nil && tr.window.Suspect(now) {
 				continue
 			}
@@ -139,17 +146,17 @@ func (r *refCore) rackProbers(node string, now int64) []string {
 		}
 	}
 	cands = refRotate(cands, node)
-	if len(cands) > r.cfg.RackProbers {
-		cands = cands[:r.cfg.RackProbers]
+	if len(cands) > r.cfg.DomainProbers {
+		cands = cands[:r.cfg.DomainProbers]
 	}
 	return cands
 }
 
 func (r *refCore) witnessProbers(node string, now int64) []string {
-	target := r.known[node]
+	targetDomain := refFailureDomain(r.known[node].Topology, r.cfg.FailureDomainDepth)
 	var cands []string
 	for m, rec := range r.known {
-		if m != node && rec.State == StateReady && rec.Rack != target.Rack {
+		if m != node && rec.State == StateReady && !slices.Equal(refFailureDomain(rec.Topology, r.cfg.FailureDomainDepth), targetDomain) {
 			if tr := r.tracks[m]; tr != nil && (!tr.heard || tr.window.Suspect(now)) {
 				continue
 			}
@@ -168,7 +175,7 @@ func (r *refCore) probers(node string, now int64) []prober {
 	for _, p := range r.peerProbers(node) {
 		out = append(out, prober{id: p, isNode: false})
 	}
-	for _, p := range r.rackProbers(node, now) {
+	for _, p := range r.domainProbers(node, now) {
 		out = append(out, prober{id: p, isNode: true})
 	}
 	for _, p := range r.witnessProbers(node, now) {
@@ -196,6 +203,7 @@ func (r *refCore) bump(tr *refTrack, now int64) {
 func (r *refCore) Observed(now int64, node string, rec Record) {
 	now = r.clamp(now)
 	prev, had := r.known[node]
+	rec.Topology = slices.Clone(rec.Topology)
 	r.known[node] = rec
 	tr := r.tracks[node]
 	if tr == nil {
@@ -436,7 +444,14 @@ func TestRandomizedDifferentialOracle(t *testing.T) {
 
 	aggs := []string{"a", "b", "c", "d", "e"}
 	nodes := []string{"n1", "n2", "n3", "n4", "n5", "n6"}
-	racks := []string{"r1", "r2", "r3"}
+	topologies := [][]string{
+		{"z0"},
+		{"z0", "r0"},
+		{"z0", "r0", "nv0"},
+		{"z0", "r0", "nv1"},
+		{"z0", "r1", "nv0"},
+		{"z1", "r0", "nv0"},
+	}
 	states := []State{StatePending, StateReady, StateNotReady}
 
 	for seed := uint64(1); seed <= numSeqs; seed++ {
@@ -484,7 +499,8 @@ func TestRandomizedDifferentialOracle(t *testing.T) {
 			Self:                  "a",
 			Owners:                owners,
 			PeerProbers:           rng.IntN(4),
-			RackProbers:           rng.IntN(3),
+			DomainProbers:         rng.IntN(3),
+			FailureDomainDepth:    rng.IntN(4),
 			WitnessProbers:        witnessProbers,
 			MinFailedProbes:       1 + rng.IntN(3),
 			RoundTimeout:          int64(50 + rng.IntN(300)),
@@ -537,11 +553,11 @@ func TestRandomizedDifferentialOracle(t *testing.T) {
 			case (unownedWitnessBias && step < len(nodes)) || op < 16: // Observed (often changes ModRev or flips states)
 				n := nodes[rng.IntN(len(nodes))]
 				state := states[rng.IntN(len(states))]
-				rack := racks[rng.IntN(len(racks))]
+				topo := topologies[rng.IntN(len(topologies))]
 				if unownedWitnessBias && step < len(nodes) {
 					n = nodes[step]
 					state = StateReady
-					rack = racks[step%len(racks)]
+					topo = topologies[step%len(topologies)]
 				}
 				if rng.IntN(2) == 0 || modRevs[n] == 0 {
 					modRevs[n] = int64(1 + step)
@@ -549,7 +565,7 @@ func TestRandomizedDifferentialOracle(t *testing.T) {
 				rec := Record{
 					State:     state,
 					Since:     int64(rng.IntN(100000)),
-					Rack:      rack,
+					Topology:  slices.Clone(topo),
 					Evictable: rng.IntN(4) == 0,
 					ModRev:    modRevs[n],
 				}

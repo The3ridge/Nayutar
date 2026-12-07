@@ -13,9 +13,9 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/resource"
-	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
 )
@@ -390,7 +390,7 @@ func TestKindSchemaRejectsCIDRs(t *testing.T) {
 		{Key: "name", Value: lkal.String("default")},
 	}}}
 	create := func(spec ...lkal.Field) error {
-		_, err := objs.Create(context.Background(), refs.Principal{Type: "user", ID: "admin"}, lkal.Record{Fields: []lkal.Field{meta, {Key: "spec", Value: lkal.Record{Fields: spec}}}})
+		_, err := objs.Create(context.Background(), identity.Principal{Type: "user", ID: "admin"}, lkal.Record{Fields: []lkal.Field{meta, {Key: "spec", Value: lkal.Record{Fields: spec}}}})
 		return err
 	}
 	if err := create(lkal.Field{Key: "cidrs", Value: lkal.List{lkal.String("0.0.0.0/0")}}); err == nil {

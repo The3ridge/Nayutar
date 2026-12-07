@@ -15,6 +15,7 @@ import (
 	"google.golang.org/grpc/codes"
 	"google.golang.org/grpc/status"
 
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
@@ -110,13 +111,13 @@ func (h *hookedTenantStore) Txn(ctx context.Context, cmps []store.Cmp, ops []sto
 	return h.Store.Txn(ctx, cmps, ops)
 }
 
-func adr0052Config() (resource.Config, refs.Principal, refs.Principal, refs.Principal) {
+func adr0052Config() (resource.Config, identity.Principal, identity.Principal, identity.Principal) {
 	clk := &fixedClock{t: time.Date(2026, 11, 29, 10, 0, 0, 0, time.UTC)}
-	alice := refs.Principal{Type: "User", ID: "alice"}
-	bob := refs.Principal{Type: "User", ID: "bob"}
-	limited := refs.Principal{Type: "ServiceAccount", ID: "limited"}
+	alice := identity.Principal{Type: "User", ID: "alice"}
+	bob := identity.Principal{Type: "User", ID: "bob"}
+	limited := identity.Principal{Type: "ServiceAccount", ID: "limited"}
 
-	resolver := func(p refs.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+	resolver := func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 		switch p {
 		case alice:
 			return "User:alice", ownership.RootScope(ownership.PermAll), nil
@@ -165,7 +166,7 @@ func adrSecretDoc(name string) lkal.Record {
 	)
 }
 
-func seedADR0052Fixture(t *testing.T) (tenant.Store, resource.Config, refs.Principal, keyspace.Object, ownership.Explanation, keyspace.Object) {
+func seedADR0052Fixture(t *testing.T) (tenant.Store, resource.Config, identity.Principal, keyspace.Object, ownership.Explanation, keyspace.Object) {
 	t.Helper()
 	ctx := context.Background()
 	st := memstore.New()
@@ -208,56 +209,56 @@ func seedADR0052Fixture(t *testing.T) (tenant.Store, resource.Config, refs.Princ
 
 type writeEntranceCase struct {
 	name string
-	run  func(ctx context.Context, objs *resource.Objects, alice refs.Principal, obj keyspace.Object, exp ownership.Explanation, corruptObj keyspace.Object) error
+	run  func(ctx context.Context, objs *resource.Objects, alice identity.Principal, obj keyspace.Object, exp ownership.Explanation, corruptObj keyspace.Object) error
 }
 
 func allWriteEntrances() []writeEntranceCase {
 	return []writeEntranceCase{
 		{
 			name: "Create",
-			run: func(ctx context.Context, objs *resource.Objects, alice refs.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, alice identity.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
 				_, err := objs.Create(ctx, alice, adrWorkloadDoc("fresh", 0, f("replicas", lkal.Int(2)), f("secretRef", lkal.Ref{"secret", "db"})))
 				return err
 			},
 		},
 		{
 			name: "Update",
-			run: func(ctx context.Context, objs *resource.Objects, alice refs.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, alice identity.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
 				_, err := objs.Update(ctx, alice, adrWorkloadDoc("web", 0, f("replicas", lkal.Int(4)), f("payload", lkal.String("v2")), f("secretRef", lkal.Ref{"secret", "db"})))
 				return err
 			},
 		},
 		{
 			name: "Patch",
-			run: func(ctx context.Context, objs *resource.Objects, alice refs.Principal, obj keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, alice identity.Principal, obj keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
 				_, err := objs.Patch(ctx, alice, obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(5)}})
 				return err
 			},
 		},
 		{
 			name: "ApplyCreate",
-			run: func(ctx context.Context, objs *resource.Objects, alice refs.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, alice identity.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
 				_, err := objs.Apply(ctx, alice, adrWorkloadDoc("fresh-apply", 0, f("payload", lkal.String("v1"))), resource.ApplyOptions{})
 				return err
 			},
 		},
 		{
 			name: "ApplyExisting",
-			run: func(ctx context.Context, objs *resource.Objects, alice refs.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, alice identity.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
 				_, err := objs.Apply(ctx, alice, adrWorkloadDoc("web", 0, f("payload", lkal.String("v2"))), resource.ApplyOptions{})
 				return err
 			},
 		},
 		{
 			name: "Prune",
-			run: func(ctx context.Context, objs *resource.Objects, alice refs.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, alice identity.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
 				_, err := objs.Prune(ctx, alice, adrWorkloadDoc("web", 0, f("replicas", lkal.Int(2))), resource.ApplyOptions{})
 				return err
 			},
 		},
 		{
 			name: "Adopt",
-			run: func(ctx context.Context, objs *resource.Objects, alice refs.Principal, obj keyspace.Object, exp ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, alice identity.Principal, obj keyspace.Object, exp ownership.Explanation, _ keyspace.Object) error {
 				// Release first in a separate setup? Instead, Adopt on an unowned leaf:
 				// Alice owns payload with OriginCreated; Adopting self-Created leaf transitions OriginCreated -> OriginModified (ownChanged=true).
 				var lf ownership.LeafExplanation
@@ -277,7 +278,7 @@ func allWriteEntrances() []writeEntranceCase {
 		},
 		{
 			name: "Release",
-			run: func(ctx context.Context, objs *resource.Objects, alice refs.Principal, obj keyspace.Object, exp ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, alice identity.Principal, obj keyspace.Object, exp ownership.Explanation, _ keyspace.Object) error {
 				var lf ownership.LeafExplanation
 				for _, l := range exp.Leaves {
 					if l.Path.String() == "spec/payload" {
@@ -295,7 +296,7 @@ func allWriteEntrances() []writeEntranceCase {
 		},
 		{
 			name: "UpdateStatus",
-			run: func(ctx context.Context, objs *resource.Objects, _ refs.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, _ identity.Principal, _ keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
 				statusDoc := rec(
 					f("meta", rec(f("kind", lkal.String("workload")), f("name", lkal.String("web")))),
 					f("status", rec(f("phase", lkal.String("Ready")))),
@@ -306,20 +307,20 @@ func allWriteEntrances() []writeEntranceCase {
 		},
 		{
 			name: "PatchStatus",
-			run: func(ctx context.Context, objs *resource.Objects, _ refs.Principal, obj keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, _ identity.Principal, obj keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
 				_, err := objs.PatchStatus(ctx, obj, []patch.Op{{Kind: patch.OpSet, Path: "status/phase", Value: lkal.String("Ready")}})
 				return err
 			},
 		},
 		{
 			name: "DeleteDelta",
-			run: func(ctx context.Context, objs *resource.Objects, _ refs.Principal, obj keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, _ identity.Principal, obj keyspace.Object, _ ownership.Explanation, _ keyspace.Object) error {
 				return objs.Delete(ctx, obj, 0)
 			},
 		},
 		{
 			name: "DeleteScanBackRefBatch",
-			run: func(ctx context.Context, objs *resource.Objects, _ refs.Principal, _ keyspace.Object, _ ownership.Explanation, corruptObj keyspace.Object) error {
+			run: func(ctx context.Context, objs *resource.Objects, _ identity.Principal, _ keyspace.Object, _ ownership.Explanation, corruptObj keyspace.Object) error {
 				return objs.Delete(ctx, corruptObj, 0)
 			},
 		},
@@ -889,7 +890,7 @@ func checkObjectsADR0052(t *testing.T, newStore func(*testing.T) tenant.Store) {
 		// Versioned Apply and Prune on absent target return CAS conflict even when spec/ownership/refs/options would fail.
 		absentCases := []struct {
 			name      string
-			principal refs.Principal
+			principal identity.Principal
 			doc       lkal.Record
 			opts      resource.ApplyOptions
 		}{
@@ -987,10 +988,10 @@ func checkObjectsADR0052(t *testing.T, newStore func(*testing.T) tenant.Store) {
 
 		// ScopeResolver failure runs before target read -> K401.
 		validVersioned := adrWorkloadDoc("gone", 7, f("payload", lkal.String("v1")))
-		if _, err := objs.Apply(ctx, refs.Principal{}, validVersioned, resource.ApplyOptions{}); !errors.Is(err, ownership.ErrPolicyDenied) {
+		if _, err := objs.Apply(ctx, identity.Principal{}, validVersioned, resource.ApplyOptions{}); !errors.Is(err, ownership.ErrPolicyDenied) {
 			t.Fatalf("Apply(ScopeResolver denied) = %v, want K401", err)
 		}
-		if _, err := objs.Prune(ctx, refs.Principal{}, validVersioned, resource.ApplyOptions{}); !errors.Is(err, ownership.ErrPolicyDenied) {
+		if _, err := objs.Prune(ctx, identity.Principal{}, validVersioned, resource.ApplyOptions{}); !errors.Is(err, ownership.ErrPolicyDenied) {
 			t.Fatalf("Prune(ScopeResolver denied) = %v, want K401", err)
 		}
 
@@ -1073,7 +1074,7 @@ func checkObjectsADR0052(t *testing.T, newStore func(*testing.T) tenant.Store) {
 		// 4. CreateOnly on existing target returns CAS conflict for BOTH same actor and different actor (never overwrites, never ErrExists, never K201).
 		for _, tc := range []struct {
 			name      string
-			principal refs.Principal
+			principal identity.Principal
 		}{
 			{"same_actor", alice},
 			{"different_actor", bob},

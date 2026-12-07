@@ -1,0 +1,71 @@
+@lkal "0.1"
+
+lkal-schema = "0.3"
+id = "nayutar:sys/node-health/0.1"
+version = "0.1.0"
+doc = "Schema for node device/link health and placement cordon records under /sys/node-health/<node>."
+
+def "cordon" {
+  type = .record
+  field "reason" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 256
+    pattern = "[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f][^\\x00-\\x1f\\x7f]*"
+  }
+  field "since" {
+    type = .int
+    required = true
+    min = 0
+    max = 9007199254740991
+  }
+}
+
+def "health-entry" {
+  type = .record
+  field "reason" {
+    type = .string
+    min-length = 1
+    max-length = 256
+    pattern = "[^\\x00-\\x1f\\x7f]*[^\\x00-\\x20\\x7f][^\\x00-\\x1f\\x7f]*"
+  }
+  field "since" {
+    type = .int
+    required = true
+    min = 0
+    max = 9007199254740991
+  }
+  field "state" {
+    type = .enum
+    required = true
+    values = [.healthy, .degraded, .failed]
+  }
+}
+
+root {
+  field "cordon" { use = &def/cordon }
+  field "devices" {
+    type = .map
+    min-entries = 1
+    max-entries = 256
+    key {
+      min-length = 5
+      max-length = 253
+      pattern = "[A-Za-z]([A-Za-z0-9_.-]*[A-Za-z0-9])?/[A-Za-z]([A-Za-z0-9_.-]*[A-Za-z0-9])?=[A-Za-z0-9]([A-Za-z0-9_.:-]*[A-Za-z0-9])?"
+    }
+    value { use = &def/health-entry }
+  }
+  field "links" {
+    type = .map
+    min-entries = 1
+    max-entries = 256
+    key {
+      min-length = 3
+      max-length = 128
+      pattern = "[a-z]([a-z0-9-]{0,29}[a-z0-9])?/[A-Za-z0-9]([A-Za-z0-9_.:-]*[A-Za-z0-9])?"
+    }
+    value { use = &def/health-entry }
+  }
+  at-least-one "section" = ["cordon", "devices", "links"]
+}

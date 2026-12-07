@@ -15,10 +15,10 @@ import (
 	"testing/synctest"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
-	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
 )
@@ -814,7 +814,7 @@ tenants "alpha" {
 		Now:  sim.NewFakeClock(sim.DefaultEpoch).Now,
 		Rand: sim.RandReader(sim.NewDetRand(42)),
 	})
-	principal := refs.Principal{Type: "user", ID: "admin"}
+	principal := identity.Principal{Type: "user", ID: "admin"}
 
 	cand := lkal.Record{Fields: []lkal.Field{
 		{Key: "meta", Value: lkal.Record{Fields: []lkal.Field{

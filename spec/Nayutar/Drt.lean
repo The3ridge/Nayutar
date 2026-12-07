@@ -13,6 +13,7 @@ import Nayutar.Drt.Node
 import Nayutar.Drt.Netpol
 import Nayutar.Drt.Esr
 import Nayutar.Drt.K8sMap
+import Nayutar.Drt.Identity
 
 open Lean
 open Nayutar.Fixture
@@ -127,6 +128,8 @@ def main (args : List String) : IO UInt32 := do
     runSuite Nayutar.Drt.Esr.parseCase Nayutar.Drt.Esr.caseToJson
   | ["k8smap"] =>
     runSuite Nayutar.Drt.K8sMap.parseCase Nayutar.Drt.K8sMap.caseToJson
+  | ["identity"] =>
+    runSuite Nayutar.Drt.Identity.parseCase Nayutar.Drt.Identity.caseToJson
   | _ =>
-    IO.eprintln "usage: nayutar-drt register|store|keyspace|watchcache|liveness|envelope|refs|orderedset|patch|ownership|node|netpol|esr|k8smap"
+    IO.eprintln "usage: nayutar-drt register|store|keyspace|watchcache|liveness|envelope|refs|orderedset|patch|ownership|node|netpol|esr|k8smap|identity"
     return 2

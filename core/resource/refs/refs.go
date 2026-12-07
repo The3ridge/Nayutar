@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 )
 
@@ -555,16 +556,10 @@ func diffObjects(a, b []keyspace.Object) []keyspace.Object {
 	return out
 }
 
-// Principal identifies the caller requesting a reference write.
-type Principal struct {
-	Type string
-	ID   string
-}
-
 // Request describes a single reference authorization query.
 type Request struct {
 	Tenant       string
-	Principal    Principal
+	Principal    identity.Principal
 	Source       keyspace.Object
 	SourcePath   string
 	Target       keyspace.Object

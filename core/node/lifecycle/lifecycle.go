@@ -5,9 +5,13 @@ package lifecycle
 import (
 	"errors"
 	"fmt"
+	"slices"
 )
 
-// RestartPolicy controls whether a unit restarts after its task exits.
+// MaxContainers is the maximum number of peer containers in one unit.
+const MaxContainers = 32
+
+// RestartPolicy controls whether a unit restarts after a task exits.
 type RestartPolicy uint8
 
 const (
@@ -49,9 +53,10 @@ type Spec struct {
 	BackoffMaxMs   int64
 	BackoffResetMs int64
 	CNICount       int
+	ContainerCount int
 }
 
-// Validate checks that s has valid non-negative integer millisecond bounds and restart policy.
+// Validate checks that s has valid non-negative integer millisecond bounds, container count, and restart policy.
 func (s Spec) Validate() error {
 	switch s.RestartPolicy {
 	case RestartNever, RestartOnFailure, RestartAlways:
@@ -72,6 +77,9 @@ func (s Spec) Validate() error {
 	}
 	if s.CNICount < 0 {
 		return errors.New("lifecycle: cni count must be >= 0")
+	}
+	if s.ContainerCount < 1 || s.ContainerCount > MaxContainers {
+		return fmt.Errorf("lifecycle: container count must be in 1..%d", MaxContainers)
 	}
 	return nil
 }
@@ -128,89 +136,143 @@ func (p Phase) String() string {
 	}
 }
 
-// Resources tracks every external resource held (or attempted for CNI) by the unit.
-type Resources struct {
-	NetnsCreated     bool
-	CNIAdded         int
+// ContainerSlot tracks the per-container resources and exit status for one peer container.
+type ContainerSlot struct {
 	ImageReady       bool
 	ContainerCreated bool
 	TaskCreated      bool
 	TaskRunning      bool
 	StopSent         bool
 	KillSent         bool
+	HasExited        bool
+	LastExitCode     uint32
+	StopSentAtMs     int64
 }
 
-// Empty reports whether no resources are currently held.
-func (r Resources) Empty() bool {
-	return !r.NetnsCreated &&
-		r.CNIAdded == 0 &&
-		!r.ImageReady &&
-		!r.ContainerCreated &&
-		!r.TaskCreated &&
-		!r.TaskRunning &&
-		!r.StopSent &&
-		!r.KillSent
+// ResourcesEmpty reports whether no external resources are currently held by this slot.
+func (c ContainerSlot) ResourcesEmpty() bool {
+	return !c.ImageReady &&
+		!c.ContainerCreated &&
+		!c.TaskCreated &&
+		!c.TaskRunning &&
+		!c.StopSent &&
+		!c.KillSent
 }
 
 // State is the complete pure state of one unit's lifecycle.
 type State struct {
-	Phase          Phase
-	DesiredRunning bool
-	Resources      Resources
-	Failed         bool
-	CleanupErrors  int
-	RestartCount   int
-	BackoffAttempt int
-	HasExited      bool
-	LastExitCode   uint32
-	StartedAtMs    int64
-	StopSentAtMs   int64
-	NextStartAtMs  int64
+	Phase                Phase
+	DesiredRunning       bool
+	NetnsCreated         bool
+	CNIAdded             int
+	Containers           []ContainerSlot
+	Failed               bool
+	CleanupErrors        int
+	RestartCount         int
+	BackoffAttempt       int
+	HasExited            bool
+	LastExitCode         uint32
+	ExitRecordedForCycle bool
+	StartedAtMs          int64
+	NextStartAtMs        int64
 }
 
-// InitState returns the initial idle state with zero held resources.
-func InitState() State {
-	return State{Phase: PhaseInit}
+// InitState returns the initial idle state with containerCount empty container slots.
+func InitState(containerCount int) State {
+	if containerCount < 0 {
+		containerCount = 0
+	}
+	return State{
+		Phase:      PhaseInit,
+		Containers: make([]ContainerSlot, containerCount),
+	}
 }
 
-// WellFormed checks the resource dependency hierarchy and phase invariants for st.
+// ResourcesEmpty reports whether zero external resources are held by the unit or any slot.
+func (s State) ResourcesEmpty() bool {
+	if s.NetnsCreated || s.CNIAdded != 0 {
+		return false
+	}
+	return allSlotsResourcesEmpty(s)
+}
+
+// AllCleanExited reports whether every container slot has stopped with exit code 0.
+func (s State) AllCleanExited() bool {
+	if len(s.Containers) == 0 {
+		return false
+	}
+	for _, c := range s.Containers {
+		if c.TaskRunning || !c.HasExited || c.LastExitCode != 0 {
+			return false
+		}
+	}
+	return true
+}
+
+// WellFormed checks the per-slot resource dependency hierarchy and phase invariants for st.
 func WellFormed(spec Spec, st State) bool {
-	r := st.Resources
-	if r.KillSent && !r.StopSent {
+	if spec.ContainerCount < 1 || len(st.Containers) != spec.ContainerCount {
 		return false
 	}
-	if r.StopSent && !r.TaskCreated {
+	if st.CNIAdded < 0 || st.CNIAdded > spec.CNICount {
 		return false
 	}
-	if r.TaskRunning && !r.TaskCreated {
+	if st.CNIAdded > 0 && !st.NetnsCreated {
 		return false
 	}
-	if r.TaskCreated && !r.ContainerCreated {
-		return false
-	}
-	if r.ContainerCreated && !r.ImageReady {
-		return false
-	}
-	if r.ImageReady && (!r.NetnsCreated || r.CNIAdded != spec.CNICount) {
-		return false
-	}
-	if r.CNIAdded < 0 || r.CNIAdded > spec.CNICount {
-		return false
-	}
-	if r.CNIAdded > 0 && !r.NetnsCreated {
-		return false
+	for _, c := range st.Containers {
+		if c.KillSent && !c.StopSent {
+			return false
+		}
+		if c.StopSent && !c.TaskCreated {
+			return false
+		}
+		if c.TaskRunning && !c.TaskCreated {
+			return false
+		}
+		if c.TaskCreated && !c.ContainerCreated {
+			return false
+		}
+		if c.ContainerCreated && !c.ImageReady {
+			return false
+		}
+		if c.ImageReady && (!st.NetnsCreated || st.CNIAdded != spec.CNICount) {
+			return false
+		}
 	}
 	switch st.Phase {
 	case PhaseInit, PhaseStopped:
-		return r.Empty() && !st.DesiredRunning
+		return st.ResourcesEmpty() && !st.DesiredRunning
 	case PhaseStarting:
-		return st.DesiredRunning && !r.TaskRunning && !r.TaskCreated
+		if !st.DesiredRunning || allTasksCreated(st) {
+			return false
+		}
+		for _, c := range st.Containers {
+			if c.StopSent || c.KillSent {
+				return false
+			}
+			if c.TaskCreated && (!c.TaskRunning || c.HasExited) {
+				return false
+			}
+		}
+		return true
 	case PhaseRunning:
-		return r.TaskRunning
+		if !anyTaskRunning(st) {
+			return false
+		}
+		for _, c := range st.Containers {
+			if !c.TaskCreated {
+				return false
+			}
+			if !c.TaskRunning && (!c.HasExited || c.LastExitCode != 0) {
+				return false
+			}
+		}
+		return true
 	case PhaseBackoff:
-		return st.DesiredRunning && !r.TaskRunning && r.ImageReady
+		return st.DesiredRunning && allImagesReady(st)
 	case PhaseStopping, PhaseRollingBack:
-		return !st.DesiredRunning && r.NetnsCreated
+		return !st.DesiredRunning && st.NetnsCreated
 	default:
 		return false
 	}
@@ -270,64 +332,73 @@ func (k ActionKind) String() string {
 
 // Action is the next step selected by NextStep.
 type Action struct {
-	Kind        ActionKind
-	CNIIndex    int
-	WaitUntilMs int64
+	Kind           ActionKind
+	CNIIndex       int
+	ContainerIndex int
+	WaitUntilMs    int64
 }
 
 // NextStep returns the next external action required for st at monotonic timestamp nowMs.
 func NextStep(spec Spec, st State, nowMs int64) Action {
-	r := st.Resources
 	switch st.Phase {
 	case PhaseInit, PhaseStopped:
 		return Action{Kind: ActionNone}
 	case PhaseRunning:
 		return Action{Kind: ActionWait}
 	case PhaseStarting:
-		if !r.NetnsCreated {
+		if !st.NetnsCreated {
 			return Action{Kind: ActionCreateNetns}
 		}
-		if r.CNIAdded < spec.CNICount {
-			return Action{Kind: ActionAddCNI, CNIIndex: r.CNIAdded}
+		if st.CNIAdded < spec.CNICount {
+			return Action{Kind: ActionAddCNI, CNIIndex: st.CNIAdded}
 		}
-		if !r.ImageReady {
-			return Action{Kind: ActionEnsureImage}
+		for i, c := range st.Containers {
+			if !c.ImageReady {
+				return Action{Kind: ActionEnsureImage, ContainerIndex: i}
+			}
 		}
-		if !r.ContainerCreated {
-			return Action{Kind: ActionCreateContainer}
+		for i, c := range st.Containers {
+			if !c.ContainerCreated {
+				return Action{Kind: ActionCreateContainer, ContainerIndex: i}
+			}
 		}
-		if !r.TaskCreated {
-			return Action{Kind: ActionStartTask}
+		for i, c := range st.Containers {
+			if !c.TaskCreated {
+				return Action{Kind: ActionStartTask, ContainerIndex: i}
+			}
 		}
 		return Action{Kind: ActionWait}
 	case PhaseBackoff:
-		if r.TaskRunning {
-			return stopTaskAction(spec, st, nowMs)
+		if idx, ok := highestRunningTask(st); ok {
+			return stopTaskAction(spec, st.Containers[idx], idx, nowMs)
 		}
-		if r.TaskCreated {
-			return Action{Kind: ActionDeleteTask}
+		if idx, ok := highestCreatedTask(st); ok {
+			return Action{Kind: ActionDeleteTask, ContainerIndex: idx}
 		}
-		if r.ContainerCreated {
-			return Action{Kind: ActionDeleteContainer}
+		if idx, ok := highestCreatedContainer(st); ok {
+			return Action{Kind: ActionDeleteContainer, ContainerIndex: idx}
+		}
+		if len(st.Containers) == 0 {
+			return Action{Kind: ActionNone}
 		}
 		if nowMs < st.NextStartAtMs {
 			return Action{Kind: ActionWait, WaitUntilMs: st.NextStartAtMs}
 		}
-		return Action{Kind: ActionCreateContainer}
+		return Action{Kind: ActionCreateContainer, ContainerIndex: 0}
 	case PhaseStopping, PhaseRollingBack:
-		if r.TaskRunning {
-			return stopTaskAction(spec, st, nowMs)
+		if idx, ok := highestRunningTask(st); ok {
+			return stopTaskAction(spec, st.Containers[idx], idx, nowMs)
 		}
-		if r.TaskCreated {
-			return Action{Kind: ActionDeleteTask}
+		if idx, ok := highestCreatedTask(st); ok {
+			return Action{Kind: ActionDeleteTask, ContainerIndex: idx}
 		}
-		if r.ContainerCreated {
-			return Action{Kind: ActionDeleteContainer}
+		if idx, ok := highestCreatedContainer(st); ok {
+			return Action{Kind: ActionDeleteContainer, ContainerIndex: idx}
 		}
-		if r.CNIAdded > 0 {
-			return Action{Kind: ActionDelCNI, CNIIndex: r.CNIAdded - 1}
+		if st.CNIAdded > 0 {
+			return Action{Kind: ActionDelCNI, CNIIndex: st.CNIAdded - 1}
 		}
-		if r.NetnsCreated {
+		if st.NetnsCreated {
 			return Action{Kind: ActionRemoveNetns}
 		}
 		return Action{Kind: ActionNone}
@@ -336,15 +407,15 @@ func NextStep(spec Spec, st State, nowMs int64) Action {
 	}
 }
 
-func stopTaskAction(spec Spec, st State, nowMs int64) Action {
-	if !st.Resources.StopSent {
-		return Action{Kind: ActionTermTask}
+func stopTaskAction(spec Spec, slot ContainerSlot, idx int, nowMs int64) Action {
+	if !slot.StopSent {
+		return Action{Kind: ActionTermTask, ContainerIndex: idx}
 	}
-	if !st.Resources.KillSent {
-		if graceElapsed(nowMs, st.StopSentAtMs, spec.StopGraceMs) {
-			return Action{Kind: ActionKillTask}
+	if !slot.KillSent {
+		if graceElapsed(nowMs, slot.StopSentAtMs, spec.StopGraceMs) {
+			return Action{Kind: ActionKillTask, ContainerIndex: idx}
 		}
-		return Action{Kind: ActionWait, WaitUntilMs: st.StopSentAtMs + spec.StopGraceMs}
+		return Action{Kind: ActionWait, WaitUntilMs: slot.StopSentAtMs + spec.StopGraceMs}
 	}
 	return Action{Kind: ActionWait}
 }
@@ -425,11 +496,12 @@ func (k EventKind) String() string {
 
 // Event is one discrete observation fed into ApplyEvent.
 type Event struct {
-	Kind     EventKind
-	NowMs    int64
-	CNIIndex int
-	ExitCode uint32
-	OK       bool
+	Kind           EventKind
+	NowMs          int64
+	CNIIndex       int
+	ContainerIndex int
+	ExitCode       uint32
+	OK             bool
 }
 
 // ApplyEvent advances st deterministically for ev under spec. Invalid or stale events are no-ops.
@@ -439,7 +511,7 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 	}
 	switch ev.Kind {
 	case EvStartRequested:
-		if st.Phase != PhaseInit {
+		if st.Phase != PhaseInit || spec.ContainerCount < 1 || len(st.Containers) != spec.ContainerCount {
 			return st
 		}
 		st.DesiredRunning = true
@@ -454,13 +526,11 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 			return st
 		case PhaseStarting:
 			st.DesiredRunning = false
-			if st.Resources.Empty() {
+			if st.ResourcesEmpty() {
 				st.Phase = PhaseStopped
 				return st
 			}
-			if !st.Resources.ContainerCreated {
-				st.Resources.ImageReady = false
-			}
+			st.Containers = clearUncreatedImages(st.Containers)
 			st.Phase = PhaseStopping
 			return st
 		case PhaseRunning:
@@ -469,9 +539,7 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 			return st
 		case PhaseBackoff:
 			st.DesiredRunning = false
-			if !st.Resources.ContainerCreated {
-				st.Resources.ImageReady = false
-			}
+			st.Containers = clearUncreatedImages(st.Containers)
 			st.Phase = PhaseStopping
 			return st
 		default:
@@ -479,14 +547,14 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 		}
 
 	case EvNetnsCreated:
-		if st.Phase != PhaseStarting || !st.Resources.Empty() {
+		if st.Phase != PhaseStarting || !st.ResourcesEmpty() {
 			return st
 		}
-		st.Resources.NetnsCreated = true
+		st.NetnsCreated = true
 		return st
 
 	case EvNetnsCreateFailed:
-		if st.Phase != PhaseStarting || !st.Resources.Empty() {
+		if st.Phase != PhaseStarting || !st.ResourcesEmpty() {
 			return st
 		}
 		st.Failed = true
@@ -495,82 +563,105 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 		return st
 
 	case EvCNIAdded:
-		if st.Phase != PhaseStarting || !st.Resources.NetnsCreated || st.Resources.ImageReady ||
-			st.Resources.ContainerCreated || st.Resources.TaskCreated || st.Resources.TaskRunning {
+		if st.Phase != PhaseStarting || !st.NetnsCreated || !allSlotsResourcesEmpty(st) {
 			return st
 		}
-		if st.Resources.CNIAdded >= spec.CNICount || ev.CNIIndex != st.Resources.CNIAdded {
+		if st.CNIAdded >= spec.CNICount || ev.CNIIndex != st.CNIAdded {
 			return st
 		}
-		st.Resources.CNIAdded++
+		st.CNIAdded++
 		return st
 
 	case EvCNIAddFailed:
-		if st.Phase != PhaseStarting || !st.Resources.NetnsCreated || st.Resources.ImageReady ||
-			st.Resources.ContainerCreated || st.Resources.TaskCreated || st.Resources.TaskRunning {
+		if st.Phase != PhaseStarting || !st.NetnsCreated || !allSlotsResourcesEmpty(st) {
 			return st
 		}
-		if st.Resources.CNIAdded >= spec.CNICount || ev.CNIIndex != st.Resources.CNIAdded {
+		if st.CNIAdded >= spec.CNICount || ev.CNIIndex != st.CNIAdded {
 			return st
 		}
 		// Count the attempted step so rollback issues idempotent DEL for it too.
-		st.Resources.CNIAdded++
+		st.CNIAdded++
 		st.Failed = true
 		st.DesiredRunning = false
 		st.Phase = PhaseRollingBack
 		return st
 
 	case EvImageReady:
-		if st.Phase != PhaseStarting || !st.Resources.NetnsCreated || st.Resources.CNIAdded != spec.CNICount ||
-			st.Resources.ImageReady || st.Resources.ContainerCreated || st.Resources.TaskCreated || st.Resources.TaskRunning {
+		if !canEnsureImage(spec, st, ev.ContainerIndex) {
 			return st
 		}
-		st.Resources.ImageReady = true
+		slots := slices.Clone(st.Containers)
+		slots[ev.ContainerIndex].ImageReady = true
+		st.Containers = slots
 		return st
 
 	case EvImageFailed:
-		if st.Phase != PhaseStarting || !st.Resources.NetnsCreated || st.Resources.CNIAdded != spec.CNICount ||
-			st.Resources.ImageReady || st.Resources.ContainerCreated || st.Resources.TaskCreated || st.Resources.TaskRunning {
+		if !canEnsureImage(spec, st, ev.ContainerIndex) {
 			return st
 		}
+		slots := slices.Clone(st.Containers)
+		for i := range slots {
+			slots[i].ImageReady = false
+		}
+		st.Containers = slots
 		st.Failed = true
 		st.DesiredRunning = false
 		st.Phase = PhaseRollingBack
 		return st
 
 	case EvContainerCreated:
-		if !canCreateContainer(spec, st, ev.NowMs) {
+		if !canCreateContainer(spec, st, ev.ContainerIndex, ev.NowMs) {
 			return st
 		}
-		st.Resources.ContainerCreated = true
+		slots := slices.Clone(st.Containers)
+		if st.Phase == PhaseBackoff {
+			for i := range slots {
+				slots[i].HasExited = false
+				slots[i].LastExitCode = 0
+				slots[i].StopSent = false
+				slots[i].KillSent = false
+			}
+			st.HasExited = false
+			st.LastExitCode = 0
+			st.ExitRecordedForCycle = false
+		}
+		slots[ev.ContainerIndex].ContainerCreated = true
+		st.Containers = slots
 		st.Phase = PhaseStarting
 		return st
 
 	case EvContainerCreateFailed:
-		if !canCreateContainer(spec, st, ev.NowMs) {
+		if !canCreateContainer(spec, st, ev.ContainerIndex, ev.NowMs) {
 			return st
 		}
-		st.Resources.ImageReady = false
+		st.Containers = clearUncreatedImages(st.Containers)
 		st.Failed = true
 		st.DesiredRunning = false
 		st.Phase = PhaseRollingBack
 		return st
 
 	case EvTaskStarted:
-		if st.Phase != PhaseStarting || !st.Resources.ContainerCreated || st.Resources.TaskCreated || st.Resources.TaskRunning {
+		if !canStartTask(st, ev.ContainerIndex) {
 			return st
 		}
-		if st.HasExited {
-			st.BackoffAttempt++
+		slots := slices.Clone(st.Containers)
+		slots[ev.ContainerIndex].TaskCreated = true
+		slots[ev.ContainerIndex].TaskRunning = true
+		slots[ev.ContainerIndex].HasExited = false
+		slots[ev.ContainerIndex].LastExitCode = 0
+		st.Containers = slots
+		if ev.ContainerIndex == len(slots)-1 {
+			if st.RestartCount > 0 {
+				st.BackoffAttempt++
+			}
+			st.StartedAtMs = ev.NowMs
+			st.ExitRecordedForCycle = false
+			st.Phase = PhaseRunning
 		}
-		st.Resources.TaskCreated = true
-		st.Resources.TaskRunning = true
-		st.StartedAtMs = ev.NowMs
-		st.Phase = PhaseRunning
 		return st
 
 	case EvTaskStartFailed:
-		if st.Phase != PhaseStarting || !st.Resources.ContainerCreated || st.Resources.TaskCreated || st.Resources.TaskRunning {
+		if !canStartTask(st, ev.ContainerIndex) {
 			return st
 		}
 		st.Failed = true
@@ -579,77 +670,143 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 		return st
 
 	case EvTermSent:
-		if !isTeardownPhase(st.Phase) || !st.Resources.TaskRunning || st.Resources.StopSent {
+		idx := ev.ContainerIndex
+		if !isStoppingOrBackoff(st.Phase) || !validIndex(st, idx) {
 			return st
 		}
-		st.Resources.StopSent = true
-		st.StopSentAtMs = ev.NowMs
+		if !st.Containers[idx].TaskRunning || st.Containers[idx].StopSent || anyTaskRunningAbove(st, idx) {
+			return st
+		}
+		slots := slices.Clone(st.Containers)
+		slots[idx].StopSent = true
+		slots[idx].StopSentAtMs = ev.NowMs
+		st.Containers = slots
 		return st
 
 	case EvKillSent:
-		if !isTeardownPhase(st.Phase) || !st.Resources.TaskRunning || !st.Resources.StopSent || st.Resources.KillSent {
+		idx := ev.ContainerIndex
+		if !isStoppingOrBackoff(st.Phase) || !validIndex(st, idx) {
 			return st
 		}
-		if !graceElapsed(ev.NowMs, st.StopSentAtMs, spec.StopGraceMs) {
+		c := st.Containers[idx]
+		if !c.TaskRunning || !c.StopSent || c.KillSent || anyTaskRunningAbove(st, idx) {
 			return st
 		}
-		st.Resources.KillSent = true
+		if !graceElapsed(ev.NowMs, c.StopSentAtMs, spec.StopGraceMs) {
+			return st
+		}
+		slots := slices.Clone(st.Containers)
+		slots[idx].KillSent = true
+		st.Containers = slots
 		return st
 
 	case EvTaskExited:
-		if !st.Resources.TaskRunning {
+		idx := ev.ContainerIndex
+		if !validIndex(st, idx) || !st.Containers[idx].TaskRunning {
 			return st
 		}
-		if st.Phase != PhaseRunning && !isTeardownPhase(st.Phase) {
+		if st.Phase != PhaseStarting && st.Phase != PhaseRunning && !isStoppingOrBackoff(st.Phase) {
 			return st
 		}
-		st.Resources.TaskRunning = false
-		st.HasExited = true
-		st.LastExitCode = ev.ExitCode
+		slots := slices.Clone(st.Containers)
+		slots[idx].TaskRunning = false
+		slots[idx].HasExited = true
+		slots[idx].LastExitCode = ev.ExitCode
+		st.Containers = slots
 
-		if graceElapsed(ev.NowMs, st.StartedAtMs, spec.BackoffResetMs) {
-			st.BackoffAttempt = 0
-		}
+		switch st.Phase {
+		case PhaseStarting:
+			st.HasExited = true
+			st.LastExitCode = ev.ExitCode
+			st.ExitRecordedForCycle = true
+			st.Failed = true
+			st.DesiredRunning = false
+			st.Phase = PhaseRollingBack
+			return st
 
-		if st.Phase == PhaseRunning {
+		case PhaseRunning:
 			if st.DesiredRunning && ShouldRestart(spec.RestartPolicy, ev.ExitCode) {
+				st.HasExited = true
+				st.LastExitCode = ev.ExitCode
+				st.ExitRecordedForCycle = true
+				if graceElapsed(ev.NowMs, st.StartedAtMs, spec.BackoffResetMs) {
+					st.BackoffAttempt = 0
+				}
 				delay := BackoffMs(spec.BackoffBaseMs, spec.BackoffMaxMs, st.BackoffAttempt)
 				st.NextStartAtMs = ev.NowMs + delay
 				st.RestartCount++
 				st.Phase = PhaseBackoff
-			} else {
+				return st
+			}
+			if ev.ExitCode != 0 {
+				st.HasExited = true
+				st.LastExitCode = ev.ExitCode
+				st.ExitRecordedForCycle = true
 				st.DesiredRunning = false
 				st.Phase = PhaseStopping
+				return st
 			}
+			if anyTaskRunning(st) {
+				return st
+			}
+			st.DesiredRunning = false
+			st.Phase = PhaseStopping
+			if st.AllCleanExited() {
+				st.HasExited = true
+				st.LastExitCode = 0
+				st.ExitRecordedForCycle = true
+			} else if code, ok := firstNonZeroSlotExit(st); ok {
+				st.HasExited = true
+				st.LastExitCode = code
+				st.ExitRecordedForCycle = true
+			} else {
+				st.Failed = true
+			}
+			return st
+
+		default:
+			if !st.ExitRecordedForCycle {
+				st.HasExited = true
+				st.LastExitCode = ev.ExitCode
+				if ev.ExitCode != 0 {
+					st.ExitRecordedForCycle = true
+				}
+			}
+			return st
 		}
-		return st
 
 	case EvTaskDeleted:
-		if st.Phase != PhaseBackoff && !isTeardownPhase(st.Phase) {
+		idx := ev.ContainerIndex
+		if !isStoppingOrBackoff(st.Phase) || !validIndex(st, idx) {
 			return st
 		}
-		if st.Resources.TaskRunning || !st.Resources.TaskCreated {
+		if anyTaskRunning(st) || !st.Containers[idx].TaskCreated || anyTaskCreatedAbove(st, idx) {
 			return st
 		}
-		st.Resources.TaskCreated = false
-		st.Resources.StopSent = false
-		st.Resources.KillSent = false
+		slots := slices.Clone(st.Containers)
+		slots[idx].TaskCreated = false
+		slots[idx].StopSent = false
+		slots[idx].KillSent = false
+		st.Containers = slots
 		if !ev.OK {
 			st.CleanupErrors++
 		}
 		return st
 
 	case EvContainerDeleted:
-		if st.Phase != PhaseBackoff && !isTeardownPhase(st.Phase) {
+		idx := ev.ContainerIndex
+		if !isStoppingOrBackoff(st.Phase) || !validIndex(st, idx) {
 			return st
 		}
-		if st.Resources.TaskRunning || st.Resources.TaskCreated || !st.Resources.ContainerCreated {
+		if anyTaskRunning(st) || anyTaskCreated(st) || !st.Containers[idx].ContainerCreated || anyContainerCreatedAbove(st, idx) {
 			return st
 		}
-		st.Resources.ContainerCreated = false
+		slots := slices.Clone(st.Containers)
+		slots[idx].ContainerCreated = false
 		if isTeardownPhase(st.Phase) {
-			st.Resources.ImageReady = false
+			slots[idx].ImageReady = false
 		}
+		st.Containers = slots
 		if !ev.OK {
 			st.CleanupErrors++
 		}
@@ -659,11 +816,10 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 		if !isTeardownPhase(st.Phase) {
 			return st
 		}
-		if st.Resources.TaskRunning || st.Resources.TaskCreated || st.Resources.ContainerCreated ||
-			st.Resources.ImageReady || st.Resources.CNIAdded <= 0 || ev.CNIIndex != st.Resources.CNIAdded-1 {
+		if !allSlotsResourcesEmpty(st) || st.CNIAdded <= 0 || ev.CNIIndex != st.CNIAdded-1 {
 			return st
 		}
-		st.Resources.CNIAdded--
+		st.CNIAdded--
 		if !ev.OK {
 			st.CleanupErrors++
 		}
@@ -673,11 +829,10 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 		if !isTeardownPhase(st.Phase) {
 			return st
 		}
-		if st.Resources.TaskRunning || st.Resources.TaskCreated || st.Resources.StopSent || st.Resources.KillSent ||
-			st.Resources.ContainerCreated || st.Resources.ImageReady || st.Resources.CNIAdded != 0 || !st.Resources.NetnsCreated {
+		if !allSlotsResourcesEmpty(st) || st.CNIAdded != 0 || !st.NetnsCreated {
 			return st
 		}
-		st.Resources.NetnsCreated = false
+		st.NetnsCreated = false
 		if !ev.OK {
 			st.CleanupErrors++
 		}
@@ -693,14 +848,200 @@ func isTeardownPhase(p Phase) bool {
 	return p == PhaseStopping || p == PhaseRollingBack
 }
 
-func canCreateContainer(spec Spec, st State, nowMs int64) bool {
-	r := st.Resources
-	if !r.NetnsCreated || r.CNIAdded != spec.CNICount || !r.ImageReady ||
-		r.ContainerCreated || r.TaskCreated || r.TaskRunning {
+func isStoppingOrBackoff(p Phase) bool {
+	return p == PhaseStopping || p == PhaseRollingBack || p == PhaseBackoff
+}
+
+func validIndex(st State, idx int) bool {
+	return idx >= 0 && idx < len(st.Containers)
+}
+
+func allSlotsResourcesEmpty(st State) bool {
+	for _, c := range st.Containers {
+		if !c.ResourcesEmpty() {
+			return false
+		}
+	}
+	return true
+}
+
+func allImagesReady(st State) bool {
+	if len(st.Containers) == 0 {
 		return false
+	}
+	for _, c := range st.Containers {
+		if !c.ImageReady {
+			return false
+		}
+	}
+	return true
+}
+
+func allContainersCreated(st State) bool {
+	if len(st.Containers) == 0 {
+		return false
+	}
+	for _, c := range st.Containers {
+		if !c.ContainerCreated {
+			return false
+		}
+	}
+	return true
+}
+
+func allTasksCreated(st State) bool {
+	if len(st.Containers) == 0 {
+		return false
+	}
+	for _, c := range st.Containers {
+		if !c.TaskCreated {
+			return false
+		}
+	}
+	return true
+}
+
+func anyTaskRunning(st State) bool {
+	for _, c := range st.Containers {
+		if c.TaskRunning {
+			return true
+		}
+	}
+	return false
+}
+
+func anyTaskCreated(st State) bool {
+	for _, c := range st.Containers {
+		if c.TaskCreated {
+			return true
+		}
+	}
+	return false
+}
+
+func anyTaskRunningAbove(st State, idx int) bool {
+	for j := idx + 1; j < len(st.Containers); j++ {
+		if st.Containers[j].TaskRunning {
+			return true
+		}
+	}
+	return false
+}
+
+func anyTaskCreatedAbove(st State, idx int) bool {
+	for j := idx + 1; j < len(st.Containers); j++ {
+		if st.Containers[j].TaskCreated {
+			return true
+		}
+	}
+	return false
+}
+
+func anyContainerCreatedAbove(st State, idx int) bool {
+	for j := idx + 1; j < len(st.Containers); j++ {
+		if st.Containers[j].ContainerCreated {
+			return true
+		}
+	}
+	return false
+}
+
+func highestRunningTask(st State) (int, bool) {
+	for i := len(st.Containers) - 1; i >= 0; i-- {
+		if st.Containers[i].TaskRunning {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func highestCreatedTask(st State) (int, bool) {
+	for i := len(st.Containers) - 1; i >= 0; i-- {
+		if st.Containers[i].TaskCreated {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func highestCreatedContainer(st State) (int, bool) {
+	for i := len(st.Containers) - 1; i >= 0; i-- {
+		if st.Containers[i].ContainerCreated {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
+func clearUncreatedImages(slots []ContainerSlot) []ContainerSlot {
+	out := slices.Clone(slots)
+	for i := range out {
+		if !out[i].ContainerCreated {
+			out[i].ImageReady = false
+		}
+	}
+	return out
+}
+
+func firstNonZeroSlotExit(st State) (uint32, bool) {
+	for _, c := range st.Containers {
+		if c.HasExited && c.LastExitCode != 0 {
+			return c.LastExitCode, true
+		}
+	}
+	return 0, false
+}
+
+func canEnsureImage(spec Spec, st State, idx int) bool {
+	if st.Phase != PhaseStarting || !st.NetnsCreated || st.CNIAdded != spec.CNICount || !validIndex(st, idx) {
+		return false
+	}
+	for i, c := range st.Containers {
+		if c.ContainerCreated || c.TaskCreated || c.TaskRunning {
+			return false
+		}
+		if i < idx && !c.ImageReady {
+			return false
+		}
+		if i >= idx && c.ImageReady {
+			return false
+		}
+	}
+	return true
+}
+
+func canCreateContainer(spec Spec, st State, idx int, nowMs int64) bool {
+	if !st.NetnsCreated || st.CNIAdded != spec.CNICount || !validIndex(st, idx) {
+		return false
+	}
+	for i, c := range st.Containers {
+		if !c.ImageReady || c.TaskCreated || c.TaskRunning {
+			return false
+		}
+		if i < idx && !c.ContainerCreated {
+			return false
+		}
+		if i >= idx && c.ContainerCreated {
+			return false
+		}
 	}
 	if st.Phase == PhaseStarting {
 		return true
 	}
-	return st.Phase == PhaseBackoff && nowMs >= st.NextStartAtMs
+	return st.Phase == PhaseBackoff && idx == 0 && nowMs >= st.NextStartAtMs
+}
+
+func canStartTask(st State, idx int) bool {
+	if st.Phase != PhaseStarting || !validIndex(st, idx) || !allContainersCreated(st) {
+		return false
+	}
+	for i, c := range st.Containers {
+		if i < idx && (!c.TaskCreated || !c.TaskRunning || c.HasExited) {
+			return false
+		}
+		if i >= idx && (c.TaskCreated || c.TaskRunning) {
+			return false
+		}
+	}
+	return true
 }

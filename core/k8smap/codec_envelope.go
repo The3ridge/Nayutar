@@ -10,6 +10,7 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
 	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
+	"github.com/Kaikei-e/Nayutar/core/work"
 )
 
 func getLKALField(rec lkal.Record, key string) (lkal.Value, bool) {
@@ -97,6 +98,9 @@ func decodeEnvelope(doc lkal.Record) (envelopeIR, error) {
 	}
 	completed, err := completeKindSchema(rKind, doc)
 	if err != nil {
+		return envelopeIR{}, err
+	}
+	if err := validateKindSchema(rKind, completed); err != nil {
 		return envelopeIR{}, err
 	}
 
@@ -210,12 +214,20 @@ func extractEnvelopeMeta(rKind ResourceKind, metaRec lkal.Record) metaIR {
 func decodeCompletedWorkloadSpec(specRec lkal.Record, recordUnsupported func(*Error)) (workloadSpecIR, error) {
 	rv, _ := getLKALField(specRec, "replicas")
 	tRec, _ := getLKALRecord(specRec, "template")
-	tmpl := extractCompletedTemplate(tRec, true, recordUnsupported)
+	tmpl, err := extractCompletedUnitTemplate(tRec, "spec/template", true, recordUnsupported)
+	if err != nil {
+		return workloadSpecIR{}, err
+	}
 
 	var refList []refIR
-	if refRec, hasRefs := getLKALRecord(specRec, "refs"); hasRefs {
-		var err error
-		refList, err = decodeCompletedRefsMap(refRec, tmpl.env, recordUnsupported)
+	if refRec, hasRefs := getLKALRecord(specRec, "refs"); hasRefs && len(refRec.Fields) > 0 {
+		var env []kvPair
+		if len(tmpl.containers) > 1 {
+			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/refs", Detail: "spec/refs cannot be mapped when multiple containers are present"})
+		} else {
+			env = tmpl.containers[0].env
+		}
+		refList, err = decodeCompletedRefsMap(refRec, env, recordUnsupported)
 		if err != nil {
 			return workloadSpecIR{}, err
 		}
@@ -249,13 +261,20 @@ func decodeCompletedUnitSpec(specRec lkal.Record, recordUnsupported func(*Error)
 		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/owner", Detail: "unit spec/owner cannot synthesize required Kubernetes ownerReferences[].uid"})
 	}
 
-	tRec, _ := getLKALRecord(specRec, "template")
-	tmpl := extractCompletedTemplate(tRec, false, recordUnsupported)
+	tmpl, err := extractCompletedUnitTemplate(specRec, "spec", false, recordUnsupported)
+	if err != nil {
+		return unitSpecIR{}, err
+	}
 
 	var refList []refIR
-	if refRec, hasRefs := getLKALRecord(specRec, "refs"); hasRefs {
-		var err error
-		refList, err = decodeCompletedRefsMap(refRec, tmpl.env, recordUnsupported)
+	if refRec, hasRefs := getLKALRecord(specRec, "refs"); hasRefs && len(refRec.Fields) > 0 {
+		var env []kvPair
+		if len(tmpl.containers) > 1 {
+			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/refs", Detail: "spec/refs cannot be mapped when multiple containers are present"})
+		} else {
+			env = tmpl.containers[0].env
+		}
+		refList, err = decodeCompletedRefsMap(refRec, env, recordUnsupported)
 		if err != nil {
 			return unitSpecIR{}, err
 		}
@@ -272,6 +291,12 @@ func decodeCompletedUnitSpec(specRec lkal.Record, recordUnsupported func(*Error)
 		if epoch != 1 {
 			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/placement/epoch", Detail: "only placement epoch 1 is representable in KRM"})
 		}
+		if _, hasDevices := getLKALField(pRec, "devices"); hasDevices {
+			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/placement/devices", Detail: "placement devices are not representable in KRM"})
+		}
+		if _, hasForTopology := getLKALField(pRec, "forTopology"); hasForTopology {
+			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/placement/forTopology", Detail: "placement forTopology is not representable in KRM"})
+		}
 		placement = &placementIR{node: string(nv.(lkal.String)), epoch: epoch}
 	}
 
@@ -284,63 +309,105 @@ func decodeCompletedUnitSpec(specRec lkal.Record, recordUnsupported func(*Error)
 	}, nil
 }
 
-func extractCompletedTemplate(tRec lkal.Record, requireAlwaysRestart bool, recordUnsupported func(*Error)) templateIR {
-	if bv, ok := getLKALField(tRec, "backoffBaseMs"); ok && int64(bv.(lkal.Int)) != defaultBackoffBaseMs {
-		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/template/backoffBaseMs", Detail: "non-default backoffBaseMs is not representable in KRM"})
+func extractCompletedUnitTemplate(rec lkal.Record, prefix string, requireAlwaysRestart bool, recordUnsupported func(*Error)) (unitTemplateIR, error) {
+	if bv, ok := getLKALField(rec, "backoffBaseMs"); ok && int64(bv.(lkal.Int)) != defaultBackoffBaseMs {
+		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: prefix + "/backoffBaseMs", Detail: "non-default backoffBaseMs is not representable in KRM"})
 	}
-	if bv, ok := getLKALField(tRec, "backoffMaxMs"); ok && int64(bv.(lkal.Int)) != defaultBackoffMaxMs {
-		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/template/backoffMaxMs", Detail: "non-default backoffMaxMs is not representable in KRM"})
+	if bv, ok := getLKALField(rec, "backoffMaxMs"); ok && int64(bv.(lkal.Int)) != defaultBackoffMaxMs {
+		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: prefix + "/backoffMaxMs", Detail: "non-default backoffMaxMs is not representable in KRM"})
 	}
-	if bv, ok := getLKALField(tRec, "backoffResetMs"); ok && int64(bv.(lkal.Int)) != defaultBackoffResetMs {
-		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/template/backoffResetMs", Detail: "non-default backoffResetMs is not representable in KRM"})
+	if bv, ok := getLKALField(rec, "backoffResetMs"); ok && int64(bv.(lkal.Int)) != defaultBackoffResetMs {
+		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: prefix + "/backoffResetMs", Detail: "non-default backoffResetMs is not representable in KRM"})
 	}
 
-	iv, _ := getLKALField(tRec, "image")
-	rv, _ := getLKALField(tRec, "restart")
-	sv, _ := getLKALField(tRec, "stopGraceMs")
+	rcv, _ := getLKALField(rec, "runtimeClass")
+	rv, _ := getLKALField(rec, "restart")
+	sv, _ := getLKALField(rec, "stopGraceMs")
+	runtimeClass := string(rcv.(lkal.String))
 	restart := string(rv.(lkal.Enum))
 	stopGraceMs := int64(sv.(lkal.Int))
 
 	if requireAlwaysRestart && restart != "always" {
 		// Kubernetes v1.37 ValidatePodTemplateSpecForReplicaSet only accepts restartPolicy: Always.
-		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/template/restart", Detail: "Kubernetes ReplicaSet only permits restart = .always"})
+		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: prefix + "/restart", Detail: "Kubernetes ReplicaSet only permits restart = .always"})
 	}
 	if stopGraceMs%1000 != 0 {
-		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/template/stopGraceMs", Detail: "sub-second stopGraceMs is not representable in KRM"})
+		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: prefix + "/stopGraceMs", Detail: "sub-second stopGraceMs is not representable in KRM"})
+	}
+	if _, ok := getLKALField(rec, "deviceTopology"); ok {
+		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: prefix + "/deviceTopology", Detail: "deviceTopology is not representable in KRM"})
+	}
+	if _, ok := getLKALField(rec, "devices"); ok {
+		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: prefix + "/devices", Detail: "devices are not representable in KRM"})
 	}
 
-	out := templateIR{
-		image:       string(iv.(lkal.String)),
-		restart:     restart,
-		stopGraceMs: stopGraceMs,
+	containersPath := prefix + "/containers"
+	cRec, _ := getLKALRecord(rec, "containers")
+	es, err := orderedset.Entries(cRec)
+	if err != nil {
+		return unitTemplateIR{}, &Error{Kind: ErrMalformed, Path: containersPath, Detail: err.Error()}
+	}
+	volSources := make(map[string]string)
+	containers := make([]containerSpecIR, len(es))
+	for i, e := range es {
+		cPath := containersPath + "/" + e.Key
+		wantOrder := orderedset.Step * int64(i+1)
+		if e.Order != wantOrder {
+			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: cPath + "/order", Detail: "container orders must be sequential Step=10"})
+		}
+		containers[i] = extractCompletedContainer(e.Key, cPath, e.Value, volSources, recordUnsupported)
 	}
 
-	if cv, ok := getLKALField(tRec, "command"); ok {
+	return unitTemplateIR{
+		containers:   containers,
+		runtimeClass: runtimeClass,
+		restart:      restart,
+		stopGraceMs:  stopGraceMs,
+	}, nil
+}
+
+func extractCompletedContainer(name, cPath string, rec lkal.Record, volSources map[string]string, recordUnsupported func(*Error)) containerSpecIR {
+	iv, _ := getLKALField(rec, "image")
+	out := containerSpecIR{
+		name:  name,
+		image: string(iv.(lkal.String)),
+	}
+
+	if cv, ok := getLKALField(rec, "command"); ok {
 		out.command = extractLKALStringList(cv.(lkal.List))
 	}
-	if av, ok := getLKALField(tRec, "args"); ok {
+	if av, ok := getLKALField(rec, "args"); ok {
 		out.args = extractLKALStringList(av.(lkal.List))
 	}
-	if eRec, ok := getLKALRecord(tRec, "env"); ok && len(eRec.Fields) > 0 {
+	if eRec, ok := getLKALRecord(rec, "env"); ok && len(eRec.Fields) > 0 {
 		pairs := make([]kvPair, len(eRec.Fields))
 		for i, ef := range eRec.Fields {
 			val := string(ef.Value.(lkal.String))
 			if strings.Contains(val, "$(") {
-				recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "spec/template/env/" + ef.Key, Detail: "env value containing $( has expansion semantics in Kubernetes"})
+				recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: cPath + "/env/" + ef.Key, Detail: "env value containing $( has expansion semantics in Kubernetes"})
 			}
 			pairs[i] = kvPair{key: ef.Key, val: val}
 		}
 		out.env = pairs
 	}
-	if mRec, ok := getLKALRecord(tRec, "mounts"); ok && len(mRec.Fields) > 0 {
+	if mRec, ok := getLKALRecord(rec, "mounts"); ok && len(mRec.Fields) > 0 {
 		mounts := make([]mountIR, len(mRec.Fields))
 		for i, mf := range mRec.Fields {
 			entryRec := mf.Value.(lkal.Record)
-			mounts[i] = extractCompletedMount(mf.Key, entryRec, recordUnsupported)
+			mPath := cPath + "/mounts/" + mf.Key
+			m := extractCompletedMount(mPath, mf.Key, entryRec, recordUnsupported)
+			if prevSrc, exists := volSources[mf.Key]; exists {
+				if prevSrc != m.source {
+					recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: mPath + "/source", Detail: "shared mount key has conflicting source paths across containers"})
+				}
+			} else {
+				volSources[mf.Key] = m.source
+			}
+			mounts[i] = m
 		}
 		out.mounts = mounts
 	}
-	if wv, ok := getLKALField(tRec, "workingDir"); ok {
+	if wv, ok := getLKALField(rec, "workingDir"); ok {
 		out.workingDir = string(wv.(lkal.String))
 		out.hasWorkingDir = true
 	}
@@ -348,8 +415,7 @@ func extractCompletedTemplate(tRec lkal.Record, requireAlwaysRestart bool, recor
 	return out
 }
 
-func extractCompletedMount(key string, rec lkal.Record, recordUnsupported func(*Error)) mountIR {
-	path := "spec/template/mounts/" + key
+func extractCompletedMount(path, key string, rec lkal.Record, recordUnsupported func(*Error)) mountIR {
 	sv, _ := getLKALField(rec, "source")
 	dv, _ := getLKALField(rec, "destination")
 	if tv, ok := getLKALField(rec, "type"); ok && string(tv.(lkal.String)) != defaultMountType {
@@ -418,7 +484,7 @@ func decodeCompletedRefsMap(refRec lkal.Record, env []kvPair, recordUnsupported 
 					return nil, &Error{Kind: ErrMalformed, Path: "spec/refs/" + f.Key, Detail: "invalid referenced data key"}
 				}
 				if _, dup := envKeys[f.Key]; dup {
-					return nil, &Error{Kind: ErrMalformed, Path: "spec/refs/" + f.Key, Detail: "leaf ref key collides with spec/template/env key"}
+					return nil, &Error{Kind: ErrMalformed, Path: "spec/refs/" + f.Key, Detail: "leaf ref key collides with container env key"}
 				}
 				entry.dataKey = parsed.Leaf[2]
 				entry.hasDataKey = true
@@ -543,6 +609,18 @@ func decodeCompletedWorkloadStatus(stRec lkal.Record, recordUnsupported func(*Er
 	return out
 }
 
+func allContainersZeroExited(cs []containerStatusIR) bool {
+	if len(cs) == 0 {
+		return false
+	}
+	for _, c := range cs {
+		if c.state != "exited" || !c.hasLastExit || c.lastExitCode != 0 {
+			return false
+		}
+	}
+	return true
+}
+
 func decodeCompletedUnitStatus(stRec lkal.Record, recordUnsupported func(*Error)) unitStatusIR {
 	var out unitStatusIR
 	if ov, ok := getLKALField(stRec, "observedGeneration"); ok {
@@ -571,6 +649,49 @@ func decodeCompletedUnitStatus(stRec lkal.Record, recordUnsupported func(*Error)
 	if lv, ok := getLKALField(stRec, "lastExitCode"); ok {
 		out.lastExitCode = int64(lv.(lkal.Int))
 		out.hasLastExit = true
+	}
+	if cRec, ok := getLKALRecord(stRec, "containers"); ok && len(cRec.Fields) > 0 {
+		if len(cRec.Fields) > work.MaxContainers {
+			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "status/containers", Detail: "status/containers exceeds 32 containers"})
+		}
+		csList := make([]containerStatusIR, len(cRec.Fields))
+		for i, cf := range cRec.Fields {
+			entryRec := cf.Value.(lkal.Record)
+			sv, _ := getLKALField(entryRec, "state")
+			cs := containerStatusIR{
+				name:  cf.Key,
+				state: string(sv.(lkal.Enum)),
+			}
+			if lv, ok := getLKALField(entryRec, "lastExitCode"); ok {
+				cs.lastExitCode = int64(lv.(lkal.Int))
+				cs.hasLastExit = true
+			}
+			if cs.state == "exited" && !cs.hasLastExit {
+				recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "status/containers/" + cf.Key, Detail: "exited container status without lastExitCode cannot be represented in KRM"})
+			}
+			csList[i] = cs
+		}
+		out.containers = csList
+	}
+
+	switch len(out.containers) {
+	case 0:
+		if out.hasRestart {
+			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "status/restartCount", Detail: "unit status/restartCount requires status/containers in KRM"})
+		}
+		if out.hasLastExit {
+			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "status/lastExitCode", Detail: "unit status/lastExitCode requires status/containers in KRM"})
+		}
+	case 1:
+		c := out.containers[0]
+		if out.hasLastExit != c.hasLastExit || (out.hasLastExit && out.lastExitCode != c.lastExitCode) {
+			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "status/lastExitCode", Detail: "unit status/lastExitCode must match single container status lastExitCode"})
+		}
+	default:
+		allZeroExited := out.hasPhase && out.phase == "succeeded" && allContainersZeroExited(out.containers)
+		if out.hasLastExit != allZeroExited || (out.hasLastExit && out.lastExitCode != 0) {
+			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: "status/lastExitCode", Detail: "multi-container unit status/lastExitCode is only representable as 0 when phase is .succeeded and all containers exited with 0"})
+		}
 	}
 	return out
 }
@@ -614,7 +735,7 @@ func hasWorkloadStatusData(st workloadStatusIR) bool {
 }
 
 func hasUnitStatusData(st unitStatusIR) bool {
-	return st.hasObsGen || len(st.conditions) > 0 || st.hasPhase || st.hasRestart || st.hasLastExit
+	return st.hasObsGen || len(st.conditions) > 0 || st.hasPhase || st.hasRestart || st.hasLastExit || len(st.containers) > 0
 }
 
 // encodeEnvelope renders ir as a deterministic LKAL envelope with sorted record fields
@@ -690,45 +811,62 @@ func encodeStringListLKAL(xs []string) lkal.List {
 	return out
 }
 
-func encodeEnvelopeTemplate(t templateIR) lkal.Record {
-	// args < command < env < image < mounts < restart < stopGraceMs < workingDir
-	fields := make([]lkal.Field, 0, 8)
-	if len(t.args) > 0 {
-		fields = append(fields, lkal.Field{Key: "args", Value: encodeStringListLKAL(t.args)})
-	}
-	if len(t.command) > 0 {
-		fields = append(fields, lkal.Field{Key: "command", Value: encodeStringListLKAL(t.command)})
-	}
-	if len(t.env) > 0 {
-		fields = append(fields, lkal.Field{Key: "env", Value: encodeKVRecord(t.env)})
-	}
-	fields = append(fields, lkal.Field{Key: "image", Value: lkal.String(t.image)})
-	if len(t.mounts) > 0 {
-		sorted := slices.Clone(t.mounts)
-		slices.SortFunc(sorted, func(a, b mountIR) int {
-			return strings.Compare(a.key, b.key)
-		})
-		mFields := make([]lkal.Field, len(sorted))
-		for i, m := range sorted {
-			// destination < options < source
-			ef := make([]lkal.Field, 0, 3)
-			ef = append(ef, lkal.Field{Key: "destination", Value: lkal.String(m.destination)})
-			if m.readOnly {
-				ef = append(ef, lkal.Field{Key: "options", Value: lkal.List{lkal.String("ro")}})
-			}
-			ef = append(ef, lkal.Field{Key: "source", Value: lkal.String(m.source)})
-			mFields[i] = lkal.Field{Key: m.key, Value: lkal.Record{Fields: ef}}
+func encodeEnvelopeContainers(containers []containerSpecIR) lkal.Record {
+	keyed := make([]lkal.Record, len(containers))
+	for i, c := range containers {
+		// args < command < env < image < mounts < name < workingDir
+		fields := make([]lkal.Field, 0, 7)
+		if len(c.args) > 0 {
+			fields = append(fields, lkal.Field{Key: "args", Value: encodeStringListLKAL(c.args)})
 		}
-		fields = append(fields, lkal.Field{Key: "mounts", Value: lkal.Record{Fields: mFields}})
+		if len(c.command) > 0 {
+			fields = append(fields, lkal.Field{Key: "command", Value: encodeStringListLKAL(c.command)})
+		}
+		if len(c.env) > 0 {
+			fields = append(fields, lkal.Field{Key: "env", Value: encodeKVRecord(c.env)})
+		}
+		fields = append(fields, lkal.Field{Key: "image", Value: lkal.String(c.image)})
+		if len(c.mounts) > 0 {
+			sorted := slices.Clone(c.mounts)
+			slices.SortFunc(sorted, func(a, b mountIR) int {
+				return strings.Compare(a.key, b.key)
+			})
+			mFields := make([]lkal.Field, len(sorted))
+			for j, m := range sorted {
+				// destination < options < source
+				ef := make([]lkal.Field, 0, 3)
+				ef = append(ef, lkal.Field{Key: "destination", Value: lkal.String(m.destination)})
+				if m.readOnly {
+					ef = append(ef, lkal.Field{Key: "options", Value: lkal.List{lkal.String("ro")}})
+				}
+				ef = append(ef, lkal.Field{Key: "source", Value: lkal.String(m.source)})
+				mFields[j] = lkal.Field{Key: m.key, Value: lkal.Record{Fields: ef}}
+			}
+			fields = append(fields, lkal.Field{Key: "mounts", Value: lkal.Record{Fields: mFields}})
+		}
+		fields = append(fields, lkal.Field{Key: "name", Value: lkal.String(c.name)})
+		if c.hasWorkingDir {
+			fields = append(fields, lkal.Field{Key: "workingDir", Value: lkal.String(c.workingDir)})
+		}
+		keyed[i] = lkal.Record{Fields: fields}
 	}
-	fields = append(fields,
-		lkal.Field{Key: "restart", Value: lkal.Enum(t.restart)},
-		lkal.Field{Key: "stopGraceMs", Value: lkal.Int(t.stopGraceMs)},
-	)
-	if t.hasWorkingDir {
-		fields = append(fields, lkal.Field{Key: "workingDir", Value: lkal.String(t.workingDir)})
+	containersRec, err := orderedset.FromKeyedSlice(keyed, "name")
+	if err != nil {
+		panic("k8smap: internal error building containers orderedset: " + err.Error())
 	}
-	return lkal.Record{Fields: fields}
+	return containersRec
+}
+
+func encodeEnvelopeUnitTemplate(t unitTemplateIR) lkal.Record {
+	// containers < restart < runtimeClass < stopGraceMs
+	return lkal.Record{
+		Fields: []lkal.Field{
+			{Key: "containers", Value: encodeEnvelopeContainers(t.containers)},
+			{Key: "restart", Value: lkal.Enum(t.restart)},
+			{Key: "runtimeClass", Value: lkal.String(t.runtimeClass)},
+			{Key: "stopGraceMs", Value: lkal.Int(t.stopGraceMs)},
+		},
+	}
 }
 
 func encodeEnvelopeRefsMap(refList []refIR) lkal.Record {
@@ -757,14 +895,15 @@ func encodeWorkloadSpec(s workloadSpecIR) lkal.Record {
 	}
 	fields = append(fields,
 		lkal.Field{Key: "replicas", Value: lkal.Int(s.replicas)},
-		lkal.Field{Key: "template", Value: encodeEnvelopeTemplate(s.template)},
+		lkal.Field{Key: "template", Value: encodeEnvelopeUnitTemplate(s.template)},
 	)
 	return lkal.Record{Fields: fields}
 }
 
 func encodeUnitSpec(s unitSpecIR) lkal.Record {
-	// owner < placement < refs < template
-	fields := make([]lkal.Field, 0, 4)
+	// containers < owner < placement < refs < restart < runtimeClass < stopGraceMs
+	fields := make([]lkal.Field, 0, 7)
+	fields = append(fields, lkal.Field{Key: "containers", Value: encodeEnvelopeContainers(s.template.containers)})
 	if s.hasOwner {
 		fields = append(fields, lkal.Field{Key: "owner", Value: lkal.Ref{"workload.work.nayutar", s.owner}})
 	}
@@ -779,7 +918,11 @@ func encodeUnitSpec(s unitSpecIR) lkal.Record {
 	if len(s.refs) > 0 {
 		fields = append(fields, lkal.Field{Key: "refs", Value: encodeEnvelopeRefsMap(s.refs)})
 	}
-	fields = append(fields, lkal.Field{Key: "template", Value: encodeEnvelopeTemplate(s.template)})
+	fields = append(fields,
+		lkal.Field{Key: "restart", Value: lkal.Enum(s.template.restart)},
+		lkal.Field{Key: "runtimeClass", Value: lkal.String(s.template.runtimeClass)},
+		lkal.Field{Key: "stopGraceMs", Value: lkal.Int(s.template.stopGraceMs)},
+	)
 	return lkal.Record{Fields: fields}
 }
 
@@ -857,11 +1000,32 @@ func encodeWorkloadStatus(s workloadStatusIR) lkal.Record {
 	return lkal.Record{Fields: fields}
 }
 
+func encodeEnvelopeContainerStatuses(cs []containerStatusIR) lkal.Record {
+	sorted := slices.Clone(cs)
+	slices.SortFunc(sorted, func(a, b containerStatusIR) int {
+		return strings.Compare(a.name, b.name)
+	})
+	fields := make([]lkal.Field, len(sorted))
+	for i, c := range sorted {
+		// lastExitCode < state
+		cf := make([]lkal.Field, 0, 2)
+		if c.hasLastExit {
+			cf = append(cf, lkal.Field{Key: "lastExitCode", Value: lkal.Int(c.lastExitCode)})
+		}
+		cf = append(cf, lkal.Field{Key: "state", Value: lkal.Enum(c.state)})
+		fields[i] = lkal.Field{Key: c.name, Value: lkal.Record{Fields: cf}}
+	}
+	return lkal.Record{Fields: fields}
+}
+
 func encodeUnitStatus(s unitStatusIR) lkal.Record {
-	// condition < lastExitCode < observedGeneration < phase < restartCount
-	fields := make([]lkal.Field, 0, 5)
+	// condition < containers < lastExitCode < observedGeneration < phase < restartCount
+	fields := make([]lkal.Field, 0, 6)
 	if len(s.conditions) > 0 {
 		fields = append(fields, lkal.Field{Key: "condition", Value: encodeEnvelopeConditions(s.conditions)})
+	}
+	if len(s.containers) > 0 {
+		fields = append(fields, lkal.Field{Key: "containers", Value: encodeEnvelopeContainerStatuses(s.containers)})
 	}
 	if s.hasLastExit {
 		fields = append(fields, lkal.Field{Key: "lastExitCode", Value: lkal.Int(s.lastExitCode)})

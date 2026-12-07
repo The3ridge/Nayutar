@@ -25,7 +25,7 @@ const (
 	defaultSelfSuspectMin  = 3
 	defaultOwners          = 3
 	defaultPeerProbers     = 2
-	defaultRackProbers     = 2
+	defaultDomainProbers   = 2
 	defaultWitnessProbers  = 3
 	defaultMinFailedProbes = 2
 	defaultReadyHeartbeats = 3
@@ -47,7 +47,7 @@ const (
 type Record struct {
 	State     State
 	Since     int64
-	Rack      string
+	Topology  []string
 	Evictable bool
 	ModRev    int64
 }
@@ -57,7 +57,8 @@ type Config struct {
 	Self                  string
 	Owners                int
 	PeerProbers           int
-	RackProbers           int
+	DomainProbers         int
+	FailureDomainDepth    int
 	WitnessProbers        int
 	MinFailedProbes       int
 	RoundTimeout          int64
@@ -79,7 +80,7 @@ func DefaultConfig(self string, ranked func(node string) []string) Config {
 		Self:                  self,
 		Owners:                defaultOwners,
 		PeerProbers:           defaultPeerProbers,
-		RackProbers:           defaultRackProbers,
+		DomainProbers:         defaultDomainProbers,
 		WitnessProbers:        defaultWitnessProbers,
 		MinFailedProbes:       defaultMinFailedProbes,
 		RoundTimeout:          defaultRoundTimeoutMS,
@@ -106,8 +107,11 @@ func (c Config) Validate() error {
 	if c.PeerProbers < 0 {
 		return errors.New("detector: peer probers must be >= 0")
 	}
-	if c.RackProbers < 0 {
-		return errors.New("detector: rack probers must be >= 0")
+	if c.DomainProbers < 0 {
+		return errors.New("detector: domain probers must be >= 0")
+	}
+	if c.FailureDomainDepth < 0 {
+		return errors.New("detector: failure domain depth must be >= 0")
 	}
 	if c.WitnessProbers < 0 {
 		return errors.New("detector: witness probers must be >= 0")
@@ -350,14 +354,21 @@ func rotateCandidates(cands []string, node string) []string {
 	return rotated
 }
 
-func (c *Core) rackProbers(node string, now int64) []string {
-	if c.cfg.RackProbers == 0 {
+func failureDomain(path []string, depth int) []string {
+	if depth <= 0 || depth >= len(path) {
+		return path
+	}
+	return path[:depth]
+}
+
+func (c *Core) domainProbers(node string, now int64) []string {
+	if c.cfg.DomainProbers == 0 {
 		return nil
 	}
-	nodeRack := c.known[node].Rack
+	targetDomain := failureDomain(c.known[node].Topology, c.cfg.FailureDomainDepth)
 	var cands []string
 	for m, rec := range c.known {
-		if m == node || rec.Rack != nodeRack || rec.State != StateReady {
+		if m == node || rec.State != StateReady || !slices.Equal(failureDomain(rec.Topology, c.cfg.FailureDomainDepth), targetDomain) {
 			continue
 		}
 		if tr, tracked := c.tracks[m]; tracked && tr.window.Suspect(now) {
@@ -366,8 +377,8 @@ func (c *Core) rackProbers(node string, now int64) []string {
 		cands = append(cands, m)
 	}
 	cands = rotateCandidates(cands, node)
-	if len(cands) > c.cfg.RackProbers {
-		cands = cands[:c.cfg.RackProbers]
+	if len(cands) > c.cfg.DomainProbers {
+		cands = cands[:c.cfg.DomainProbers]
 	}
 	return cands
 }
@@ -376,10 +387,10 @@ func (c *Core) witnessProbers(node string, now int64) []string {
 	if c.cfg.WitnessProbers == 0 {
 		return nil
 	}
-	nodeRack := c.known[node].Rack
+	targetDomain := failureDomain(c.known[node].Topology, c.cfg.FailureDomainDepth)
 	var cands []string
 	for m, rec := range c.known {
-		if m == node || rec.Rack == nodeRack || rec.State != StateReady {
+		if m == node || rec.State != StateReady || slices.Equal(failureDomain(rec.Topology, c.cfg.FailureDomainDepth), targetDomain) {
 			continue
 		}
 		if tr, tracked := c.tracks[m]; tracked && (!tr.heard || tr.window.Suspect(now)) {
@@ -396,13 +407,13 @@ func (c *Core) witnessProbers(node string, now int64) []string {
 
 func (c *Core) probersFrom(node string, now int64, ranked, owners, voters []string) []prober {
 	peers := c.peerProbersFrom(ranked, owners, voters)
-	racks := c.rackProbers(node, now)
+	domains := c.domainProbers(node, now)
 	witnesses := c.witnessProbers(node, now)
-	out := make([]prober, 0, len(peers)+len(racks)+len(witnesses))
+	out := make([]prober, 0, len(peers)+len(domains)+len(witnesses))
 	for _, id := range peers {
 		out = append(out, prober{id: id, isNode: false})
 	}
-	for _, id := range racks {
+	for _, id := range domains {
 		out = append(out, prober{id: id, isNode: true})
 	}
 	for _, id := range witnesses {
@@ -425,6 +436,7 @@ func (c *Core) bump(tr *track, now int64) {
 func (c *Core) Observed(now int64, node string, rec Record) {
 	now = c.clampNow(now)
 	prev, had := c.known[node]
+	rec.Topology = slices.Clone(rec.Topology)
 	c.known[node] = rec
 
 	tr, tracked := c.tracks[node]

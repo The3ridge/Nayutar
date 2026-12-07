@@ -19,6 +19,7 @@ import (
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
+	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/work"
 )
@@ -33,20 +34,35 @@ const (
 	defaultS30Gateway = "10.209.0.1"
 )
 
-type lkNodeSummary struct {
-	Unit     string
-	Phase    lifecycle.Phase
-	Restarts int
+type lkNodeContainerSummary struct {
+	Name     string
 	Exited   bool
 	ExitCode uint32
 }
 
+type lkNodeSummary struct {
+	Unit       string
+	Phase      lifecycle.Phase
+	Restarts   int
+	Exited     bool
+	ExitCode   uint32
+	Containers []lkNodeContainerSummary
+}
+
 func (s lkNodeSummary) projectPhase() string {
+	slots := make([]lifecycle.ContainerSlot, len(s.Containers))
+	for i, c := range s.Containers {
+		slots[i] = lifecycle.ContainerSlot{
+			HasExited:    c.Exited,
+			LastExitCode: c.ExitCode,
+		}
+	}
 	return string(work.ProjectLifecyclePhase(lifecycle.State{
 		Phase:        s.Phase,
 		RestartCount: s.Restarts,
 		HasExited:    s.Exited,
 		LastExitCode: s.ExitCode,
+		Containers:   slots,
 	}))
 }
 
@@ -71,52 +87,108 @@ func parseLifecyclePhase(raw string) (lifecycle.Phase, error) {
 	}
 }
 
+func parseSummaryKV(line string) (map[string]string, error) {
+	fields := strings.Fields(line)
+	kv := make(map[string]string, len(fields))
+	for _, f := range fields {
+		k, v, ok := strings.Cut(f, "=")
+		if !ok {
+			return nil, fmt.Errorf("k8sdiff: malformed lk-node status token %q in %q", f, line)
+		}
+		kv[k] = v
+	}
+	return kv, nil
+}
+
 func parseLKNodeSummary(stdout string) (lkNodeSummary, error) {
-	var found bool
+	var foundUnit bool
 	var out lkNodeSummary
 	for _, rawLine := range strings.Split(stdout, "\n") {
 		line := strings.TrimSpace(rawLine)
-		if !strings.HasPrefix(line, "unit=") {
-			continue
-		}
-		fields := strings.Fields(line)
-		kv := make(map[string]string, len(fields))
-		for _, f := range fields {
-			k, v, ok := strings.Cut(f, "=")
-			if !ok {
-				return lkNodeSummary{}, fmt.Errorf("k8sdiff: malformed lk-node status token %q in %q", f, line)
+		switch {
+		case strings.HasPrefix(line, "unit="):
+			kv, err := parseSummaryKV(line)
+			if err != nil {
+				return lkNodeSummary{}, err
 			}
-			kv[k] = v
+			phase, err := parseLifecyclePhase(kv["phase"])
+			if err != nil {
+				return lkNodeSummary{}, fmt.Errorf("%w (line=%q)", err, line)
+			}
+			restarts, err := strconv.Atoi(kv["restarts"])
+			if err != nil {
+				return lkNodeSummary{}, fmt.Errorf("k8sdiff: parse lk-node restarts %q: %w", kv["restarts"], err)
+			}
+			exited, err := strconv.ParseBool(kv["exited"])
+			if err != nil {
+				return lkNodeSummary{}, fmt.Errorf("k8sdiff: parse lk-node exited %q: %w", kv["exited"], err)
+			}
+			code64, err := strconv.ParseUint(kv["exitCode"], 10, 32)
+			if err != nil {
+				return lkNodeSummary{}, fmt.Errorf("k8sdiff: parse lk-node exitCode %q: %w", kv["exitCode"], err)
+			}
+			out = lkNodeSummary{
+				Unit:     kv["unit"],
+				Phase:    phase,
+				Restarts: restarts,
+				Exited:   exited,
+				ExitCode: uint32(code64),
+			}
+			foundUnit = true
+		case strings.HasPrefix(line, "container="):
+			kv, err := parseSummaryKV(line)
+			if err != nil {
+				return lkNodeSummary{}, err
+			}
+			name := kv["container"]
+			if name == "" {
+				return lkNodeSummary{}, fmt.Errorf("k8sdiff: empty container name in %q", line)
+			}
+			exited, err := strconv.ParseBool(kv["exited"])
+			if err != nil {
+				return lkNodeSummary{}, fmt.Errorf("k8sdiff: parse lk-node container %q exited %q: %w", name, kv["exited"], err)
+			}
+			code64, err := strconv.ParseUint(kv["exitCode"], 10, 32)
+			if err != nil {
+				return lkNodeSummary{}, fmt.Errorf("k8sdiff: parse lk-node container %q exitCode %q: %w", name, kv["exitCode"], err)
+			}
+			out.Containers = append(out.Containers, lkNodeContainerSummary{
+				Name:     name,
+				Exited:   exited,
+				ExitCode: uint32(code64),
+			})
 		}
-		phase, err := parseLifecyclePhase(kv["phase"])
-		if err != nil {
-			return lkNodeSummary{}, fmt.Errorf("%w (line=%q)", err, line)
-		}
-		restarts, err := strconv.Atoi(kv["restarts"])
-		if err != nil {
-			return lkNodeSummary{}, fmt.Errorf("k8sdiff: parse lk-node restarts %q: %w", kv["restarts"], err)
-		}
-		exited, err := strconv.ParseBool(kv["exited"])
-		if err != nil {
-			return lkNodeSummary{}, fmt.Errorf("k8sdiff: parse lk-node exited %q: %w", kv["exited"], err)
-		}
-		code64, err := strconv.ParseUint(kv["exitCode"], 10, 32)
-		if err != nil {
-			return lkNodeSummary{}, fmt.Errorf("k8sdiff: parse lk-node exitCode %q: %w", kv["exitCode"], err)
-		}
-		out = lkNodeSummary{
-			Unit:     kv["unit"],
-			Phase:    phase,
-			Restarts: restarts,
-			Exited:   exited,
-			ExitCode: uint32(code64),
-		}
-		found = true
 	}
-	if !found {
+	if !foundUnit {
 		return lkNodeSummary{}, fmt.Errorf("k8sdiff: lk-node stdout missing summary line (stdout=%q)", strings.TrimSpace(stdout))
 	}
+	if len(out.Containers) == 0 {
+		return lkNodeSummary{}, fmt.Errorf("k8sdiff: lk-node stdout missing container summary line (stdout=%q)", strings.TrimSpace(stdout))
+	}
 	return out, nil
+}
+
+func checkLKNodeContainerSummary(nu node.UnitSpec, summary lkNodeSummary) error {
+	if len(summary.Containers) != len(nu.Containers) {
+		return fmt.Errorf("got %d container summary lines, want %d", len(summary.Containers), len(nu.Containers))
+	}
+	for i, want := range nu.Containers {
+		got := summary.Containers[i]
+		if got.Name != want.Name {
+			return fmt.Errorf("container[%d] name = %q, want %q", i, got.Name, want.Name)
+		}
+		if !got.Exited {
+			return fmt.Errorf("container %q reported exited=false in terminal summary", got.Name)
+		}
+	}
+	if len(summary.Containers) == 1 {
+		c := summary.Containers[0]
+		if c.Exited != summary.Exited || c.ExitCode != summary.ExitCode {
+			return fmt.Errorf("single container %q (exited=%t exitCode=%d) != unit summary (exited=%t exitCode=%d)",
+				c.Name, c.Exited, c.ExitCode, summary.Exited, summary.ExitCode)
+		}
+	}
+	return nil
 }
 
 type lockedBuffer struct {
@@ -340,65 +412,92 @@ func (s *lkNodeSandbox) encodeConfig(nu node.UnitSpec) ([]byte, error) {
 		return nil, fmt.Errorf("k8sdiff: encode cni block: %w", err)
 	}
 
+	if len(nu.Containers) == 0 {
+		return nil, fmt.Errorf("k8sdiff: unit %q has no containers", nu.ID)
+	}
 	// Omit unit.tenant and netpol: lk-node shares the kind node's root netns where
 	// br_netfilter is enabled and applying Nayutar's inet forward policy drop would disrupt kind pods.
 	unitFields := []lkal.Field{
 		{Key: "id", Value: lkal.String(nu.ID)},
-		{Key: "image", Value: lkal.String(nu.Image)},
 	}
-	if len(nu.Command) > 0 {
-		list := make(lkal.List, len(nu.Command))
-		for i, c := range nu.Command {
-			list[i] = lkal.String(c)
+	if nu.RuntimeClass != "" {
+		unitFields = append(unitFields, lkal.Field{Key: "runtimeClass", Value: lkal.String(nu.RuntimeClass)})
+	}
+	containerFields := make([]lkal.Field, 0, len(nu.Containers))
+	for _, c := range nu.Containers {
+		if c.Name == "" {
+			return nil, fmt.Errorf("k8sdiff: unit %q container missing name", nu.ID)
 		}
-		unitFields = append(unitFields, lkal.Field{Key: "command", Value: list})
-	}
-	if len(nu.Args) > 0 {
-		list := make(lkal.List, len(nu.Args))
-		for i, a := range nu.Args {
-			list[i] = lkal.String(a)
+		cf := []lkal.Field{
+			{Key: "order", Value: lkal.Int(c.Order)},
+			{Key: "image", Value: lkal.String(c.Image)},
 		}
-		unitFields = append(unitFields, lkal.Field{Key: "args", Value: list})
-	}
-	if len(nu.Env) > 0 {
-		envFields := make([]lkal.Field, 0, len(nu.Env))
-		for _, kv := range nu.Env {
-			k, v, ok := strings.Cut(kv, "=")
-			if !ok {
-				return nil, fmt.Errorf("k8sdiff: malformed env entry %q", kv)
+		if len(c.Command) > 0 {
+			list := make(lkal.List, len(c.Command))
+			for i, cmd := range c.Command {
+				list[i] = lkal.String(cmd)
 			}
-			envFields = append(envFields, lkal.Field{Key: k, Value: lkal.String(v)})
+			cf = append(cf, lkal.Field{Key: "command", Value: list})
 		}
-		unitFields = append(unitFields, lkal.Field{Key: "env", Value: lkal.Record{Fields: envFields}})
-	}
-	if len(nu.Mounts) > 0 {
-		mountFields := make([]lkal.Field, 0, len(nu.Mounts))
-		for i, m := range nu.Mounts {
-			mf := []lkal.Field{
-				{Key: "source", Value: lkal.String(m.Source)},
-				{Key: "destination", Value: lkal.String(m.Destination)},
+		if len(c.Args) > 0 {
+			list := make(lkal.List, len(c.Args))
+			for i, a := range c.Args {
+				list[i] = lkal.String(a)
 			}
-			if m.Type != "" {
-				mf = append(mf, lkal.Field{Key: "type", Value: lkal.String(m.Type)})
-			}
-			if len(m.Options) > 0 {
-				opts := make(lkal.List, len(m.Options))
-				for j, o := range m.Options {
-					opts[j] = lkal.String(o)
+			cf = append(cf, lkal.Field{Key: "args", Value: list})
+		}
+		if len(c.Env) > 0 {
+			envFields := make([]lkal.Field, 0, len(c.Env))
+			for _, kv := range c.Env {
+				k, v, ok := strings.Cut(kv, "=")
+				if !ok {
+					return nil, fmt.Errorf("k8sdiff: malformed env entry %q", kv)
 				}
-				mf = append(mf, lkal.Field{Key: "options", Value: opts})
+				envFields = append(envFields, lkal.Field{Key: k, Value: lkal.String(v)})
 			}
-			mountFields = append(mountFields, lkal.Field{
-				Key:   fmt.Sprintf("m%d", i),
-				Value: lkal.Record{Fields: mf},
-			})
+			cf = append(cf, lkal.Field{Key: "env", Value: lkal.Record{Fields: envFields}})
 		}
-		unitFields = append(unitFields, lkal.Field{Key: "mounts", Value: lkal.Record{Fields: mountFields}})
-	}
-	if nu.WorkingDir != "" {
-		unitFields = append(unitFields, lkal.Field{Key: "workingDir", Value: lkal.String(nu.WorkingDir)})
+		if len(c.Mounts) > 0 {
+			mountFields := make([]lkal.Field, 0, len(c.Mounts))
+			for i, m := range c.Mounts {
+				mf := []lkal.Field{
+					{Key: "source", Value: lkal.String(m.Source)},
+					{Key: "destination", Value: lkal.String(m.Destination)},
+				}
+				if m.Type != "" {
+					mf = append(mf, lkal.Field{Key: "type", Value: lkal.String(m.Type)})
+				}
+				if len(m.Options) > 0 {
+					opts := make(lkal.List, len(m.Options))
+					for j, o := range m.Options {
+						opts[j] = lkal.String(o)
+					}
+					mf = append(mf, lkal.Field{Key: "options", Value: opts})
+				}
+				mountFields = append(mountFields, lkal.Field{
+					Key:   fmt.Sprintf("m%d", i),
+					Value: lkal.Record{Fields: mf},
+				})
+			}
+			cf = append(cf, lkal.Field{Key: "mounts", Value: lkal.Record{Fields: mountFields}})
+		}
+		if c.WorkingDir != "" {
+			cf = append(cf, lkal.Field{Key: "workingDir", Value: lkal.String(c.WorkingDir)})
+		}
+		if len(c.CDIDevices) > 0 {
+			devs := make(lkal.List, len(c.CDIDevices))
+			for i, d := range c.CDIDevices {
+				devs[i] = lkal.String(d)
+			}
+			cf = append(cf, lkal.Field{Key: "cdiDevices", Value: devs})
+		}
+		containerFields = append(containerFields, lkal.Field{
+			Key:   c.Name,
+			Value: lkal.Record{Fields: cf},
+		})
 	}
 	unitFields = append(unitFields,
+		lkal.Field{Key: "containers", Value: lkal.Record{Fields: containerFields}},
 		lkal.Field{Key: "restart", Value: lkal.Enum(nu.Lifecycle.RestartPolicy.String())},
 		lkal.Field{Key: "stopGraceMs", Value: lkal.Int(nu.Lifecycle.StopGraceMs)},
 		lkal.Field{Key: "backoffBaseMs", Value: lkal.Int(nu.Lifecycle.BackoffBaseMs)},
@@ -439,19 +538,24 @@ func extractExitCode(err error) (int, error) {
 	return -1, err
 }
 
-func (s *lkNodeSandbox) assertUnitReleased(t *testing.T, ctx context.Context, unitID string) {
+func (s *lkNodeSandbox) assertUnitReleased(t *testing.T, ctx context.Context, nu node.UnitSpec) {
 	t.Helper()
-	netnsPath := s.netnsDir + "/" + unitID
+	netnsPath := s.netnsDir + "/" + nu.ID
 	if out, err := s.dockerExecCombined(ctx, "sh", "-c", `test ! -e "$1"`, "_", netnsPath); err != nil {
 		t.Fatalf("netns %s still exists after lk-node stopped: %v\n%s", netnsPath, err, out)
+	}
+	wantIDs := make(map[string]struct{}, len(nu.Containers)+1)
+	wantIDs[nu.ID] = struct{}{}
+	for _, c := range nu.Containers {
+		wantIDs[node.ContainerID(nu.ID, c.Name)] = struct{}{}
 	}
 	ctrs, err := s.dockerExecCombined(ctx, "ctr", "-n", s.ctrdNS, "containers", "ls", "-q")
 	if err != nil {
 		t.Fatalf("list containerd containers in %s: %v\n%s", s.ctrdNS, err, ctrs)
 	}
 	for _, id := range strings.Fields(ctrs) {
-		if id == unitID {
-			t.Fatalf("container %s still exists in namespace %s after lk-node stopped\ncontainers:\n%s", unitID, s.ctrdNS, ctrs)
+		if _, leaked := wantIDs[id]; leaked {
+			t.Fatalf("container %s still exists in namespace %s after lk-node stopped\ncontainers:\n%s", id, s.ctrdNS, ctrs)
 		}
 	}
 	tasks, err := s.dockerExecCombined(ctx, "ctr", "-n", s.ctrdNS, "tasks", "ls", "-q")
@@ -459,25 +563,34 @@ func (s *lkNodeSandbox) assertUnitReleased(t *testing.T, ctx context.Context, un
 		t.Fatalf("list containerd tasks in %s: %v\n%s", s.ctrdNS, err, tasks)
 	}
 	for _, id := range strings.Fields(tasks) {
-		if id == unitID {
-			t.Fatalf("task %s still exists in namespace %s after lk-node stopped\ntasks:\n%s", unitID, s.ctrdNS, tasks)
+		if _, leaked := wantIDs[id]; leaked {
+			t.Fatalf("task %s still exists in namespace %s after lk-node stopped\ntasks:\n%s", id, s.ctrdNS, tasks)
 		}
 	}
 }
 
-func (s *lkNodeSandbox) isTaskRunning(ctx context.Context, pidFile, unitID string) (bool, string) {
+func (s *lkNodeSandbox) isTaskRunning(ctx context.Context, pidFile string, nu node.UnitSpec) (bool, string) {
+	if len(nu.Containers) == 0 {
+		return false, "unit has no containers"
+	}
 	out, err := s.dockerExecCombined(ctx, "sh", "-c",
 		`test -s "$1" && ctr -n "$2" tasks ls`, "_", pidFile, s.ctrdNS)
 	if err != nil {
 		return false, fmt.Sprintf("err=%v output=%q", err, out)
 	}
+	running := make(map[string]bool)
 	for _, line := range strings.Split(out, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) >= 3 && fields[0] == unitID && fields[2] == "RUNNING" {
-			return true, out
+		if len(fields) >= 3 && fields[2] == "RUNNING" {
+			running[fields[0]] = true
 		}
 	}
-	return false, fmt.Sprintf("tasks=%q", out)
+	for _, c := range nu.Containers {
+		if !running[node.ContainerID(nu.ID, c.Name)] {
+			return false, fmt.Sprintf("tasks=%q", out)
+		}
+	}
+	return true, out
 }
 
 func (s *lkNodeSandbox) runUnitExit(t *testing.T, ctx context.Context, nu node.UnitSpec) (string, int64) {
@@ -511,6 +624,10 @@ func (s *lkNodeSandbox) runUnitExit(t *testing.T, ctx context.Context, nu node.U
 		t.Fatalf("lk-node %s unexpected terminal summary: %+v\n%s", nu.ID, summary,
 			formatLKNodeDiag(codeStr, stdout.String(), stderr.String(), cfgText))
 	}
+	if err := checkLKNodeContainerSummary(nu, summary); err != nil {
+		t.Fatalf("lk-node %s container summary mismatch: %v\n%s", nu.ID, err,
+			formatLKNodeDiag(codeStr, stdout.String(), stderr.String(), cfgText))
+	}
 	wantProcCode := int(summary.ExitCode)
 	if summary.ExitCode > 255 {
 		wantProcCode = 1
@@ -519,7 +636,7 @@ func (s *lkNodeSandbox) runUnitExit(t *testing.T, ctx context.Context, nu node.U
 		t.Fatalf("lk-node %s process exit code %d != reported exitCode %d\n%s", nu.ID, procCode, summary.ExitCode,
 			formatLKNodeDiag(codeStr, stdout.String(), stderr.String(), cfgText))
 	}
-	s.assertUnitReleased(t, ctx, nu.ID)
+	s.assertUnitReleased(t, ctx, nu)
 
 	return summary.projectPhase(), int64(summary.ExitCode)
 }
@@ -553,7 +670,7 @@ func (s *lkNodeSandbox) runUnitAndStop(t *testing.T, ctx context.Context, nu nod
 		default:
 		}
 		var running bool
-		running, lastProbe = s.isTaskRunning(pctx, pidFile, nu.ID)
+		running, lastProbe = s.isTaskRunning(pctx, pidFile, nu)
 		return running, nil
 	}); err != nil {
 		t.Fatalf("wait for lk-node unit %s to enter RUNNING: %v (lastProbe=%s)\n%s",
@@ -606,6 +723,10 @@ func (s *lkNodeSandbox) runUnitAndStop(t *testing.T, ctx context.Context, nu nod
 		t.Fatalf("lk-node %s unexpected stop summary: %+v\n%s", nu.ID, summary,
 			formatLKNodeDiag(codeStr, stdout.String(), stderr.String(), cfgText))
 	}
+	if err := checkLKNodeContainerSummary(nu, summary); err != nil {
+		t.Fatalf("lk-node %s stop container summary mismatch: %v\n%s", nu.ID, err,
+			formatLKNodeDiag(codeStr, stdout.String(), stderr.String(), cfgText))
+	}
 	wantProcCode := int(summary.ExitCode)
 	if summary.ExitCode > 255 {
 		wantProcCode = 1
@@ -614,7 +735,7 @@ func (s *lkNodeSandbox) runUnitAndStop(t *testing.T, ctx context.Context, nu nod
 		t.Fatalf("lk-node %s stop process exit code %d != reported exitCode %d\n%s", nu.ID, procCode, summary.ExitCode,
 			formatLKNodeDiag(codeStr, stdout.String(), stderr.String(), cfgText))
 	}
-	s.assertUnitReleased(t, ctx, nu.ID)
+	s.assertUnitReleased(t, ctx, nu)
 
 	return summary.projectPhase(), int64(summary.ExitCode)
 }
@@ -720,7 +841,7 @@ func TestLKNodeS30Helpers(t *testing.T) {
 		if string(st.Phase) != strings.ToLower(tc.phase) {
 			t.Fatalf("%s: got phase=%q, want %q", tc.name, st.Phase, strings.ToLower(tc.phase))
 		}
-		line := fmt.Sprintf("unit=%s phase=stopped restarts=0 exited=true exitCode=%d\n", tc.name, tc.exitCode)
+		line := fmt.Sprintf("unit=%s phase=stopped restarts=0 exited=true exitCode=%d\ncontainer=main exited=true exitCode=%d\n", tc.name, tc.exitCode, tc.exitCode)
 		summary, err := parseLKNodeSummary(line)
 		if err != nil {
 			t.Fatalf("%s: parseLKNodeSummary: %v", tc.name, err)
@@ -728,6 +849,39 @@ func TestLKNodeS30Helpers(t *testing.T) {
 		if got := summary.projectPhase(); got != string(st.Phase) {
 			t.Fatalf("%s: lk-node projected phase=%q != k8s projected phase=%q", tc.name, got, st.Phase)
 		}
+		if err := checkLKNodeContainerSummary(node.UnitSpec{
+			ID:         tc.name,
+			Containers: []node.UnitContainerSpec{{Name: "main", Order: orderedset.Step, Image: busyboxImage()}},
+		}, summary); err != nil {
+			t.Fatalf("%s: checkLKNodeContainerSummary: %v", tc.name, err)
+		}
+	}
+	if _, err := parseLKNodeSummary("unit=missing-ctr phase=stopped restarts=0 exited=true exitCode=0\n"); err == nil {
+		t.Fatal("parseLKNodeSummary accepted output without container summary line")
+	}
+
+	uSpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
+		Containers: map[string]work.ContainerSpec{
+			"main": {Order: orderedset.Step, Image: busyboxImage(), Command: []string{"sh", "-c", "exit 0"}},
+		},
+		Restart: "never",
+	})
+	if err != nil {
+		t.Fatalf("EncodeUnitSpec: %v", err)
+	}
+	nu, err := work.ToNodeUnit("kd-s30-test-1", "ok-unit", uSpecRec)
+	if err != nil {
+		t.Fatalf("ToNodeUnit: %v", err)
+	}
+	sb := &lkNodeSandbox{
+		cniBinDir:  "/opt/cni/bin",
+		netnsDir:   "/tmp/nayutar-test/netns",
+		ipamDir:    "/tmp/nayutar-test/ipam",
+		ctrdNS:     "nayutar-s30-test",
+		bridgeName: "ns30test0",
+	}
+	if _, err := sb.encodeConfig(nu); err != nil {
+		t.Fatalf("encodeConfig: %v", err)
 	}
 
 	fullEnv := map[string]string{
@@ -770,6 +924,9 @@ func TestLKNodeS30Helpers(t *testing.T) {
 	}
 
 	runningPod := makeTerminatedPod("Running", 137, true)
+	runningPod["status"].(map[string]any)["containerStatuses"].([]map[string]any)[0]["state"] = map[string]any{
+		"running": map[string]any{"startedAt": "2026-12-04T15:00:00Z"},
+	}
 	rProj := projectK8sViaK8sMap(t, runningPod)
 	rStRec, ok := recRecord(rProj.Doc, "status")
 	if !ok {

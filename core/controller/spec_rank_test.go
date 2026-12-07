@@ -27,85 +27,13 @@ func refMapsEqual(a, b map[string]lkal.Ref) bool {
 	return true
 }
 
-func unitMatchesDesiredWorkload(wl controller.WorkloadItem, u controller.UnitItem) bool {
-	ownerRef := lkal.Ref{work.QualifiedWorkload, wl.Name}
-	if !slices.Equal(u.Spec.Owner, ownerRef) {
-		return false
-	}
-	if !refMapsEqual(wl.Spec.Refs, u.Spec.Refs) {
-		return false
-	}
-	return controller.TemplateEquivalent(wl.Spec.Template, u.Spec.Template)
-}
-
-// workloadSpecRank computes the single canonical spec-only workload convergence rank
-// (excluding status terms), matching Lean `2 * (badDesiredCount + retiredDesiredCount + surplusCount)`.
+// workloadSpecRank delegates to controller.WorkloadSpecRank for wl.
 func workloadSpecRank(wl controller.WorkloadItem, units []controller.UnitItem) int {
-	byName := make(map[string]controller.UnitItem, len(units))
-	for _, u := range units {
-		byName[u.Name] = u
-	}
-	desiredSet := make(map[string]struct{}, int(wl.Spec.Replicas))
-	badDesired := 0
-	retiredDesired := 0
-	for i := range int(wl.Spec.Replicas) {
-		name := controller.UnitName(wl.Name, i)
-		desiredSet[name] = struct{}{}
-		u, ok := byName[name]
-		if !ok {
-			badDesired++
-			continue
-		}
-		if !unitMatchesDesiredWorkload(wl, u) {
-			badDesired++
-			if hasRetiredWorkloadFields(wl, u) {
-				retiredDesired++
-			}
-		}
-	}
-	ownerRef := lkal.Ref{work.QualifiedWorkload, wl.Name}
-	surplus := 0
-	for _, u := range units {
-		if !slices.Equal(u.Spec.Owner, ownerRef) {
-			continue
-		}
-		if _, keep := desiredSet[u.Name]; !keep {
-			surplus++
-		}
-	}
-	return 2 * (badDesired + retiredDesired + surplus)
-}
-
-func hasRetiredWorkloadFields(wl controller.WorkloadItem, u controller.UnitItem) bool {
-	for k := range u.Spec.Refs {
-		if _, ok := wl.Spec.Refs[k]; !ok {
-			return true
-		}
-	}
-	for k := range u.Spec.Template.Env {
-		if _, ok := wl.Spec.Template.Env[k]; !ok {
-			return true
-		}
-	}
-	for k, cm := range u.Spec.Template.Mounts {
-		dm, ok := wl.Spec.Template.Mounts[k]
-		if !ok {
-			return true
-		}
-		if len(cm.Options) > 0 && len(dm.Options) == 0 {
-			return true
-		}
-	}
-	if len(u.Spec.Template.Command) > 0 && len(wl.Spec.Template.Command) == 0 {
-		return true
-	}
-	if len(u.Spec.Template.Args) > 0 && len(wl.Spec.Template.Args) == 0 {
-		return true
-	}
-	if u.Spec.Template.WorkingDir != "" && wl.Spec.Template.WorkingDir == "" {
-		return true
-	}
-	return false
+	return controller.WorkloadSpecRank(controller.DesiredWorkload{
+		Name:       wl.Name,
+		Generation: wl.Generation,
+		Spec:       wl.Spec,
+	}, units)
 }
 
 func int64Ptr(v int64) *int64 { return &v }
@@ -161,7 +89,34 @@ func clonePlacement(p *work.Placement) *work.Placement {
 		return nil
 	}
 	cp := *p
+	if len(p.Devices) > 0 {
+		devs := make(map[string]work.DeviceAllocation, len(p.Devices))
+		for k, v := range p.Devices {
+			v.IDs = slices.Clone(v.IDs)
+			devs[k] = v
+		}
+		cp.Devices = devs
+	}
 	return &cp
+}
+
+func cloneContainerSpec(c work.ContainerSpec) work.ContainerSpec {
+	c.Command = slices.Clone(c.Command)
+	c.Args = slices.Clone(c.Args)
+	c.Env = cloneEnvMap(c.Env)
+	c.Mounts = cloneMountMap(c.Mounts)
+	return c
+}
+
+func cloneContainerMap(m map[string]work.ContainerSpec) map[string]work.ContainerSpec {
+	if len(m) == 0 {
+		return nil
+	}
+	out := make(map[string]work.ContainerSpec, len(m))
+	for k, v := range m {
+		out[k] = cloneContainerSpec(v)
+	}
+	return out
 }
 
 // applyUnitOwnedSpec models kisage ModeApply on workload-owned fields: sets declared leaves
@@ -171,64 +126,90 @@ func applyUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
 	if len(desired.Owner) > 0 {
 		owner = slices.Clone(desired.Owner)
 	}
-	cmd := slices.Clone(cur.Template.Command)
-	if len(desired.Template.Command) > 0 {
-		cmd = slices.Clone(desired.Template.Command)
-	}
-	args := slices.Clone(cur.Template.Args)
-	if len(desired.Template.Args) > 0 {
-		args = slices.Clone(desired.Template.Args)
-	}
-	wd := cur.Template.WorkingDir
-	if desired.Template.WorkingDir != "" {
-		wd = desired.Template.WorkingDir
-	}
-	env := cloneEnvMap(cur.Template.Env)
-	if len(desired.Template.Env) > 0 {
-		if env == nil {
-			env = make(map[string]string, len(desired.Template.Env))
+	containers := cloneContainerMap(cur.Containers)
+	if len(desired.Containers) > 0 {
+		if containers == nil {
+			containers = make(map[string]work.ContainerSpec, len(desired.Containers))
 		}
-		for k, v := range desired.Template.Env {
-			env[k] = v
-		}
-	}
-	mounts := cloneMountMap(cur.Template.Mounts)
-	if len(desired.Template.Mounts) > 0 {
-		if mounts == nil {
-			mounts = make(map[string]work.Mount, len(desired.Template.Mounts))
-		}
-		for k, dm := range desired.Template.Mounts {
-			nm := cloneMount(dm)
-			if cm, ok := cur.Template.Mounts[k]; ok {
-				if nm.Type == "" {
-					nm.Type = cm.Type
+		for name, dc := range desired.Containers {
+			cc, ok := cur.Containers[name]
+			if !ok {
+				containers[name] = cloneContainerSpec(dc)
+				continue
+			}
+			cmd := slices.Clone(cc.Command)
+			if len(dc.Command) > 0 {
+				cmd = slices.Clone(dc.Command)
+			}
+			args := slices.Clone(cc.Args)
+			if len(dc.Args) > 0 {
+				args = slices.Clone(dc.Args)
+			}
+			wd := cc.WorkingDir
+			if dc.WorkingDir != "" {
+				wd = dc.WorkingDir
+			}
+			env := cloneEnvMap(cc.Env)
+			if len(dc.Env) > 0 {
+				if env == nil {
+					env = make(map[string]string, len(dc.Env))
 				}
-				if len(nm.Options) == 0 {
-					nm.Options = slices.Clone(cm.Options)
+				for k, v := range dc.Env {
+					env[k] = v
 				}
 			}
-			mounts[k] = nm
+			mounts := cloneMountMap(cc.Mounts)
+			if len(dc.Mounts) > 0 {
+				if mounts == nil {
+					mounts = make(map[string]work.Mount, len(dc.Mounts))
+				}
+				for k, dm := range dc.Mounts {
+					nm := cloneMount(dm)
+					if cm, ok := cc.Mounts[k]; ok {
+						if nm.Type == "" {
+							nm.Type = cm.Type
+						}
+						if len(nm.Options) == 0 {
+							nm.Options = slices.Clone(cm.Options)
+						}
+					}
+					mounts[k] = nm
+				}
+			}
+			containers[name] = work.ContainerSpec{
+				Order:      dc.Order,
+				Image:      dc.Image,
+				Command:    cmd,
+				Args:       args,
+				Env:        env,
+				Mounts:     mounts,
+				WorkingDir: wd,
+			}
 		}
 	}
-	restart := cur.Template.Restart
-	if desired.Template.Restart != "" {
-		restart = desired.Template.Restart
+	runtimeClass := cur.RuntimeClass
+	if desired.RuntimeClass != "" {
+		runtimeClass = desired.RuntimeClass
 	}
-	stopGrace := cloneInt64Ptr(cur.Template.StopGraceMs)
-	if desired.Template.StopGraceMs != nil {
-		stopGrace = cloneInt64Ptr(desired.Template.StopGraceMs)
+	restart := cur.Restart
+	if desired.Restart != "" {
+		restart = desired.Restart
 	}
-	backoffBase := cloneInt64Ptr(cur.Template.BackoffBaseMs)
-	if desired.Template.BackoffBaseMs != nil {
-		backoffBase = cloneInt64Ptr(desired.Template.BackoffBaseMs)
+	stopGrace := cloneInt64Ptr(cur.StopGraceMs)
+	if desired.StopGraceMs != nil {
+		stopGrace = cloneInt64Ptr(desired.StopGraceMs)
 	}
-	backoffMax := cloneInt64Ptr(cur.Template.BackoffMaxMs)
-	if desired.Template.BackoffMaxMs != nil {
-		backoffMax = cloneInt64Ptr(desired.Template.BackoffMaxMs)
+	backoffBase := cloneInt64Ptr(cur.BackoffBaseMs)
+	if desired.BackoffBaseMs != nil {
+		backoffBase = cloneInt64Ptr(desired.BackoffBaseMs)
 	}
-	backoffReset := cloneInt64Ptr(cur.Template.BackoffResetMs)
-	if desired.Template.BackoffResetMs != nil {
-		backoffReset = cloneInt64Ptr(desired.Template.BackoffResetMs)
+	backoffMax := cloneInt64Ptr(cur.BackoffMaxMs)
+	if desired.BackoffMaxMs != nil {
+		backoffMax = cloneInt64Ptr(desired.BackoffMaxMs)
+	}
+	backoffReset := cloneInt64Ptr(cur.BackoffResetMs)
+	if desired.BackoffResetMs != nil {
+		backoffReset = cloneInt64Ptr(desired.BackoffResetMs)
 	}
 	refs := cloneRefMap(cur.Refs)
 	if len(desired.Refs) > 0 {
@@ -240,63 +221,76 @@ func applyUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
 		}
 	}
 	return work.UnitSpec{
-		Owner: owner,
-		Template: work.ContainerTemplate{
-			Image:          desired.Template.Image,
-			Command:        cmd,
-			Args:           args,
-			Env:            env,
-			Mounts:         mounts,
-			WorkingDir:     wd,
-			Restart:        restart,
-			StopGraceMs:    stopGrace,
-			BackoffBaseMs:  backoffBase,
-			BackoffMaxMs:   backoffMax,
-			BackoffResetMs: backoffReset,
-		},
-		Refs:      refs,
-		Placement: clonePlacement(cur.Placement),
+		Owner:          owner,
+		Containers:     containers,
+		RuntimeClass:   runtimeClass,
+		Restart:        restart,
+		StopGraceMs:    stopGrace,
+		BackoffBaseMs:  backoffBase,
+		BackoffMaxMs:   backoffMax,
+		BackoffResetMs: backoffReset,
+		Refs:           refs,
+		Placement:      clonePlacement(cur.Placement),
 	}
 }
 
 // pruneUnitOwnedSpec models kisage ModePrune on workload-owned fields: deletes retired leaves
 // only, defers declared/modified leaves, and preserves sibling-owned placement.
 func pruneUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
-	var cmd []string
-	if len(desired.Template.Command) > 0 {
-		cmd = slices.Clone(cur.Template.Command)
-	}
-	var args []string
-	if len(desired.Template.Args) > 0 {
-		args = slices.Clone(cur.Template.Args)
-	}
-	wd := ""
-	if desired.Template.WorkingDir != "" {
-		wd = cur.Template.WorkingDir
-	}
-	var env map[string]string
-	for k, v := range cur.Template.Env {
-		if _, ok := desired.Template.Env[k]; ok {
-			if env == nil {
-				env = make(map[string]string)
-			}
-			env[k] = v
-		}
-	}
-	var mounts map[string]work.Mount
-	for k, cm := range cur.Template.Mounts {
-		dm, ok := desired.Template.Mounts[k]
+	var containers map[string]work.ContainerSpec
+	for name, cc := range cur.Containers {
+		dc, ok := desired.Containers[name]
 		if !ok {
 			continue
 		}
-		if mounts == nil {
-			mounts = make(map[string]work.Mount)
+		if containers == nil {
+			containers = make(map[string]work.ContainerSpec)
 		}
-		nm := cloneMount(cm)
-		if len(dm.Options) == 0 {
-			nm.Options = nil
+		var cmd []string
+		if len(dc.Command) > 0 {
+			cmd = slices.Clone(cc.Command)
 		}
-		mounts[k] = nm
+		var args []string
+		if len(dc.Args) > 0 {
+			args = slices.Clone(cc.Args)
+		}
+		wd := ""
+		if dc.WorkingDir != "" {
+			wd = cc.WorkingDir
+		}
+		var env map[string]string
+		for k, v := range cc.Env {
+			if _, ok := dc.Env[k]; ok {
+				if env == nil {
+					env = make(map[string]string)
+				}
+				env[k] = v
+			}
+		}
+		var mounts map[string]work.Mount
+		for k, cm := range cc.Mounts {
+			dm, ok := dc.Mounts[k]
+			if !ok {
+				continue
+			}
+			if mounts == nil {
+				mounts = make(map[string]work.Mount)
+			}
+			nm := cloneMount(cm)
+			if len(dm.Options) == 0 {
+				nm.Options = nil
+			}
+			mounts[k] = nm
+		}
+		containers[name] = work.ContainerSpec{
+			Order:      cc.Order,
+			Image:      cc.Image,
+			Command:    cmd,
+			Args:       args,
+			Env:        env,
+			Mounts:     mounts,
+			WorkingDir: wd,
+		}
 	}
 	var refs map[string]lkal.Ref
 	for k, v := range cur.Refs {
@@ -308,53 +302,32 @@ func pruneUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
 		}
 	}
 	return work.UnitSpec{
-		Owner: slices.Clone(cur.Owner),
-		Template: work.ContainerTemplate{
-			Image:          cur.Template.Image,
-			Command:        cmd,
-			Args:           args,
-			Env:            env,
-			Mounts:         mounts,
-			WorkingDir:     wd,
-			Restart:        cur.Template.Restart,
-			StopGraceMs:    cloneInt64Ptr(cur.Template.StopGraceMs),
-			BackoffBaseMs:  cloneInt64Ptr(cur.Template.BackoffBaseMs),
-			BackoffMaxMs:   cloneInt64Ptr(cur.Template.BackoffMaxMs),
-			BackoffResetMs: cloneInt64Ptr(cur.Template.BackoffResetMs),
-		},
-		Refs:      refs,
-		Placement: clonePlacement(cur.Placement),
+		Owner:          slices.Clone(cur.Owner),
+		Containers:     containers,
+		RuntimeClass:   cur.RuntimeClass,
+		Restart:        cur.Restart,
+		StopGraceMs:    cloneInt64Ptr(cur.StopGraceMs),
+		BackoffBaseMs:  cloneInt64Ptr(cur.BackoffBaseMs),
+		BackoffMaxMs:   cloneInt64Ptr(cur.BackoffMaxMs),
+		BackoffResetMs: cloneInt64Ptr(cur.BackoffResetMs),
+		Refs:           refs,
+		Placement:      clonePlacement(cur.Placement),
 	}
 }
 
-func unitPlacementSpecBad(nodes []work.NodeCandidate, u controller.UnitItem) bool {
-	if u.Spec.Placement == nil {
-		_, ok := work.SelectPlacementNode(u.Name, nodes)
-		return ok
-	}
-	return work.ShouldEvictPlacement(u.Spec.Placement.Node, nodes)
-}
-
-// placementSpecRank computes the spec-only placement convergence rank (excluding status terms),
-// matching 2 * |{u | unitPlacementSpecBad(nodes, u)}|.
+// placementSpecRank delegates to controller.PlacementSpecRank.
 func placementSpecRank(nodes []work.NodeCandidate, units []controller.UnitItem) int {
-	bad := 0
-	for _, u := range units {
-		if unitPlacementSpecBad(nodes, u) {
-			bad++
-		}
-	}
-	return 2 * bad
+	return controller.PlacementSpecRank(nodes, units)
 }
 
 func unitSpecsEqual(a, b work.UnitSpec) bool {
-	if !slices.Equal(a.Owner, b.Owner) || !refMapsEqual(a.Refs, b.Refs) || !controller.TemplateEquivalent(a.Template, b.Template) {
+	if !slices.Equal(a.Owner, b.Owner) || !refMapsEqual(a.Refs, b.Refs) || !controller.TemplateEquivalent(a.UnitTemplate(), b.UnitTemplate()) {
 		return false
 	}
 	if (a.Placement == nil) != (b.Placement == nil) {
 		return false
 	}
-	if a.Placement != nil && *a.Placement != *b.Placement {
+	if a.Placement != nil && !a.Placement.Equal(*b.Placement) {
 		return false
 	}
 	return true
@@ -474,7 +447,50 @@ func (s *rankModelStore) applyPlacementSpecOp(act controller.Action) (ok bool, c
 		}
 		next.Spec.Placement = &p
 	case controller.ActionPrune:
-		next.Spec.Placement = nil
+		if cur.Spec.Placement == nil || act.Spec == nil {
+			next.Spec.Placement = nil
+			break
+		}
+		var (
+			pRec  lkal.Record
+			hasPl bool
+		)
+		for _, f := range act.Spec.Fields {
+			if f.Key == "placement" {
+				if r, ok := f.Value.(lkal.Record); ok {
+					pRec = r
+					hasPl = true
+				}
+			}
+		}
+		if !hasPl {
+			next.Spec.Placement = nil
+			break
+		}
+		desired, perr := work.DecodePlacement(pRec)
+		if perr != nil {
+			return false, false, perr
+		}
+		pruned := work.Placement{
+			Node:  cur.Spec.Placement.Node,
+			Epoch: cur.Spec.Placement.Epoch,
+		}
+		if len(cur.Spec.Placement.Devices) > 0 && len(desired.Devices) > 0 {
+			kept := make(map[string]work.DeviceAllocation)
+			for k, v := range cur.Spec.Placement.Devices {
+				if _, ok := desired.Devices[k]; ok {
+					v.IDs = slices.Clone(v.IDs)
+					kept[k] = v
+				}
+			}
+			if len(kept) > 0 {
+				pruned.Devices = kept
+			}
+		}
+		if len(cur.Spec.Placement.ForTopology.Fields) > 0 && len(desired.ForTopology.Fields) > 0 {
+			pruned.ForTopology = cur.Spec.Placement.ForTopology
+		}
+		next.Spec.Placement = &pruned
 	default:
 		return false, false, nil
 	}
@@ -487,12 +503,18 @@ func (s *rankModelStore) applyPlacementSpecOp(act controller.Action) (ok bool, c
 
 func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 	// Schema-completed desired template (matches workload.schema.lkal Complete on Objects-stored workloads).
-	v1 := work.ContainerTemplate{
-		Image: "app:v1",
-		Env:   map[string]string{"KEEP": "1"},
-		Mounts: map[string]work.Mount{
-			"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "bind"},
+	v1 := work.UnitTemplate{
+		Containers: map[string]work.ContainerSpec{
+			"main": {
+				Order: 10,
+				Image: "app:v1",
+				Env:   map[string]string{"KEEP": "1"},
+				Mounts: map[string]work.Mount{
+					"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "bind"},
+				},
+			},
 		},
+		RuntimeClass:   work.DefaultRuntimeClass,
 		Restart:        "onFailure",
 		StopGraceMs:    int64Ptr(10000),
 		BackoffBaseMs:  int64Ptr(1000),
@@ -502,28 +524,44 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 	v1Refs := map[string]lkal.Ref{
 		"cfg": {work.QualifiedConfigMap, "cm-a"},
 	}
-	v0Modified := work.ContainerTemplate{
-		Image: "app:v0",
-		Env:   map[string]string{"KEEP": "0"},
-		Mounts: map[string]work.Mount{
-			"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "tmpfs"},
+	v0Modified := work.UnitTemplate{
+		Containers: map[string]work.ContainerSpec{
+			"main": {
+				Order: 10,
+				Image: "app:v0",
+				Env:   map[string]string{"KEEP": "0"},
+				Mounts: map[string]work.Mount{
+					"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "tmpfs"},
+				},
+			},
 		},
+		RuntimeClass:   "kata",
 		Restart:        "always",
 		StopGraceMs:    int64Ptr(5000),
 		BackoffBaseMs:  int64Ptr(1000),
 		BackoffMaxMs:   int64Ptr(300000),
 		BackoffResetMs: int64Ptr(60000),
 	}
-	v0Retired := work.ContainerTemplate{
-		Image:      "app:v0",
-		Command:    []string{"/bin/old"},
-		Args:       []string{"--legacy"},
-		WorkingDir: "/old",
-		Env:        map[string]string{"KEEP": "1", "OLD": "1"},
-		Mounts: map[string]work.Mount{
-			"cfg":   {Source: "/etc/cfg", Destination: "/cfg", Type: "tmpfs", Options: []string{"ro"}},
-			"extra": {Source: "/var/tmp", Destination: "/tmp", Type: "bind"},
+	v0Retired := work.UnitTemplate{
+		Containers: map[string]work.ContainerSpec{
+			"main": {
+				Order:      10,
+				Image:      "app:v0",
+				Command:    []string{"/bin/old"},
+				Args:       []string{"--legacy"},
+				WorkingDir: "/old",
+				Env:        map[string]string{"KEEP": "1", "OLD": "1"},
+				Mounts: map[string]work.Mount{
+					"cfg":   {Source: "/etc/cfg", Destination: "/cfg", Type: "tmpfs", Options: []string{"ro"}},
+					"extra": {Source: "/var/tmp", Destination: "/tmp", Type: "bind"},
+				},
+			},
+			"side": {
+				Order: 20,
+				Image: "side:v0",
+			},
 		},
+		RuntimeClass:   "kata",
 		Restart:        "always",
 		StopGraceMs:    int64Ptr(5000),
 		BackoffBaseMs:  int64Ptr(1000),
@@ -539,8 +577,8 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 		Name:     "other-0",
 		Revision: 9,
 		Spec: work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "other"},
-			Template: work.ContainerTemplate{Image: "foreign:v1"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "other"},
+			Containers: singleContainer("foreign:v1"),
 		},
 	}
 
@@ -553,15 +591,15 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 		case 0:
 			return controller.UnitItem{}, false
 		case 1:
-			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpec{Owner: ownerRef, Template: v1, Refs: v1Refs}}, true
+			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpecFromTemplate(ownerRef, v1, v1Refs, nil)}, true
 		case 2:
-			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpec{Owner: ownerRef, Template: v1, Refs: v1Refs, Placement: &work.Placement{Node: "node-a", Epoch: 1}}}, true
+			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpecFromTemplate(ownerRef, v1, v1Refs, &work.Placement{Node: "node-a", Epoch: 1})}, true
 		case 3:
-			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpec{Owner: ownerRef, Template: v0Modified, Refs: v1Refs}}, true
+			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpecFromTemplate(ownerRef, v0Modified, v1Refs, nil)}, true
 		case 4:
-			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpec{Owner: ownerRef, Template: v0Retired, Refs: v0Refs}}, true
+			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpecFromTemplate(ownerRef, v0Retired, v0Refs, nil)}, true
 		case 5:
-			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpec{Owner: ownerRef, Template: v0Retired, Refs: v0Refs, Placement: &work.Placement{Node: "node-a", Epoch: 1}}}, true
+			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpecFromTemplate(ownerRef, v0Retired, v0Refs, &work.Placement{Node: "node-a", Epoch: 1})}, true
 		default:
 			panic("invalid slot state")
 		}
@@ -770,9 +808,9 @@ func TestSpecRankPlacementExhaustiveGrid(t *testing.T) {
 			Name:     "w-0",
 			Revision: rev,
 			Spec: work.UnitSpec{
-				Owner:     lkal.Ref{work.QualifiedWorkload, "w"},
-				Template:  work.ContainerTemplate{Image: images[imgIdx]},
-				Placement: pl,
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer(images[imgIdx]),
+				Placement:  pl,
 			},
 		}
 	}
@@ -889,6 +927,104 @@ func TestSpecRankPlacementExhaustiveGrid(t *testing.T) {
 	}
 }
 
+func TestSpecRankPlacementDeviceAllocations(t *testing.T) {
+	readyNodes := []work.NodeCandidate{
+		{Name: "node-a", State: detector.StateReady},
+	}
+	ownerRef := lkal.Ref{work.QualifiedWorkload, "gpu"}
+	reqA := mustParseRecord(t, `class = "gpu", count = 1, container = "main"`)
+	reqB := mustParseRecord(t, `class = "gpu", count = 1, container = "side"`)
+	devsA := mustParseRecord(t, `gpu0 { class = "gpu", count = 1, container = "main" }`)
+	topoA := mustParseRecord(t, `nvlink { requests = ["gpu0"], relation = .same, level = .numa }`)
+	containers := map[string]work.ContainerSpec{
+		"main": {Order: 10, Image: "app:v1"},
+		"side": {Order: 20, Image: "side:v1"},
+	}
+
+	cases := []struct {
+		name string
+		unit controller.UnitItem
+	}{
+		{
+			name: "D2_unallocated",
+			unit: controller.UnitItem{
+				Name: "gpu-0", Revision: 10,
+				Spec: work.UnitSpec{
+					Owner: ownerRef, Containers: containers, Devices: devsA,
+					Placement: &work.Placement{Node: "node-a", Epoch: 1},
+				},
+			},
+		},
+		{
+			name: "D3_orphan_with_current",
+			unit: controller.UnitItem{
+				Name: "gpu-0", Revision: 10,
+				Spec: work.UnitSpec{
+					Owner: ownerRef, Containers: containers, Devices: devsA,
+					Placement: &work.Placement{
+						Node: "node-a", Epoch: 1,
+						Devices: map[string]work.DeviceAllocation{
+							"gpu0": {ForNode: "node-a", ForRequest: reqA, IDs: []string{"gpu-0"}},
+							"gpu1": {ForNode: "node-a", ForRequest: reqB, IDs: []string{"gpu-1"}},
+						},
+					},
+				},
+			},
+		},
+		{
+			name: "D3_nondev_orphan_and_topology",
+			unit: controller.UnitItem{
+				Name: "gpu-0", Revision: 10,
+				Spec: work.UnitSpec{
+					Owner: ownerRef, Containers: containers,
+					Placement: &work.Placement{
+						Node: "node-a", Epoch: 1, ForTopology: topoA,
+						Devices: map[string]work.DeviceAllocation{
+							"gpu0": {ForNode: "node-a", ForRequest: reqA, IDs: []string{"gpu-0"}},
+						},
+					},
+				},
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			acts, err := controller.ReconcilePlacement(controller.PlacementSnapshot{
+				Tenant: "acme",
+				Unit:   tc.unit,
+				Nodes:  readyNodes,
+			})
+			if err != nil {
+				t.Fatalf("ReconcilePlacement: %v", err)
+			}
+			st := &rankModelStore{
+				nextRev: 100,
+				units:   map[string]controller.UnitItem{"gpu-0": tc.unit},
+			}
+			writes := 0
+			for _, act := range acts {
+				if act.Kind == controller.ActionPatchStatus {
+					continue
+				}
+				before := placementSpecRank(readyNodes, st.listUnits())
+				ok, changed, err := st.applyPlacementSpecOp(act)
+				if err != nil || !ok || !changed {
+					t.Fatalf("applyPlacementSpecOp = (%v, %v, %v), want (true, true, nil)", ok, changed, err)
+				}
+				after := placementSpecRank(readyNodes, st.listUnits())
+				if before != 2 || after != 0 {
+					t.Fatalf("specRank transition = %d -> %d, want 2 -> 0", before, after)
+				}
+				writes++
+			}
+			if writes != 1 {
+				t.Fatalf("spec writes = %d, want 1", writes)
+			}
+		})
+	}
+}
+
 func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 	ctx := context.Background()
 	images := []string{"app:v1", "app:v2", "app:v3"}
@@ -950,7 +1086,7 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 		}
 		out := make([]work.NodeCandidate, len(recs))
 		for i, r := range recs {
-			out[i] = work.NodeCandidateFromRecord(r)
+			out[i] = work.NodeCandidateFromRecords(r, nil)
 		}
 		return out
 	}
@@ -974,14 +1110,14 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 		}
 		// Seed a foreign workload and child unit to ensure w never modifies foreign units.
 		otherWlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "other"}
-		otherWlSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{Replicas: 1, Template: work.ContainerTemplate{Image: "foreign:v1"}})
+		otherWlSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{Replicas: 1, Template: singleContainerTemplate("foreign:v1")})
 		if _, err := tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec)); err != nil {
 			t.Fatalf("seed %d create other workload: %v", seed, err)
 		}
 		otherUnitObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "other-0"}
 		otherUnitSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "other"},
-			Template: work.ContainerTemplate{Image: "foreign:v1"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "other"},
+			Containers: singleContainer("foreign:v1"),
 		})
 		if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(otherUnitObj, 0, otherUnitSpec), resource.ApplyOptions{CreateOnly: true}); err != nil {
 			t.Fatalf("seed %d create other-0: %v", seed, err)
@@ -990,13 +1126,18 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 		wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "w"}
 		initSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{
 			Replicas: 2,
-			Template: work.ContainerTemplate{
-				Image:      images[0],
-				Env:        envs[1],
-				Mounts:     mountsChoices[1],
-				Command:    commands[1],
-				Args:       argsChoices[1],
-				WorkingDir: workDirs[1],
+			Template: work.UnitTemplate{
+				Containers: map[string]work.ContainerSpec{
+					"main": {
+						Order:      10,
+						Image:      images[0],
+						Env:        envs[1],
+						Mounts:     mountsChoices[1],
+						Command:    commands[1],
+						Args:       argsChoices[1],
+						WorkingDir: workDirs[1],
+					},
+				},
 			},
 			Refs: refsChoices[2],
 		})
@@ -1043,15 +1184,24 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 				rs := restarts[rng.Int64N(int64(len(restarts)))]
 				sg := stopGraces[rng.Int64N(int64(len(stopGraces)))]
 				// Objects.Update completes workload.schema.lkal defaults on stored workloads.
+				containers := map[string]work.ContainerSpec{
+					"main": {
+						Order:      10,
+						Image:      img,
+						Env:        env,
+						Mounts:     mt,
+						Command:    cmd,
+						Args:       arg,
+						WorkingDir: wd,
+					},
+				}
+				if rng.Int64N(2) == 1 {
+					containers["side"] = work.ContainerSpec{Order: 20, Image: "side:v1"}
+				}
 				spec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{
 					Replicas: rep,
-					Template: work.ContainerTemplate{
-						Image:       img,
-						Env:         env,
-						Mounts:      mt,
-						Command:     cmd,
-						Args:        arg,
-						WorkingDir:  wd,
+					Template: work.UnitTemplate{
+						Containers:  containers,
 						Restart:     rs,
 						StopGraceMs: cloneInt64Ptr(sg),
 					},
@@ -1080,9 +1230,7 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 				var matching []histEntry
 				for _, h := range history {
 					if h.wlSnap.Workload.Generation == curWl.Generation &&
-						h.wlSnap.Workload.Spec.Replicas == curWl.Spec.Replicas &&
-						refMapsEqual(h.wlSnap.Workload.Spec.Refs, curWl.Spec.Refs) &&
-						controller.TemplateEquivalent(h.wlSnap.Workload.Spec.Template, curWl.Spec.Template) {
+						controller.WorkloadSpecsEqual(h.wlSnap.Workload.Spec, curWl.Spec) {
 						matching = append(matching, h)
 					}
 				}
@@ -1152,7 +1300,7 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 				curNodes := listNodesFromReg(t, tc.nodes)
 				var matching []histEntry
 				for _, h := range history {
-					if slices.Equal(h.nodes, curNodes) && len(h.units) > 0 {
+					if controller.NodeCandidatesEqual(h.nodes, curNodes) && len(h.units) > 0 {
 						matching = append(matching, h)
 					}
 				}
@@ -1231,12 +1379,12 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			name: "RetireRefKeyWithImageChange",
 			from: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v1"},
+				Template: singleContainerTemplate("app:v1"),
 				Refs:     map[string]lkal.Ref{"cfg": cmA, "old": cmB},
 			},
 			to: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v2"},
+				Template: singleContainerTemplate("app:v2"),
 				Refs:     map[string]lkal.Ref{"cfg": cmA},
 			},
 			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
@@ -1247,26 +1395,108 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			name: "RetireAllRefsWithImageChange",
 			from: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v1"},
+				Template: singleContainerTemplate("app:v1"),
 				Refs:     map[string]lkal.Ref{"cfg": cmA},
 			},
 			to: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v2"},
+				Template: singleContainerTemplate("app:v2"),
 			},
 			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
 			wantPassBefore: []int{4, 2},
 			wantPassAfter:  []int{2, 0},
 		},
 		{
-			name: "RetireEnvKeyWithImageChange",
+			name: "RetireContainerKeyOnly",
 			from: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v1", Env: map[string]string{"KEEP": "1", "OLD": "1"}},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "app:v1"},
+						"side": {Order: 20, Image: "side:v1"},
+					},
+				},
 			},
 			to: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v2", Env: map[string]string{"KEEP": "1"}},
+				Template: singleContainerTemplate("app:v1"),
+			},
+			wantPassKinds:  []controller.ActionKind{controller.ActionPrune},
+			wantPassBefore: []int{4},
+			wantPassAfter:  []int{0},
+		},
+		{
+			name: "RetireContainerKeyWithImageChange",
+			from: work.WorkloadSpec{
+				Replicas: 1,
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "app:v1"},
+						"side": {Order: 20, Image: "side:v1"},
+					},
+				},
+			},
+			to: work.WorkloadSpec{
+				Replicas: 1,
+				Template: singleContainerTemplate("app:v2"),
+			},
+			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
+			wantPassBefore: []int{4, 2},
+			wantPassAfter:  []int{2, 0},
+		},
+		{
+			name: "AddContainer",
+			from: work.WorkloadSpec{
+				Replicas: 1,
+				Template: singleContainerTemplate("app:v1"),
+			},
+			to: work.WorkloadSpec{
+				Replicas: 1,
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "app:v1"},
+						"side": {Order: 20, Image: "side:v1"},
+					},
+				},
+			},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApply},
+			wantPassBefore: []int{2},
+			wantPassAfter:  []int{0},
+		},
+		{
+			name: "ChangeRuntimeClassOnly",
+			from: work.WorkloadSpec{
+				Replicas: 1,
+				Template: singleContainerTemplate("app:v1"),
+			},
+			to: work.WorkloadSpec{
+				Replicas: 1,
+				Template: work.UnitTemplate{
+					Containers:   singleContainer("app:v1"),
+					RuntimeClass: "kata",
+				},
+			},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApply},
+			wantPassBefore: []int{2},
+			wantPassAfter:  []int{0},
+		},
+		{
+			name: "RetireEnvKeyWithImageChange",
+			from: work.WorkloadSpec{
+				Replicas: 1,
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "app:v1", Env: map[string]string{"KEEP": "1", "OLD": "1"}},
+					},
+				},
+			},
+			to: work.WorkloadSpec{
+				Replicas: 1,
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "app:v2", Env: map[string]string{"KEEP": "1"}},
+					},
+				},
 			},
 			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
 			wantPassBefore: []int{4, 2},
@@ -1276,11 +1506,19 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			name: "RetireEnvKeyOnly",
 			from: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v1", Env: map[string]string{"KEEP": "1", "OLD": "1"}},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "app:v1", Env: map[string]string{"KEEP": "1", "OLD": "1"}},
+					},
+				},
 			},
 			to: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v1", Env: map[string]string{"KEEP": "1"}},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "app:v1", Env: map[string]string{"KEEP": "1"}},
+					},
+				},
 			},
 			wantPassKinds:  []controller.ActionKind{controller.ActionPrune},
 			wantPassBefore: []int{4},
@@ -1290,20 +1528,30 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			name: "RetireMountKeyWithImageChange",
 			from: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{
-					Image: "app:v1",
-					Mounts: map[string]work.Mount{
-						"cfg":   {Source: "/etc/cfg", Destination: "/cfg"},
-						"extra": {Source: "/var/tmp", Destination: "/tmp"},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {
+							Order: 10,
+							Image: "app:v1",
+							Mounts: map[string]work.Mount{
+								"cfg":   {Source: "/etc/cfg", Destination: "/cfg"},
+								"extra": {Source: "/var/tmp", Destination: "/tmp"},
+							},
+						},
 					},
 				},
 			},
 			to: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{
-					Image: "app:v2",
-					Mounts: map[string]work.Mount{
-						"cfg": {Source: "/etc/cfg", Destination: "/cfg"},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {
+							Order: 10,
+							Image: "app:v2",
+							Mounts: map[string]work.Mount{
+								"cfg": {Source: "/etc/cfg", Destination: "/cfg"},
+							},
+						},
 					},
 				},
 			},
@@ -1315,19 +1563,29 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			name: "RetireMountOptionsWithImageChange",
 			from: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{
-					Image: "app:v1",
-					Mounts: map[string]work.Mount{
-						"cfg": {Source: "/etc/cfg", Destination: "/cfg", Options: []string{"ro"}},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {
+							Order: 10,
+							Image: "app:v1",
+							Mounts: map[string]work.Mount{
+								"cfg": {Source: "/etc/cfg", Destination: "/cfg", Options: []string{"ro"}},
+							},
+						},
 					},
 				},
 			},
 			to: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{
-					Image: "app:v2",
-					Mounts: map[string]work.Mount{
-						"cfg": {Source: "/etc/cfg", Destination: "/cfg"},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {
+							Order: 10,
+							Image: "app:v2",
+							Mounts: map[string]work.Mount{
+								"cfg": {Source: "/etc/cfg", Destination: "/cfg"},
+							},
+						},
 					},
 				},
 			},
@@ -1339,11 +1597,15 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			name: "RetireCommandWithImageChange",
 			from: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v1", Command: []string{"/bin/app"}},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "app:v1", Command: []string{"/bin/app"}},
+					},
+				},
 			},
 			to: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v2"},
+				Template: singleContainerTemplate("app:v2"),
 			},
 			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
 			wantPassBefore: []int{4, 2},
@@ -1353,11 +1615,15 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			name: "RetireArgsWithImageChange",
 			from: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v1", Args: []string{"--serve"}},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "app:v1", Args: []string{"--serve"}},
+					},
+				},
 			},
 			to: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v2"},
+				Template: singleContainerTemplate("app:v2"),
 			},
 			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
 			wantPassBefore: []int{4, 2},
@@ -1367,11 +1633,15 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			name: "RetireWorkingDirWithImageChange",
 			from: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v1", WorkingDir: "/app"},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "app:v1", WorkingDir: "/app"},
+					},
+				},
 			},
 			to: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "app:v2"},
+				Template: singleContainerTemplate("app:v2"),
 			},
 			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
 			wantPassBefore: []int{4, 2},
@@ -1381,21 +1651,32 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			name: "RevertDefaultedFieldsWithImageChange",
 			from: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{
-					Image:       "app:v1",
-					Restart:     "always",
-					StopGraceMs: int64Ptr(5000),
-					Mounts: map[string]work.Mount{
-						"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "tmpfs"},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {
+							Order: 10,
+							Image: "app:v1",
+							Mounts: map[string]work.Mount{
+								"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "tmpfs"},
+							},
+						},
 					},
+					RuntimeClass: "kata",
+					Restart:      "always",
+					StopGraceMs:  int64Ptr(5000),
 				},
 			},
 			to: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{
-					Image: "app:v2",
-					Mounts: map[string]work.Mount{
-						"cfg": {Source: "/etc/cfg", Destination: "/cfg"},
+				Template: work.UnitTemplate{
+					Containers: map[string]work.ContainerSpec{
+						"main": {
+							Order: 10,
+							Image: "app:v2",
+							Mounts: map[string]work.Mount{
+								"cfg": {Source: "/etc/cfg", Destination: "/cfg"},
+							},
+						},
 					},
 				},
 			},
@@ -1417,12 +1698,12 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			}
 			// Foreign workload & unit must never be touched.
 			otherWlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "other"}
-			otherWlSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{Replicas: 1, Template: work.ContainerTemplate{Image: "other:v1"}})
+			otherWlSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{Replicas: 1, Template: singleContainerTemplate("other:v1")})
 			_, _ = tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec))
 			otherUnitObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "other-0"}
 			otherUnitSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "other"},
-				Template: work.ContainerTemplate{Image: "other:v1"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "other"},
+				Containers: singleContainer("other:v1"),
 			})
 			_, _ = tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(otherUnitObj, 0, otherUnitSpec), resource.ApplyOptions{CreateOnly: true})
 

@@ -46,18 +46,32 @@ func TCPEchoProbeShellScript(targetIP string, port int) string {
 }
 
 // ClassifyTCPProbeOutput separates probe execution/infrastructure failures from
-// verified TCP allow/deny outcomes. Any execErr or missing sentinel fails loudly.
+// verified TCP allow/deny outcomes. Any execErr, missing sentinel, or ambiguous
+// sentinel output fails loudly.
 func ClassifyTCPProbeOutput(stdout string, execErr error) (bool, error) {
 	if execErr != nil {
 		return false, fmt.Errorf("k8sdiff: probe execution failed: %w", execErr)
 	}
+	okCount, deniedCount := 0, 0
 	for _, line := range strings.Split(stdout, "\n") {
 		switch strings.TrimSpace(line) {
 		case ProbeSentinelOK:
-			return true, nil
+			okCount++
 		case ProbeSentinelDenied:
-			return false, nil
+			deniedCount++
 		}
+	}
+	if okCount > 0 && deniedCount > 0 {
+		return false, fmt.Errorf("k8sdiff: probe produced conflicting sentinels (output=%q)", strings.TrimSpace(stdout))
+	}
+	if okCount > 1 || deniedCount > 1 {
+		return false, fmt.Errorf("k8sdiff: probe produced repeated sentinels (output=%q)", strings.TrimSpace(stdout))
+	}
+	if okCount == 1 {
+		return true, nil
+	}
+	if deniedCount == 1 {
+		return false, nil
 	}
 	return false, fmt.Errorf("k8sdiff: probe produced no recognized sentinel (output=%q)", strings.TrimSpace(stdout))
 }
@@ -165,8 +179,11 @@ func Eventually(
 	}
 }
 
-// Consistently verifies that cond holds continuously across window when polled on
-// clock every interval. Any false result or non-nil error fails immediately.
+const defaultMinConsistentlySamples = 3
+
+// Consistently verifies that cond holds continuously across window and at least
+// defaultMinConsistentlySamples sequential evaluations when polled on clock every
+// interval. Any false result or non-nil error fails immediately.
 func Consistently(
 	ctx context.Context,
 	clock sim.Clock,
@@ -174,7 +191,7 @@ func Consistently(
 	interval time.Duration,
 	cond func(context.Context) (bool, error),
 ) error {
-	return ConsistentlyAtLeast(ctx, clock, window, interval, 1, cond)
+	return ConsistentlyAtLeast(ctx, clock, window, interval, defaultMinConsistentlySamples, cond)
 }
 
 // ConsistentlyAtLeast verifies that cond holds across at least window AND at least

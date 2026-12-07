@@ -13,8 +13,10 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
+	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/resource/refcedar"
 	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/store"
@@ -25,9 +27,9 @@ import (
 )
 
 var (
-	testPrincipal  = refs.Principal{Type: "User", ID: "alice"}
-	cedarAlice     = refs.Principal{Type: "Nayutar::User", ID: "alice"}
-	cedarBob       = refs.Principal{Type: "Nayutar::User", ID: "bob"}
+	testPrincipal  = identity.Principal{Type: "User", ID: "alice"}
+	cedarAlice     = identity.Principal{Type: "Nayutar::User", ID: "alice"}
+	cedarBob       = identity.Principal{Type: "Nayutar::User", ID: "bob"}
 	defaultCedarPS = `
 permit(
   principal == Nayutar::User::"alice",
@@ -80,7 +82,11 @@ func mustCedarAuthorizer(t *testing.T, policySrc string) *refcedar.Authorizer {
 	if err != nil {
 		t.Fatalf("parse cedar policies: %v", err)
 	}
-	auth, err := refcedar.New(ps, nil)
+	td, err := identity.ParseTrustDomain("cluster.local")
+	if err != nil {
+		t.Fatalf("ParseTrustDomain: %v", err)
+	}
+	auth, err := refcedar.New(ps, nil, td)
 	if err != nil {
 		t.Fatalf("refcedar.New: %v", err)
 	}
@@ -1044,7 +1050,7 @@ func TestObjectsReferences(t *testing.T) {
 
 		// Empty principal -> ErrDenied without calling authorizer.
 		auth.Reset()
-		for _, p := range []refs.Principal{{Type: "", ID: "alice"}, {Type: "User", ID: ""}} {
+		for _, p := range []identity.Principal{{Type: "", ID: "alice"}, {Type: "User", ID: ""}} {
 			_, err = objs.Create(ctx, p, workloadRefCand("empty-principal", f("r", lkal.Ref{"secret", "present"})))
 			_ = assertRefsErr(t, err, refs.ErrDenied)
 		}
@@ -1275,4 +1281,73 @@ func TestObjectsReferences(t *testing.T) {
 			_ = assertRefsErr(t, err, refs.ErrDenied)
 		})
 	})
+}
+
+func TestObjectsUnitPrincipalRefsIntegration(t *testing.T) {
+	ctx := context.Background()
+	st := memstore.New()
+	td, err := identity.ParseTrustDomain("cluster.local")
+	if err != nil {
+		t.Fatalf("ParseTrustDomain: %v", err)
+	}
+	unitAcme, err := identity.NewUnit(td, "acme", "web")
+	if err != nil {
+		t.Fatalf("NewUnit acme: %v", err)
+	}
+	unitOther, err := identity.NewUnit(td, "other", "web")
+	if err != nil {
+		t.Fatalf("NewUnit other: %v", err)
+	}
+
+	auth := mustCedarAuthorizer(t, `
+permit(
+  principal in Nayutar::Tenant::"acme",
+  action == Nayutar::Action::"Reference",
+  resource
+) when {
+  principal is Nayutar::Unit && principal.tenant == resource.tenant
+};
+`)
+	spy := &fakeAuthorizer{allow: auth.Authorize}
+	cfg, _ := testObjectsConfig()
+	cfg.Tenant = "acme"
+	cfg.TrustDomain = td
+	cfg.Schemas = testRefSchemas()
+	cfg.Authorizer = spy
+	objs := resource.NewObjects(st, cfg)
+
+	if _, err := objs.Create(ctx, cedarAlice, secretCand("db")); err != nil {
+		t.Fatalf("Create secret: %v", err)
+	}
+
+	// Cross-tenant unit principal with a ref is rejected with K401 BEFORE ref authorization runs.
+	if _, err := objs.Create(ctx, unitOther.Principal(), workloadRefCand("bad", f("s", lkal.Ref{"secret", "db"}))); !errors.Is(err, ownership.ErrPolicyDenied) {
+		t.Fatalf("cross-tenant Create with ref err = %v, want K401", err)
+	}
+	if len(spy.Requests()) != 0 {
+		t.Fatalf("Authorizer called %d times for cross-tenant unit, want 0", len(spy.Requests()))
+	}
+
+	// Same-tenant unit principal succeeds through both Objects and refcedar.
+	if _, err := objs.Create(ctx, unitAcme.Principal(), workloadRefCand("good", f("s", lkal.Ref{"secret", "db"}))); err != nil {
+		t.Fatalf("same-tenant unit Create with ref: %v", err)
+	}
+	if len(spy.Requests()) != 1 {
+		t.Fatalf("Authorizer called %d times, want 1", len(spy.Requests()))
+	}
+
+	// Spoofed spiffe:// ActorID and reserved Nayutar:: principals are rejected with K401 before checkRefs.
+	spy.Reset()
+	for _, bad := range []identity.Principal{
+		{Type: "spiffe", ID: "//cluster.local/tenant/acme/unit/web"},
+		{Type: "Nayutar::Tenant", ID: "acme"},
+		{Type: "Nayutar::Object", ID: "acme/secret/db"},
+	} {
+		if _, err := objs.Create(ctx, bad, workloadRefCand("bad-ref", f("s", lkal.Ref{"secret", "db"}))); !errors.Is(err, ownership.ErrPolicyDenied) {
+			t.Fatalf("Create(%+v) with ref err = %v, want K401", bad, err)
+		}
+	}
+	if len(spy.Requests()) != 0 {
+		t.Fatalf("Authorizer called %d times for rejected principals, want 0", len(spy.Requests()))
+	}
 }

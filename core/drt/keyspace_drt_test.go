@@ -73,7 +73,7 @@ type keyspaceResult struct {
 
 var (
 	keyspaceOps         = []string{"encode", "rel", "parse", "parserel"}
-	keyspaceFamilyNames = []string{"object", "ownership", "backref", "binding", "schema", "tenant", "node", "eviction_budget"}
+	keyspaceFamilyNames = []string{"object", "ownership", "backref", "binding", "schema", "tenant", "node", "eviction_budget", "node_health"}
 	keyspaceRelFamilies = []string{"object", "ownership", "backref", "binding"}
 	keyspaceAlnum       = "abcdefghijklmnopqrstuvwxyz0123456789"
 	keyspaceHexLower    = "0123456789abcdef"
@@ -157,7 +157,7 @@ var (
 
 	keyspaceSegmentPool = append([]string{
 		"", "t", "x", "sys", "o", "own", "ref", "bind", "schema", "tenants",
-		"nodes", "liveness", "evictions",
+		"nodes", "node-health", "liveness", "evictions",
 		"a", "pod", "acme", "v1", "a.b", keyspaceSampleHash,
 	}, keyspaceHostileValues...)
 )
@@ -300,7 +300,7 @@ func genValidKeyspaceKey(rng *rand.Rand, fam string) keyspaceKey {
 			Family: fam,
 			Tenant: genKeyspaceLabel(rng),
 		}
-	case "node":
+	case "node", "node_health":
 		return keyspaceKey{
 			Family: fam,
 			Node:   genKeyspaceSubdomain(rng, 1),
@@ -371,7 +371,7 @@ func keyspaceFieldPartition(fam string) (used, unused []keyspaceField) {
 	case "tenant":
 		return []keyspaceField{ksFieldTenant},
 			[]keyspaceField{ksFieldGroup, ksFieldKind, ksFieldName, ksFieldSGroup, ksFieldSKind, ksFieldSName, ksFieldHash, ksFieldVersion, ksFieldNode}
-	case "node":
+	case "node", "node_health":
 		return []keyspaceField{ksFieldNode},
 			[]keyspaceField{ksFieldTenant, ksFieldGroup, ksFieldKind, ksFieldName, ksFieldSGroup, ksFieldSKind, ksFieldSName, ksFieldHash, ksFieldVersion}
 	case "eviction_budget":
@@ -486,7 +486,7 @@ func mutateKeyspaceString(rng *rand.Rand, s string, rel bool) string {
 			} else if len(segs) > 3 && segs[2] == "liveness" && chance(rng, 50) {
 				segs[3] = pick(rng, []string{"eviction", "evictions", "other", ""})
 			} else if len(segs) > 2 {
-				segs[2] = pick(rng, []string{"tenant", "tenants", "nodes", "node", "liveness", "o", "schema", "other", ""})
+				segs[2] = pick(rng, []string{"tenant", "tenants", "nodes", "node", "node-health", "node_health", "liveness", "o", "schema", "other", ""})
 			}
 		}
 		return strings.Join(segs, "/")
@@ -623,7 +623,7 @@ func generateKeyspaceCases(seed uint64, n int) []keyspaceCase {
 			case r < 56:
 				tc.Key = genValidKeyspaceKey(rng, pick(rng, keyspaceRelFamilies))
 			case r < 70:
-				tc.Key = genValidKeyspaceKey(rng, pick(rng, []string{"schema", "tenant", "node", "eviction_budget"}))
+				tc.Key = genValidKeyspaceKey(rng, pick(rng, []string{"schema", "tenant", "node", "eviction_budget", "node_health"}))
 			default:
 				tc.Key = genNearValidKeyspaceKey(rng, pick(rng, keyspaceRelFamilies))
 			}
@@ -734,6 +734,8 @@ func keyspaceFamilyFromName(name string) (keyspace.Family, error) {
 		return keyspace.FamilyNode, nil
 	case "eviction_budget":
 		return keyspace.FamilyEvictionBudget, nil
+	case "node_health":
+		return keyspace.FamilyNodeHealth, nil
 	default:
 		return 0, fmt.Errorf("unknown family %q", name)
 	}
@@ -757,6 +759,8 @@ func keyspaceFamilyName(f keyspace.Family) string {
 		return "node"
 	case keyspace.FamilyEvictionBudget:
 		return "eviction_budget"
+	case keyspace.FamilyNodeHealth:
+		return "node_health"
 	default:
 		return ""
 	}

@@ -1,4 +1,4 @@
-// Package config embeds LKAL v0.2 schemas for repository configuration files.
+// Package config embeds LKAL v0.3 schemas for repository configuration files.
 package config
 
 import (
@@ -21,7 +21,7 @@ func init() {
 	devSchema = s
 }
 
-// DevSchema returns the compiled LKAL v0.2 schema for config/dev.lkal.
+// DevSchema returns the compiled LKAL v0.3 schema for config/dev.lkal.
 func DevSchema() *schema.Schema {
 	return devSchema
 }

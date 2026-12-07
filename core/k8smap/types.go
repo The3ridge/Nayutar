@@ -6,6 +6,7 @@ import (
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
+	"github.com/Kaikei-e/Nayutar/core/work"
 )
 
 // Mode controls how FromKRM handles KRM fields outside the lossless Nayutar subset.
@@ -144,7 +145,6 @@ const DefaultDenyPolicyName = "default-deny-all"
 const (
 	workloadSelectorLabelKey = "nayutar.io/workload"
 	namespaceMetadataLabel   = "kubernetes.io/metadata.name"
-	defaultContainerName     = "main"
 
 	// Kubernetes v1.37 label value length limit (k8s.io/apimachinery/pkg/api/validate/content/kube.go LabelValueMaxLength).
 	krmLabelValueMaxLength = 63
@@ -173,6 +173,9 @@ const (
 
 	// Kubernetes v1.37 core/v1 EnvVar.Value defaults to "" when both value and valueFrom are omitted.
 	krmDefaultEnvVarValue = ""
+
+	// Kubernetes v1.37 omitted PodSpec.RuntimeClassName maps to Nayutar's default runtimeClass "runc".
+	krmDefaultRuntimeClass = work.DefaultRuntimeClass
 )
 
 func kindGroup(k ResourceKind) (string, bool) {
@@ -361,7 +364,8 @@ type refIR struct {
 	hasDataKey bool
 }
 
-type templateIR struct {
+type containerSpecIR struct {
+	name          string
 	image         string
 	command       []string
 	args          []string
@@ -369,8 +373,13 @@ type templateIR struct {
 	mounts        []mountIR
 	workingDir    string
 	hasWorkingDir bool
-	restart       string
-	stopGraceMs   int64
+}
+
+type unitTemplateIR struct {
+	containers   []containerSpecIR
+	runtimeClass string
+	restart      string
+	stopGraceMs  int64
 }
 
 type placementIR struct {
@@ -380,7 +389,7 @@ type placementIR struct {
 
 type workloadSpecIR struct {
 	replicas int64
-	template templateIR
+	template unitTemplateIR
 	refs     []refIR
 }
 
@@ -397,9 +406,16 @@ type workloadStatusIR struct {
 type unitSpecIR struct {
 	owner     string
 	hasOwner  bool
-	template  templateIR
+	template  unitTemplateIR
 	refs      []refIR
 	placement *placementIR
+}
+
+type containerStatusIR struct {
+	name         string
+	state        string
+	lastExitCode int64
+	hasLastExit  bool
 }
 
 type unitStatusIR struct {
@@ -412,6 +428,7 @@ type unitStatusIR struct {
 	hasRestart   bool
 	lastExitCode int64
 	hasLastExit  bool
+	containers   []containerStatusIR
 }
 
 type portRangeIR struct {

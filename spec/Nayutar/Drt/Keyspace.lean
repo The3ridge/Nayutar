@@ -31,6 +31,7 @@ private def parseFamily : String → Except String Family
   | "tenant" => pure .tenant
   | "node" => pure .node
   | "eviction_budget" => pure .evictionBudget
+  | "node_health" => pure .nodeHealth
   | other => throw s!"unknown family: {other}"
 
 private def parseKey (j : Json) : Except String Key := do
@@ -75,6 +76,7 @@ private def familyName : Family → String
   | .tenant => "tenant"
   | .node => "node"
   | .evictionBudget => "eviction_budget"
+  | .nodeHealth => "node_health"
 
 private def keyObjJson (family tenant group kind name sgroup skind sname hash version node : String) : Json :=
   Json.mkObj [

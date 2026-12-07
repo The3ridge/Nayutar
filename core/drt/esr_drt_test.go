@@ -5,6 +5,7 @@ package drt
 import (
 	"bytes"
 	"encoding/json"
+	"encoding/json/jsontext"
 	"errors"
 	"fmt"
 	"io"
@@ -40,18 +41,44 @@ type esrMountEntryWire struct {
 	Options     []string `json:"options"`
 }
 
+type esrContainerEntryWire struct {
+	Name       string              `json:"name"`
+	Order      int64               `json:"order"`
+	Image      string              `json:"image"`
+	Command    []string            `json:"command"`
+	Args       []string            `json:"args"`
+	Env        []esrKVWire         `json:"env"`
+	Mounts     []esrMountEntryWire `json:"mounts"`
+	WorkingDir string              `json:"working_dir"`
+}
+
+type esrLeafWire struct {
+	Path  []string `json:"path"`
+	Value string   `json:"value"`
+}
+
 type esrTemplateWire struct {
-	Image          string              `json:"image"`
-	Command        []string            `json:"command"`
-	Args           []string            `json:"args"`
-	Env            []esrKVWire         `json:"env"`
-	Mounts         []esrMountEntryWire `json:"mounts"`
-	WorkingDir     string              `json:"working_dir"`
-	Restart        string              `json:"restart"`
-	StopGraceMs    *int64              `json:"stop_grace_ms"`
-	BackoffBaseMs  *int64              `json:"backoff_base_ms"`
-	BackoffMaxMs   *int64              `json:"backoff_max_ms"`
-	BackoffResetMs *int64              `json:"backoff_reset_ms"`
+	Containers     []esrContainerEntryWire `json:"containers"`
+	RuntimeClass   string                  `json:"runtime_class"`
+	Restart        string                  `json:"restart"`
+	StopGraceMs    *int64                  `json:"stop_grace_ms"`
+	BackoffBaseMs  *int64                  `json:"backoff_base_ms"`
+	BackoffMaxMs   *int64                  `json:"backoff_max_ms"`
+	BackoffResetMs *int64                  `json:"backoff_reset_ms"`
+	Devices        []esrLeafWire           `json:"devices"`
+	DeviceTopology []esrLeafWire           `json:"device_topology"`
+}
+
+func (t esrTemplateWire) MarshalJSON() ([]byte, error) {
+	type alias esrTemplateWire
+	a := alias(t)
+	if a.Devices == nil {
+		a.Devices = []esrLeafWire{}
+	}
+	if a.DeviceTopology == nil {
+		a.DeviceTopology = []esrLeafWire{}
+	}
+	return json.Marshal(a)
 }
 
 type esrCondWire struct {
@@ -67,9 +94,42 @@ type esrStatusOpWire struct {
 	Reason string `json:"reason"`
 }
 
+type esrDeviceAllocWire struct {
+	Key        string        `json:"key"`
+	ForNode    string        `json:"for_node"`
+	ForRequest []esrLeafWire `json:"for_request"`
+	IDs        []string      `json:"ids"`
+}
+
+func (a esrDeviceAllocWire) MarshalJSON() ([]byte, error) {
+	type alias esrDeviceAllocWire
+	v := alias(a)
+	if v.ForRequest == nil {
+		v.ForRequest = []esrLeafWire{}
+	}
+	if v.IDs == nil {
+		v.IDs = []string{}
+	}
+	return json.Marshal(v)
+}
+
 type esrPlacementWire struct {
-	Node  string `json:"node"`
-	Epoch int64  `json:"epoch"`
+	Node        string               `json:"node"`
+	Epoch       int64                `json:"epoch"`
+	Devices     []esrDeviceAllocWire `json:"devices"`
+	ForTopology []esrLeafWire        `json:"for_topology"`
+}
+
+func (p esrPlacementWire) MarshalJSON() ([]byte, error) {
+	type alias esrPlacementWire
+	v := alias(p)
+	if v.Devices == nil {
+		v.Devices = []esrDeviceAllocWire{}
+	}
+	if v.ForTopology == nil {
+		v.ForTopology = []esrLeafWire{}
+	}
+	return json.Marshal(v)
 }
 
 type esrWorkloadSpecWire struct {
@@ -120,6 +180,7 @@ type esrNodeCandidateWire struct {
 	Name      string `json:"name"`
 	State     string `json:"state"`
 	Evictable bool   `json:"evictable"`
+	Cordoned  bool   `json:"cordoned"`
 }
 
 type esrWorkloadSnapWire struct {
@@ -132,6 +193,40 @@ type esrPlacementSnapWire struct {
 	Tenant string                 `json:"tenant"`
 	Unit   esrUnitItemWire        `json:"unit"`
 	Nodes  []esrNodeCandidateWire `json:"nodes"`
+}
+
+type esrDesiredWorkloadWire struct {
+	Name       string              `json:"name"`
+	Generation int64               `json:"generation"`
+	Spec       esrWorkloadSpecWire `json:"spec"`
+}
+
+type esrWorkloadRankWire struct {
+	Tenant   string                 `json:"tenant"`
+	Desired  esrDesiredWorkloadWire `json:"desired"`
+	Workload esrWorkloadItemWire    `json:"workload"`
+	Units    []esrUnitItemWire      `json:"units"`
+}
+
+type esrPlacementRankWire struct {
+	Nodes []esrNodeCandidateWire `json:"nodes"`
+	Units []esrUnitItemWire      `json:"units"`
+}
+
+type esrProjectedWorkloadMatchedWire struct {
+	ExpectedTenant string                 `json:"expected_tenant"`
+	StoreRev       int64                  `json:"store_rev"`
+	Tenant         string                 `json:"tenant"`
+	Desired        esrDesiredWorkloadWire `json:"desired"`
+	Workload       esrWorkloadItemWire    `json:"workload"`
+	Units          []esrUnitItemWire      `json:"units"`
+}
+
+type esrProjectedPlacementMatchedWire struct {
+	WorkloadName string                 `json:"workload_name"`
+	DesiredNodes []esrNodeCandidateWire `json:"desired_nodes"`
+	StoreNodes   []esrNodeCandidateWire `json:"store_nodes"`
+	Units        []esrUnitItemWire      `json:"units"`
 }
 
 type esrGroupKindWire struct {
@@ -209,6 +304,10 @@ type esrOp struct {
 	ScopeA       *esrScopeWire
 	ScopeB       *esrScopeWire
 	ErrorClass   string
+	WorkloadRank *esrWorkloadRankWire
+	PlaceRank    *esrPlacementRankWire
+	ProjWlMatch  *esrProjectedWorkloadMatchedWire
+	ProjPlMatch  *esrProjectedPlacementMatchedWire
 }
 
 func (o esrOp) MarshalJSON() ([]byte, error) {
@@ -240,6 +339,42 @@ func (o esrOp) MarshalJSON() ([]byte, error) {
 			Op         string `json:"op"`
 			ErrorClass string `json:"error_class"`
 		}{o.Op, o.ErrorClass})
+	case "workload_rank":
+		w := *o.WorkloadRank
+		return json.Marshal(struct {
+			Op       string                 `json:"op"`
+			Tenant   string                 `json:"tenant"`
+			Desired  esrDesiredWorkloadWire `json:"desired"`
+			Workload esrWorkloadItemWire    `json:"workload"`
+			Units    []esrUnitItemWire      `json:"units"`
+		}{o.Op, w.Tenant, w.Desired, w.Workload, w.Units})
+	case "placement_rank":
+		p := *o.PlaceRank
+		return json.Marshal(struct {
+			Op    string                 `json:"op"`
+			Nodes []esrNodeCandidateWire `json:"nodes"`
+			Units []esrUnitItemWire      `json:"units"`
+		}{o.Op, p.Nodes, p.Units})
+	case "projected_workload_matched":
+		m := *o.ProjWlMatch
+		return json.Marshal(struct {
+			Op             string                 `json:"op"`
+			ExpectedTenant string                 `json:"expected_tenant"`
+			StoreRev       int64                  `json:"store_rev"`
+			Tenant         string                 `json:"tenant"`
+			Desired        esrDesiredWorkloadWire `json:"desired"`
+			Workload       esrWorkloadItemWire    `json:"workload"`
+			Units          []esrUnitItemWire      `json:"units"`
+		}{o.Op, m.ExpectedTenant, m.StoreRev, m.Tenant, m.Desired, m.Workload, m.Units})
+	case "projected_placement_matched":
+		m := *o.ProjPlMatch
+		return json.Marshal(struct {
+			Op           string                 `json:"op"`
+			WorkloadName string                 `json:"workload_name"`
+			DesiredNodes []esrNodeCandidateWire `json:"desired_nodes"`
+			StoreNodes   []esrNodeCandidateWire `json:"store_nodes"`
+			Units        []esrUnitItemWire      `json:"units"`
+		}{o.Op, m.WorkloadName, m.DesiredNodes, m.StoreNodes, m.Units})
 	default:
 		return nil, fmt.Errorf("unknown esr op %q", o.Op)
 	}
@@ -271,11 +406,62 @@ type esrActionWire struct {
 }
 
 type esrStep struct {
-	Op          string          `json:"op"`
-	OK          bool            `json:"ok"`
-	ErrorClass  string          `json:"error_class"`
-	Disposition string          `json:"disposition"`
-	Actions     []esrActionWire `json:"actions"`
+	Op                  string
+	OK                  bool
+	ErrorClass          string
+	Disposition         string
+	Actions             []esrActionWire
+	WorkloadSpecRank    int
+	WorkloadStatusBad   int
+	WorkloadRank        int
+	PlacementSpecRank   int
+	PlacementStatusRank int
+	PlacementRank       int
+	WellFormed          bool
+}
+
+func (s esrStep) MarshalJSON() ([]byte, error) {
+	switch s.Op {
+	case "workload_rank":
+		return json.Marshal(struct {
+			Op                string `json:"op"`
+			OK                bool   `json:"ok"`
+			WorkloadSpecRank  int    `json:"workload_spec_rank"`
+			WorkloadStatusBad int    `json:"workload_status_bad"`
+			WorkloadRank      int    `json:"workload_rank"`
+		}{s.Op, s.OK, s.WorkloadSpecRank, s.WorkloadStatusBad, s.WorkloadRank})
+	case "placement_rank":
+		return json.Marshal(struct {
+			Op                  string `json:"op"`
+			OK                  bool   `json:"ok"`
+			PlacementSpecRank   int    `json:"placement_spec_rank"`
+			PlacementStatusRank int    `json:"placement_status_rank"`
+			PlacementRank       int    `json:"placement_rank"`
+		}{s.Op, s.OK, s.PlacementSpecRank, s.PlacementStatusRank, s.PlacementRank})
+	case "projected_workload_matched":
+		return json.Marshal(struct {
+			Op         string `json:"op"`
+			OK         bool   `json:"ok"`
+			WellFormed bool   `json:"well_formed"`
+		}{s.Op, s.OK, s.WellFormed})
+	case "projected_placement_matched":
+		return json.Marshal(struct {
+			Op string `json:"op"`
+			OK bool   `json:"ok"`
+		}{s.Op, s.OK})
+	default:
+		acts := s.Actions
+		if acts == nil {
+			acts = []esrActionWire{}
+		}
+		return json.Marshal(struct {
+			Op          string          `json:"op"`
+			OK          bool            `json:"ok"`
+			ErrorClass  string          `json:"error_class"`
+			Disposition string          `json:"disposition"`
+			Actions     []esrActionWire `json:"actions"`
+		}{s.Op, s.OK, s.ErrorClass, s.Disposition, acts})
+	}
 }
 
 type esrResult struct {
@@ -284,7 +470,17 @@ type esrResult struct {
 }
 
 var (
-	esrOpNames          = []string{"reconcile_workload", "reconcile_placement", "in_scope", "scopes_disjoint", "decide_retry"}
+	esrOpNames = []string{
+		"reconcile_workload",
+		"reconcile_placement",
+		"in_scope",
+		"scopes_disjoint",
+		"decide_retry",
+		"workload_rank",
+		"placement_rank",
+		"projected_workload_matched",
+		"projected_placement_matched",
+	}
 	esrActionKinds      = []string{"apply", "prune", "delete", "updateStatus", "patchStatus"}
 	esrStatusOpKinds    = []string{"test", "set", "del"}
 	esrDispositions     = []string{"", "fail_closed", "retry_cas", "re_read_on_indeterminate"}
@@ -310,11 +506,13 @@ var (
 		"out_of_scope",
 		"other_fatal",
 	}
-	esrUnitPhases = []string{"pending", "running", "succeeded", "failed", "stopped"}
-	esrNodeStates = []string{"pending", "ready", "not_ready"}
-	esrTenants    = []string{"acme", "beta", "team-a"}
-	esrImages     = []string{"registry.local/app:v1", "registry.local/app:v2", "registry.local/api:v3"}
-	esrNodeNames  = []string{"node-a", "node-b", "node-c", "node-d"}
+	esrUnitPhases     = []string{"pending", "running", "succeeded", "failed", "stopped"}
+	esrNodeStates     = []string{"pending", "ready", "not_ready"}
+	esrTenants        = []string{"acme", "beta", "team-a"}
+	esrImages         = []string{"registry.local/app:v1", "registry.local/app:v2", "registry.local/api:v3"}
+	esrNodeNames      = []string{"node-a", "node-b", "node-c", "node-d"}
+	esrContainerNames = []string{"main", "sidecar", "proxy", "metrics", "init-db"}
+	esrRuntimeClasses = []string{"", "runc", "kata", "gvisor"}
 )
 
 func i64ptr(v int64) *int64 { return &v }
@@ -408,18 +606,18 @@ func esrDispositionString(d controller.RetryDisposition) string {
 	}
 }
 
-func toWorkTemplate(w esrTemplateWire) work.ContainerTemplate {
+func toWorkContainerSpec(c esrContainerEntryWire) work.ContainerSpec {
 	var env map[string]string
-	if len(w.Env) > 0 {
-		env = make(map[string]string, len(w.Env))
-		for _, kv := range w.Env {
+	if len(c.Env) > 0 {
+		env = make(map[string]string, len(c.Env))
+		for _, kv := range c.Env {
 			env[kv.Key] = kv.Value
 		}
 	}
 	var mounts map[string]work.Mount
-	if len(w.Mounts) > 0 {
-		mounts = make(map[string]work.Mount, len(w.Mounts))
-		for _, m := range w.Mounts {
+	if len(c.Mounts) > 0 {
+		mounts = make(map[string]work.Mount, len(c.Mounts))
+		for _, m := range c.Mounts {
 			mounts[m.Key] = work.Mount{
 				Source:      m.Source,
 				Destination: m.Destination,
@@ -428,18 +626,150 @@ func toWorkTemplate(w esrTemplateWire) work.ContainerTemplate {
 			}
 		}
 	}
-	return work.ContainerTemplate{
-		Image:          w.Image,
-		Command:        slices.Clone(w.Command),
-		Args:           slices.Clone(w.Args),
-		Env:            env,
-		Mounts:         mounts,
-		WorkingDir:     w.WorkingDir,
+	return work.ContainerSpec{
+		Order:      c.Order,
+		Image:      c.Image,
+		Command:    slices.Clone(c.Command),
+		Args:       slices.Clone(c.Args),
+		Env:        env,
+		Mounts:     mounts,
+		WorkingDir: c.WorkingDir,
+	}
+}
+
+func encodeOpaqueLeafValue(v lkal.Value) string {
+	f, err := lkal.FromJSON([]byte(`{"$lkal":"0.1"}`))
+	if err != nil {
+		panic("esr drt: init lkal file: " + err.Error())
+	}
+	if err := f.Set("v", v); err != nil {
+		panic("esr drt: set opaque leaf: " + err.Error())
+	}
+	raw, err := lkal.ToJSON(f, false)
+	if err != nil {
+		panic("esr drt: encode opaque leaf: " + err.Error())
+	}
+	val := jsontext.Value(raw)
+	if err := val.Compact(); err != nil {
+		panic("esr drt: compact opaque leaf: " + err.Error())
+	}
+	return string(val)
+}
+
+func decodeOpaqueLeafValue(s string) lkal.Value {
+	f, err := lkal.FromJSON([]byte(s))
+	if err != nil {
+		panic("esr drt: decode opaque leaf json: " + err.Error())
+	}
+	v, err := f.Get("v")
+	if err != nil {
+		panic("esr drt: get opaque leaf v: " + err.Error())
+	}
+	return v
+}
+
+func flattenRecordToLeaves(rec lkal.Record) []esrLeafWire {
+	var raw []esrLeafWire
+	var walk func(prefix []string, r lkal.Record)
+	walk = func(prefix []string, r lkal.Record) {
+		for _, f := range r.Fields {
+			next := append(slices.Clone(prefix), f.Key)
+			if sub, ok := f.Value.(lkal.Record); ok {
+				walk(next, sub)
+				continue
+			}
+			raw = append(raw, esrLeafWire{Path: next, Value: encodeOpaqueLeafValue(f.Value)})
+		}
+	}
+	walk(nil, rec)
+	// Deduplicate last-wins by path and sort lexicographically by path segments.
+	dedup := make([]esrLeafWire, 0, len(raw))
+	for i := range raw {
+		later := false
+		for j := i + 1; j < len(raw); j++ {
+			if slices.Equal(raw[i].Path, raw[j].Path) {
+				later = true
+				break
+			}
+		}
+		if !later {
+			dedup = append(dedup, raw[i])
+		}
+	}
+	slices.SortFunc(dedup, func(a, b esrLeafWire) int {
+		return slices.Compare(a.Path, b.Path)
+	})
+	return dedup
+}
+
+func setRecordPath(rec *lkal.Record, path []string, val lkal.Value) {
+	if len(path) == 0 {
+		return
+	}
+	key := path[0]
+	if len(path) == 1 {
+		for i := range rec.Fields {
+			if rec.Fields[i].Key == key {
+				rec.Fields[i].Value = val
+				return
+			}
+		}
+		rec.Fields = append(rec.Fields, lkal.Field{Key: key, Value: val})
+		return
+	}
+	for i := range rec.Fields {
+		if rec.Fields[i].Key == key {
+			sub, ok := rec.Fields[i].Value.(lkal.Record)
+			if !ok {
+				sub = lkal.Record{}
+			}
+			setRecordPath(&sub, path[1:], val)
+			rec.Fields[i].Value = sub
+			return
+		}
+	}
+	var sub lkal.Record
+	setRecordPath(&sub, path[1:], val)
+	rec.Fields = append(rec.Fields, lkal.Field{Key: key, Value: sub})
+}
+
+func unflattenLeavesToRecord(leaves []esrLeafWire) lkal.Record {
+	var rec lkal.Record
+	for _, lf := range leaves {
+		setRecordPath(&rec, lf.Path, decodeOpaqueLeafValue(lf.Value))
+	}
+	return rec
+}
+
+func mustParseEsrLeaves(src string) []esrLeafWire {
+	if strings.TrimSpace(src) == "" {
+		return []esrLeafWire{}
+	}
+	f, err := lkal.Parse("esr_drt.lkal", []byte("@lkal \"0.1\"\n"+src))
+	if err != nil {
+		panic("esr drt: parse lkal record: " + err.Error())
+	}
+	return flattenRecordToLeaves(f.Data())
+}
+
+func toWorkTemplate(w esrTemplateWire) work.UnitTemplate {
+	var containers map[string]work.ContainerSpec
+	if len(w.Containers) > 0 {
+		containers = make(map[string]work.ContainerSpec, len(w.Containers))
+		for _, c := range w.Containers {
+			containers[c.Name] = toWorkContainerSpec(c)
+		}
+	}
+	return work.UnitTemplate{
+		Containers:     containers,
+		RuntimeClass:   w.RuntimeClass,
 		Restart:        w.Restart,
 		StopGraceMs:    w.StopGraceMs,
 		BackoffBaseMs:  w.BackoffBaseMs,
 		BackoffMaxMs:   w.BackoffMaxMs,
 		BackoffResetMs: w.BackoffResetMs,
+		Devices:        unflattenLeavesToRecord(w.Devices),
+		DeviceTopology: unflattenLeavesToRecord(w.DeviceTopology),
 	}
 }
 
@@ -465,21 +795,66 @@ func toWorkConds(xs []esrCondWire) map[string]work.Condition {
 	return out
 }
 
-func toControllerUnitItem(w esrUnitItemWire) controller.UnitItem {
-	var pl *work.Placement
-	if w.Spec.Placement != nil {
-		pl = &work.Placement{Node: w.Spec.Placement.Node, Epoch: w.Spec.Placement.Epoch}
+func toWorkPlacement(w *esrPlacementWire) *work.Placement {
+	if w == nil {
+		return nil
 	}
+	var devs map[string]work.DeviceAllocation
+	if len(w.Devices) > 0 {
+		devs = make(map[string]work.DeviceAllocation, len(w.Devices))
+		for _, d := range w.Devices {
+			devs[d.Key] = work.DeviceAllocation{
+				ForNode:    d.ForNode,
+				ForRequest: unflattenLeavesToRecord(d.ForRequest),
+				IDs:        slices.Clone(d.IDs),
+			}
+		}
+	}
+	return &work.Placement{
+		Node:        w.Node,
+		Epoch:       w.Epoch,
+		Devices:     devs,
+		ForTopology: unflattenLeavesToRecord(w.ForTopology),
+	}
+}
+
+func fromWorkPlacement(p work.Placement) *esrPlacementWire {
+	devs := make([]esrDeviceAllocWire, 0, len(p.Devices))
+	for k, d := range p.Devices {
+		ids := slices.Clone(d.IDs)
+		if ids == nil {
+			ids = []string{}
+		}
+		devs = append(devs, esrDeviceAllocWire{
+			Key:        k,
+			ForNode:    d.ForNode,
+			ForRequest: flattenRecordToLeaves(d.ForRequest),
+			IDs:        ids,
+		})
+	}
+	slices.SortFunc(devs, func(a, b esrDeviceAllocWire) int {
+		return strings.Compare(a.Key, b.Key)
+	})
+	return &esrPlacementWire{
+		Node:        p.Node,
+		Epoch:       p.Epoch,
+		Devices:     devs,
+		ForTopology: flattenRecordToLeaves(p.ForTopology),
+	}
+}
+
+func toControllerUnitItem(w esrUnitItemWire) controller.UnitItem {
+	pl := toWorkPlacement(w.Spec.Placement)
 	return controller.UnitItem{
 		Name:       w.Name,
 		Generation: w.Generation,
 		Revision:   w.Revision,
-		Spec: work.UnitSpec{
-			Owner:     lkal.Ref(slices.Clone(w.Spec.Owner)),
-			Template:  toWorkTemplate(w.Spec.Template),
-			Refs:      toWorkRefs(w.Spec.Refs),
-			Placement: pl,
-		},
+		Spec: work.UnitSpecFromTemplate(
+			lkal.Ref(slices.Clone(w.Spec.Owner)),
+			toWorkTemplate(w.Spec.Template),
+			toWorkRefs(w.Spec.Refs),
+			pl,
+		),
 		Status: work.UnitStatus{
 			Phase:      work.Phase(w.Status.Phase),
 			Conditions: toWorkConds(w.Status.Conditions),
@@ -488,43 +863,71 @@ func toControllerUnitItem(w esrUnitItemWire) controller.UnitItem {
 	}
 }
 
-func toControllerWorkloadSnap(w esrWorkloadSnapWire) controller.WorkloadSnapshot {
-	units := make([]controller.UnitItem, len(w.Units))
-	for i, u := range w.Units {
+func toControllerWorkloadItem(w esrWorkloadItemWire) controller.WorkloadItem {
+	return controller.WorkloadItem{
+		Name:       w.Name,
+		Generation: w.Generation,
+		Revision:   w.Revision,
+		Spec: work.WorkloadSpec{
+			Replicas: w.Spec.Replicas,
+			Template: toWorkTemplate(w.Spec.Template),
+			Refs:     toWorkRefs(w.Spec.Refs),
+		},
+		Status: work.WorkloadStatus{
+			ObservedGeneration: w.Status.ObservedGeneration,
+			DesiredUnits:       w.Status.DesiredUnits,
+			CurrentUnits:       w.Status.CurrentUnits,
+			ReadyUnits:         w.Status.ReadyUnits,
+			Conditions:         toWorkConds(w.Status.Conditions),
+		},
+		HasStatus: w.HasStatus,
+	}
+}
+
+func toControllerDesiredWorkload(w esrDesiredWorkloadWire) controller.DesiredWorkload {
+	return controller.DesiredWorkload{
+		Name:       w.Name,
+		Generation: w.Generation,
+		Spec: work.WorkloadSpec{
+			Replicas: w.Spec.Replicas,
+			Template: toWorkTemplate(w.Spec.Template),
+			Refs:     toWorkRefs(w.Spec.Refs),
+		},
+	}
+}
+
+func toControllerUnitItems(ws []esrUnitItemWire) []controller.UnitItem {
+	units := make([]controller.UnitItem, len(ws))
+	for i, u := range ws {
 		units[i] = toControllerUnitItem(u)
 	}
+	return units
+}
+
+func toControllerNodeCandidates(ws []esrNodeCandidateWire) ([]work.NodeCandidate, error) {
+	nodes := make([]work.NodeCandidate, len(ws))
+	for i, n := range ws {
+		st, err := parseEsrNodeState(n.State)
+		if err != nil {
+			return nil, err
+		}
+		nodes[i] = work.NodeCandidate{Name: n.Name, State: st, Evictable: n.Evictable, Cordoned: n.Cordoned}
+	}
+	return nodes, nil
+}
+
+func toControllerWorkloadSnap(w esrWorkloadSnapWire) controller.WorkloadSnapshot {
 	return controller.WorkloadSnapshot{
-		Tenant: w.Tenant,
-		Workload: controller.WorkloadItem{
-			Name:       w.Workload.Name,
-			Generation: w.Workload.Generation,
-			Revision:   w.Workload.Revision,
-			Spec: work.WorkloadSpec{
-				Replicas: w.Workload.Spec.Replicas,
-				Template: toWorkTemplate(w.Workload.Spec.Template),
-				Refs:     toWorkRefs(w.Workload.Spec.Refs),
-			},
-			Status: work.WorkloadStatus{
-				ObservedGeneration: w.Workload.Status.ObservedGeneration,
-				DesiredUnits:       w.Workload.Status.DesiredUnits,
-				CurrentUnits:       w.Workload.Status.CurrentUnits,
-				ReadyUnits:         w.Workload.Status.ReadyUnits,
-				Conditions:         toWorkConds(w.Workload.Status.Conditions),
-			},
-			HasStatus: w.Workload.HasStatus,
-		},
-		Units: units,
+		Tenant:   w.Tenant,
+		Workload: toControllerWorkloadItem(w.Workload),
+		Units:    toControllerUnitItems(w.Units),
 	}
 }
 
 func toControllerPlacementSnap(w esrPlacementSnapWire) (controller.PlacementSnapshot, error) {
-	nodes := make([]work.NodeCandidate, len(w.Nodes))
-	for i, n := range w.Nodes {
-		st, err := parseEsrNodeState(n.State)
-		if err != nil {
-			return controller.PlacementSnapshot{}, err
-		}
-		nodes[i] = work.NodeCandidate{Name: n.Name, State: st, Evictable: n.Evictable}
+	nodes, err := toControllerNodeCandidates(w.Nodes)
+	if err != nil {
+		return controller.PlacementSnapshot{}, err
 	}
 	return controller.PlacementSnapshot{
 		Tenant: w.Tenant,
@@ -727,24 +1130,24 @@ func classifyReconcileErr(err error) string {
 	}
 }
 
-func fromWorkTemplate(t work.ContainerTemplate) esrTemplateWire {
-	cmd := slices.Clone(t.Command)
+func fromWorkContainerSpec(name string, c work.ContainerSpec) esrContainerEntryWire {
+	cmd := slices.Clone(c.Command)
 	if cmd == nil {
 		cmd = []string{}
 	}
-	args := slices.Clone(t.Args)
+	args := slices.Clone(c.Args)
 	if args == nil {
 		args = []string{}
 	}
-	env := make([]esrKVWire, 0, len(t.Env))
-	for k, v := range t.Env {
+	env := make([]esrKVWire, 0, len(c.Env))
+	for k, v := range c.Env {
 		env = append(env, esrKVWire{Key: k, Value: v})
 	}
 	slices.SortFunc(env, func(a, b esrKVWire) int {
 		return strings.Compare(a.Key, b.Key)
 	})
-	mounts := make([]esrMountEntryWire, 0, len(t.Mounts))
-	for k, m := range t.Mounts {
+	mounts := make([]esrMountEntryWire, 0, len(c.Mounts))
+	for k, m := range c.Mounts {
 		opts := slices.Clone(m.Options)
 		if opts == nil {
 			opts = []string{}
@@ -760,18 +1163,36 @@ func fromWorkTemplate(t work.ContainerTemplate) esrTemplateWire {
 	slices.SortFunc(mounts, func(a, b esrMountEntryWire) int {
 		return strings.Compare(a.Key, b.Key)
 	})
+	return esrContainerEntryWire{
+		Name:       name,
+		Order:      c.Order,
+		Image:      c.Image,
+		Command:    cmd,
+		Args:       args,
+		Env:        env,
+		Mounts:     mounts,
+		WorkingDir: c.WorkingDir,
+	}
+}
+
+func fromWorkTemplate(t work.UnitTemplate) esrTemplateWire {
+	containers := make([]esrContainerEntryWire, 0, len(t.Containers))
+	for name, c := range t.Containers {
+		containers = append(containers, fromWorkContainerSpec(name, c))
+	}
+	slices.SortFunc(containers, func(a, b esrContainerEntryWire) int {
+		return strings.Compare(a.Name, b.Name)
+	})
 	return esrTemplateWire{
-		Image:          t.Image,
-		Command:        cmd,
-		Args:           args,
-		Env:            env,
-		Mounts:         mounts,
-		WorkingDir:     t.WorkingDir,
+		Containers:     containers,
+		RuntimeClass:   t.RuntimeClass,
 		Restart:        t.Restart,
 		StopGraceMs:    cloneI64Ptr(t.StopGraceMs),
 		BackoffBaseMs:  cloneI64Ptr(t.BackoffBaseMs),
 		BackoffMaxMs:   cloneI64Ptr(t.BackoffMaxMs),
 		BackoffResetMs: cloneI64Ptr(t.BackoffResetMs),
+		Devices:        flattenRecordToLeaves(t.Devices),
+		DeviceTopology: flattenRecordToLeaves(t.DeviceTopology),
 	}
 }
 
@@ -853,7 +1274,7 @@ func projectActionToWire(scope controller.ControllerScope, isPlacement bool, act
 	}
 	if act.Spec != nil {
 		if isPlacement {
-			if act.Kind == controller.ActionApply {
+			if act.Kind == controller.ActionApply || act.Kind == controller.ActionPrune {
 				for _, f := range act.Spec.Fields {
 					if f.Key == "placement" {
 						rec, ok := f.Value.(lkal.Record)
@@ -864,7 +1285,7 @@ func projectActionToWire(scope controller.ControllerScope, isPlacement bool, act
 						if err != nil {
 							return esrActionWire{}, err
 						}
-						out.Placement = &esrPlacementWire{Node: p.Node, Epoch: p.Epoch}
+						out.Placement = fromWorkPlacement(p)
 					}
 				}
 			}
@@ -874,7 +1295,7 @@ func projectActionToWire(scope controller.ControllerScope, isPlacement bool, act
 				return esrActionWire{}, err
 			}
 			out.UnitOwner = slices.Clone([]string(us.Owner))
-			tmpl := fromWorkTemplate(us.Template)
+			tmpl := fromWorkTemplate(us.UnitTemplate())
 			out.UnitTemplate = &tmpl
 			refs, err := fromWorkRefs(us.Refs)
 			if err != nil {
@@ -931,8 +1352,10 @@ func projectActionToWire(scope controller.ControllerScope, isPlacement bool, act
 	return out, nil
 }
 
-func defaultEsrTemplate(img string) esrTemplateWire {
-	return esrTemplateWire{
+func defaultEsrContainer(name string, order int64, img string) esrContainerEntryWire {
+	return esrContainerEntryWire{
+		Name:    name,
+		Order:   order,
 		Image:   img,
 		Command: []string{},
 		Args:    []string{},
@@ -941,29 +1364,44 @@ func defaultEsrTemplate(img string) esrTemplateWire {
 	}
 }
 
-func genEsrLeafSafeTemplate(rng *rand.Rand) esrTemplateWire {
-	t := defaultEsrTemplate(pick(rng, esrImages))
-	if chance(rng, 70) {
-		t.Env = append(t.Env, esrKVWire{Key: "ENV", Value: pick(rng, []string{"dev", "prod"})})
-		if chance(rng, 50) {
-			t.Env = append(t.Env, esrKVWire{Key: "LOG", Value: pick(rng, []string{"info", "debug"})})
-		}
+func defaultEsrTemplate(img string) esrTemplateWire {
+	return esrTemplateWire{
+		Containers: []esrContainerEntryWire{defaultEsrContainer("main", 10, img)},
 	}
-	return t
 }
 
-func genEsrValidTemplate(rng *rand.Rand) esrTemplateWire {
-	t := defaultEsrTemplate(pick(rng, esrImages))
+func cloneEsrContainer(c esrContainerEntryWire) esrContainerEntryWire {
+	cc := c
+	cc.Command = slices.Clone(c.Command)
+	cc.Args = slices.Clone(c.Args)
+	cc.Env = slices.Clone(c.Env)
+	if c.Mounts != nil {
+		cc.Mounts = make([]esrMountEntryWire, len(c.Mounts))
+		for i, m := range c.Mounts {
+			mc := m
+			mc.Options = slices.Clone(m.Options)
+			cc.Mounts[i] = mc
+		}
+	}
+	return cc
+}
+
+func cloneEsrTemplateVal(t esrTemplateWire) esrTemplateWire {
+	return *cloneEsrTemplate(&t)
+}
+
+func genEsrValidContainer(rng *rand.Rand, name string, order int64) esrContainerEntryWire {
+	c := defaultEsrContainer(name, order, pick(rng, esrImages))
 	if chance(rng, 50) {
-		t.Command = pick(rng, [][]string{{"/bin/app"}, {"/bin/sh", "-c"}})
+		c.Command = pick(rng, [][]string{{"/bin/app"}, {"/bin/sh", "-c"}})
 	}
 	if chance(rng, 50) {
-		t.Args = pick(rng, [][]string{{"--port=8080", "--mode=prod"}, {"--verbose"}})
+		c.Args = pick(rng, [][]string{{"--port=8080", "--mode=prod"}, {"--verbose"}})
 	}
 	if chance(rng, 60) {
-		t.Env = append(t.Env, esrKVWire{Key: "ENV", Value: pick(rng, []string{"dev", "prod"})})
+		c.Env = append(c.Env, esrKVWire{Key: "ENV", Value: pick(rng, []string{"dev", "prod"})})
 		if chance(rng, 45) {
-			t.Env = append(t.Env, esrKVWire{Key: "LOG", Value: pick(rng, []string{"info", "debug"})})
+			c.Env = append(c.Env, esrKVWire{Key: "LOG", Value: pick(rng, []string{"info", "debug"})})
 		}
 	}
 	if chance(rng, 45) {
@@ -972,7 +1410,7 @@ func genEsrValidTemplate(rng *rand.Rand) esrTemplateWire {
 		if chance(rng, 50) {
 			opts = []string{"ro"}
 		}
-		t.Mounts = append(t.Mounts, esrMountEntryWire{
+		c.Mounts = append(c.Mounts, esrMountEntryWire{
 			Key:         "data",
 			Source:      "/host/data",
 			Destination: "/data",
@@ -981,9 +1419,53 @@ func genEsrValidTemplate(rng *rand.Rand) esrTemplateWire {
 		})
 	}
 	if chance(rng, 45) {
-		t.WorkingDir = pick(rng, []string{"/app", "/srv/work"})
+		c.WorkingDir = pick(rng, []string{"/app", "/srv/work"})
 	}
-	t.Restart = pick(rng, []string{"", "onFailure", "always", "never"})
+	return c
+}
+
+func genEsrLeafSafeTemplate(rng *rand.Rand) esrTemplateWire {
+	n := 1 + rng.IntN(4)
+	perm := rng.Perm(len(esrContainerNames))
+	orders := []int64{-10, 0, 10, 20, 30}
+	orderPerm := rng.Perm(len(orders))
+	cs := make([]esrContainerEntryWire, n)
+	for i := range n {
+		c := defaultEsrContainer(esrContainerNames[perm[i]], orders[orderPerm[i]], pick(rng, esrImages))
+		if chance(rng, 70) {
+			c.Env = append(c.Env, esrKVWire{Key: "ENV", Value: pick(rng, []string{"dev", "prod"})})
+			if chance(rng, 50) {
+				c.Env = append(c.Env, esrKVWire{Key: "LOG", Value: pick(rng, []string{"info", "debug"})})
+			}
+		}
+		cs[i] = c
+	}
+	return esrTemplateWire{
+		Containers:   cs,
+		RuntimeClass: pick(rng, esrRuntimeClasses),
+	}
+}
+
+func genEsrValidTemplate(rng *rand.Rand) esrTemplateWire {
+	n := 1 + rng.IntN(4)
+	perm := rng.Perm(len(esrContainerNames))
+	orders := []int64{-20, -5, 0, 10, 20, 30}
+	orderPerm := rng.Perm(len(orders))
+	cs := make([]esrContainerEntryWire, 0, n+1)
+	for i := range n {
+		cs = append(cs, genEsrValidContainer(rng, esrContainerNames[perm[i]], orders[orderPerm[i]]))
+	}
+	if chance(rng, 15) {
+		shadowed := cloneEsrContainer(cs[0])
+		shadowed.Image = "registry.local/shadowed:v0"
+		shadowed.Order = 999
+		cs = append([]esrContainerEntryWire{shadowed}, cs...)
+	}
+	t := esrTemplateWire{
+		Containers:   cs,
+		RuntimeClass: pick(rng, esrRuntimeClasses),
+		Restart:      pick(rng, []string{"", "onFailure", "always", "never"}),
+	}
 	if chance(rng, 45) {
 		t.StopGraceMs = i64ptr(pick(rng, []int64{10000, 5000}))
 	}
@@ -996,25 +1478,88 @@ func genEsrValidTemplate(rng *rand.Rand) esrTemplateWire {
 	if chance(rng, 40) {
 		t.BackoffResetMs = i64ptr(pick(rng, []int64{60000, 30000}))
 	}
+	if chance(rng, 30) {
+		t.Devices, t.DeviceTopology = genEsrDevicesAndTopology(rng, cs)
+	}
 	return t
+}
+
+func genEsrDevicesAndTopology(rng *rand.Rand, cs []esrContainerEntryWire) ([]esrLeafWire, []esrLeafWire) {
+	if len(cs) == 0 {
+		return []esrLeafWire{}, []esrLeafWire{}
+	}
+	c0 := cs[len(cs)-1].Name
+	c1 := c0
+	for i := len(cs) - 2; i >= 0; i-- {
+		if cs[i].Name != c0 {
+			c1 = cs[i].Name
+			break
+		}
+	}
+	switch rng.IntN(6) {
+	case 0:
+		return mustParseEsrLeaves(fmt.Sprintf(`gpu0 { class = "gpu-h100", count = 1, container = %q }`, c0)), []esrLeafWire{}
+	case 1:
+		return mustParseEsrLeaves(fmt.Sprintf(`gpu0 { class = "gpu-h100", profile = "1g.10gb", container = %q, attributes { memory { type = .bytes, min = 40Gi }, model { type = .string, equals = "h100" } } }`, c0)), []esrLeafWire{}
+	case 2:
+		return mustParseEsrLeaves(fmt.Sprintf(`gpu0 { class = "gpu-h100", slice { memory = 16Gi, compute = 0.5 }, container = %q }`, c0)), []esrLeafWire{}
+	case 3:
+		ctrs := fmt.Sprintf("[%q]", c0)
+		if c1 != c0 {
+			ctrs = fmt.Sprintf("[%q, %q]", c0, c1)
+		}
+		return mustParseEsrLeaves(fmt.Sprintf(`gpu0 { class = "gpu-h100", timeSliced { maxClients = 4, containers = %s } }`, ctrs)), []esrLeafWire{}
+	case 4:
+		ctrs := fmt.Sprintf("[%q]", c0)
+		if c1 != c0 {
+			ctrs = fmt.Sprintf("[%q, %q]", c0, c1)
+		}
+		return mustParseEsrLeaves(fmt.Sprintf(`gpu0 { class = "gpu-h100", fractional { share = 0.5, containers = %s } }`, ctrs)), []esrLeafWire{}
+	default:
+		devs := mustParseEsrLeaves(fmt.Sprintf(`
+gpu0 { class = "gpu-h100", count = 1, container = %q }
+gpu1 { class = "gpu-h100", count = 1, container = %q }
+`, c0, c1))
+		topo := []esrLeafWire{}
+		if chance(rng, 70) {
+			rel := pick(rng, []string{".same", ".distinct"})
+			lvl := pick(rng, []string{".numa", ".pcie-root", ".interconnect"})
+			topo = mustParseEsrLeaves(fmt.Sprintf(`nvlink { requests = ["gpu0", "gpu1"], relation = %s, level = %s }`, rel, lvl))
+		}
+		return devs, topo
+	}
 }
 
 func genEsrTemplate(rng *rand.Rand) esrTemplateWire {
 	t := genEsrValidTemplate(rng)
-	if chance(rng, 6) {
-		switch rng.IntN(6) {
+	if chance(rng, 12) {
+		switch rng.IntN(10) {
 		case 0:
-			t.Image = ""
+			t.Containers[len(t.Containers)-1].Image = ""
 		case 1:
 			t.Restart = "sometimes"
 		case 2:
-			t.Mounts = append(t.Mounts, esrMountEntryWire{Key: "badsrc", Source: "", Destination: "/data", Options: []string{}})
+			idx := len(t.Containers) - 1
+			t.Containers[idx].Mounts = append(t.Containers[idx].Mounts, esrMountEntryWire{Key: "badsrc", Source: "", Destination: "/data", Options: []string{}})
 		case 3:
-			t.Mounts = append(t.Mounts, esrMountEntryWire{Key: "baddst", Source: "/host/data", Destination: "", Options: []string{}})
+			idx := len(t.Containers) - 1
+			t.Containers[idx].Mounts = append(t.Containers[idx].Mounts, esrMountEntryWire{Key: "baddst", Source: "/host/data", Destination: "", Options: []string{}})
 		case 4:
-			t.Mounts = append(t.Mounts, esrMountEntryWire{Key: "$mnt", Source: "/host/a", Destination: "/data", Options: []string{}})
+			idx := len(t.Containers) - 1
+			t.Containers[idx].Mounts = append(t.Containers[idx].Mounts, esrMountEntryWire{Key: "$mnt", Source: "/host/a", Destination: "/data", Options: []string{}})
 		case 5:
-			t.Env = append(t.Env, esrKVWire{Key: "$SECRET", Value: "1"})
+			idx := len(t.Containers) - 1
+			t.Containers[idx].Env = append(t.Containers[idx].Env, esrKVWire{Key: "$SECRET", Value: "1"})
+		case 6:
+			c0 := defaultEsrContainer("main", 10, pick(rng, esrImages))
+			c1 := defaultEsrContainer("sidecar", 10, pick(rng, esrImages))
+			t.Containers = []esrContainerEntryWire{c0, c1}
+		case 7:
+			t.Containers = []esrContainerEntryWire{}
+		case 8:
+			t.Containers[len(t.Containers)-1].Name = pick(rng, []string{"Bad_Name", "-bad", "bad-"})
+		case 9:
+			t.RuntimeClass = pick(rng, []string{"BAD_RC", "-bad"})
 		}
 	}
 	return t
@@ -1096,19 +1641,40 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	case "wl_invalid_template_empty_mount_source":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
-		tmpl.Mounts = []esrMountEntryWire{{Key: "data", Source: "", Destination: "/data", Options: []string{}}}
+		tmpl.Containers[0].Mounts = []esrMountEntryWire{{Key: "data", Source: "", Destination: "/data", Options: []string{}}}
 	case "wl_invalid_template_empty_mount_dest":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
-		tmpl.Mounts = []esrMountEntryWire{{Key: "data", Source: "/host/data", Destination: "", Options: []string{}}}
+		tmpl.Containers[0].Mounts = []esrMountEntryWire{{Key: "data", Source: "/host/data", Destination: "", Options: []string{}}}
+	case "wl_invalid_template_zero_containers":
+		replicas = 1
+		tmpl = esrTemplateWire{Containers: []esrContainerEntryWire{}}
+	case "wl_invalid_template_dup_order":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 10, "registry.local/app:v1"),
+				defaultEsrContainer("sidecar", 10, "registry.local/app:v2"),
+			},
+		}
+	case "wl_invalid_template_bad_container_name":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{defaultEsrContainer("Bad_Name", 10, "registry.local/app:v1")},
+		}
+	case "wl_invalid_template_bad_runtime_class":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		tmpl.RuntimeClass = "BAD_RC"
 	case "wl_omitted_leaf_paths_fields":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
-		tmpl.Command = []string{"/bin/app"}
-		tmpl.Args = []string{"--port=8080"}
-		tmpl.Env = []esrKVWire{{Key: "ENV", Value: "prod"}}
-		tmpl.Mounts = []esrMountEntryWire{{Key: "data", Source: "/host/data", Destination: "/data", MountType: "bind", Options: []string{"ro"}}}
-		tmpl.WorkingDir = "/app"
+		tmpl.Containers[0].Command = []string{"/bin/app"}
+		tmpl.Containers[0].Args = []string{"--port=8080"}
+		tmpl.Containers[0].Env = []esrKVWire{{Key: "ENV", Value: "prod"}}
+		tmpl.Containers[0].Mounts = []esrMountEntryWire{{Key: "data", Source: "/host/data", Destination: "/data", MountType: "bind", Options: []string{"ro"}}}
+		tmpl.Containers[0].WorkingDir = "/app"
+		tmpl.RuntimeClass = "runc"
 		tmpl.Restart = "always"
 		tmpl.StopGraceMs = i64ptr(5000)
 		tmpl.BackoffBaseMs = i64ptr(500)
@@ -1118,12 +1684,12 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	case "wl_invalid_mount_key":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
-		tmpl.Mounts = []esrMountEntryWire{{Key: "$mnt", Source: "/host/a", Destination: "/data", Options: []string{}}}
+		tmpl.Containers[0].Mounts = []esrMountEntryWire{{Key: "$mnt", Source: "/host/a", Destination: "/data", Options: []string{}}}
 		hasStatus = false
 	case "wl_invalid_env_key":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
-		tmpl.Env = []esrKVWire{{Key: "$SECRET", Value: "1"}}
+		tmpl.Containers[0].Env = []esrKVWire{{Key: "$SECRET", Value: "1"}}
 		hasStatus = false
 	case "wl_invalid_ref_key":
 		replicas = 1
@@ -1138,7 +1704,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 			Name:       "Bad_Unit",
 			Generation: 1,
 			Revision:   3,
-			Spec:       esrUnitSpecWire{Owner: owner, Template: tmpl, Refs: []esrRefEntryWire{}},
+			Spec:       esrUnitSpecWire{Owner: owner, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
 			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
 			HasStatus:  true,
 		}}
@@ -1159,7 +1725,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 			Name:       controller.UnitName(wlName, 999),
 			Generation: 1,
 			Revision:   8,
-			Spec:       esrUnitSpecWire{Owner: owner, Template: tmpl, Refs: []esrRefEntryWire{}},
+			Spec:       esrUnitSpecWire{Owner: owner, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
 			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
 			HasStatus:  true,
 		}}
@@ -1173,7 +1739,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	case "wl_dup_mount_invalid_then_valid":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
-		tmpl.Mounts = []esrMountEntryWire{
+		tmpl.Containers[0].Mounts = []esrMountEntryWire{
 			{Key: "m", Source: "", Destination: "/data", Options: []string{}},
 			{Key: "m", Source: "/host/s", Destination: "/data", MountType: "bind", Options: []string{"ro"}},
 		}
@@ -1182,16 +1748,37 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	case "wl_dup_mount_valid_then_invalid":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
-		tmpl.Mounts = []esrMountEntryWire{
+		tmpl.Containers[0].Mounts = []esrMountEntryWire{
 			{Key: "m", Source: "/host/s", Destination: "/data", MountType: "bind", Options: []string{}},
 			{Key: "m", Source: "", Destination: "/data", Options: []string{}},
+		}
+		refs = []esrRefEntryWire{}
+		hasStatus = false
+	case "wl_dup_container_invalid_then_valid":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 10, ""),
+				defaultEsrContainer("sidecar", 10, "registry.local/app:v2"),
+				defaultEsrContainer("main", 20, "registry.local/app:v1"),
+			},
+		}
+		refs = []esrRefEntryWire{}
+		hasStatus = false
+	case "wl_dup_container_valid_then_invalid":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 10, "registry.local/app:v1"),
+				defaultEsrContainer("main", 10, ""),
+			},
 		}
 		refs = []esrRefEntryWire{}
 		hasStatus = false
 	case "wl_dup_env_and_refs_last_wins":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
-		tmpl.Env = []esrKVWire{
+		tmpl.Containers[0].Env = []esrKVWire{
 			{Key: "ENV", Value: "old"},
 			{Key: "ENV", Value: "new"},
 		}
@@ -1208,7 +1795,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 			Name:       wlName + "-0",
 			Generation: 1,
 			Revision:   4,
-			Spec:       esrUnitSpecWire{Owner: owner, Template: tmpl, Refs: []esrRefEntryWire{}},
+			Spec:       esrUnitSpecWire{Owner: owner, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
 			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
 			HasStatus:  true,
 		}}
@@ -1233,7 +1820,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 			Name:       "Bad_Unit",
 			Generation: 1,
 			Revision:   3,
-			Spec:       esrUnitSpecWire{Owner: []string{work.QualifiedWorkload, "other"}, Template: tmpl, Refs: []esrRefEntryWire{}},
+			Spec:       esrUnitSpecWire{Owner: []string{work.QualifiedWorkload, "other"}, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
 			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
 			HasStatus:  true,
 		}}
@@ -1241,20 +1828,108 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	case "wl_create_units":
 		replicas = 2
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
-		tmpl.Env = []esrKVWire{{Key: "ENV", Value: "prod"}, {Key: "LOG", Value: "info"}}
+		tmpl.Containers[0].Env = []esrKVWire{{Key: "ENV", Value: "prod"}, {Key: "LOG", Value: "info"}}
 		refs = []esrRefEntryWire{
 			{Key: "cfg", Kind: "configmap", Name: "app-cfg"},
 			{Key: "sec", Kind: "secret", Name: "db-creds"},
 		}
 		hasStatus = false
+	case "wl_multi_container_create":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("init-db", -5, "registry.local/app:v1"),
+				defaultEsrContainer("main", 10, "registry.local/app:v2"),
+				defaultEsrContainer("sidecar", 20, "registry.local/api:v3"),
+			},
+			RuntimeClass: "kata",
+		}
+		refs = []esrRefEntryWire{}
+		hasStatus = false
+	case "wl_prune_removed_container":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		refs = []esrRefEntryWire{}
+		oldTmpl := esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 10, "registry.local/app:v1"),
+				defaultEsrContainer("sidecar", 20, "registry.local/app:v2"),
+			},
+		}
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   7,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: oldTmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
+		}}
+		hasStatus = false
+	case "wl_update_runtime_class_only":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		tmpl.RuntimeClass = "kata"
+		refs = []esrRefEntryWire{}
+		oldTmpl := defaultEsrTemplate("registry.local/app:v1")
+		oldTmpl.RuntimeClass = "runc"
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   7,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: oldTmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
+		}}
+		hasStatus = false
+	case "wl_update_order_only":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 20, "registry.local/app:v1"),
+				defaultEsrContainer("sidecar", 10, "registry.local/app:v2"),
+			},
+		}
+		refs = []esrRefEntryWire{}
+		oldTmpl := esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 10, "registry.local/app:v1"),
+				defaultEsrContainer("sidecar", 20, "registry.local/app:v2"),
+			},
+		}
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   7,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: oldTmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
+		}}
+		hasStatus = false
+	case "wl_runtime_class_default_equiv_noop":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		tmpl.RuntimeClass = ""
+		unitTmpl := defaultEsrTemplate("registry.local/app:v1")
+		unitTmpl.RuntimeClass = work.DefaultRuntimeClass
+		refs = []esrRefEntryWire{}
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   5,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: unitTmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
+		}}
+		hasStatus = true
+		wlStatus = esrSettledWlStatus(gen, 1)
 	case "wl_prune_retired":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v2")
 		refs = []esrRefEntryWire{}
 		oldTmpl := defaultEsrTemplate("registry.local/app:v1")
-		oldTmpl.Env = []esrKVWire{{Key: "OLD", Value: "1"}}
-		oldTmpl.WorkingDir = "/legacy"
-		oldTmpl.Command = []string{"/old"}
+		oldTmpl.Containers[0].Env = []esrKVWire{{Key: "OLD", Value: "1"}}
+		oldTmpl.Containers[0].WorkingDir = "/legacy"
+		oldTmpl.Containers[0].Command = []string{"/old"}
 		units = []esrUnitItemWire{{
 			Name:       wlName + "-0",
 			Generation: 1,
@@ -1277,17 +1952,17 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	case "wl_prune_retired_and_modified":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v2")
-		tmpl.Env = []esrKVWire{{Key: "KEEP", Value: "1"}}
-		tmpl.Mounts = []esrMountEntryWire{
+		tmpl.Containers[0].Env = []esrKVWire{{Key: "KEEP", Value: "1"}}
+		tmpl.Containers[0].Mounts = []esrMountEntryWire{
 			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}},
 		}
 		refs = []esrRefEntryWire{{Key: "cfg", Kind: "configmap", Name: "app-cfg"}}
 		oldTmpl := defaultEsrTemplate("registry.local/app:v1")
-		oldTmpl.Command = []string{"/bin/old"}
-		oldTmpl.Args = []string{"--legacy"}
-		oldTmpl.WorkingDir = "/legacy"
-		oldTmpl.Env = []esrKVWire{{Key: "KEEP", Value: "1"}, {Key: "OLD", Value: "1"}}
-		oldTmpl.Mounts = []esrMountEntryWire{
+		oldTmpl.Containers[0].Command = []string{"/bin/old"}
+		oldTmpl.Containers[0].Args = []string{"--legacy"}
+		oldTmpl.Containers[0].WorkingDir = "/legacy"
+		oldTmpl.Containers[0].Env = []esrKVWire{{Key: "KEEP", Value: "1"}, {Key: "OLD", Value: "1"}}
+		oldTmpl.Containers[0].Mounts = []esrMountEntryWire{
 			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{"ro"}},
 			{Key: "extra", Source: "/var/tmp", Destination: "/tmp", MountType: "bind", Options: []string{}},
 		}
@@ -1310,12 +1985,12 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	case "wl_dup_mount_shadowed_options_apply":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v2")
-		tmpl.Mounts = []esrMountEntryWire{
+		tmpl.Containers[0].Mounts = []esrMountEntryWire{
 			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}},
 		}
 		refs = []esrRefEntryWire{}
 		oldTmpl := defaultEsrTemplate("registry.local/app:v1")
-		oldTmpl.Mounts = []esrMountEntryWire{
+		oldTmpl.Containers[0].Mounts = []esrMountEntryWire{
 			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{"ro"}},
 			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}},
 		}
@@ -1331,11 +2006,12 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	case "wl_update_apply":
 		replicas = 1
 		tmpl = defaultEsrTemplate("registry.local/app:v2")
-		tmpl.Command = []string{"/bin/app"}
-		tmpl.Args = []string{"--port=9090"}
-		tmpl.Env = []esrKVWire{{Key: "ENV", Value: "dev"}}
-		tmpl.Mounts = []esrMountEntryWire{{Key: "data", Source: "/host/data", Destination: "/data", MountType: "bind", Options: []string{"ro"}}}
-		tmpl.WorkingDir = "/app"
+		tmpl.Containers[0].Command = []string{"/bin/app"}
+		tmpl.Containers[0].Args = []string{"--port=9090"}
+		tmpl.Containers[0].Env = []esrKVWire{{Key: "ENV", Value: "dev"}}
+		tmpl.Containers[0].Mounts = []esrMountEntryWire{{Key: "data", Source: "/host/data", Destination: "/data", MountType: "bind", Options: []string{"ro"}}}
+		tmpl.Containers[0].WorkingDir = "/app"
+		tmpl.RuntimeClass = "kata"
 		tmpl.Restart = "onFailure"
 		tmpl.StopGraceMs = i64ptr(5000)
 		tmpl.BackoffBaseMs = i64ptr(500)
@@ -1358,7 +2034,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 				Name:       wlName + "-0",
 				Generation: 1,
 				Revision:   4,
-				Spec:       esrUnitSpecWire{Owner: owner, Template: tmpl, Refs: refs, Placement: &esrPlacementWire{Node: "node-a", Epoch: 1}},
+				Spec:       esrUnitSpecWire{Owner: owner, Template: cloneEsrTemplateVal(tmpl), Refs: refs, Placement: &esrPlacementWire{Node: "node-a", Epoch: 1}},
 				Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
 				HasStatus:  true,
 			},
@@ -1366,7 +2042,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 				Name:       wlName + "-2",
 				Generation: 1,
 				Revision:   6,
-				Spec:       esrUnitSpecWire{Owner: owner, Template: tmpl, Refs: refs},
+				Spec:       esrUnitSpecWire{Owner: owner, Template: cloneEsrTemplateVal(tmpl), Refs: refs},
 				Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
 				HasStatus:  true,
 			},
@@ -1374,7 +2050,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 				Name:       wlName + "-1",
 				Generation: 1,
 				Revision:   5,
-				Spec:       esrUnitSpecWire{Owner: owner, Template: tmpl, Refs: refs},
+				Spec:       esrUnitSpecWire{Owner: owner, Template: cloneEsrTemplateVal(tmpl), Refs: refs},
 				Status:     esrUnitStatusWire{Phase: "stopped", Conditions: []esrCondWire{}},
 				HasStatus:  true,
 			},
@@ -1383,8 +2059,10 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	case "wl_converged_noop":
 		replicas = 2
 		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		tmpl.RuntimeClass = ""
 		tmpl.Restart = ""
 		explicitTmpl := defaultEsrTemplate("registry.local/app:v1")
+		explicitTmpl.RuntimeClass = work.DefaultRuntimeClass
 		explicitTmpl.Restart = "onFailure"
 		explicitTmpl.StopGraceMs = i64ptr(10000)
 		explicitTmpl.BackoffBaseMs = i64ptr(1000)
@@ -1404,7 +2082,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 				Name:       wlName + "-1",
 				Generation: 1,
 				Revision:   5,
-				Spec:       esrUnitSpecWire{Owner: owner, Template: tmpl, Refs: []esrRefEntryWire{}},
+				Spec:       esrUnitSpecWire{Owner: owner, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
 				Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
 				HasStatus:  true,
 			},
@@ -1412,7 +2090,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 				Name:       "foreign-0",
 				Generation: 1,
 				Revision:   3,
-				Spec:       esrUnitSpecWire{Owner: []string{work.QualifiedWorkload, "other"}, Template: tmpl, Refs: []esrRefEntryWire{}},
+				Spec:       esrUnitSpecWire{Owner: []string{work.QualifiedWorkload, "other"}, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
 				Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
 				HasStatus:  true,
 			},
@@ -1435,7 +2113,7 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 			Name:       wlName + "-0",
 			Generation: 1,
 			Revision:   4,
-			Spec:       esrUnitSpecWire{Owner: owner, Template: tmpl, Refs: refs, Placement: &esrPlacementWire{Node: "node-a", Epoch: 1}},
+			Spec:       esrUnitSpecWire{Owner: owner, Template: cloneEsrTemplateVal(tmpl), Refs: refs, Placement: &esrPlacementWire{Node: "node-a", Epoch: 1}},
 			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
 			HasStatus:  true,
 		}}
@@ -1450,12 +2128,135 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 				{Name: "Progressing", State: "true", Reason: "Reconciling"},
 			},
 		}
+	case "wl_device_create":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 10, "registry.local/app:v1"),
+				defaultEsrContainer("sidecar", 20, "registry.local/app:v2"),
+			},
+			Devices: mustParseEsrLeaves(`
+gpu0 { class = "gpu-h100", count = 1, container = "main", attributes { memory { type = .bytes, min = 40Gi } } }
+gpu1 { class = "gpu-h100", count = 1, container = "sidecar" }
+`),
+			DeviceTopology: mustParseEsrLeaves(`
+nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }
+`),
+		}
+		refs = []esrRefEntryWire{}
+		hasStatus = false
+	case "wl_device_remove_request":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 10, "registry.local/app:v1"),
+				defaultEsrContainer("sidecar", 20, "registry.local/app:v2"),
+			},
+			Devices: mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`),
+		}
+		oldTmpl := cloneEsrTemplateVal(tmpl)
+		oldTmpl.Devices = mustParseEsrLeaves(`
+gpu0 { class = "gpu-h100", count = 1, container = "main" }
+gpu1 { class = "gpu-h100", count = 1, container = "sidecar" }
+`)
+		refs = []esrRefEntryWire{}
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   6,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: oldTmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
+		}}
+	case "wl_device_remove_topology":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 10, "registry.local/app:v1"),
+				defaultEsrContainer("sidecar", 20, "registry.local/app:v2"),
+			},
+			Devices: mustParseEsrLeaves(`
+gpu0 { class = "gpu-h100", count = 1, container = "main" }
+gpu1 { class = "gpu-h100", count = 1, container = "sidecar" }
+`),
+		}
+		oldTmpl := cloneEsrTemplateVal(tmpl)
+		oldTmpl.DeviceTopology = mustParseEsrLeaves(`
+nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .numa }
+`)
+		refs = []esrRefEntryWire{}
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   6,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: oldTmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
+		}}
+	case "wl_device_remove_inner_field":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 10, "registry.local/app:v1"),
+				defaultEsrContainer("sidecar", 20, "registry.local/app:v2"),
+			},
+			Devices: mustParseEsrLeaves(`
+gpu0 { class = "gpu-h100", slice { compute = 0.5 }, container = "main" }
+`),
+		}
+		oldTmpl := cloneEsrTemplateVal(tmpl)
+		oldTmpl.Devices = mustParseEsrLeaves(`
+gpu0 { class = "gpu-h100", slice { memory = 16Gi, compute = 0.5 }, attributes { model { type = .string, equals = "h100" } }, container = "main" }
+`)
+		refs = []esrRefEntryWire{}
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   6,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: oldTmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
+		}}
+	case "wl_device_additive_update":
+		replicas = 1
+		tmpl = esrTemplateWire{
+			Containers: []esrContainerEntryWire{
+				defaultEsrContainer("main", 10, "registry.local/app:v1"),
+				defaultEsrContainer("sidecar", 20, "registry.local/app:v2"),
+			},
+			Devices: mustParseEsrLeaves(`
+gpu0 { class = "gpu-h100", count = 2, container = "main", attributes { model { type = .string, equals = "h100" } } }
+gpu1 { class = "gpu-h100", count = 1, container = "sidecar" }
+`),
+			DeviceTopology: mustParseEsrLeaves(`
+nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .numa }
+`),
+		}
+		oldTmpl := esrTemplateWire{
+			Containers: cloneEsrTemplateVal(tmpl).Containers,
+			Devices:    mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`),
+		}
+		refs = []esrRefEntryWire{}
+		units = []esrUnitItemWire{{
+			Name:       wlName + "-0",
+			Generation: 1,
+			Revision:   6,
+			Spec:       esrUnitSpecWire{Owner: owner, Template: oldTmpl, Refs: []esrRefEntryWire{}},
+			Status:     esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}},
+			HasStatus:  true,
+		}}
+	case "wl_device_invalid_key":
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		tmpl.Devices = []esrLeafWire{{Path: []string{"$bad", "class"}, Value: encodeOpaqueLeafValue(lkal.String("gpu-h100"))}}
+		refs = []esrRefEntryWire{}
+		hasStatus = false
 	default:
 		rollTmpl := rng.IntN(100)
 		switch {
 		case rollTmpl < 20:
 			tmpl = genEsrLeafSafeTemplate(rng)
-		case rollTmpl < 90:
+		case rollTmpl < 88:
 			tmpl = genEsrValidTemplate(rng)
 		default:
 			tmpl = genEsrTemplate(rng)
@@ -1470,9 +2271,33 @@ func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 			} else if chance(rng, 8) {
 				uName = "Bad_Unit"
 			}
-			uTmpl := tmpl
-			if chance(rng, 40) {
+			uTmpl := cloneEsrTemplateVal(tmpl)
+			switch uRoll := rng.IntN(100); {
+			case uRoll < 28:
 				uTmpl = genEsrTemplate(rng)
+			case uRoll < 38:
+				uTmpl.Containers = append(uTmpl.Containers, defaultEsrContainer("retired-c", 900, "registry.local/app:v1"))
+			case uRoll < 48 && len(uTmpl.Containers) > 0:
+				uTmpl.Containers[len(uTmpl.Containers)-1].Order += 100
+			case uRoll < 56:
+				if uTmpl.RuntimeClass == "kata" {
+					uTmpl.RuntimeClass = "runc"
+				} else {
+					uTmpl.RuntimeClass = "kata"
+				}
+			case uRoll < 64 && (uTmpl.RuntimeClass == "" || uTmpl.RuntimeClass == work.DefaultRuntimeClass):
+				if uTmpl.RuntimeClass == "" {
+					uTmpl.RuntimeClass = work.DefaultRuntimeClass
+				} else {
+					uTmpl.RuntimeClass = ""
+				}
+			case uRoll < 74:
+				if len(uTmpl.Devices) > 0 {
+					uTmpl.Devices = []esrLeafWire{}
+					uTmpl.DeviceTopology = []esrLeafWire{}
+				} else {
+					uTmpl.Devices, uTmpl.DeviceTopology = genEsrDevicesAndTopology(rng, uTmpl.Containers)
+				}
 			}
 			uRefs := refs
 			if chance(rng, 35) {
@@ -1597,6 +2422,314 @@ func genPlacementOp(rng *rand.Rand, profile string) esrOp {
 			{Name: "Evicted", State: "false", Reason: "Healthy"},
 		}
 		nodes = []esrNodeCandidateWire{{Name: "node-a", State: "ready", Evictable: false}}
+	case "pl_cordoned_skip":
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false, Cordoned: true},
+			{Name: "node-b", State: "ready", Evictable: false, Cordoned: false},
+		}
+	case "pl_cordoned_unschedulable":
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false, Cordoned: true},
+		}
+	case "pl_cordoned_kept":
+		unit.Spec.Placement = &esrPlacementWire{Node: "node-a", Epoch: 1}
+		unit.Status.Conditions = []esrCondWire{
+			{Name: "Scheduled", State: "true", Reason: "Placed"},
+			{Name: "Evicted", State: "false", Reason: "Healthy"},
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false, Cordoned: true},
+			{Name: "node-b", State: "ready", Evictable: false, Cordoned: false},
+		}
+	case "pl_unplaced_with_devices":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`)
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+			{Name: "node-b", State: "ready", Evictable: false},
+		}
+	case "pl_unplaced_with_devices_settled":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`)
+		unit.Status.Conditions = []esrCondWire{
+			{Name: "Scheduled", State: "false", Reason: "DeviceSchedulingUnsupported"},
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_evicted_with_devices_prune":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`)
+		unit.Spec.Placement = &esrPlacementWire{Node: "node-a", Epoch: 2}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "not_ready", Evictable: true},
+			{Name: "node-b", State: "ready", Evictable: false},
+		}
+	case "pl_healthy_with_devices_kept":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`)
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 1,
+			Devices: []esrDeviceAllocWire{{
+				Key:        "gpu0",
+				ForNode:    "node-a",
+				ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+				IDs:        []string{"gpu-0"},
+			}},
+		}
+		unit.Status.Conditions = []esrCondWire{
+			{Name: "Scheduled", State: "true", Reason: "Placed"},
+			{Name: "Evicted", State: "false", Reason: "Healthy"},
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_healthy_with_devices_and_topology_kept":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`
+gpu0 { class = "gpu-h100", count = 1, container = "main" }
+gpu1 { class = "gpu-h100", count = 1, container = "main" }
+`)
+		unit.Spec.Template.DeviceTopology = mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }`)
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 1,
+			Devices: []esrDeviceAllocWire{
+				{
+					Key:        "gpu0",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-0"},
+				},
+				{
+					Key:        "gpu1",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-1"},
+				},
+			},
+			ForTopology: mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }`),
+		}
+		unit.Status.Conditions = []esrCondWire{
+			{Name: "Scheduled", State: "true", Reason: "Placed"},
+			{Name: "Evicted", State: "false", Reason: "Healthy"},
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_device_missing_alloc":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`)
+		unit.Spec.Placement = &esrPlacementWire{Node: "node-a", Epoch: 1}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_device_for_node_mismatch":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`)
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 2,
+			Devices: []esrDeviceAllocWire{{
+				Key:        "gpu0",
+				ForNode:    "node-b",
+				ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+				IDs:        []string{"gpu-0"},
+			}},
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_device_stale_for_request":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 2, container = "main" }`)
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 2,
+			Devices: []esrDeviceAllocWire{{
+				Key:        "gpu0",
+				ForNode:    "node-a",
+				ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+				IDs:        []string{"gpu-0"},
+			}},
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_device_topology_missing":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`
+gpu0 { class = "gpu-h100", count = 1, container = "main" }
+gpu1 { class = "gpu-h100", count = 1, container = "main" }
+`)
+		unit.Spec.Template.DeviceTopology = mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }`)
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 1,
+			Devices: []esrDeviceAllocWire{
+				{
+					Key:        "gpu0",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-0"},
+				},
+				{
+					Key:        "gpu1",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-1"},
+				},
+			},
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_device_topology_different":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`
+gpu0 { class = "gpu-h100", count = 1, container = "main" }
+gpu1 { class = "gpu-h100", count = 1, container = "main" }
+`)
+		unit.Spec.Template.DeviceTopology = mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }`)
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 1,
+			Devices: []esrDeviceAllocWire{
+				{
+					Key:        "gpu0",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-0"},
+				},
+				{
+					Key:        "gpu1",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-1"},
+				},
+			},
+			ForTopology: mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .distinct, level = .numa }`),
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_device_topology_extra":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`)
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 1,
+			Devices: []esrDeviceAllocWire{{
+				Key:        "gpu0",
+				ForNode:    "node-a",
+				ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+				IDs:        []string{"gpu-0"},
+			}},
+			ForTopology: mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }`),
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_device_orphan_with_remaining":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`)
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 2,
+			Devices: []esrDeviceAllocWire{
+				{
+					Key:        "gpu0",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-0"},
+				},
+				{
+					Key:        "gpu1",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-1"},
+				},
+			},
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_device_orphan_with_remaining_and_topology":
+		unit.Spec.Template.Devices = mustParseEsrLeaves(`
+gpu0 { class = "gpu-h100", count = 1, container = "main" }
+gpu1 { class = "gpu-h100", count = 1, container = "main" }
+`)
+		unit.Spec.Template.DeviceTopology = mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }`)
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 2,
+			Devices: []esrDeviceAllocWire{
+				{
+					Key:        "gpu0",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-0"},
+				},
+				{
+					Key:        "gpu1",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-1"},
+				},
+				{
+					Key:        "oldgpu",
+					ForNode:    "node-a",
+					ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+					IDs:        []string{"gpu-2"},
+				},
+			},
+			ForTopology: mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }`),
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_non_device_with_orphans":
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 2,
+			Devices: []esrDeviceAllocWire{{
+				Key:        "gpu0",
+				ForNode:    "node-a",
+				ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+				IDs:        []string{"gpu-0"},
+			}},
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_non_device_with_for_topology":
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:        "node-a",
+			Epoch:       2,
+			ForTopology: mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }`),
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_non_device_with_orphans_and_for_topology":
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 2,
+			Devices: []esrDeviceAllocWire{{
+				Key:        "gpu0",
+				ForNode:    "node-a",
+				ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+				IDs:        []string{"gpu-0"},
+			}},
+			ForTopology: mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }`),
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "ready", Evictable: false},
+		}
+	case "pl_evicted_non_device_with_orphans":
+		unit.Spec.Placement = &esrPlacementWire{
+			Node:  "node-a",
+			Epoch: 2,
+			Devices: []esrDeviceAllocWire{{
+				Key:        "gpu0",
+				ForNode:    "node-a",
+				ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+				IDs:        []string{"gpu-0"},
+			}},
+		}
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "not_ready", Evictable: true},
+			{Name: "node-b", State: "ready", Evictable: false},
+		}
 	default:
 		if chance(rng, 50) {
 			unit.Spec.Template = genEsrValidTemplate(rng)
@@ -1614,7 +2747,7 @@ func genPlacementOp(rng *rand.Rand, profile string) esrOp {
 			unit.Status.Conditions = append(unit.Status.Conditions, esrCondWire{
 				Name:   "Scheduled",
 				State:  pick(rng, []string{"true", "false"}),
-				Reason: pick(rng, []string{"Placed", "Unschedulable"}),
+				Reason: pick(rng, []string{"Placed", "Unschedulable", "DeviceSchedulingUnsupported"}),
 			})
 		}
 		if chance(rng, 50) {
@@ -1636,6 +2769,7 @@ func genPlacementOp(rng *rand.Rand, profile string) esrOp {
 				Name:      esrNodeNames[perm[i]],
 				State:     st,
 				Evictable: evict,
+				Cordoned:  chance(rng, 30),
 			})
 		}
 	}
@@ -1676,12 +2810,24 @@ func makePlacementScopeWire(tenants ...string) esrScopeWire {
 	return esrScopeWire{
 		Preset:          "placement",
 		Tenants:         tenants,
-		ReadOnlySys:     []string{},
+		ReadOnlySys:     []string{string(controller.SysNodes), string(controller.SysNodeHealth)},
 		PrimaryKinds:    []esrGroupKindWire{},
 		RefSourceKinds:  []esrGroupKindWire{},
 		Writes:          []esrWritePermWire{},
 		OwnershipScopes: []esrOwnershipEntryWire{},
 		StatusPrefixes:  []esrStatusPrefixEntryWire{},
+	}
+}
+
+func esrWorkloadTemplateScopeRules() []esrScopeRuleWire {
+	return []esrScopeRuleWire{
+		{MatchKind: "subtree", PrefixPath: []string{"spec", "containers"}, AllowDelete: true},
+		{MatchKind: "exact", PrefixPath: []string{"spec", "runtimeClass"}, AllowDelete: true},
+		{MatchKind: "exact", PrefixPath: []string{"spec", "restart"}, AllowDelete: true},
+		{MatchKind: "exact", PrefixPath: []string{"spec", "stopGraceMs"}, AllowDelete: true},
+		{MatchKind: "exact", PrefixPath: []string{"spec", "backoffBaseMs"}, AllowDelete: true},
+		{MatchKind: "exact", PrefixPath: []string{"spec", "backoffMaxMs"}, AllowDelete: true},
+		{MatchKind: "exact", PrefixPath: []string{"spec", "backoffResetMs"}, AllowDelete: true},
 	}
 }
 
@@ -1798,7 +2944,7 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 		[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
 		[]esrOwnershipEntryWire{
 			{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "placement"}, AllowDelete: true}}},
-			{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}}},
+			{Group: work.GroupWork, Kind: work.KindUnit, Rules: esrWorkloadTemplateScopeRules()},
 		},
 		[]esrStatusPrefixEntryWire{},
 	)
@@ -1809,7 +2955,7 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 		[]esrGroupKindWire{},
 		[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
 		[]esrOwnershipEntryWire{
-			{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}}},
+			{Group: work.GroupWork, Kind: work.KindUnit, Rules: esrWorkloadTemplateScopeRules()},
 			{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "placement"}, AllowDelete: true}}},
 		},
 		[]esrStatusPrefixEntryWire{},
@@ -1861,6 +3007,12 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 		return mk(plScope, esrRequestWire{SysResource: string(controller.SysNodes), Object: emptyObj, Entrance: "none", Verb: "apply"})
 	case "scope_sys_unlisted_denied":
 		return mk(wlScope, esrRequestWire{SysResource: string(controller.SysNodes), Object: emptyObj, Entrance: "none", Verb: "list"})
+	case "scope_sys_health_read_ok":
+		return mk(plScope, esrRequestWire{SysResource: string(controller.SysNodeHealth), Object: emptyObj, Entrance: "none", Verb: "list"})
+	case "scope_sys_health_write_denied":
+		return mk(plScope, esrRequestWire{SysResource: string(controller.SysNodeHealth), Object: emptyObj, Entrance: "none", Verb: "apply"})
+	case "scope_sys_health_unlisted_denied":
+		return mk(wlScope, esrRequestWire{SysResource: string(controller.SysNodeHealth), Object: emptyObj, Entrance: "none", Verb: "list"})
 	case "scope_tenant_denied":
 		return mk(wlScope, esrRequestWire{Tenant: "beta", Object: unitObj, Entrance: "none", Verb: "get"})
 	case "scope_primary_read_ok":
@@ -1978,7 +3130,7 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 	case "scope_leaf_dollar_seg_outside_rule":
 		return mk(plScope, esrRequestWire{
 			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
-			LeafPaths: [][]string{{"spec", "template", "$x"}},
+			LeafPaths: [][]string{{"spec", "containers", "main", "$x"}},
 		})
 	case "scope_leaf_max_depth_ok":
 		return mk(rootScope, esrRequestWire{
@@ -1998,7 +3150,37 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 	case "scope_pl_cross_denied":
 		return mk(plScope, esrRequestWire{
 			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
-			LeafPaths: [][]string{{"spec", "template", "image"}},
+			LeafPaths: [][]string{{"spec", "containers", "main", "image"}},
+		})
+	case "scope_wl_devices_ok":
+		return mk(wlScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
+			LeafPaths: [][]string{{"spec", "devices", "gpu0", "class"}, {"spec", "devices", "gpu0", "attributes", "memory", "min"}},
+		})
+	case "scope_wl_device_topology_ok":
+		return mk(wlScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "prune",
+			LeafPaths: [][]string{{"spec", "deviceTopology", "nvlink", "requests"}, {"spec", "deviceTopology", "nvlink", "level"}},
+		})
+	case "scope_pl_devices_denied":
+		return mk(plScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
+			LeafPaths: [][]string{{"spec", "devices", "gpu0", "class"}},
+		})
+	case "scope_pl_device_topology_denied":
+		return mk(plScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
+			LeafPaths: [][]string{{"spec", "deviceTopology", "nvlink", "level"}},
+		})
+	case "scope_pl_placement_devices_ok":
+		return mk(plScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
+			LeafPaths: [][]string{{"spec", "placement", "devices", "gpu0", "forNode"}},
+		})
+	case "scope_wl_placement_devices_denied":
+		return mk(wlScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
+			LeafPaths: [][]string{{"spec", "placement", "devices", "gpu0", "forNode"}},
 		})
 	case "scope_spec_apply_empty_denied":
 		return mk(plScope, esrRequestWire{Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply"})
@@ -2029,12 +3211,12 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 	case "scope_dup_gk_own_deny_then_allow":
 		return mk(dupOwnDenyThenAllowScope, esrRequestWire{
 			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
-			LeafPaths: [][]string{{"spec", "template", "image"}},
+			LeafPaths: [][]string{{"spec", "containers", "main", "image"}},
 		})
 	case "scope_dup_gk_own_allow_then_deny":
 		return mk(dupOwnAllowThenDenyScope, esrRequestWire{
 			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
-			LeafPaths: [][]string{{"spec", "template", "image"}},
+			LeafPaths: [][]string{{"spec", "containers", "main", "image"}},
 		})
 	case "scope_dup_gk_status_deny_then_allow":
 		return mk(dupStatusDenyThenAllowScope, esrRequestWire{
@@ -2052,7 +3234,7 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 			Object:    esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: controller.UnitName(esrMaxWorkloadName(), 999)},
 			Entrance:  "spec",
 			Verb:      "apply",
-			LeafPaths: [][]string{{"spec", "owner"}, {"spec", "template", "image"}},
+			LeafPaths: [][]string{{"spec", "owner"}, {"spec", "containers", "main", "image"}},
 		})
 	case "scope_boundary_250b_idx99_ok":
 		return mk(wlScope, esrRequestWire{
@@ -2060,7 +3242,7 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 			Object:    esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: controller.UnitName(esrWorkloadName250(), 99)},
 			Entrance:  "spec",
 			Verb:      "apply",
-			LeafPaths: [][]string{{"spec", "owner"}, {"spec", "template", "image"}},
+			LeafPaths: [][]string{{"spec", "owner"}, {"spec", "containers", "main", "image"}},
 		})
 	case "scope_boundary_250b_idx100_denied":
 		return mk(wlScope, esrRequestWire{
@@ -2068,7 +3250,7 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 			Object:    esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: controller.UnitName(esrWorkloadName250(), 100)},
 			Entrance:  "spec",
 			Verb:      "apply",
-			LeafPaths: [][]string{{"spec", "owner"}, {"spec", "template", "image"}},
+			LeafPaths: [][]string{{"spec", "owner"}, {"spec", "containers", "main", "image"}},
 		})
 	default:
 		sc := wlScope
@@ -2100,11 +3282,12 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 		if ent == "spec" && chance(rng, 70) {
 			lps = append(lps, pick(rng, [][]string{
 				{"spec", "owner"},
-				{"spec", "template", "image"},
+				{"spec", "containers", "main", "image"},
+				{"spec", "runtimeClass"},
 				{"spec", "placement", "node"},
 				{"spec", "placement", ""},
 				{"spec", "placement", "$x"},
-				{"spec", "template", "$x"},
+				{"spec", "containers", "main", "$x"},
 				{"spec", "refs", "cfg"},
 				{"status", "phase"},
 			}))
@@ -2177,13 +3360,13 @@ func genScopesDisjointOp(rng *rand.Rand, profile string) esrOp {
 			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
 			[]esrOwnershipEntryWire{{
 				Group: work.GroupWork, Kind: work.KindUnit,
-				Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}},
+				Rules: esrWorkloadTemplateScopeRules(),
 			}}, []esrStatusPrefixEntryWire{})
 		b := mkCustom("sp-b",
 			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
 			[]esrOwnershipEntryWire{{
 				Group: work.GroupWork, Kind: work.KindUnit,
-				Rules: []esrScopeRuleWire{{MatchKind: "exact", PrefixPath: []string{"spec", "template", "image"}, AllowDelete: true}},
+				Rules: []esrScopeRuleWire{{MatchKind: "exact", PrefixPath: []string{"spec", "containers", "main", "image"}, AllowDelete: true}},
 			}}, []esrStatusPrefixEntryWire{})
 		return esrOp{Op: "scopes_disjoint", ScopeA: &a, ScopeB: &b}
 	case "disj_root_overlap":
@@ -2227,7 +3410,7 @@ func genScopesDisjointOp(rng *rand.Rand, profile string) esrOp {
 			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
 			[]esrOwnershipEntryWire{
 				{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "placement"}, AllowDelete: true}}},
-				{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}}},
+				{Group: work.GroupWork, Kind: work.KindUnit, Rules: esrWorkloadTemplateScopeRules()},
 			},
 			[]esrStatusPrefixEntryWire{})
 		return esrOp{Op: "scopes_disjoint", ScopeA: &a, ScopeB: &pl}
@@ -2235,7 +3418,7 @@ func genScopesDisjointOp(rng *rand.Rand, profile string) esrOp {
 		a := mkCustom("dup-own-ov",
 			[]esrWritePermWire{{Group: work.GroupWork, Kind: work.KindUnit, Entrance: "spec", Verb: "apply"}},
 			[]esrOwnershipEntryWire{
-				{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}}},
+				{Group: work.GroupWork, Kind: work.KindUnit, Rules: esrWorkloadTemplateScopeRules()},
 				{Group: work.GroupWork, Kind: work.KindUnit, Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "placement"}, AllowDelete: true}}},
 			},
 			[]esrStatusPrefixEntryWire{})
@@ -2267,6 +3450,791 @@ func genScopesDisjointOp(rng *rand.Rand, profile string) esrOp {
 			"disj_dup_gk_status_last_wins_disjoint", "disj_dup_gk_status_last_wins_overlap",
 		}
 		return genScopesDisjointOp(rng, pick(rng, choices))
+	}
+}
+
+func esrCompletedTemplate(img string) esrTemplateWire {
+	t := defaultEsrTemplate(img)
+	t.RuntimeClass = work.DefaultRuntimeClass
+	t.Restart = "onFailure"
+	t.StopGraceMs = i64ptr(10000)
+	t.BackoffBaseMs = i64ptr(1000)
+	t.BackoffMaxMs = i64ptr(300000)
+	t.BackoffResetMs = i64ptr(60000)
+	return t
+}
+
+func esrSettledWlStatus(gen, replicas int64) esrWorkloadStatusWire {
+	return esrWorkloadStatusWire{
+		ObservedGeneration: gen,
+		DesiredUnits:       replicas,
+		CurrentUnits:       replicas,
+		ReadyUnits:         replicas,
+		Conditions: []esrCondWire{
+			{Name: "Ready", State: "true", Reason: "Available"},
+			{Name: "Progressing", State: "false", Reason: "Settled"},
+		},
+	}
+}
+
+func esrReconcilingWlStatus(gen, desired, current, ready int64) esrWorkloadStatusWire {
+	return esrWorkloadStatusWire{
+		ObservedGeneration: gen,
+		DesiredUnits:       desired,
+		CurrentUnits:       current,
+		ReadyUnits:         ready,
+		Conditions: []esrCondWire{
+			{Name: "Ready", State: "false", Reason: "Reconciling"},
+			{Name: "Progressing", State: "true", Reason: "Reconciling"},
+		},
+	}
+}
+
+func esrRogueUnitWire() esrUnitItemWire {
+	return esrUnitItemWire{
+		Name:       "rogue-k201",
+		Generation: 1,
+		Revision:   0,
+		Spec: esrUnitSpecWire{
+			Owner:    []string{},
+			Template: defaultEsrTemplate(""),
+			Refs:     []esrRefEntryWire{},
+		},
+		Status:    esrUnitStatusWire{Phase: "pending", Conditions: []esrCondWire{}},
+		HasStatus: false,
+	}
+}
+
+func esrHealthyPlacedUnitWire(name, wlName, node string, rev int64, tmpl esrTemplateWire, refs []esrRefEntryWire) esrUnitItemWire {
+	if refs == nil {
+		refs = []esrRefEntryWire{}
+	}
+	return esrUnitItemWire{
+		Name:       name,
+		Generation: 1,
+		Revision:   rev,
+		Spec: esrUnitSpecWire{
+			Owner:     []string{work.QualifiedWorkload, wlName},
+			Template:  tmpl,
+			Refs:      refs,
+			Placement: &esrPlacementWire{Node: node, Epoch: 1},
+		},
+		Status: esrUnitStatusWire{
+			Phase: "running",
+			Conditions: []esrCondWire{
+				{Name: "Scheduled", State: "true", Reason: "Placed"},
+				{Name: "Evicted", State: "false", Reason: "Healthy"},
+			},
+		},
+		HasStatus: true,
+	}
+}
+
+func genEsrRandomNodes(rng *rand.Rand) []esrNodeCandidateWire {
+	k := rng.IntN(len(esrNodeNames) + 1)
+	perm := rng.Perm(len(esrNodeNames))
+	nodes := make([]esrNodeCandidateWire, 0, k)
+	for i := range k {
+		st := pick(rng, esrNodeStates)
+		evict := st == "not_ready" && chance(rng, 60)
+		if st == "ready" && chance(rng, 15) {
+			evict = true
+		}
+		nodes = append(nodes, esrNodeCandidateWire{
+			Name:      esrNodeNames[perm[i]],
+			State:     st,
+			Evictable: evict,
+			Cordoned:  chance(rng, 30),
+		})
+	}
+	if chance(rng, 10) {
+		nodes = append(nodes, esrNodeCandidateWire{Name: "BAD_NODE", State: "ready", Evictable: false})
+	}
+	return nodes
+}
+
+func genWorkloadRankOp(rng *rand.Rand, profile string) esrOp {
+	tenant := pick(rng, esrTenants)
+	wlName := pick(rng, []string{"web", "api", "worker"})
+	owner := []string{work.QualifiedWorkload, wlName}
+	tmpl := esrCompletedTemplate("registry.local/app:v1")
+	refs := []esrRefEntryWire{}
+	desired := esrDesiredWorkloadWire{
+		Name:       wlName,
+		Generation: 2,
+		Spec:       esrWorkloadSpecWire{Replicas: 1, Template: cloneEsrTemplateVal(tmpl), Refs: refs},
+	}
+	wl := esrWorkloadItemWire{
+		Name:       wlName,
+		Generation: 2,
+		Revision:   3,
+		Spec:       esrWorkloadSpecWire{Replicas: 1, Template: cloneEsrTemplateVal(tmpl), Refs: refs},
+		Status:     esrSettledWlStatus(2, 1),
+		HasStatus:  true,
+	}
+	units := []esrUnitItemWire{}
+
+	switch profile {
+	case "wlr_empty_zero_replicas":
+		desired.Spec.Replicas = 0
+		wl.Spec.Replicas = 0
+		wl.Status = esrSettledWlStatus(2, 0)
+	case "wlr_empty_missing_units":
+		desired.Spec.Replicas = 2
+		wl.Spec.Replicas = 2
+		wl.HasStatus = false
+	case "wlr_converged_with_rogue":
+		defaultedTmpl := defaultEsrTemplate("registry.local/app:v1")
+		units = []esrUnitItemWire{
+			esrRogueUnitWire(),
+			esrHealthyPlacedUnitWire(wlName+"-0", wlName, "node-a", 4, defaultedTmpl, refs),
+		}
+	case "wlr_retired_and_surplus":
+		desired.Spec.Replicas = 2
+		wl.Spec.Replicas = 2
+		oldTmpl := defaultEsrTemplate("registry.local/app:v1")
+		oldTmpl.Containers[0].WorkingDir = "/legacy"
+		oldTmpl.Containers[0].Command = []string{"/old"}
+		oldTmpl.Containers[0].Env = []esrKVWire{{Key: "OLD", Value: "1"}}
+		units = []esrUnitItemWire{
+			{
+				Name: wlName + "-0", Generation: 1, Revision: 4,
+				Spec: esrUnitSpecWire{
+					Owner: owner, Template: oldTmpl,
+					Refs: []esrRefEntryWire{{Key: "oldref", Kind: "configmap", Name: "old"}},
+				},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+			esrHealthyPlacedUnitWire(wlName+"-2", wlName, "node-a", 5, cloneEsrTemplateVal(tmpl), refs),
+		}
+		wl.Status = esrReconcilingWlStatus(2, 2, 2, 0)
+	case "wlr_retired_shadowed_mount_opts":
+		desired.Spec.Template.Containers[0].Mounts = []esrMountEntryWire{
+			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}},
+		}
+		wl.Spec = desired.Spec
+		wl.Spec.Template = cloneEsrTemplateVal(desired.Spec.Template)
+		oldTmpl := esrCompletedTemplate("registry.local/app:v2")
+		oldTmpl.Containers[0].Mounts = []esrMountEntryWire{
+			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{"ro"}},
+			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}},
+		}
+		units = []esrUnitItemWire{
+			{
+				Name: wlName + "-0", Generation: 1, Revision: 4,
+				Spec:   esrUnitSpecWire{Owner: owner, Template: oldTmpl, Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+		wl.Status = esrReconcilingWlStatus(2, 1, 1, 0)
+	case "wlr_foreign_colliding_unit_name":
+		oldTmpl := defaultEsrTemplate("registry.local/app:v2")
+		oldTmpl.Containers[0].WorkingDir = "/legacy"
+		units = []esrUnitItemWire{
+			{
+				Name: wlName + "-0", Generation: 1, Revision: 4,
+				Spec: esrUnitSpecWire{
+					Owner:    []string{work.QualifiedWorkload, "other"},
+					Template: oldTmpl,
+					Refs:     []esrRefEntryWire{{Key: "old", Kind: "configmap", Name: "old"}},
+				},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+		wl.Status = esrReconcilingWlStatus(2, 1, 0, 0)
+	case "wlr_dup_owned_last_wins":
+		oldTmpl := defaultEsrTemplate("registry.local/app:v2")
+		oldTmpl.Containers[0].WorkingDir = "/legacy"
+		units = []esrUnitItemWire{
+			{
+				Name: wlName + "-0", Generation: 1, Revision: 4,
+				Spec:   esrUnitSpecWire{Owner: owner, Template: oldTmpl, Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "pending", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+			esrHealthyPlacedUnitWire(wlName+"-0", wlName, "node-a", 5, tmpl, refs),
+		}
+	case "wlr_dup_owned_then_foreign":
+		units = []esrUnitItemWire{
+			esrHealthyPlacedUnitWire(wlName+"-0", wlName, "node-a", 5, tmpl, refs),
+			{
+				Name: wlName + "-0", Generation: 1, Revision: 6,
+				Spec:   esrUnitSpecWire{Owner: []string{work.QualifiedWorkload, "other"}, Template: defaultEsrTemplate("other:v1"), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "failed", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+	case "wlr_status_bad_extra_cond":
+		units = []esrUnitItemWire{esrHealthyPlacedUnitWire(wlName+"-0", wlName, "node-a", 4, tmpl, refs)}
+		wl.Status.Conditions = append(wl.Status.Conditions, esrCondWire{Name: controller.ConditionUnitsReconciled, State: "false", Reason: "K201"})
+	case "wlr_status_settled_pending_unit":
+		u := esrHealthyPlacedUnitWire(wlName+"-0", wlName, "node-a", 4, tmpl, refs)
+		u.Status.Phase = "pending"
+		units = []esrUnitItemWire{u}
+		wl.Status = esrReconcilingWlStatus(2, 1, 1, 0)
+	case "wlr_partial_ready_missing_slot0":
+		desired.Spec.Replicas = 2
+		wl.Spec.Replicas = 2
+		units = []esrUnitItemWire{esrHealthyPlacedUnitWire(wlName+"-1", wlName, "node-a", 4, tmpl, refs)}
+		wl.Status = esrReconcilingWlStatus(2, 2, 1, 1)
+	case "wlr_invalid_tenant_and_name":
+		tenant = "BAD_TENANT"
+		desired.Name = "-bad-"
+		wl.Name = "-bad-"
+		desired.Spec.Template.Containers[0].Image = ""
+		wl.Spec.Template.Containers[0].Image = ""
+		units = []esrUnitItemWire{esrHealthyPlacedUnitWire("-bad--0", "-bad-", "node-a", 4, cloneEsrTemplateVal(desired.Spec.Template), refs)}
+	case "wlr_mismatched_wl_and_desired_name":
+		desired.Name = "web"
+		wl.Name = "api"
+		units = []esrUnitItemWire{
+			esrHealthyPlacedUnitWire("web-0", "web", "node-a", 4, tmpl, refs),
+			esrHealthyPlacedUnitWire("api-0", "api", "node-a", 5, tmpl, refs),
+		}
+	case "wlr_spec_differs_from_desired":
+		desired.Spec.Replicas = 2
+		wl.Spec.Replicas = 1
+		units = []esrUnitItemWire{esrHealthyPlacedUnitWire(wlName+"-0", wlName, "node-a", 4, tmpl, refs)}
+	default:
+		replicas := int64(rng.IntN(4))
+		dTmpl := genEsrValidTemplate(rng)
+		dRefs := genEsrRefs(rng)
+		desired.Generation = int64(rng.IntN(5))
+		desired.Spec = esrWorkloadSpecWire{Replicas: replicas, Template: dTmpl, Refs: dRefs}
+		wl.Generation = desired.Generation
+		wl.Spec = desired.Spec
+		if chance(rng, 20) {
+			wl.Name = pick(rng, []string{"web", "api", "worker"})
+		}
+		if chance(rng, 25) {
+			wl.Spec.Replicas = int64(rng.IntN(4))
+		}
+		if chance(rng, 25) {
+			wl.Spec.Template = genEsrTemplate(rng)
+		}
+		wl.HasStatus = chance(rng, 70)
+		if chance(rng, 50) {
+			wl.Status = esrSettledWlStatus(wl.Generation, wl.Spec.Replicas)
+		} else {
+			wl.Status = esrReconcilingWlStatus(wl.Generation, wl.Spec.Replicas, int64(rng.IntN(4)), int64(rng.IntN(4)))
+		}
+		nUnits := rng.IntN(5)
+		for i := range nUnits {
+			uOwner := owner
+			uName := fmt.Sprintf("%s-%d", wlName, i)
+			switch roll := rng.IntN(100); {
+			case roll < 15:
+				units = append(units, esrRogueUnitWire())
+				continue
+			case roll < 30:
+				uOwner = []string{work.QualifiedWorkload, "other"}
+				if chance(rng, 50) {
+					uName = fmt.Sprintf("other-%d", i)
+				}
+			case roll < 42 && i > 0:
+				uName = fmt.Sprintf("%s-%d", wlName, i-1)
+			case roll < 52:
+				uOwner = []string{work.QualifiedWorkload, wl.Name}
+				uName = fmt.Sprintf("%s-%d", wl.Name, i)
+			}
+			uTmpl := dTmpl
+			if chance(rng, 45) {
+				uTmpl = genEsrTemplate(rng)
+			}
+			uRefs := dRefs
+			if chance(rng, 35) {
+				uRefs = genEsrRefs(rng)
+			}
+			units = append(units, esrUnitItemWire{
+				Name:       uName,
+				Generation: 1,
+				Revision:   int64(rng.IntN(15)),
+				Spec:       esrUnitSpecWire{Owner: uOwner, Template: uTmpl, Refs: uRefs},
+				Status:     esrUnitStatusWire{Phase: pick(rng, esrUnitPhases), Conditions: []esrCondWire{}},
+				HasStatus:  chance(rng, 60),
+			})
+		}
+	}
+
+	return esrOp{
+		Op: "workload_rank",
+		WorkloadRank: &esrWorkloadRankWire{
+			Tenant:   tenant,
+			Desired:  desired,
+			Workload: wl,
+			Units:    units,
+		},
+	}
+}
+
+func genPlacementRankOp(rng *rand.Rand, profile string) esrOp {
+	tmpl := defaultEsrTemplate("registry.local/app:v1")
+	readyNodes := []esrNodeCandidateWire{
+		{Name: "node-a", State: "ready", Evictable: false},
+		{Name: "node-b", State: "not_ready", Evictable: true},
+	}
+	noEligible := []esrNodeCandidateWire{
+		{Name: "node-b", State: "not_ready", Evictable: true},
+		{Name: "BAD_NODE", State: "ready", Evictable: false},
+	}
+	ownerWeb := []string{work.QualifiedWorkload, "web"}
+	nodes := []esrNodeCandidateWire{}
+	units := []esrUnitItemWire{}
+
+	switch profile {
+	case "plr_empty":
+	case "plr_all_healthy":
+		nodes = readyNodes
+		units = []esrUnitItemWire{esrHealthyPlacedUnitWire("web-0", "web", "node-a", 2, tmpl, nil)}
+	case "plr_includes_rogue_unowned":
+		nodes = readyNodes
+		units = []esrUnitItemWire{
+			esrHealthyPlacedUnitWire("web-0", "web", "node-a", 2, tmpl, nil),
+			esrRogueUnitWire(),
+		}
+	case "plr_unplaced_unschedulable":
+		nodes = noEligible
+		units = []esrUnitItemWire{{
+			Name: "web-0", Generation: 1, Revision: 2,
+			Spec: esrUnitSpecWire{Owner: ownerWeb, Template: tmpl, Refs: []esrRefEntryWire{}},
+			Status: esrUnitStatusWire{
+				Phase:      "pending",
+				Conditions: []esrCondWire{{Name: "Scheduled", State: "false", Reason: "Unschedulable"}},
+			},
+			HasStatus: true,
+		}}
+	case "plr_unplaced_unschedulable_bad_status":
+		nodes = noEligible
+		units = []esrUnitItemWire{{
+			Name: "web-0", Generation: 1, Revision: 2,
+			Spec:      esrUnitSpecWire{Owner: ownerWeb, Template: tmpl, Refs: []esrRefEntryWire{}},
+			Status:    esrUnitStatusWire{Phase: "pending", Conditions: []esrCondWire{}},
+			HasStatus: false,
+		}}
+	case "plr_evict_reassign_settled_status":
+		nodes = readyNodes
+		units = []esrUnitItemWire{{
+			Name: "web-0", Generation: 1, Revision: 3,
+			Spec: esrUnitSpecWire{Owner: ownerWeb, Template: tmpl, Refs: []esrRefEntryWire{}, Placement: &esrPlacementWire{Node: "node-b", Epoch: 1}},
+			Status: esrUnitStatusWire{
+				Phase: "running",
+				Conditions: []esrCondWire{
+					{Name: "Scheduled", State: "true", Reason: "Placed"},
+					{Name: "Evicted", State: "true", Reason: "ReassignedAfterEviction"},
+				},
+			},
+			HasStatus: true,
+		}}
+	case "plr_evict_prune_settled_status":
+		nodes = noEligible
+		units = []esrUnitItemWire{{
+			Name: "web-0", Generation: 1, Revision: 3,
+			Spec: esrUnitSpecWire{Owner: ownerWeb, Template: tmpl, Refs: []esrRefEntryWire{}, Placement: &esrPlacementWire{Node: "node-gone", Epoch: 2}},
+			Status: esrUnitStatusWire{
+				Phase: "running",
+				Conditions: []esrCondWire{
+					{Name: "Scheduled", State: "false", Reason: "Unschedulable"},
+					{Name: "Evicted", State: "true", Reason: "NodeEvicted"},
+				},
+			},
+			HasStatus: true,
+		}}
+	case "plr_not_ready_non_evictable":
+		nodes = []esrNodeCandidateWire{{Name: "node-a", State: "not_ready", Evictable: false}}
+		units = []esrUnitItemWire{esrHealthyPlacedUnitWire("web-0", "web", "node-a", 2, tmpl, nil)}
+	case "plr_empty_placement_node":
+		nodes = noEligible
+		units = []esrUnitItemWire{esrHealthyPlacedUnitWire("web-0", "web", "", 2, tmpl, nil)}
+	case "plr_dup_nodes_first_wins":
+		nodes = []esrNodeCandidateWire{
+			{Name: "node-a", State: "not_ready", Evictable: false},
+			{Name: "node-a", State: "not_ready", Evictable: true},
+		}
+		units = []esrUnitItemWire{esrHealthyPlacedUnitWire("web-0", "web", "node-a", 2, tmpl, nil)}
+	case "plr_dup_units_counted_twice":
+		nodes = readyNodes
+		u := esrUnitItemWire{
+			Name: "web-0", Generation: 1, Revision: 2,
+			Spec:      esrUnitSpecWire{Owner: ownerWeb, Template: tmpl, Refs: []esrRefEntryWire{}},
+			Status:    esrUnitStatusWire{Phase: "pending", Conditions: []esrCondWire{}},
+			HasStatus: true,
+		}
+		units = []esrUnitItemWire{u, u}
+	case "plr_invalid_unit_name":
+		nodes = readyNodes
+		units = []esrUnitItemWire{esrHealthyPlacedUnitWire("Bad_Unit", "web", "node-a", 2, tmpl, nil)}
+	case "plr_device_current_healthy":
+		nodes = readyNodes
+		devTmpl := cloneEsrTemplateVal(tmpl)
+		devTmpl.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`)
+		u := esrHealthyPlacedUnitWire("web-0", "web", "node-a", 2, devTmpl, nil)
+		u.Spec.Placement.Devices = []esrDeviceAllocWire{{
+			Key:        "gpu0",
+			ForNode:    "node-a",
+			ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+			IDs:        []string{"gpu-0"},
+		}}
+		units = []esrUnitItemWire{u}
+	case "plr_device_stale_d2":
+		nodes = readyNodes
+		devTmpl := cloneEsrTemplateVal(tmpl)
+		devTmpl.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 2, container = "main" }`)
+		u := esrHealthyPlacedUnitWire("web-0", "web", "node-a", 2, devTmpl, nil)
+		u.Spec.Placement.Devices = []esrDeviceAllocWire{{
+			Key:        "gpu0",
+			ForNode:    "node-a",
+			ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+			IDs:        []string{"gpu-0"},
+		}}
+		units = []esrUnitItemWire{u}
+	case "plr_device_orphan_d3":
+		nodes = readyNodes
+		devTmpl := cloneEsrTemplateVal(tmpl)
+		devTmpl.Devices = mustParseEsrLeaves(`gpu0 { class = "gpu-h100", count = 1, container = "main" }`)
+		u := esrHealthyPlacedUnitWire("web-0", "web", "node-a", 2, devTmpl, nil)
+		u.Spec.Placement.Devices = []esrDeviceAllocWire{
+			{
+				Key:        "gpu0",
+				ForNode:    "node-a",
+				ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+				IDs:        []string{"gpu-0"},
+			},
+			{
+				Key:        "orphan0",
+				ForNode:    "node-a",
+				ForRequest: mustParseEsrLeaves(`class = "gpu-h100", count = 1, container = "main"`),
+				IDs:        []string{"gpu-1"},
+			},
+		}
+		units = []esrUnitItemWire{u}
+	case "plr_non_device_stale_topology_d3":
+		nodes = readyNodes
+		u := esrHealthyPlacedUnitWire("web-0", "web", "node-a", 2, tmpl, nil)
+		u.Spec.Placement.ForTopology = mustParseEsrLeaves(`nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .interconnect }`)
+		units = []esrUnitItemWire{u}
+	default:
+		nodes = genEsrRandomNodes(rng)
+		nUnits := rng.IntN(5)
+		for i := range nUnits {
+			if chance(rng, 20) {
+				units = append(units, esrRogueUnitWire())
+				continue
+			}
+			var pl *esrPlacementWire
+			if chance(rng, 55) {
+				pl = &esrPlacementWire{
+					Node:  pick(rng, []string{"", "node-a", "node-b", "node-c", "node-gone"}),
+					Epoch: int64(1 + rng.IntN(4)),
+				}
+			}
+			conds := []esrCondWire{}
+			if chance(rng, 60) {
+				conds = append(conds, esrCondWire{
+					Name:   "Scheduled",
+					State:  pick(rng, []string{"true", "false"}),
+					Reason: pick(rng, []string{"Placed", "Unschedulable"}),
+				})
+			}
+			if chance(rng, 60) {
+				conds = append(conds, esrCondWire{
+					Name:   "Evicted",
+					State:  pick(rng, []string{"true", "false"}),
+					Reason: pick(rng, []string{"Healthy", "NodeEvicted", "ReassignedAfterEviction"}),
+				})
+			}
+			uName := fmt.Sprintf("web-%d", i)
+			if chance(rng, 15) && i > 0 {
+				uName = fmt.Sprintf("web-%d", i-1)
+			} else if chance(rng, 10) {
+				uName = "Bad_Unit"
+			}
+			uOwner := ownerWeb
+			if chance(rng, 25) {
+				uOwner = []string{work.QualifiedWorkload, "other"}
+			}
+			units = append(units, esrUnitItemWire{
+				Name:       uName,
+				Generation: 1,
+				Revision:   int64(1 + rng.IntN(10)),
+				Spec:       esrUnitSpecWire{Owner: uOwner, Template: tmpl, Refs: []esrRefEntryWire{}, Placement: pl},
+				Status:     esrUnitStatusWire{Phase: pick(rng, esrUnitPhases), Conditions: conds},
+				HasStatus:  chance(rng, 70),
+			})
+		}
+	}
+
+	return esrOp{
+		Op:        "placement_rank",
+		PlaceRank: &esrPlacementRankWire{Nodes: nodes, Units: units},
+	}
+}
+
+func genProjectedWorkloadMatchedOp(rng *rand.Rand, profile string) esrOp {
+	expTenant := "acme"
+	tenant := "acme"
+	storeRev := int64(10)
+	wlName := "web"
+	tmpl := esrCompletedTemplate("registry.local/app:v1")
+	tmpl.Containers[0].Env = []esrKVWire{{Key: "A", Value: "1"}}
+	tmpl.Containers[0].Mounts = []esrMountEntryWire{{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}}}
+	refs := []esrRefEntryWire{{Key: "cfg", Kind: "configmap", Name: "app-cfg"}}
+	desired := esrDesiredWorkloadWire{
+		Name:       wlName,
+		Generation: 3,
+		Spec:       esrWorkloadSpecWire{Replicas: 1, Template: cloneEsrTemplateVal(tmpl), Refs: slices.Clone(refs)},
+	}
+	wl := esrWorkloadItemWire{
+		Name:       wlName,
+		Generation: 3,
+		Revision:   4,
+		Spec:       esrWorkloadSpecWire{Replicas: 1, Template: cloneEsrTemplateVal(tmpl), Refs: slices.Clone(refs)},
+		Status:     esrSettledWlStatus(3, 1),
+		HasStatus:  true,
+	}
+	unit0 := esrHealthyPlacedUnitWire("web-0", wlName, "node-a", 7, cloneEsrTemplateVal(tmpl), slices.Clone(refs))
+	units := []esrUnitItemWire{unit0}
+
+	switch profile {
+	case "wlm_matched_with_rogue":
+		foreignCollide := esrUnitItemWire{
+			Name: "web-0", Generation: 1, Revision: 0,
+			Spec:      esrUnitSpecWire{Owner: []string{work.QualifiedWorkload, "other"}, Template: defaultEsrTemplate(""), Refs: []esrRefEntryWire{}},
+			Status:    esrUnitStatusWire{Phase: "pending", Conditions: []esrCondWire{}},
+			HasStatus: false,
+		}
+		units = []esrUnitItemWire{esrRogueUnitWire(), esrRogueUnitWire(), foreignCollide, unit0}
+	case "wlm_matched_map_order_and_dup_keys":
+		desired.Spec.Template.Containers[0].Env = []esrKVWire{{Key: "A", Value: "old"}, {Key: "B", Value: "2"}, {Key: "A", Value: "1"}}
+		wl.Spec.Template.Containers[0].Env = []esrKVWire{{Key: "A", Value: "1"}, {Key: "B", Value: "2"}}
+		desired.Spec.Refs = []esrRefEntryWire{
+			{Key: "sec", Kind: "secret", Name: "s1"},
+			{Key: "cfg", Kind: "configmap", Name: "old"},
+			{Key: "cfg", Kind: "configmap", Name: "app-cfg"},
+		}
+		wl.Spec.Refs = []esrRefEntryWire{
+			{Key: "cfg", Kind: "configmap", Name: "app-cfg"},
+			{Key: "sec", Kind: "secret", Name: "s1"},
+		}
+		units = []esrUnitItemWire{esrHealthyPlacedUnitWire("web-0", wlName, "node-a", 7, cloneEsrTemplateVal(wl.Spec.Template), wl.Spec.Refs)}
+	case "wlm_matched_rev_boundaries":
+		wl.Revision = 1
+		unit0.Revision = storeRev
+		units = []esrUnitItemWire{unit0}
+	case "wlm_matched_name_len_59":
+		n59 := esrMaxWorkloadName()
+		desired.Name = n59
+		desired.Spec.Replicas = 0
+		wl.Name = n59
+		wl.Spec.Replicas = 0
+		wl.Status = esrSettledWlStatus(3, 0)
+		units = []esrUnitItemWire{}
+	case "wlm_matched_pending_reconciling":
+		unit0.Status.Phase = "pending"
+		units = []esrUnitItemWire{unit0}
+		wl.Status = esrReconcilingWlStatus(3, 1, 1, 0)
+	case "wlm_wf_replicas_1000_unmatched":
+		desired.Spec.Replicas = 1000
+		wl.Spec.Replicas = 1000
+		units = []esrUnitItemWire{}
+	case "wlm_bad_replicas_1001":
+		desired.Spec.Replicas = 1001
+		wl.Spec.Replicas = 1001
+		units = []esrUnitItemWire{}
+	case "wlm_bad_name_len_60":
+		n60 := esrWorkloadName60()
+		desired.Name = n60
+		desired.Spec.Replicas = 0
+		wl.Name = n60
+		wl.Spec.Replicas = 0
+		wl.Status = esrSettledWlStatus(3, 0)
+		units = []esrUnitItemWire{}
+	case "wlm_bad_expected_tenant":
+		expTenant = "BAD_TENANT"
+		tenant = "BAD_TENANT"
+	case "wlm_bad_expected_name":
+		desired.Name = "-bad-"
+		wl.Name = "-bad-"
+		desired.Spec.Replicas = 0
+		wl.Spec.Replicas = 0
+		wl.Status = esrSettledWlStatus(3, 0)
+		units = []esrUnitItemWire{}
+	case "wlm_tenant_mismatch":
+		tenant = "beta"
+	case "wlm_wl_name_mismatch":
+		wl.Name = "api"
+	case "wlm_store_rev_zero":
+		storeRev = 0
+	case "wlm_wl_rev_zero":
+		wl.Revision = 0
+	case "wlm_wl_rev_gt_store":
+		wl.Revision = storeRev + 1
+	case "wlm_wl_bad_template":
+		desired.Spec.Template.Containers[0].Image = ""
+		wl.Spec.Template.Containers[0].Image = ""
+	case "wlm_wl_dup_order":
+		dupC := defaultEsrContainer("sidecar", 10, "registry.local/app:v2")
+		desired.Spec.Template.Containers = append(desired.Spec.Template.Containers, dupC)
+		wl.Spec.Template.Containers = append(wl.Spec.Template.Containers, cloneEsrContainer(dupC))
+	case "wlm_wl_bad_map_key":
+		wl.Spec.Template.Containers[0].Env = []esrKVWire{{Key: "$BAD", Value: "1"}}
+		desired.Spec.Template.Containers[0].Env = slices.Clone(wl.Spec.Template.Containers[0].Env)
+	case "wlm_dup_owned_unit_name":
+		units = []esrUnitItemWire{unit0, unit0}
+	case "wlm_unit_rev_zero":
+		unit0.Revision = 0
+		units = []esrUnitItemWire{unit0}
+	case "wlm_unit_rev_gt_store":
+		unit0.Revision = storeRev + 1
+		units = []esrUnitItemWire{unit0}
+	case "wlm_unit_bad_template":
+		unit0.Spec.Template.Containers[0].Image = ""
+		units = []esrUnitItemWire{unit0}
+	case "wlm_unit_bad_map_key":
+		unit0.Spec.Refs = []esrRefEntryWire{{Key: "$REF", Kind: "configmap", Name: "app-cfg"}}
+		units = []esrUnitItemWire{unit0}
+	case "wlm_unit_bad_name":
+		unit0.Name = "Bad_Unit"
+		units = []esrUnitItemWire{unit0}
+	case "wlm_gen_mismatch":
+		desired.Generation = 4
+	case "wlm_spec_default_diff_runtime_class":
+		desired.Spec.Template.RuntimeClass = ""
+	case "wlm_spec_default_diff_restart":
+		desired.Spec.Template.Restart = ""
+	case "wlm_spec_default_diff_timer":
+		desired.Spec.Template.StopGraceMs = nil
+	case "wlm_spec_default_diff_mount_type":
+		desired.Spec.Template.Containers[0].Mounts = []esrMountEntryWire{{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "", Options: []string{}}}
+	case "wlm_spec_rank_nonzero":
+		units = []esrUnitItemWire{}
+	case "wlm_status_bad_nonzero":
+		wl.HasStatus = false
+	case "wlm_dup_mount_invalid_then_valid":
+		wl.Spec.Template.Containers[0].Mounts = []esrMountEntryWire{
+			{Key: "cfg", Source: "", Destination: "/cfg", MountType: "bind", Options: []string{}},
+			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}},
+		}
+	case "wlm_dup_mount_valid_then_invalid":
+		wl.Spec.Template.Containers[0].Mounts = []esrMountEntryWire{
+			{Key: "cfg", Source: "/etc/cfg", Destination: "/cfg", MountType: "bind", Options: []string{}},
+			{Key: "cfg", Source: "", Destination: "/cfg", MountType: "bind", Options: []string{}},
+		}
+	default:
+		if chance(rng, 25) {
+			units = append(units, esrRogueUnitWire())
+		}
+		if chance(rng, 15) {
+			tenant = pick(rng, []string{"acme", "beta", "BAD"})
+		}
+		if chance(rng, 15) {
+			wl.Name = pick(rng, []string{"web", "api"})
+		}
+		if chance(rng, 20) {
+			wl.Revision = pick(rng, []int64{0, 1, storeRev, storeRev + 1})
+		}
+		if chance(rng, 20) && len(units) > 0 {
+			units[0].Revision = pick(rng, []int64{0, 1, storeRev, storeRev + 1})
+		}
+		if chance(rng, 20) {
+			wl.Generation = int64(rng.IntN(5))
+		}
+		if chance(rng, 20) {
+			desired.Spec.Template.Restart = pick(rng, []string{"", "onFailure", "always"})
+		}
+		if chance(rng, 15) {
+			wl.Spec.Template = genEsrTemplate(rng)
+		}
+		if chance(rng, 15) {
+			units = append(units, unit0)
+		}
+		if chance(rng, 25) {
+			wl.HasStatus = false
+		}
+	}
+
+	return esrOp{
+		Op: "projected_workload_matched",
+		ProjWlMatch: &esrProjectedWorkloadMatchedWire{
+			ExpectedTenant: expTenant,
+			StoreRev:       storeRev,
+			Tenant:         tenant,
+			Desired:        desired,
+			Workload:       wl,
+			Units:          units,
+		},
+	}
+}
+
+func genProjectedPlacementMatchedOp(rng *rand.Rand, profile string) esrOp {
+	tmpl := defaultEsrTemplate("registry.local/app:v1")
+	desiredNodes := []esrNodeCandidateWire{
+		{Name: "node-a", State: "ready", Evictable: false},
+		{Name: "node-b", State: "not_ready", Evictable: true},
+	}
+	storeNodes := slices.Clone(desiredNodes)
+	wlName := "web"
+	healthy := esrHealthyPlacedUnitWire("web-0", wlName, "node-a", 3, tmpl, nil)
+	units := []esrUnitItemWire{healthy}
+
+	switch profile {
+	case "plm_matched_with_rogue":
+		units = []esrUnitItemWire{esrRogueUnitWire(), healthy}
+	case "plm_matched_empty":
+		desiredNodes = []esrNodeCandidateWire{}
+		storeNodes = []esrNodeCandidateWire{}
+		units = []esrUnitItemWire{}
+	case "plm_matched_dup_owned_last_wins":
+		unplaced := esrUnitItemWire{
+			Name: "web-0", Generation: 1, Revision: 2,
+			Spec:      esrUnitSpecWire{Owner: []string{work.QualifiedWorkload, wlName}, Template: tmpl, Refs: []esrRefEntryWire{}},
+			Status:    esrUnitStatusWire{Phase: "pending", Conditions: []esrCondWire{}},
+			HasStatus: false,
+		}
+		units = []esrUnitItemWire{unplaced, healthy}
+	case "plm_nodes_order_mismatch":
+		storeNodes = []esrNodeCandidateWire{desiredNodes[1], desiredNodes[0]}
+	case "plm_nodes_state_mismatch":
+		storeNodes[0].State = "not_ready"
+	case "plm_nodes_evictable_mismatch":
+		storeNodes[1].Evictable = false
+	case "plm_nodes_len_mismatch":
+		storeNodes = append(storeNodes, esrNodeCandidateWire{Name: "node-c", State: "ready", Evictable: false})
+	case "plm_owned_spec_bad":
+		healthy.Spec.Placement = nil
+		units = []esrUnitItemWire{healthy}
+	case "plm_owned_status_bad":
+		healthy.Status.Conditions = []esrCondWire{{Name: "Scheduled", State: "true", Reason: "Placed"}}
+		units = []esrUnitItemWire{healthy}
+	default:
+		desiredNodes = genEsrRandomNodes(rng)
+		storeNodes = slices.Clone(desiredNodes)
+		if chance(rng, 35) && len(storeNodes) >= 2 {
+			storeNodes[0], storeNodes[1] = storeNodes[1], storeNodes[0]
+		} else if chance(rng, 25) {
+			storeNodes = genEsrRandomNodes(rng)
+		}
+		units = []esrUnitItemWire{}
+		if chance(rng, 40) {
+			units = append(units, esrRogueUnitWire())
+		}
+		if chance(rng, 70) {
+			u := healthy
+			if chance(rng, 40) {
+				u.Spec.Placement = nil
+			}
+			if chance(rng, 35) {
+				u.Status.Conditions = []esrCondWire{}
+			}
+			units = append(units, u)
+		}
+	}
+
+	return esrOp{
+		Op: "projected_placement_matched",
+		ProjPlMatch: &esrProjectedPlacementMatchedWire{
+			WorkloadName: wlName,
+			DesiredNodes: desiredNodes,
+			StoreNodes:   storeNodes,
+			Units:        units,
+		},
 	}
 }
 
@@ -2342,23 +4310,41 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 		"wl_invalid_tenant", "wl_invalid_name",
 		"wl_invalid_template_empty_image", "wl_invalid_template_bad_restart",
 		"wl_invalid_template_empty_mount_source", "wl_invalid_template_empty_mount_dest",
+		"wl_invalid_template_zero_containers", "wl_invalid_template_dup_order",
+		"wl_invalid_template_bad_container_name", "wl_invalid_template_bad_runtime_class",
 		"wl_omitted_leaf_paths_fields", "wl_invalid_mount_key", "wl_invalid_env_key", "wl_invalid_ref_key",
 		"wl_stale_bad_unit_name", "wl_long_name_bad_child_unit", "wl_boundary_59b_name", "wl_boundary_251b_ok",
 		"wl_dup_mount_invalid_then_valid", "wl_dup_mount_valid_then_invalid",
+		"wl_dup_container_invalid_then_valid", "wl_dup_container_valid_then_invalid",
 		"wl_dup_env_and_refs_last_wins", "wl_dup_cond_last_wins",
 		"wl_stale_bad_foreign_unit",
-		"wl_create_units", "wl_prune_retired",
+		"wl_create_units", "wl_multi_container_create",
+		"wl_prune_removed_container", "wl_update_runtime_class_only",
+		"wl_update_order_only", "wl_runtime_class_default_equiv_noop",
+		"wl_prune_retired",
 		"wl_generation_zero", "wl_prune_retired_and_modified", "wl_dup_mount_shadowed_options_apply",
 		"wl_update_apply", "wl_delete_surplus", "wl_converged_noop", "wl_settled_status_update",
+		"wl_device_create", "wl_device_remove_request", "wl_device_remove_topology",
+		"wl_device_remove_inner_field", "wl_device_additive_update", "wl_device_invalid_key",
 	}
 	plProfiles := []string{
 		"pl_invalid_tenant", "pl_invalid_name", "pl_invalid_name_underscore", "pl_invalid_name_empty", "pl_invalid_name_too_long",
 		"pl_unplaced_placed", "pl_unplaced_unschedulable",
 		"pl_healthy_noop", "pl_not_ready_kept", "pl_evicted_reassign", "pl_evicted_prune", "pl_missing_node",
 		"pl_dup_cond_last_wins",
+		"pl_cordoned_skip", "pl_cordoned_unschedulable", "pl_cordoned_kept",
+		"pl_unplaced_with_devices", "pl_unplaced_with_devices_settled",
+		"pl_evicted_with_devices_prune", "pl_healthy_with_devices_kept",
+		"pl_healthy_with_devices_and_topology_kept",
+		"pl_device_missing_alloc", "pl_device_for_node_mismatch", "pl_device_stale_for_request",
+		"pl_device_topology_missing", "pl_device_topology_different", "pl_device_topology_extra",
+		"pl_device_orphan_with_remaining", "pl_device_orphan_with_remaining_and_topology",
+		"pl_non_device_with_orphans", "pl_non_device_with_for_topology",
+		"pl_non_device_with_orphans_and_for_topology", "pl_evicted_non_device_with_orphans",
 	}
 	scopeProfiles := []string{
 		"scope_sys_read_ok", "scope_sys_write_denied", "scope_sys_unlisted_denied",
+		"scope_sys_health_read_ok", "scope_sys_health_write_denied", "scope_sys_health_unlisted_denied",
 		"scope_tenant_denied", "scope_primary_read_ok", "scope_non_primary_list_denied",
 		"scope_ref_proof_ok", "scope_ref_proof_unit_source",
 		"scope_custom_ref_source_ok", "scope_custom_ref_source_not_listed", "scope_custom_ref_source_not_primary", "scope_ref_proof_placement_denied",
@@ -2369,6 +4355,9 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 		"scope_leaf_meta_label_dollar_seg", "scope_leaf_dollar_seg_outside_rule",
 		"scope_leaf_max_depth_ok", "scope_leaf_max_depth_exceeded",
 		"scope_spec_apply_cross_denied", "scope_pl_cross_denied",
+		"scope_wl_devices_ok", "scope_wl_device_topology_ok",
+		"scope_pl_devices_denied", "scope_pl_device_topology_denied",
+		"scope_pl_placement_devices_ok", "scope_wl_placement_devices_denied",
 		"scope_spec_apply_empty_denied", "scope_spec_prune_ok", "scope_spec_prune_no_del_denied",
 		"scope_spec_status_path_denied", "scope_status_patch_ok", "scope_status_patch_denied",
 		"scope_status_empty_prefix_denied",
@@ -2382,6 +4371,39 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 		"disj_status_empty_prefix_vs_placement", "disj_status_empty_prefix_vs_empty_prefix",
 		"disj_dup_gk_own_last_wins_disjoint", "disj_dup_gk_own_last_wins_overlap",
 		"disj_dup_gk_status_last_wins_disjoint", "disj_dup_gk_status_last_wins_overlap",
+	}
+	wlRankProfiles := []string{
+		"wlr_empty_zero_replicas", "wlr_empty_missing_units", "wlr_converged_with_rogue",
+		"wlr_retired_and_surplus", "wlr_retired_shadowed_mount_opts", "wlr_foreign_colliding_unit_name",
+		"wlr_dup_owned_last_wins", "wlr_dup_owned_then_foreign", "wlr_status_bad_extra_cond",
+		"wlr_status_settled_pending_unit", "wlr_partial_ready_missing_slot0", "wlr_invalid_tenant_and_name",
+		"wlr_mismatched_wl_and_desired_name", "wlr_spec_differs_from_desired",
+	}
+	plRankProfiles := []string{
+		"plr_empty", "plr_all_healthy", "plr_includes_rogue_unowned",
+		"plr_unplaced_unschedulable", "plr_unplaced_unschedulable_bad_status",
+		"plr_evict_reassign_settled_status", "plr_evict_prune_settled_status",
+		"plr_not_ready_non_evictable", "plr_empty_placement_node",
+		"plr_dup_nodes_first_wins", "plr_dup_units_counted_twice", "plr_invalid_unit_name",
+		"plr_device_current_healthy", "plr_device_stale_d2", "plr_device_orphan_d3", "plr_non_device_stale_topology_d3",
+	}
+	wlMatchedProfiles := []string{
+		"wlm_matched_with_rogue", "wlm_matched_map_order_and_dup_keys",
+		"wlm_matched_rev_boundaries", "wlm_matched_name_len_59", "wlm_matched_pending_reconciling",
+		"wlm_wf_replicas_1000_unmatched", "wlm_bad_replicas_1001", "wlm_bad_name_len_60",
+		"wlm_bad_expected_tenant", "wlm_bad_expected_name", "wlm_tenant_mismatch",
+		"wlm_wl_name_mismatch", "wlm_store_rev_zero", "wlm_wl_rev_zero", "wlm_wl_rev_gt_store",
+		"wlm_wl_bad_template", "wlm_wl_dup_order", "wlm_wl_bad_map_key", "wlm_dup_owned_unit_name",
+		"wlm_unit_rev_zero", "wlm_unit_rev_gt_store", "wlm_unit_bad_template",
+		"wlm_unit_bad_map_key", "wlm_unit_bad_name", "wlm_gen_mismatch",
+		"wlm_spec_default_diff_runtime_class", "wlm_spec_default_diff_restart", "wlm_spec_default_diff_timer", "wlm_spec_default_diff_mount_type",
+		"wlm_spec_rank_nonzero", "wlm_status_bad_nonzero",
+		"wlm_dup_mount_invalid_then_valid", "wlm_dup_mount_valid_then_invalid",
+	}
+	plMatchedProfiles := []string{
+		"plm_matched_with_rogue", "plm_matched_empty", "plm_matched_dup_owned_last_wins",
+		"plm_nodes_order_mismatch", "plm_nodes_state_mismatch", "plm_nodes_evictable_mismatch",
+		"plm_nodes_len_mismatch", "plm_owned_spec_bad", "plm_owned_status_bad",
 	}
 
 	stats := esrCorpusStats{
@@ -2420,34 +4442,70 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 			for _, ec := range esrErrorClasses {
 				ops = appendIfAllowed(ops, esrOp{Op: "decide_retry", ErrorClass: ec})
 			}
+			for _, p := range wlRankProfiles {
+				ops = appendIfAllowed(ops, genWorkloadRankOp(rng, p))
+			}
+			for _, p := range plRankProfiles {
+				ops = appendIfAllowed(ops, genPlacementRankOp(rng, p))
+			}
+			for _, p := range wlMatchedProfiles {
+				ops = appendIfAllowed(ops, genProjectedWorkloadMatchedOp(rng, p))
+			}
+			for _, p := range plMatchedProfiles {
+				ops = appendIfAllowed(ops, genProjectedPlacementMatchedOp(rng, p))
+			}
 		default:
 			numOps := 6 + rng.IntN(10)
 			for len(ops) < numOps {
 				roll := rng.IntN(100)
 				var op esrOp
 				switch {
-				case roll < 30:
+				case roll < 22:
 					prof := "random"
 					if chance(rng, 35) {
 						prof = pick(rng, wlProfiles)
 					}
 					op = genWorkloadOp(rng, prof)
-				case roll < 60:
+				case roll < 44:
 					prof := "random"
 					if chance(rng, 35) {
 						prof = pick(rng, plProfiles)
 					}
 					op = genPlacementOp(rng, prof)
-				case roll < 80:
+				case roll < 58:
 					prof := "random"
 					if chance(rng, 35) {
 						prof = pick(rng, scopeProfiles)
 					}
 					op = genInScopeOp(rng, prof)
-				case roll < 90:
+				case roll < 64:
 					op = genScopesDisjointOp(rng, "random")
-				default:
+				case roll < 68:
 					op = esrOp{Op: "decide_retry", ErrorClass: pick(rng, esrErrorClasses)}
+				case roll < 76:
+					prof := "random"
+					if chance(rng, 35) {
+						prof = pick(rng, wlRankProfiles)
+					}
+					op = genWorkloadRankOp(rng, prof)
+				case roll < 84:
+					prof := "random"
+					if chance(rng, 35) {
+						prof = pick(rng, plRankProfiles)
+					}
+					op = genPlacementRankOp(rng, prof)
+				case roll < 92:
+					prof := "random"
+					if chance(rng, 35) {
+						prof = pick(rng, wlMatchedProfiles)
+					}
+					op = genProjectedWorkloadMatchedOp(rng, prof)
+				default:
+					prof := "random"
+					if chance(rng, 35) {
+						prof = pick(rng, plMatchedProfiles)
+					}
+					op = genProjectedPlacementMatchedOp(rng, prof)
 				}
 				ops = appendIfAllowed(ops, op)
 			}
@@ -2494,9 +4552,15 @@ type esrHooks struct {
 	wlDropStatusPath                         bool
 	wlEmitObsGenOnGenZero                    bool
 	wlShadowedMountOptionTriggersPrune       bool
+	wlIgnoreRemovedContainerNoPrune          bool
+	wlIgnoreRuntimeClassEquiv                bool
+	wlIgnoreContainerOrderEquiv              bool
+	wlAcceptDuplicateOrder                   bool
 	plPickMaxLexNode                         bool
 	plKeepEpochOneOnReassign                 bool
 	plEvictNotReadyNonEvictable              bool
+	plIgnoreCordon                           bool
+	plIgnoreDevicesGuard                     bool
 	plDropUnschedulableStatus                bool
 	plSkipPruneWhenNoReplacement             bool
 	plCorruptErrorClass                      bool
@@ -2509,30 +4573,82 @@ type esrHooks struct {
 	inScopeTreatEmptyStatusPrefixAsWildcard  bool
 	inScopeFirstWinsOwnershipGK              bool
 	inScopeFirstWinsStatusGK                 bool
+	inScopeDropDeviceTopologyRule            bool
 	disjointAllowDoubleDelete                bool
 	disjointTreatEmptyStatusPrefixAsWildcard bool
 	disjointFirstWinsOwnershipGK             bool
 	disjointFirstWinsStatusGK                bool
 	retryOwnershipConflict                   bool
+	wlRankDropRetiredTerm                    bool
+	wlRankIncludeUnowned                     bool
+	wlRankIgnoreStatusBad                    bool
+	wlRankDropStatusFromTotal                bool
+	wlRankProjectStatusByDesiredName         bool
+	plRankFilterOwnedOnly                    bool
+	plRankUnweightedSpec                     bool
+	plRankIgnoreStatus                       bool
+	plRankDropStatusFromTotal                bool
+	wlMatchedSkipDupOwnedCheck               bool
+	wlMatchedUseTemplateEquivalent           bool
+	wlMatchedIgnoreGeneration                bool
+	wlMatchedAllowNameLen60                  bool
+	wlMatchedRejectRogue                     bool
+	plMatchedIgnoreNodeOrder                 bool
+	plMatchedIncludeUnowned                  bool
+	plMatchedIgnoreStatus                    bool
 }
 
-func esrUnitHasShadowedMountOption(u esrUnitItemWire, desired []esrMountEntryWire) bool {
-	desiredOptsEmpty := make(map[string]bool, len(desired))
-	for _, dm := range desired {
-		desiredOptsEmpty[dm.Key] = len(dm.Options) == 0
+func esrUnitHasShadowedMountOption(u esrUnitItemWire, desired []esrContainerEntryWire) bool {
+	desiredByName := make(map[string]esrContainerEntryWire, len(desired))
+	for _, dc := range desired {
+		desiredByName[dc.Name] = dc
 	}
-	seenWithOpts := make(map[string]bool, len(u.Spec.Template.Mounts))
-	lastOptsEmpty := make(map[string]bool, len(u.Spec.Template.Mounts))
-	for _, cm := range u.Spec.Template.Mounts {
-		if len(cm.Options) > 0 {
-			seenWithOpts[cm.Key] = true
+	unitByName := make(map[string]esrContainerEntryWire, len(u.Spec.Template.Containers))
+	for _, uc := range u.Spec.Template.Containers {
+		unitByName[uc.Name] = uc
+	}
+	for name, uc := range unitByName {
+		dc, ok := desiredByName[name]
+		if !ok {
+			continue
 		}
-		lastOptsEmpty[cm.Key] = len(cm.Options) == 0
+		desiredOptsEmpty := make(map[string]bool, len(dc.Mounts))
+		for _, dm := range dc.Mounts {
+			desiredOptsEmpty[dm.Key] = len(dm.Options) == 0
+		}
+		seenWithOpts := make(map[string]bool, len(uc.Mounts))
+		lastOptsEmpty := make(map[string]bool, len(uc.Mounts))
+		for _, cm := range uc.Mounts {
+			if len(cm.Options) > 0 {
+				seenWithOpts[cm.Key] = true
+			}
+			lastOptsEmpty[cm.Key] = len(cm.Options) == 0
+		}
+		for k := range seenWithOpts {
+			if lastOptsEmpty[k] && desiredOptsEmpty[k] {
+				return true
+			}
+		}
 	}
-	for k := range seenWithOpts {
-		if lastOptsEmpty[k] && desiredOptsEmpty[k] {
+	return false
+}
+
+func esrHasRemovedContainer(desired, current map[string]work.ContainerSpec) bool {
+	for name := range current {
+		if _, ok := desired[name]; !ok {
 			return true
 		}
+	}
+	return false
+}
+
+func esrHasDuplicateContainerOrder(containers map[string]work.ContainerSpec) bool {
+	seen := make(map[int64]struct{}, len(containers))
+	for _, c := range containers {
+		if _, dup := seen[c.Order]; dup {
+			return true
+		}
+		seen[c.Order] = struct{}{}
 	}
 	return false
 }
@@ -2605,43 +4721,64 @@ func mutateEmittedUnitSpec(a *controller.Action, hooks esrHooks) error {
 		return err
 	}
 	if hooks.wlCorruptTemplateImage {
-		us.Template.Image += ":mut"
+		for name, c := range us.Containers {
+			c.Image += ":mut"
+			us.Containers[name] = c
+		}
 	}
 	if hooks.wlDropTemplateCommand {
-		us.Template.Command = nil
+		for name, c := range us.Containers {
+			c.Command = nil
+			us.Containers[name] = c
+		}
 	}
 	if hooks.wlDropTemplateArgs {
-		us.Template.Args = nil
+		for name, c := range us.Containers {
+			c.Args = nil
+			us.Containers[name] = c
+		}
 	}
 	if hooks.wlDropTemplateEnv {
-		us.Template.Env = nil
+		for name, c := range us.Containers {
+			c.Env = nil
+			us.Containers[name] = c
+		}
 	}
 	if hooks.wlDropTemplateMounts {
-		us.Template.Mounts = nil
+		for name, c := range us.Containers {
+			c.Mounts = nil
+			us.Containers[name] = c
+		}
 	}
-	if hooks.wlCorruptTemplateMountDest && len(us.Template.Mounts) > 0 {
-		for k, m := range us.Template.Mounts {
-			m.Destination += "/mut"
-			us.Template.Mounts[k] = m
+	if hooks.wlCorruptTemplateMountDest {
+		for name, c := range us.Containers {
+			for k, m := range c.Mounts {
+				m.Destination += "/mut"
+				c.Mounts[k] = m
+			}
+			us.Containers[name] = c
 		}
 	}
 	if hooks.wlDropTemplateWorkingDir {
-		us.Template.WorkingDir = ""
+		for name, c := range us.Containers {
+			c.WorkingDir = ""
+			us.Containers[name] = c
+		}
 	}
 	if hooks.wlDropTemplateRestart {
-		us.Template.Restart = ""
+		us.Restart = ""
 	}
 	if hooks.wlDropTemplateStopGrace {
-		us.Template.StopGraceMs = nil
+		us.StopGraceMs = nil
 	}
 	if hooks.wlDropTemplateBackoffBase {
-		us.Template.BackoffBaseMs = nil
+		us.BackoffBaseMs = nil
 	}
 	if hooks.wlDropTemplateBackoffMax {
-		us.Template.BackoffMaxMs = nil
+		us.BackoffMaxMs = nil
 	}
 	if hooks.wlDropTemplateBackoffReset {
-		us.Template.BackoffResetMs = nil
+		us.BackoffResetMs = nil
 	}
 	if hooks.wlDropUnitRefs {
 		us.Refs = nil
@@ -2667,6 +4804,33 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 					}
 				}
 			}
+			if hooks.wlIgnoreRuntimeClassEquiv {
+				for idx := range snap.Units {
+					snap.Units[idx].Spec.RuntimeClass = snap.Workload.Spec.Template.RuntimeClass
+				}
+			}
+			if hooks.wlIgnoreContainerOrderEquiv {
+				for idx := range snap.Units {
+					for name, uc := range snap.Units[idx].Spec.Containers {
+						if dc, ok := snap.Workload.Spec.Template.Containers[name]; ok {
+							uc.Order = dc.Order
+							snap.Units[idx].Spec.Containers[name] = uc
+						}
+					}
+				}
+			}
+			if hooks.wlAcceptDuplicateOrder && esrHasDuplicateContainerOrder(snap.Workload.Spec.Template.Containers) {
+				names := make([]string, 0, len(snap.Workload.Spec.Template.Containers))
+				for name := range snap.Workload.Spec.Template.Containers {
+					names = append(names, name)
+				}
+				slices.Sort(names)
+				for idx, name := range names {
+					c := snap.Workload.Spec.Template.Containers[name]
+					c.Order = int64(idx+1) * 10
+					snap.Workload.Spec.Template.Containers[name] = c
+				}
+			}
 			acts, err := controller.ReconcileWorkload(snap)
 			if err != nil {
 				ec := classifyReconcileErr(err)
@@ -2677,6 +4841,13 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 				continue
 			}
 			scope := controller.WorkloadControllerScope(snap.Tenant)
+			ownedUnits := make(map[string]controller.UnitItem, len(snap.Units))
+			ownerRef := lkal.Ref{work.QualifiedWorkload, snap.Workload.Name}
+			for _, u := range snap.Units {
+				if slices.Equal(u.Spec.Owner, ownerRef) {
+					ownedUnits[u.Name] = u
+				}
+			}
 			wireActs := make([]esrActionWire, 0, len(acts))
 			for _, a := range acts {
 				if hooks.wlSkipSurplusDelete && a.Kind == controller.ActionDelete {
@@ -2688,9 +4859,14 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 				if hooks.wlUseApplyInsteadOfPrune && a.Kind == controller.ActionPrune {
 					a.Kind = controller.ActionApply
 				}
+				if hooks.wlIgnoreRemovedContainerNoPrune && a.Kind == controller.ActionPrune {
+					if existing, ok := ownedUnits[a.Object.Name]; ok && esrHasRemovedContainer(snap.Workload.Spec.Template.Containers, existing.Spec.Containers) {
+						a.Kind = controller.ActionApply
+					}
+				}
 				if hooks.wlShadowedMountOptionTriggersPrune && a.Kind == controller.ActionApply && a.ExpectedRev > 0 {
 					for _, uw := range op.WorkloadSnap.Units {
-						if uw.Name == a.Object.Name && esrUnitHasShadowedMountOption(uw, op.WorkloadSnap.Workload.Spec.Template.Mounts) {
+						if uw.Name == a.Object.Name && esrUnitHasShadowedMountOption(uw, op.WorkloadSnap.Workload.Spec.Template.Containers) {
 							a.Kind = controller.ActionPrune
 							break
 						}
@@ -2729,6 +4905,14 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 						snap.Nodes[idx].Evictable = true
 					}
 				}
+			}
+			if hooks.plIgnoreCordon {
+				for idx := range snap.Nodes {
+					snap.Nodes[idx].Cordoned = false
+				}
+			}
+			if hooks.plIgnoreDevicesGuard {
+				snap.Unit.Spec.Devices = lkal.Record{}
 			}
 			acts, err := controller.ReconcilePlacement(snap)
 			if err != nil {
@@ -2781,6 +4965,20 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 			req, err := toControllerRequest(*op.Request)
 			if err != nil {
 				return esrResult{}, err
+			}
+			if hooks.inScopeDropDeviceTopologyRule && op.Scope.Preset == "workload" {
+				unitGK := controller.GroupKind{Group: work.GroupWork, Kind: work.KindUnit}
+				if origScope, exists := sc.OwnershipScopes[unitGK]; exists {
+					origRules := origScope.Rules()
+					filtered := make([]ownership.Rule, 0, len(origRules))
+					for _, r := range origRules {
+						if r.Prefix.Equal(ownership.Path{"spec", "deviceTopology"}) {
+							continue
+						}
+						filtered = append(filtered, r)
+					}
+					sc.OwnershipScopes[unitGK] = ownership.MustNewScope(filtered...)
+				}
 			}
 			ok := controller.InScope(sc, req) == nil
 			if hooks.inScopeAllowSysWrite && req.SysResource != "" && req.Verb.IsWrite() && slices.Contains(sc.ReadOnlySys, req.SysResource) {
@@ -2837,6 +5035,177 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 				disp = controller.DispositionRetryCAS
 			}
 			steps[i] = esrStep{Op: op.Op, OK: true, Disposition: esrDispositionString(disp), Actions: []esrActionWire{}}
+		case "workload_rank":
+			w := *op.WorkloadRank
+			desired := toControllerDesiredWorkload(w.Desired)
+			wl := toControllerWorkloadItem(w.Workload)
+			units := toControllerUnitItems(w.Units)
+			specRank := controller.WorkloadSpecRank(desired, units)
+			statusBad := controller.WorkloadStatusBad(w.Tenant, wl, units)
+			totalRank := controller.WorkloadRank(w.Tenant, desired, wl, units)
+			if hooks.wlRankDropRetiredTerm && specRank >= 4 {
+				specRank -= 2
+				totalRank = specRank + statusBad
+			}
+			if hooks.wlRankIncludeUnowned {
+				for _, u := range units {
+					if len(u.Spec.Owner) == 0 {
+						specRank += 2
+						totalRank += 2
+					}
+				}
+			}
+			if hooks.wlRankIgnoreStatusBad {
+				statusBad = 0
+			}
+			if hooks.wlRankDropStatusFromTotal {
+				totalRank = specRank
+			}
+			if hooks.wlRankProjectStatusByDesiredName {
+				projected := controller.CollectOwnedUnits(desired.Name, units)
+				statusBad = controller.WorkloadStatusBad(w.Tenant, wl, projected)
+				totalRank = specRank + statusBad
+			}
+			steps[i] = esrStep{
+				Op:                op.Op,
+				OK:                true,
+				WorkloadSpecRank:  specRank,
+				WorkloadStatusBad: statusBad,
+				WorkloadRank:      totalRank,
+			}
+		case "placement_rank":
+			p := *op.PlaceRank
+			nodes, err := toControllerNodeCandidates(p.Nodes)
+			if err != nil {
+				return esrResult{}, err
+			}
+			units := toControllerUnitItems(p.Units)
+			if hooks.plRankFilterOwnedOnly {
+				filtered := make([]controller.UnitItem, 0, len(units))
+				for _, u := range units {
+					if len(u.Spec.Owner) > 0 {
+						filtered = append(filtered, u)
+					}
+				}
+				units = filtered
+			}
+			specRank := controller.PlacementSpecRank(nodes, units)
+			statusRank := controller.PlacementStatusRank(nodes, units)
+			totalRank := controller.PlacementRank(nodes, units)
+			if hooks.plRankUnweightedSpec {
+				specRank /= 2
+			}
+			if hooks.plRankIgnoreStatus {
+				statusRank = 0
+			}
+			if hooks.plRankDropStatusFromTotal {
+				totalRank = specRank
+			}
+			steps[i] = esrStep{
+				Op:                  op.Op,
+				OK:                  true,
+				PlacementSpecRank:   specRank,
+				PlacementStatusRank: statusRank,
+				PlacementRank:       totalRank,
+			}
+		case "projected_workload_matched":
+			m := *op.ProjWlMatch
+			desired := toControllerDesiredWorkload(m.Desired)
+			wl := toControllerWorkloadItem(m.Workload)
+			units := toControllerUnitItems(m.Units)
+			wfUnits := units
+			if hooks.wlMatchedSkipDupOwnedCheck {
+				wfUnits = controller.CollectOwnedUnits(desired.Name, units)
+			}
+			wf := controller.ProjectedWorkloadStoreWellFormed(m.ExpectedTenant, desired.Name, m.StoreRev, m.Tenant, wl, wfUnits)
+			if hooks.wlMatchedAllowNameLen60 && !wf && len(desired.Name) == 60 {
+				short := desired.Name[:59]
+				wlCopy := wl
+				if wlCopy.Name == desired.Name {
+					wlCopy.Name = short
+				}
+				wf = controller.ProjectedWorkloadStoreWellFormed(m.ExpectedTenant, short, m.StoreRev, m.Tenant, wlCopy, nil)
+			}
+			if hooks.wlMatchedRejectRogue {
+				for _, u := range units {
+					if len(u.Spec.Owner) == 0 {
+						wf = false
+						break
+					}
+				}
+			}
+			matched := controller.ProjectedWorkloadMatched(m.ExpectedTenant, m.StoreRev, m.Tenant, desired, wl, wfUnits)
+			if hooks.wlMatchedRejectRogue && !wf {
+				matched = false
+			}
+			if hooks.wlMatchedIgnoreGeneration && wf && wl.Name == desired.Name &&
+				controller.WorkloadSpecsEqual(wl.Spec, desired.Spec) &&
+				controller.WorkloadRank(m.Tenant, desired, wl, units) == 0 {
+				matched = true
+			}
+			if hooks.wlMatchedUseTemplateEquivalent && wf && wl.Name == desired.Name &&
+				wl.Generation == desired.Generation &&
+				wl.Spec.Replicas == desired.Spec.Replicas &&
+				controller.TemplateEquivalent(wl.Spec.Template, desired.Spec.Template) &&
+				controller.WorkloadRank(m.Tenant, desired, wl, units) == 0 {
+				matched = true
+			}
+			steps[i] = esrStep{
+				Op:         op.Op,
+				OK:         matched,
+				WellFormed: wf,
+			}
+		case "projected_placement_matched":
+			m := *op.ProjPlMatch
+			desiredNodes, err := toControllerNodeCandidates(m.DesiredNodes)
+			if err != nil {
+				return esrResult{}, err
+			}
+			storeNodes, err := toControllerNodeCandidates(m.StoreNodes)
+			if err != nil {
+				return esrResult{}, err
+			}
+			units := toControllerUnitItems(m.Units)
+			if hooks.plMatchedIgnoreNodeOrder {
+				cmpNode := func(a, b work.NodeCandidate) int {
+					if c := strings.Compare(a.Name, b.Name); c != 0 {
+						return c
+					}
+					if a.State != b.State {
+						if a.State < b.State {
+							return -1
+						}
+						return 1
+					}
+					if a.Evictable != b.Evictable {
+						if !a.Evictable {
+							return -1
+						}
+						return 1
+					}
+					if a.Cordoned != b.Cordoned {
+						if !a.Cordoned {
+							return -1
+						}
+						return 1
+					}
+					return 0
+				}
+				slices.SortFunc(desiredNodes, cmpNode)
+				slices.SortFunc(storeNodes, cmpNode)
+			}
+			ok := controller.ProjectedPlacementMatched(m.WorkloadName, desiredNodes, storeNodes, units)
+			if hooks.plMatchedIncludeUnowned {
+				ok = controller.NodeCandidatesEqual(storeNodes, desiredNodes) && controller.PlacementRank(desiredNodes, units) == 0
+			}
+			if hooks.plMatchedIgnoreStatus {
+				ok = controller.NodeCandidatesEqual(storeNodes, desiredNodes) &&
+					controller.PlacementSpecRank(desiredNodes, controller.CollectOwnedUnits(m.WorkloadName, units)) == 0
+			}
+			steps[i] = esrStep{
+				Op: op.Op,
+				OK: ok,
+			}
 		default:
 			return esrResult{}, fmt.Errorf("unknown esr op %q", op.Op)
 		}
@@ -2929,11 +5298,46 @@ func decodeEsrStatusOpSlice(raw json.RawMessage) ([]esrStatusOpWire, error) {
 	return out, nil
 }
 
+func decodeEsrDeviceAllocSlice(raw json.RawMessage) ([]esrDeviceAllocWire, error) {
+	var rawElems []json.RawMessage
+	if err := decodeStrictJSON(raw, &rawElems); err != nil {
+		return nil, err
+	}
+	if rawElems == nil {
+		return nil, fmt.Errorf("expected array, got null")
+	}
+	out := make([]esrDeviceAllocWire, len(rawElems))
+	for i, r := range rawElems {
+		obj, err := decodeObject(r, "key", "for_node", "for_request", "ids")
+		if err != nil {
+			return nil, fmt.Errorf("[%d]: %w", i, err)
+		}
+		k, err := decodeString(obj["key"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].key: %w", i, err)
+		}
+		fn, err := decodeString(obj["for_node"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].for_node: %w", i, err)
+		}
+		fr, err := decodeEsrLeafSlice(obj["for_request"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].for_request: %w", i, err)
+		}
+		ids, err := decodeStringSlice(obj["ids"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].ids: %w", i, err)
+		}
+		out[i] = esrDeviceAllocWire{Key: k, ForNode: fn, ForRequest: fr, IDs: ids}
+	}
+	return out, nil
+}
+
 func decodeEsrPlacement(raw json.RawMessage) (*esrPlacementWire, error) {
 	if isJSONNull(raw) {
 		return nil, nil
 	}
-	obj, err := decodeObject(raw, "node", "epoch")
+	obj, err := decodeObject(raw, "node", "epoch", "devices", "for_topology")
 	if err != nil {
 		return nil, err
 	}
@@ -2945,7 +5349,15 @@ func decodeEsrPlacement(raw json.RawMessage) (*esrPlacementWire, error) {
 	if err != nil {
 		return nil, fmt.Errorf("epoch: %w", err)
 	}
-	return &esrPlacementWire{Node: node, Epoch: epoch}, nil
+	devs, err := decodeEsrDeviceAllocSlice(obj["devices"])
+	if err != nil {
+		return nil, fmt.Errorf("devices: %w", err)
+	}
+	topo, err := decodeEsrLeafSlice(obj["for_topology"])
+	if err != nil {
+		return nil, fmt.Errorf("for_topology: %w", err)
+	}
+	return &esrPlacementWire{Node: node, Epoch: epoch, Devices: devs, ForTopology: topo}, nil
 }
 
 func decodeEsrWorkloadStatus(raw json.RawMessage) (*esrWorkloadStatusWire, error) {
@@ -3068,41 +5480,122 @@ func decodeEsrMountSlice(raw json.RawMessage) ([]esrMountEntryWire, error) {
 	return out, nil
 }
 
+func decodeEsrInt64(raw json.RawMessage) (int64, error) {
+	var n int64
+	if err := decodeStrictJSON(raw, &n); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
+func decodeEsrContainerSlice(raw json.RawMessage) ([]esrContainerEntryWire, error) {
+	var rawElems []json.RawMessage
+	if err := decodeStrictJSON(raw, &rawElems); err != nil {
+		return nil, err
+	}
+	if rawElems == nil {
+		return nil, fmt.Errorf("expected array, got null")
+	}
+	out := make([]esrContainerEntryWire, len(rawElems))
+	for i, r := range rawElems {
+		obj, err := decodeObject(r,
+			"name", "order", "image", "command", "args", "env", "mounts", "working_dir",
+		)
+		if err != nil {
+			return nil, fmt.Errorf("[%d]: %w", i, err)
+		}
+		name, err := decodeString(obj["name"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].name: %w", i, err)
+		}
+		order, err := decodeEsrInt64(obj["order"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].order: %w", i, err)
+		}
+		img, err := decodeString(obj["image"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].image: %w", i, err)
+		}
+		cmd, err := decodeStringSlice(obj["command"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].command: %w", i, err)
+		}
+		args, err := decodeStringSlice(obj["args"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].args: %w", i, err)
+		}
+		env, err := decodeEsrKVSlice(obj["env"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].env: %w", i, err)
+		}
+		mounts, err := decodeEsrMountSlice(obj["mounts"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].mounts: %w", i, err)
+		}
+		wd, err := decodeString(obj["working_dir"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].working_dir: %w", i, err)
+		}
+		out[i] = esrContainerEntryWire{
+			Name:       name,
+			Order:      order,
+			Image:      img,
+			Command:    cmd,
+			Args:       args,
+			Env:        env,
+			Mounts:     mounts,
+			WorkingDir: wd,
+		}
+	}
+	return out, nil
+}
+
+func decodeEsrLeafSlice(raw json.RawMessage) ([]esrLeafWire, error) {
+	var rawElems []json.RawMessage
+	if err := decodeStrictJSON(raw, &rawElems); err != nil {
+		return nil, err
+	}
+	if rawElems == nil {
+		return nil, fmt.Errorf("expected array, got null")
+	}
+	out := make([]esrLeafWire, len(rawElems))
+	for i, r := range rawElems {
+		obj, err := decodeObject(r, "path", "value")
+		if err != nil {
+			return nil, fmt.Errorf("[%d]: %w", i, err)
+		}
+		p, err := decodeStringSlice(obj["path"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].path: %w", i, err)
+		}
+		v, err := decodeString(obj["value"])
+		if err != nil {
+			return nil, fmt.Errorf("[%d].value: %w", i, err)
+		}
+		out[i] = esrLeafWire{Path: p, Value: v}
+	}
+	return out, nil
+}
+
 func decodeEsrTemplate(raw json.RawMessage) (*esrTemplateWire, error) {
 	if isJSONNull(raw) {
 		return nil, nil
 	}
 	obj, err := decodeObject(raw,
-		"image", "command", "args", "env", "mounts",
-		"working_dir", "restart",
+		"containers", "runtime_class", "restart",
 		"stop_grace_ms", "backoff_base_ms", "backoff_max_ms", "backoff_reset_ms",
+		"devices", "device_topology",
 	)
 	if err != nil {
 		return nil, err
 	}
-	img, err := decodeString(obj["image"])
+	containers, err := decodeEsrContainerSlice(obj["containers"])
 	if err != nil {
-		return nil, fmt.Errorf("image: %w", err)
+		return nil, fmt.Errorf("containers: %w", err)
 	}
-	cmd, err := decodeStringSlice(obj["command"])
+	rc, err := decodeString(obj["runtime_class"])
 	if err != nil {
-		return nil, fmt.Errorf("command: %w", err)
-	}
-	args, err := decodeStringSlice(obj["args"])
-	if err != nil {
-		return nil, fmt.Errorf("args: %w", err)
-	}
-	env, err := decodeEsrKVSlice(obj["env"])
-	if err != nil {
-		return nil, fmt.Errorf("env: %w", err)
-	}
-	mounts, err := decodeEsrMountSlice(obj["mounts"])
-	if err != nil {
-		return nil, fmt.Errorf("mounts: %w", err)
-	}
-	wd, err := decodeString(obj["working_dir"])
-	if err != nil {
-		return nil, fmt.Errorf("working_dir: %w", err)
+		return nil, fmt.Errorf("runtime_class: %w", err)
 	}
 	restart, err := decodeString(obj["restart"])
 	if err != nil {
@@ -3124,18 +5617,24 @@ func decodeEsrTemplate(raw json.RawMessage) (*esrTemplateWire, error) {
 	if err != nil {
 		return nil, fmt.Errorf("backoff_reset_ms: %w", err)
 	}
+	devs, err := decodeEsrLeafSlice(obj["devices"])
+	if err != nil {
+		return nil, fmt.Errorf("devices: %w", err)
+	}
+	devTopo, err := decodeEsrLeafSlice(obj["device_topology"])
+	if err != nil {
+		return nil, fmt.Errorf("device_topology: %w", err)
+	}
 	return &esrTemplateWire{
-		Image:          img,
-		Command:        cmd,
-		Args:           args,
-		Env:            env,
-		Mounts:         mounts,
-		WorkingDir:     wd,
+		Containers:     containers,
+		RuntimeClass:   rc,
 		Restart:        restart,
 		StopGraceMs:    sg,
 		BackoffBaseMs:  bb,
 		BackoffMaxMs:   bm,
 		BackoffResetMs: br,
+		Devices:        devs,
+		DeviceTopology: devTopo,
 	}, nil
 }
 
@@ -3294,17 +5793,162 @@ func decodeEsrAction(raw json.RawMessage) (esrActionWire, error) {
 	}, nil
 }
 
-func decodeEsrStep(raw json.RawMessage) (esrStep, error) {
-	obj, err := decodeObject(raw, "op", "ok", "error_class", "disposition", "actions")
+func checkEsrStepNoDupKeys(raw json.RawMessage) error {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	tok, err := dec.Token()
 	if err != nil {
+		return err
+	}
+	if d, ok := tok.(json.Delim); !ok || d != '{' {
+		return fmt.Errorf("expected object")
+	}
+	seen := make(map[string]struct{})
+	for dec.More() {
+		kt, err := dec.Token()
+		if err != nil {
+			return err
+		}
+		k, ok := kt.(string)
+		if !ok {
+			return fmt.Errorf("expected string key")
+		}
+		if _, dup := seen[k]; dup {
+			return fmt.Errorf("duplicate key %q", k)
+		}
+		seen[k] = struct{}{}
+		var val json.RawMessage
+		if err := dec.Decode(&val); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func decodeEsrStep(raw json.RawMessage) (esrStep, error) {
+	if err := checkEsrStepNoDupKeys(raw); err != nil {
 		return esrStep{}, err
 	}
-	op, err := decodeString(obj["op"])
+	var peek struct {
+		Op json.RawMessage `json:"op"`
+	}
+	if err := decodeStrictJSON(raw, &peek); err != nil {
+		return esrStep{}, err
+	}
+	if len(peek.Op) == 0 {
+		return esrStep{}, fmt.Errorf("missing op")
+	}
+	op, err := decodeString(peek.Op)
 	if err != nil {
 		return esrStep{}, fmt.Errorf("op: %w", err)
 	}
 	if !slices.Contains(esrOpNames, op) {
 		return esrStep{}, fmt.Errorf("unknown op %q", op)
+	}
+	switch op {
+	case "workload_rank":
+		obj, err := decodeObject(raw, "op", "ok", "workload_spec_rank", "workload_status_bad", "workload_rank")
+		if err != nil {
+			return esrStep{}, err
+		}
+		decodedOp, err := decodeString(obj["op"])
+		if err != nil || decodedOp != op {
+			return esrStep{}, fmt.Errorf("op: inconsistent value")
+		}
+		ok, err := decodeBool(obj["ok"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("ok: %w", err)
+		}
+		sr, err := decodeNonNegInt(obj["workload_spec_rank"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("workload_spec_rank: %w", err)
+		}
+		sb, err := decodeNonNegInt(obj["workload_status_bad"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("workload_status_bad: %w", err)
+		}
+		tr, err := decodeNonNegInt(obj["workload_rank"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("workload_rank: %w", err)
+		}
+		return esrStep{
+			Op:                op,
+			OK:                ok,
+			WorkloadSpecRank:  sr,
+			WorkloadStatusBad: sb,
+			WorkloadRank:      tr,
+		}, nil
+	case "placement_rank":
+		obj, err := decodeObject(raw, "op", "ok", "placement_spec_rank", "placement_status_rank", "placement_rank")
+		if err != nil {
+			return esrStep{}, err
+		}
+		decodedOp, err := decodeString(obj["op"])
+		if err != nil || decodedOp != op {
+			return esrStep{}, fmt.Errorf("op: inconsistent value")
+		}
+		ok, err := decodeBool(obj["ok"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("ok: %w", err)
+		}
+		sr, err := decodeNonNegInt(obj["placement_spec_rank"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("placement_spec_rank: %w", err)
+		}
+		str, err := decodeNonNegInt(obj["placement_status_rank"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("placement_status_rank: %w", err)
+		}
+		tr, err := decodeNonNegInt(obj["placement_rank"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("placement_rank: %w", err)
+		}
+		return esrStep{
+			Op:                  op,
+			OK:                  ok,
+			PlacementSpecRank:   sr,
+			PlacementStatusRank: str,
+			PlacementRank:       tr,
+		}, nil
+	case "projected_workload_matched":
+		obj, err := decodeObject(raw, "op", "ok", "well_formed")
+		if err != nil {
+			return esrStep{}, err
+		}
+		decodedOp, err := decodeString(obj["op"])
+		if err != nil || decodedOp != op {
+			return esrStep{}, fmt.Errorf("op: inconsistent value")
+		}
+		ok, err := decodeBool(obj["ok"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("ok: %w", err)
+		}
+		wf, err := decodeBool(obj["well_formed"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("well_formed: %w", err)
+		}
+		return esrStep{Op: op, OK: ok, WellFormed: wf}, nil
+	case "projected_placement_matched":
+		obj, err := decodeObject(raw, "op", "ok")
+		if err != nil {
+			return esrStep{}, err
+		}
+		decodedOp, err := decodeString(obj["op"])
+		if err != nil || decodedOp != op {
+			return esrStep{}, fmt.Errorf("op: inconsistent value")
+		}
+		ok, err := decodeBool(obj["ok"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("ok: %w", err)
+		}
+		return esrStep{Op: op, OK: ok}, nil
+	}
+	obj, err := decodeObject(raw, "op", "ok", "error_class", "disposition", "actions")
+	if err != nil {
+		return esrStep{}, err
+	}
+	decodedOp, err := decodeString(obj["op"])
+	if err != nil || decodedOp != op {
+		return esrStep{}, fmt.Errorf("op: inconsistent value")
 	}
 	ok, err := decodeBool(obj["ok"])
 	if err != nil {
@@ -3414,44 +6058,58 @@ func compareEsrTemplate(prefix string, w, g *esrTemplateWire) string {
 	if w == nil {
 		return ""
 	}
-	switch {
-	case w.Image != g.Image:
-		return fmt.Sprintf("%s.image: lean=%q go=%q", prefix, w.Image, g.Image)
-	case !slices.Equal(w.Command, g.Command):
-		return fmt.Sprintf("%s.command: lean=%v go=%v", prefix, w.Command, g.Command)
-	case !slices.Equal(w.Args, g.Args):
-		return fmt.Sprintf("%s.args: lean=%v go=%v", prefix, w.Args, g.Args)
-	case len(w.Env) != len(g.Env):
-		return fmt.Sprintf("%s.env len: lean=%d go=%d", prefix, len(w.Env), len(g.Env))
+	if len(w.Containers) != len(g.Containers) {
+		return fmt.Sprintf("%s.containers len: lean=%d go=%d", prefix, len(w.Containers), len(g.Containers))
 	}
-	for i := range w.Env {
-		if w.Env[i].Key != g.Env[i].Key {
-			return fmt.Sprintf("%s.env[%d].key: lean=%q go=%q", prefix, i, w.Env[i].Key, g.Env[i].Key)
-		}
-		if w.Env[i].Value != g.Env[i].Value {
-			return fmt.Sprintf("%s.env[%d].value: lean=%q go=%q", prefix, i, w.Env[i].Value, g.Env[i].Value)
-		}
-	}
-	if len(w.Mounts) != len(g.Mounts) {
-		return fmt.Sprintf("%s.mounts len: lean=%d go=%d", prefix, len(w.Mounts), len(g.Mounts))
-	}
-	for i := range w.Mounts {
-		wm, gm := w.Mounts[i], g.Mounts[i]
+	for i := range w.Containers {
+		wc, gc := w.Containers[i], g.Containers[i]
+		cp := fmt.Sprintf("%s.containers[%d]", prefix, i)
 		switch {
-		case wm.Key != gm.Key:
-			return fmt.Sprintf("%s.mounts[%d].key: lean=%q go=%q", prefix, i, wm.Key, gm.Key)
-		case wm.Source != gm.Source:
-			return fmt.Sprintf("%s.mounts[%d].source: lean=%q go=%q", prefix, i, wm.Source, gm.Source)
-		case wm.Destination != gm.Destination:
-			return fmt.Sprintf("%s.mounts[%d].destination: lean=%q go=%q", prefix, i, wm.Destination, gm.Destination)
-		case wm.MountType != gm.MountType:
-			return fmt.Sprintf("%s.mounts[%d].mount_type: lean=%q go=%q", prefix, i, wm.MountType, gm.MountType)
-		case !slices.Equal(wm.Options, gm.Options):
-			return fmt.Sprintf("%s.mounts[%d].options: lean=%v go=%v", prefix, i, wm.Options, gm.Options)
+		case wc.Name != gc.Name:
+			return fmt.Sprintf("%s.name: lean=%q go=%q", cp, wc.Name, gc.Name)
+		case wc.Order != gc.Order:
+			return fmt.Sprintf("%s.order: lean=%d go=%d", cp, wc.Order, gc.Order)
+		case wc.Image != gc.Image:
+			return fmt.Sprintf("%s.image: lean=%q go=%q", cp, wc.Image, gc.Image)
+		case !slices.Equal(wc.Command, gc.Command):
+			return fmt.Sprintf("%s.command: lean=%v go=%v", cp, wc.Command, gc.Command)
+		case !slices.Equal(wc.Args, gc.Args):
+			return fmt.Sprintf("%s.args: lean=%v go=%v", cp, wc.Args, gc.Args)
+		case len(wc.Env) != len(gc.Env):
+			return fmt.Sprintf("%s.env len: lean=%d go=%d", cp, len(wc.Env), len(gc.Env))
+		}
+		for j := range wc.Env {
+			if wc.Env[j].Key != gc.Env[j].Key {
+				return fmt.Sprintf("%s.env[%d].key: lean=%q go=%q", cp, j, wc.Env[j].Key, gc.Env[j].Key)
+			}
+			if wc.Env[j].Value != gc.Env[j].Value {
+				return fmt.Sprintf("%s.env[%d].value: lean=%q go=%q", cp, j, wc.Env[j].Value, gc.Env[j].Value)
+			}
+		}
+		if len(wc.Mounts) != len(gc.Mounts) {
+			return fmt.Sprintf("%s.mounts len: lean=%d go=%d", cp, len(wc.Mounts), len(gc.Mounts))
+		}
+		for j := range wc.Mounts {
+			wm, gm := wc.Mounts[j], gc.Mounts[j]
+			switch {
+			case wm.Key != gm.Key:
+				return fmt.Sprintf("%s.mounts[%d].key: lean=%q go=%q", cp, j, wm.Key, gm.Key)
+			case wm.Source != gm.Source:
+				return fmt.Sprintf("%s.mounts[%d].source: lean=%q go=%q", cp, j, wm.Source, gm.Source)
+			case wm.Destination != gm.Destination:
+				return fmt.Sprintf("%s.mounts[%d].destination: lean=%q go=%q", cp, j, wm.Destination, gm.Destination)
+			case wm.MountType != gm.MountType:
+				return fmt.Sprintf("%s.mounts[%d].mount_type: lean=%q go=%q", cp, j, wm.MountType, gm.MountType)
+			case !slices.Equal(wm.Options, gm.Options):
+				return fmt.Sprintf("%s.mounts[%d].options: lean=%v go=%v", cp, j, wm.Options, gm.Options)
+			}
+		}
+		if wc.WorkingDir != gc.WorkingDir {
+			return fmt.Sprintf("%s.working_dir: lean=%q go=%q", cp, wc.WorkingDir, gc.WorkingDir)
 		}
 	}
-	if w.WorkingDir != g.WorkingDir {
-		return fmt.Sprintf("%s.working_dir: lean=%q go=%q", prefix, w.WorkingDir, g.WorkingDir)
+	if w.RuntimeClass != g.RuntimeClass {
+		return fmt.Sprintf("%s.runtime_class: lean=%q go=%q", prefix, w.RuntimeClass, g.RuntimeClass)
 	}
 	if w.Restart != g.Restart {
 		return fmt.Sprintf("%s.restart: lean=%q go=%q", prefix, w.Restart, g.Restart)
@@ -3465,7 +6123,28 @@ func compareEsrTemplate(prefix string, w, g *esrTemplateWire) string {
 	if diff := compareOptI64(prefix+".backoff_max_ms", w.BackoffMaxMs, g.BackoffMaxMs); diff != "" {
 		return diff
 	}
-	return compareOptI64(prefix+".backoff_reset_ms", w.BackoffResetMs, g.BackoffResetMs)
+	if diff := compareOptI64(prefix+".backoff_reset_ms", w.BackoffResetMs, g.BackoffResetMs); diff != "" {
+		return diff
+	}
+	if diff := compareEsrLeaves(prefix+".devices", w.Devices, g.Devices); diff != "" {
+		return diff
+	}
+	return compareEsrLeaves(prefix+".device_topology", w.DeviceTopology, g.DeviceTopology)
+}
+
+func compareEsrLeaves(prefix string, w, g []esrLeafWire) string {
+	if len(w) != len(g) {
+		return fmt.Sprintf("%s len: lean=%d go=%d", prefix, len(w), len(g))
+	}
+	for i := range w {
+		if !slices.Equal(w[i].Path, g[i].Path) {
+			return fmt.Sprintf("%s[%d].path: lean=%v go=%v", prefix, i, w[i].Path, g[i].Path)
+		}
+		if w[i].Value != g[i].Value {
+			return fmt.Sprintf("%s[%d].value: lean=%q go=%q", prefix, i, w[i].Value, g[i].Value)
+		}
+	}
+	return ""
 }
 
 func compareEsrRefs(prefix string, w, g []esrRefEntryWire) string {
@@ -3586,6 +6265,26 @@ func compareEsrActionMasked(prefix string, w, g esrActionWire, mask esrActionFie
 		if w.Placement.Epoch != g.Placement.Epoch {
 			return fmt.Sprintf("%s.placement.epoch: lean=%d go=%d", prefix, w.Placement.Epoch, g.Placement.Epoch)
 		}
+		if len(w.Placement.Devices) != len(g.Placement.Devices) {
+			return fmt.Sprintf("%s.placement.devices len: lean=%d go=%d", prefix, len(w.Placement.Devices), len(g.Placement.Devices))
+		}
+		for i := range w.Placement.Devices {
+			wd, gd := w.Placement.Devices[i], g.Placement.Devices[i]
+			switch {
+			case wd.Key != gd.Key:
+				return fmt.Sprintf("%s.placement.devices[%d].key: lean=%q go=%q", prefix, i, wd.Key, gd.Key)
+			case wd.ForNode != gd.ForNode:
+				return fmt.Sprintf("%s.placement.devices[%d].for_node: lean=%q go=%q", prefix, i, wd.ForNode, gd.ForNode)
+			case !slices.Equal(wd.IDs, gd.IDs):
+				return fmt.Sprintf("%s.placement.devices[%d].ids: lean=%v go=%v", prefix, i, wd.IDs, gd.IDs)
+			}
+			if diff := compareEsrLeaves(fmt.Sprintf("%s.placement.devices[%d].for_request", prefix, i), wd.ForRequest, gd.ForRequest); diff != "" {
+				return diff
+			}
+		}
+		if diff := compareEsrLeaves(prefix+".placement.for_topology", w.Placement.ForTopology, g.Placement.ForTopology); diff != "" {
+			return diff
+		}
 	}
 	if (w.WorkloadStatus == nil) != (g.WorkloadStatus == nil) {
 		return fmt.Sprintf("%s.workload_status presence: lean=%v go=%v", prefix, w.WorkloadStatus != nil, g.WorkloadStatus != nil)
@@ -3637,6 +6336,20 @@ func compareEsrResultMasked(want, got esrResult, stepMask func(stepIdx int) esrA
 			return fmt.Sprintf("step %d error_class: lean=%q go=%q", i, w.ErrorClass, g.ErrorClass)
 		case w.Disposition != g.Disposition:
 			return fmt.Sprintf("step %d disposition: lean=%q go=%q", i, w.Disposition, g.Disposition)
+		case w.WorkloadSpecRank != g.WorkloadSpecRank:
+			return fmt.Sprintf("step %d workload_spec_rank: lean=%d go=%d", i, w.WorkloadSpecRank, g.WorkloadSpecRank)
+		case w.WorkloadStatusBad != g.WorkloadStatusBad:
+			return fmt.Sprintf("step %d workload_status_bad: lean=%d go=%d", i, w.WorkloadStatusBad, g.WorkloadStatusBad)
+		case w.WorkloadRank != g.WorkloadRank:
+			return fmt.Sprintf("step %d workload_rank: lean=%d go=%d", i, w.WorkloadRank, g.WorkloadRank)
+		case w.PlacementSpecRank != g.PlacementSpecRank:
+			return fmt.Sprintf("step %d placement_spec_rank: lean=%d go=%d", i, w.PlacementSpecRank, g.PlacementSpecRank)
+		case w.PlacementStatusRank != g.PlacementStatusRank:
+			return fmt.Sprintf("step %d placement_status_rank: lean=%d go=%d", i, w.PlacementStatusRank, g.PlacementStatusRank)
+		case w.PlacementRank != g.PlacementRank:
+			return fmt.Sprintf("step %d placement_rank: lean=%d go=%d", i, w.PlacementRank, g.PlacementRank)
+		case w.WellFormed != g.WellFormed:
+			return fmt.Sprintf("step %d well_formed: lean=%v go=%v", i, w.WellFormed, g.WellFormed)
 		case len(w.Actions) != len(g.Actions):
 			return fmt.Sprintf("step %d actions len: lean=%d go=%d", i, len(w.Actions), len(g.Actions))
 		}
@@ -3664,26 +6377,34 @@ func cloneEsrPaths(ps [][]string) [][]string {
 	return out
 }
 
+func cloneEsrLeaves(xs []esrLeafWire) []esrLeafWire {
+	if xs == nil {
+		return nil
+	}
+	out := make([]esrLeafWire, len(xs))
+	for i, lf := range xs {
+		out[i] = esrLeafWire{Path: slices.Clone(lf.Path), Value: lf.Value}
+	}
+	return out
+}
+
 func cloneEsrTemplate(t *esrTemplateWire) *esrTemplateWire {
 	if t == nil {
 		return nil
 	}
 	tc := *t
-	tc.Command = slices.Clone(t.Command)
-	tc.Args = slices.Clone(t.Args)
-	tc.Env = slices.Clone(t.Env)
-	if t.Mounts != nil {
-		tc.Mounts = make([]esrMountEntryWire, len(t.Mounts))
-		for i, m := range t.Mounts {
-			mc := m
-			mc.Options = slices.Clone(m.Options)
-			tc.Mounts[i] = mc
+	if t.Containers != nil {
+		tc.Containers = make([]esrContainerEntryWire, len(t.Containers))
+		for i, c := range t.Containers {
+			tc.Containers[i] = cloneEsrContainer(c)
 		}
 	}
 	tc.StopGraceMs = cloneI64Ptr(t.StopGraceMs)
 	tc.BackoffBaseMs = cloneI64Ptr(t.BackoffBaseMs)
 	tc.BackoffMaxMs = cloneI64Ptr(t.BackoffMaxMs)
 	tc.BackoffResetMs = cloneI64Ptr(t.BackoffResetMs)
+	tc.Devices = cloneEsrLeaves(t.Devices)
+	tc.DeviceTopology = cloneEsrLeaves(t.DeviceTopology)
 	return &tc
 }
 
@@ -3700,6 +6421,18 @@ func cloneEsrResult(r esrResult) esrResult {
 			ac.StatusPaths = cloneEsrPaths(a.StatusPaths)
 			if a.Placement != nil {
 				p := *a.Placement
+				if a.Placement.Devices != nil {
+					p.Devices = make([]esrDeviceAllocWire, len(a.Placement.Devices))
+					for k, d := range a.Placement.Devices {
+						p.Devices[k] = esrDeviceAllocWire{
+							Key:        d.Key,
+							ForNode:    d.ForNode,
+							ForRequest: cloneEsrLeaves(d.ForRequest),
+							IDs:        slices.Clone(d.IDs),
+						}
+					}
+				}
+				p.ForTopology = cloneEsrLeaves(a.Placement.ForTopology)
 				ac.Placement = &p
 			}
 			if a.WorkloadStatus != nil {
@@ -3711,11 +6444,18 @@ func cloneEsrResult(r esrResult) esrResult {
 			acts[j] = ac
 		}
 		steps[i] = esrStep{
-			Op:          s.Op,
-			OK:          s.OK,
-			ErrorClass:  s.ErrorClass,
-			Disposition: s.Disposition,
-			Actions:     acts,
+			Op:                  s.Op,
+			OK:                  s.OK,
+			ErrorClass:          s.ErrorClass,
+			Disposition:         s.Disposition,
+			Actions:             acts,
+			WorkloadSpecRank:    s.WorkloadSpecRank,
+			WorkloadStatusBad:   s.WorkloadStatusBad,
+			WorkloadRank:        s.WorkloadRank,
+			PlacementSpecRank:   s.PlacementSpecRank,
+			PlacementStatusRank: s.PlacementStatusRank,
+			PlacementRank:       s.PlacementRank,
+			WellFormed:          s.WellFormed,
 		}
 	}
 	return esrResult{ID: r.ID, Steps: steps}
@@ -3769,7 +6509,7 @@ func esrADR0071BoundaryCases(startID int) []esrCase {
 			Object:      esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: unitName},
 			Entrance:    "spec",
 			Verb:        "apply",
-			LeafPaths:   [][]string{{"spec", "owner"}, {"spec", "template", "image"}},
+			LeafPaths:   [][]string{{"spec", "owner"}, {"spec", "containers", "main", "image"}},
 			StatusPaths: [][]string{},
 		}
 		return esrOp{Op: "in_scope", Scope: &sc, Request: &req}
@@ -3974,12 +6714,16 @@ func checkEsrTemplateCoverage(t *testing.T, goResults []esrResult, seed uint64) 
 	t.Helper()
 	var total int
 	counts := map[string]int{
+		"containers":       0,
+		"multi_container":  0,
+		"order_neg":        0,
 		"image":            0,
 		"command":          0,
 		"args":             0,
 		"env":              0,
 		"mounts":           0,
 		"working_dir":      0,
+		"runtime_class":    0,
 		"restart":          0,
 		"stop_grace_ms":    0,
 		"backoff_base_ms":  0,
@@ -3995,23 +6739,59 @@ func checkEsrTemplateCoverage(t *testing.T, goResults []esrResult, seed uint64) 
 				}
 				total++
 				tm := a.UnitTemplate
-				if tm.Image != "" {
+				if len(tm.Containers) > 0 {
+					counts["containers"]++
+				}
+				if len(tm.Containers) > 1 {
+					counts["multi_container"]++
+				}
+				var hasNegOrder, hasImg, hasCmd, hasArgs, hasEnv, hasMounts, hasWd bool
+				for _, c := range tm.Containers {
+					if c.Order < 0 {
+						hasNegOrder = true
+					}
+					if c.Image != "" {
+						hasImg = true
+					}
+					if len(c.Command) > 0 {
+						hasCmd = true
+					}
+					if len(c.Args) > 0 {
+						hasArgs = true
+					}
+					if len(c.Env) > 0 {
+						hasEnv = true
+					}
+					if len(c.Mounts) > 0 {
+						hasMounts = true
+					}
+					if c.WorkingDir != "" {
+						hasWd = true
+					}
+				}
+				if hasNegOrder {
+					counts["order_neg"]++
+				}
+				if hasImg {
 					counts["image"]++
 				}
-				if len(tm.Command) > 0 {
+				if hasCmd {
 					counts["command"]++
 				}
-				if len(tm.Args) > 0 {
+				if hasArgs {
 					counts["args"]++
 				}
-				if len(tm.Env) > 0 {
+				if hasEnv {
 					counts["env"]++
 				}
-				if len(tm.Mounts) > 0 {
+				if hasMounts {
 					counts["mounts"]++
 				}
-				if tm.WorkingDir != "" {
+				if hasWd {
 					counts["working_dir"]++
+				}
+				if tm.RuntimeClass != "" {
+					counts["runtime_class"]++
 				}
 				if tm.Restart != "" {
 					counts["restart"]++
@@ -4035,7 +6815,9 @@ func checkEsrTemplateCoverage(t *testing.T, goResults []esrResult, seed uint64) 
 		}
 	}
 	order := []string{
-		"image", "command", "args", "env", "mounts", "working_dir", "restart",
+		"containers", "multi_container", "order_neg",
+		"image", "command", "args", "env", "mounts", "working_dir",
+		"runtime_class", "restart",
 		"stop_grace_ms", "backoff_base_ms", "backoff_max_ms", "backoff_reset_ms", "refs",
 	}
 	parts := make([]string, 0, len(order))
@@ -4050,6 +6832,31 @@ func checkEsrTemplateCoverage(t *testing.T, goResults []esrResult, seed uint64) 
 	}
 }
 
+func esrRefMapsEqual(a, b map[string]lkal.Ref) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for k, v := range a {
+		bv, ok := b[k]
+		if !ok || !slices.Equal(v, bv) {
+			return false
+		}
+	}
+	return true
+}
+
+func esrIsRuntimeClassOnlyUpdate(desiredTmpl work.UnitTemplate, desiredRefs map[string]lkal.Ref, existing work.UnitSpec) bool {
+	if !esrRefMapsEqual(desiredRefs, existing.Refs) {
+		return false
+	}
+	cur := existing.UnitTemplate()
+	if controller.TemplateEquivalent(desiredTmpl, cur) {
+		return false
+	}
+	cur.RuntimeClass = desiredTmpl.RuntimeClass
+	return controller.TemplateEquivalent(desiredTmpl, cur)
+}
+
 func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed uint64) {
 	t.Helper()
 	seen := map[string]int{}
@@ -4060,11 +6867,30 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 			seen["op/"+s.Op]++
 			switch op.Op {
 			case "reconcile_workload":
+				snap := toControllerWorkloadSnap(*op.WorkloadSnap)
+				ownerRef := lkal.Ref{work.QualifiedWorkload, snap.Workload.Name}
+				ownedUnits := make(map[string]controller.UnitItem, len(snap.Units))
+				for _, u := range snap.Units {
+					if slices.Equal(u.Spec.Owner, ownerRef) {
+						ownedUnits[u.Name] = u
+					}
+				}
 				if !s.OK {
 					seen["wl/error"]++
 					seen["wl/error/"+s.ErrorClass]++
+					if s.ErrorClass == "invalid_spec" && esrHasDuplicateContainerOrder(snap.Workload.Spec.Template.Containers) {
+						seen["wl/error/duplicate_order"]++
+					}
 				} else if len(s.Actions) == 0 {
 					seen["wl/noop"]++
+					wlRC := snap.Workload.Spec.Template.RuntimeClass
+					for _, u := range ownedUnits {
+						uRC := u.Spec.RuntimeClass
+						if (wlRC == "" && uRC == work.DefaultRuntimeClass) || (wlRC == work.DefaultRuntimeClass && uRC == "") {
+							seen["wl/noop/runtime_class_default_equiv"]++
+							break
+						}
+					}
 				}
 				for _, a := range s.Actions {
 					seen["wl/action/"+a.Kind]++
@@ -4073,25 +6899,41 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 					}
 					if a.Kind == "apply" && a.ExpectedRev > 0 {
 						seen["wl/update"]++
+						if existing, ok := ownedUnits[a.Name]; ok && esrIsRuntimeClassOnlyUpdate(snap.Workload.Spec.Template, snap.Workload.Spec.Refs, existing.Spec) {
+							seen["wl/update_runtime_class_only"]++
+						}
+					}
+					if a.Kind == "prune" {
+						if existing, ok := ownedUnits[a.Name]; ok && esrHasRemovedContainer(snap.Workload.Spec.Template.Containers, existing.Spec.Containers) {
+							seen["wl/prune_removed_container"]++
+						}
 					}
 					if a.UnitTemplate != nil {
-						if a.UnitTemplate.Image != "" {
-							seen["wl/template/image"]++
+						if len(a.UnitTemplate.Containers) > 1 {
+							seen["wl/multi_container"]++
 						}
-						if len(a.UnitTemplate.Command) > 0 {
-							seen["wl/template/command"]++
+						for _, c := range a.UnitTemplate.Containers {
+							if c.Image != "" {
+								seen["wl/template/image"]++
+							}
+							if len(c.Command) > 0 {
+								seen["wl/template/command"]++
+							}
+							if len(c.Args) > 0 {
+								seen["wl/template/args"]++
+							}
+							if len(c.Env) > 0 {
+								seen["wl/template/env"]++
+							}
+							if len(c.Mounts) > 0 {
+								seen["wl/template/mounts"]++
+							}
+							if c.WorkingDir != "" {
+								seen["wl/template/working_dir"]++
+							}
 						}
-						if len(a.UnitTemplate.Args) > 0 {
-							seen["wl/template/args"]++
-						}
-						if len(a.UnitTemplate.Env) > 0 {
-							seen["wl/template/env"]++
-						}
-						if len(a.UnitTemplate.Mounts) > 0 {
-							seen["wl/template/mounts"]++
-						}
-						if a.UnitTemplate.WorkingDir != "" {
-							seen["wl/template/working_dir"]++
+						if a.UnitTemplate.RuntimeClass != "" {
+							seen["wl/template/runtime_class"]++
 						}
 						if a.UnitTemplate.Restart != "" {
 							seen["wl/template/restart"]++
@@ -4107,6 +6949,12 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 						}
 						if a.UnitTemplate.BackoffResetMs != nil {
 							seen["wl/template/backoff_reset_ms"]++
+						}
+						if len(a.UnitTemplate.Devices) > 0 {
+							seen["wl/template/devices"]++
+						}
+						if len(a.UnitTemplate.DeviceTopology) > 0 {
+							seen["wl/template/device_topology"]++
 						}
 					}
 					if len(a.UnitRefs) > 0 {
@@ -4203,6 +7051,53 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 			case "decide_retry":
 				seen["retry/class/"+op.ErrorClass]++
 				seen["retry/disp/"+s.Disposition]++
+			case "workload_rank":
+				if s.WorkloadSpecRank == 0 {
+					seen["wlr/spec=0"]++
+				} else {
+					seen["wlr/spec>0"]++
+				}
+				seen[fmt.Sprintf("wlr/status_bad=%d", s.WorkloadStatusBad)]++
+				if s.WorkloadRank == 0 {
+					seen["wlr/total=0"]++
+				} else {
+					seen["wlr/total>0"]++
+				}
+				if op.WorkloadRank.Workload.Name != op.WorkloadRank.Desired.Name {
+					seen["wlr/cross_name"]++
+				}
+				for _, u := range op.WorkloadRank.Units {
+					if u.Name == "rogue-k201" && s.WorkloadRank == 0 {
+						seen["wlr/rogue_ignored"]++
+						break
+					}
+				}
+			case "placement_rank":
+				if s.PlacementSpecRank == 0 {
+					seen["plr/spec=0"]++
+				} else {
+					seen["plr/spec>0"]++
+				}
+				if s.PlacementStatusRank == 0 {
+					seen["plr/status=0"]++
+				} else {
+					seen["plr/status>0"]++
+				}
+				if s.PlacementRank == 0 {
+					seen["plr/total=0"]++
+				} else {
+					seen["plr/total>0"]++
+				}
+				for _, u := range op.PlaceRank.Units {
+					if u.Name == "rogue-k201" && s.PlacementRank > 0 {
+						seen["plr/rogue_counted"]++
+						break
+					}
+				}
+			case "projected_workload_matched":
+				seen[fmt.Sprintf("wlm/wf=%v/ok=%v", s.WellFormed, s.OK)]++
+			case "projected_placement_matched":
+				seen[fmt.Sprintf("plm/ok=%v", s.OK)]++
 			}
 		}
 	}
@@ -4213,29 +7108,41 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 		"op/in_scope",
 		"op/scopes_disjoint",
 		"op/decide_retry",
+		"op/workload_rank",
+		"op/placement_rank",
+		"op/projected_workload_matched",
+		"op/projected_placement_matched",
 		"wl/error",
 		"wl/error/invalid_tenant",
 		"wl/error/invalid_name",
 		"wl/error/invalid_spec",
+		"wl/error/duplicate_order",
 		"wl/projection_error/K101",
 		"wl/noop",
+		"wl/noop/runtime_class_default_equiv",
 		"wl/action/apply",
 		"wl/action/prune",
 		"wl/action/delete",
 		"wl/action/updateStatus",
 		"wl/create",
 		"wl/update",
+		"wl/update_runtime_class_only",
+		"wl/prune_removed_container",
+		"wl/multi_container",
 		"wl/template/image",
 		"wl/template/command",
 		"wl/template/args",
 		"wl/template/env",
 		"wl/template/mounts",
 		"wl/template/working_dir",
+		"wl/template/runtime_class",
 		"wl/template/restart",
 		"wl/template/stop_grace_ms",
 		"wl/template/backoff_base_ms",
 		"wl/template/backoff_max_ms",
 		"wl/template/backoff_reset_ms",
+		"wl/template/devices",
+		"wl/template/device_topology",
 		"wl/refs/nonempty",
 		"wl/leaf_paths/nonempty",
 		"wl/status_paths/nonempty",
@@ -4257,6 +7164,7 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 		"pl/epoch>1",
 		"pl/cond/Scheduled=true/Placed",
 		"pl/cond/Scheduled=false/Unschedulable",
+		"pl/cond/Scheduled=false/DeviceSchedulingUnsupported",
 		"pl/cond/Evicted=false/Healthy",
 		"pl/cond/Evicted=true/ReassignedAfterEviction",
 		"pl/cond/Evicted=true/NodeEvicted",
@@ -4279,6 +7187,26 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 		"retry/disp/fail_closed",
 		"retry/disp/retry_cas",
 		"retry/disp/re_read_on_indeterminate",
+		"wlr/spec=0",
+		"wlr/spec>0",
+		"wlr/status_bad=0",
+		"wlr/status_bad=1",
+		"wlr/total=0",
+		"wlr/total>0",
+		"wlr/cross_name",
+		"wlr/rogue_ignored",
+		"plr/spec=0",
+		"plr/spec>0",
+		"plr/status=0",
+		"plr/status>0",
+		"plr/total=0",
+		"plr/total>0",
+		"plr/rogue_counted",
+		"wlm/wf=true/ok=true",
+		"wlm/wf=true/ok=false",
+		"wlm/wf=false/ok=false",
+		"plm/ok=true",
+		"plm/ok=false",
 	}
 	for _, ec := range esrErrorClasses {
 		required = append(required, "retry/class/"+ec)
@@ -4341,6 +7269,18 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 					r.Steps[si].Disposition = "fail_closed"
 				}
 			})
+			switch st.Op {
+			case "workload_rank":
+				assertDetects("step-workload_spec_rank", orig, func(r *esrResult) { r.Steps[si].WorkloadSpecRank++ })
+				assertDetects("step-workload_status_bad", orig, func(r *esrResult) { r.Steps[si].WorkloadStatusBad++ })
+				assertDetects("step-workload_rank", orig, func(r *esrResult) { r.Steps[si].WorkloadRank++ })
+			case "placement_rank":
+				assertDetects("step-placement_spec_rank", orig, func(r *esrResult) { r.Steps[si].PlacementSpecRank++ })
+				assertDetects("step-placement_status_rank", orig, func(r *esrResult) { r.Steps[si].PlacementStatusRank++ })
+				assertDetects("step-placement_rank", orig, func(r *esrResult) { r.Steps[si].PlacementRank++ })
+			case "projected_workload_matched":
+				assertDetects("step-well_formed", orig, func(r *esrResult) { r.Steps[si].WellFormed = !r.Steps[si].WellFormed })
+			}
 			if len(st.Actions) > 0 {
 				assertDetects("drop-action", orig, func(r *esrResult) {
 					r.Steps[si].Actions = r.Steps[si].Actions[:len(r.Steps[si].Actions)-1]
@@ -4371,31 +7311,47 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 				assertDetects("act-in_scope", orig, func(r *esrResult) { r.Steps[si].Actions[ai].InScope = !r.Steps[si].Actions[ai].InScope })
 				if a.UnitTemplate != nil {
 					assertDetects("act-tmpl-nil", orig, func(r *esrResult) { r.Steps[si].Actions[ai].UnitTemplate = nil })
-					assertDetects("act-tmpl-image", orig, func(r *esrResult) { r.Steps[si].Actions[ai].UnitTemplate.Image += ":mut" })
-					assertDetects("act-tmpl-command", orig, func(r *esrResult) {
-						r.Steps[si].Actions[ai].UnitTemplate.Command = append(r.Steps[si].Actions[ai].UnitTemplate.Command, "--mut")
-					})
-					assertDetects("act-tmpl-args", orig, func(r *esrResult) {
-						r.Steps[si].Actions[ai].UnitTemplate.Args = append(r.Steps[si].Actions[ai].UnitTemplate.Args, "--mut")
-					})
-					if len(a.UnitTemplate.Env) > 0 {
-						assertDetects("act-tmpl-env-len", orig, func(r *esrResult) {
-							r.Steps[si].Actions[ai].UnitTemplate.Env = r.Steps[si].Actions[ai].UnitTemplate.Env[:len(r.Steps[si].Actions[ai].UnitTemplate.Env)-1]
+					if len(a.UnitTemplate.Containers) > 0 {
+						assertDetects("act-tmpl-containers-len", orig, func(r *esrResult) {
+							cs := r.Steps[si].Actions[ai].UnitTemplate.Containers
+							r.Steps[si].Actions[ai].UnitTemplate.Containers = cs[:len(cs)-1]
 						})
-						assertDetects("act-tmpl-env-key", orig, func(r *esrResult) {
-							r.Steps[si].Actions[ai].UnitTemplate.Env[0].Key += "x"
+						assertDetects("act-tmpl-container-name", orig, func(r *esrResult) { r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Name += "x" })
+						assertDetects("act-tmpl-container-order", orig, func(r *esrResult) { r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Order++ })
+						assertDetects("act-tmpl-image", orig, func(r *esrResult) { r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Image += ":mut" })
+						assertDetects("act-tmpl-command", orig, func(r *esrResult) {
+							r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Command = append(r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Command, "--mut")
 						})
-						assertDetects("act-tmpl-env-val", orig, func(r *esrResult) {
-							r.Steps[si].Actions[ai].UnitTemplate.Env[0].Value += "x"
+						assertDetects("act-tmpl-args", orig, func(r *esrResult) {
+							r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Args = append(r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Args, "--mut")
+						})
+						if len(a.UnitTemplate.Containers[0].Env) > 0 {
+							assertDetects("act-tmpl-env-len", orig, func(r *esrResult) {
+								e := r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Env
+								r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Env = e[:len(e)-1]
+							})
+							assertDetects("act-tmpl-env-key", orig, func(r *esrResult) {
+								r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Env[0].Key += "x"
+							})
+							assertDetects("act-tmpl-env-val", orig, func(r *esrResult) {
+								r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Env[0].Value += "x"
+							})
+						}
+						assertDetects("act-tmpl-mounts-len", orig, func(r *esrResult) {
+							r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Mounts = append(r.Steps[si].Actions[ai].UnitTemplate.Containers[0].Mounts, esrMountEntryWire{
+								Key: "mut", Source: "/src", Destination: "/dst", Options: []string{},
+							})
+						})
+						assertDetects("act-tmpl-working_dir", orig, func(r *esrResult) {
+							r.Steps[si].Actions[ai].UnitTemplate.Containers[0].WorkingDir += "/mut"
 						})
 					}
-					assertDetects("act-tmpl-mounts-len", orig, func(r *esrResult) {
-						r.Steps[si].Actions[ai].UnitTemplate.Mounts = append(r.Steps[si].Actions[ai].UnitTemplate.Mounts, esrMountEntryWire{
-							Key: "mut", Source: "/src", Destination: "/dst", Options: []string{},
-						})
-					})
-					assertDetects("act-tmpl-working_dir", orig, func(r *esrResult) {
-						r.Steps[si].Actions[ai].UnitTemplate.WorkingDir += "/mut"
+					assertDetects("act-tmpl-runtime_class", orig, func(r *esrResult) {
+						if r.Steps[si].Actions[ai].UnitTemplate.RuntimeClass == "kata" {
+							r.Steps[si].Actions[ai].UnitTemplate.RuntimeClass = "runc"
+						} else {
+							r.Steps[si].Actions[ai].UnitTemplate.RuntimeClass = "kata"
+						}
 					})
 					assertDetects("act-tmpl-restart", orig, func(r *esrResult) {
 						if r.Steps[si].Actions[ai].UnitTemplate.Restart == "always" {
@@ -4432,6 +7388,27 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 							*r.Steps[si].Actions[ai].UnitTemplate.BackoffResetMs++
 						}
 					})
+					if len(a.UnitTemplate.Devices) > 0 {
+						assertDetects("act-tmpl-devices-len", orig, func(r *esrResult) {
+							d := r.Steps[si].Actions[ai].UnitTemplate.Devices
+							r.Steps[si].Actions[ai].UnitTemplate.Devices = d[:len(d)-1]
+						})
+						assertDetects("act-tmpl-devices-path", orig, func(r *esrResult) {
+							r.Steps[si].Actions[ai].UnitTemplate.Devices[0].Path[0] += "x"
+						})
+						assertDetects("act-tmpl-devices-val", orig, func(r *esrResult) {
+							r.Steps[si].Actions[ai].UnitTemplate.Devices[0].Value += "x"
+						})
+					}
+					if len(a.UnitTemplate.DeviceTopology) > 0 {
+						assertDetects("act-tmpl-device_topology-len", orig, func(r *esrResult) {
+							d := r.Steps[si].Actions[ai].UnitTemplate.DeviceTopology
+							r.Steps[si].Actions[ai].UnitTemplate.DeviceTopology = d[:len(d)-1]
+						})
+						assertDetects("act-tmpl-device_topology-val", orig, func(r *esrResult) {
+							r.Steps[si].Actions[ai].UnitTemplate.DeviceTopology[0].Value += "x"
+						})
+					}
 				}
 				if len(a.UnitRefs) > 0 {
 					assertDetects("act-refs-len", orig, func(r *esrResult) {
@@ -4473,6 +7450,37 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 					assertDetects("act-placement-nil", orig, func(r *esrResult) { r.Steps[si].Actions[ai].Placement = nil })
 					assertDetects("act-placement-node", orig, func(r *esrResult) { r.Steps[si].Actions[ai].Placement.Node += "x" })
 					assertDetects("act-placement-epoch", orig, func(r *esrResult) { r.Steps[si].Actions[ai].Placement.Epoch++ })
+					if len(a.Placement.Devices) > 0 {
+						assertDetects("act-placement-devices-len", orig, func(r *esrResult) {
+							d := r.Steps[si].Actions[ai].Placement.Devices
+							r.Steps[si].Actions[ai].Placement.Devices = d[:len(d)-1]
+						})
+						assertDetects("act-placement-devices-key", orig, func(r *esrResult) {
+							r.Steps[si].Actions[ai].Placement.Devices[0].Key += "x"
+						})
+						assertDetects("act-placement-devices-for_node", orig, func(r *esrResult) {
+							r.Steps[si].Actions[ai].Placement.Devices[0].ForNode += "x"
+						})
+						if len(a.Placement.Devices[0].ForRequest) > 0 {
+							assertDetects("act-placement-devices-for_request-val", orig, func(r *esrResult) {
+								r.Steps[si].Actions[ai].Placement.Devices[0].ForRequest[0].Value += "x"
+							})
+						}
+						if len(a.Placement.Devices[0].IDs) > 0 {
+							assertDetects("act-placement-devices-ids", orig, func(r *esrResult) {
+								r.Steps[si].Actions[ai].Placement.Devices[0].IDs[0] += "x"
+							})
+						}
+					}
+					if len(a.Placement.ForTopology) > 0 {
+						assertDetects("act-placement-for_topology-len", orig, func(r *esrResult) {
+							ft := r.Steps[si].Actions[ai].Placement.ForTopology
+							r.Steps[si].Actions[ai].Placement.ForTopology = ft[:len(ft)-1]
+						})
+						assertDetects("act-placement-for_topology-val", orig, func(r *esrResult) {
+							r.Steps[si].Actions[ai].Placement.ForTopology[0].Value += "x"
+						})
+					}
 				}
 				if a.WorkloadStatus != nil {
 					assertDetects("act-ws-nil", orig, func(r *esrResult) { r.Steps[si].Actions[ai].WorkloadStatus = nil })
@@ -4513,12 +7521,17 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 				Kind: "apply", Tenant: "acme", Group: work.GroupWork, KindName: work.KindUnit, Name: "web-0",
 				ExpectedRev: 0, HasSpec: true, UnitOwner: []string{work.QualifiedWorkload, "web"},
 				UnitTemplate: &esrTemplateWire{
-					Image:          "registry.local/app:v1",
-					Command:        []string{"/bin/app"},
-					Args:           []string{"--port=8080"},
-					Env:            []esrKVWire{{Key: "ENV", Value: "prod"}},
-					Mounts:         []esrMountEntryWire{{Key: "data", Source: "/host/data", Destination: "/data", MountType: "bind", Options: []string{"ro"}}},
-					WorkingDir:     "/app",
+					Containers: []esrContainerEntryWire{{
+						Name:       "main",
+						Order:      10,
+						Image:      "registry.local/app:v1",
+						Command:    []string{"/bin/app"},
+						Args:       []string{"--port=8080"},
+						Env:        []esrKVWire{{Key: "ENV", Value: "prod"}},
+						Mounts:     []esrMountEntryWire{{Key: "data", Source: "/host/data", Destination: "/data", MountType: "bind", Options: []string{"ro"}}},
+						WorkingDir: "/app",
+					}},
+					RuntimeClass:   "runc",
 					Restart:        "always",
 					StopGraceMs:    i64ptr(5000),
 					BackoffBaseMs:  i64ptr(500),
@@ -4526,18 +7539,18 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 					BackoffResetMs: i64ptr(30000),
 				},
 				UnitRefs:    []esrRefEntryWire{{Key: "cfg", Kind: "configmap", Name: "app-cfg"}},
-				LeafPaths:   [][]string{{"spec", "owner"}, {"spec", "template", "image"}},
+				LeafPaths:   [][]string{{"spec", "owner"}, {"spec", "containers", "main", "image"}},
 				StatusPaths: [][]string{},
 				StatusOps:   []esrStatusOpWire{},
 				InScope:     true,
 			}},
 		}},
 	}
-	assertDetects("full-tmpl-mount-key", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.Mounts[0].Key += "x" })
-	assertDetects("full-tmpl-mount-src", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.Mounts[0].Source += "x" })
-	assertDetects("full-tmpl-mount-dst", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.Mounts[0].Destination += "x" })
-	assertDetects("full-tmpl-mount-type", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.Mounts[0].MountType += "x" })
-	assertDetects("full-tmpl-mount-opts", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.Mounts[0].Options[0] = "rw" })
+	assertDetects("full-tmpl-mount-key", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.Containers[0].Mounts[0].Key += "x" })
+	assertDetects("full-tmpl-mount-src", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.Containers[0].Mounts[0].Source += "x" })
+	assertDetects("full-tmpl-mount-dst", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.Containers[0].Mounts[0].Destination += "x" })
+	assertDetects("full-tmpl-mount-type", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.Containers[0].Mounts[0].MountType += "x" })
+	assertDetects("full-tmpl-mount-opts", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.Containers[0].Mounts[0].Options[0] = "rw" })
 	assertDetects("full-tmpl-stop_grace_ms-val", fullTmplResult, func(r *esrResult) { *r.Steps[0].Actions[0].UnitTemplate.StopGraceMs++ })
 	assertDetects("full-tmpl-stop_grace_ms-nil", fullTmplResult, func(r *esrResult) { r.Steps[0].Actions[0].UnitTemplate.StopGraceMs = nil })
 	assertDetects("full-tmpl-backoff_base_ms-val", fullTmplResult, func(r *esrResult) { *r.Steps[0].Actions[0].UnitTemplate.BackoffBaseMs++ })
@@ -4545,13 +7558,19 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 	assertDetects("full-tmpl-backoff_reset_ms-val", fullTmplResult, func(r *esrResult) { *r.Steps[0].Actions[0].UnitTemplate.BackoffResetMs++ })
 
 	for _, kind := range []string{
-		"id+1", "drop-last-step", "step-op", "step-ok", "step-error_class", "step-disposition", "drop-action",
+		"id+1", "drop-last-step", "step-op", "step-ok", "step-error_class", "step-disposition",
+		"step-workload_spec_rank", "step-workload_status_bad", "step-workload_rank",
+		"step-placement_spec_rank", "step-placement_status_rank", "step-placement_rank",
+		"step-well_formed", "drop-action",
 		"act-kind", "act-tenant", "act-group", "act-kind_name", "act-name", "act-expected_rev",
 		"act-has_spec", "act-unit_owner", "act-projection_error", "act-in_scope",
-		"act-tmpl-nil", "act-tmpl-image", "act-tmpl-command", "act-tmpl-args",
+		"act-tmpl-nil", "act-tmpl-containers-len", "act-tmpl-container-name", "act-tmpl-container-order",
+		"act-tmpl-image", "act-tmpl-command", "act-tmpl-args",
 		"act-tmpl-env-len", "act-tmpl-env-key", "act-tmpl-env-val",
-		"act-tmpl-mounts-len", "act-tmpl-working_dir", "act-tmpl-restart",
+		"act-tmpl-mounts-len", "act-tmpl-working_dir", "act-tmpl-runtime_class", "act-tmpl-restart",
 		"act-tmpl-stop_grace_ms", "act-tmpl-backoff_base_ms", "act-tmpl-backoff_max_ms", "act-tmpl-backoff_reset_ms",
+		"act-tmpl-devices-len", "act-tmpl-devices-path", "act-tmpl-devices-val",
+		"act-tmpl-device_topology-len", "act-tmpl-device_topology-val",
 		"act-refs-len", "act-refs-key", "act-refs-kind", "act-refs-name",
 		"act-leaf_paths-len", "act-leaf_paths-seg",
 		"act-status_paths-len", "act-status_paths-seg", "act-status_paths-order",
@@ -4559,6 +7578,9 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 		"full-tmpl-stop_grace_ms-val", "full-tmpl-stop_grace_ms-nil",
 		"full-tmpl-backoff_base_ms-val", "full-tmpl-backoff_max_ms-val", "full-tmpl-backoff_reset_ms-val",
 		"act-placement-nil", "act-placement-node", "act-placement-epoch",
+		"act-placement-devices-len", "act-placement-devices-key", "act-placement-devices-for_node",
+		"act-placement-devices-for_request-val", "act-placement-devices-ids",
+		"act-placement-for_topology-len", "act-placement-for_topology-val",
 		"act-ws-nil", "act-ws-gen", "act-ws-desired", "act-ws-current", "act-ws-ready",
 		"act-ws-cond-name", "act-ws-cond-state", "act-ws-cond-reason",
 		"act-status-op-len", "act-status-op-kind", "act-status-op-reason",
@@ -4601,7 +7623,27 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 		{"unknown projection_error", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"BOGUS","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
 		{"unknown status_op op_kind", `{"id":0,"steps":[{"op":"reconcile_placement","ok":true,"error_class":"","disposition":"","actions":[{"kind":"patchStatus","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[["status","condition","Scheduled"]],"placement":null,"workload_status":null,"status_ops":[{"op_kind":"bogus","name":"Scheduled","state":"true","reason":"Placed"}],"in_scope":true}]}]}`},
 		{"null status_paths", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":null,"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
-		{"negative stop_grace_ms", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_template":{"image":"app:v1","command":[],"args":[],"env":[],"mounts":[],"working_dir":"","restart":"","stop_grace_ms":-1,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"negative stop_grace_ms", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_template":{"containers":[{"name":"main","order":10,"image":"app:v1","command":[],"args":[],"env":[],"mounts":[],"working_dir":""}],"runtime_class":"","restart":"","stop_grace_ms":-1,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":[],"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"null containers in unit_template", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_template":{"containers":null,"runtime_class":"","restart":"","stop_grace_ms":null,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":[],"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"missing runtime_class in unit_template", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_template":{"containers":[{"name":"main","order":10,"image":"app:v1","command":[],"args":[],"env":[],"mounts":[],"working_dir":""}],"restart":"","stop_grace_ms":null,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":[],"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"null devices in unit_template", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_template":{"containers":[{"name":"main","order":10,"image":"app:v1","command":[],"args":[],"env":[],"mounts":[],"working_dir":""}],"runtime_class":"","restart":"","stop_grace_ms":null,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":null,"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"workload_rank missing field", `{"id":0,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":0,"workload_status_bad":0}]}`},
+		{"workload_rank extra field", `{"id":0,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":0,"workload_status_bad":0,"workload_rank":0,"extra":1}]}`},
+		{"workload_rank negative spec rank", `{"id":0,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":-1,"workload_status_bad":0,"workload_rank":0}]}`},
+		{"workload_rank negative status bad", `{"id":0,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":0,"workload_status_bad":-1,"workload_rank":0}]}`},
+		{"workload_rank negative total rank", `{"id":0,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":0,"workload_status_bad":0,"workload_rank":-1}]}`},
+		{"placement_rank missing field", `{"id":0,"steps":[{"op":"placement_rank","ok":true,"placement_spec_rank":0,"placement_status_rank":0}]}`},
+		{"placement_rank extra field", `{"id":0,"steps":[{"op":"placement_rank","ok":true,"placement_spec_rank":0,"placement_status_rank":0,"placement_rank":0,"extra":1}]}`},
+		{"placement_rank negative spec rank", `{"id":0,"steps":[{"op":"placement_rank","ok":true,"placement_spec_rank":-2,"placement_status_rank":0,"placement_rank":0}]}`},
+		{"placement_rank negative status rank", `{"id":0,"steps":[{"op":"placement_rank","ok":true,"placement_spec_rank":0,"placement_status_rank":-1,"placement_rank":0}]}`},
+		{"placement_rank negative total rank", `{"id":0,"steps":[{"op":"placement_rank","ok":true,"placement_spec_rank":0,"placement_status_rank":0,"placement_rank":-1}]}`},
+		{"projected_workload_matched missing well_formed", `{"id":0,"steps":[{"op":"projected_workload_matched","ok":true}]}`},
+		{"projected_workload_matched extra field", `{"id":0,"steps":[{"op":"projected_workload_matched","ok":true,"well_formed":true,"extra":1}]}`},
+		{"projected_workload_matched non-bool well_formed", `{"id":0,"steps":[{"op":"projected_workload_matched","ok":true,"well_formed":1}]}`},
+		{"projected_placement_matched missing ok", `{"id":0,"steps":[{"op":"projected_placement_matched"}]}`},
+		{"projected_placement_matched extra field", `{"id":0,"steps":[{"op":"projected_placement_matched","ok":true,"well_formed":true}]}`},
+		{"step missing op", `{"id":0,"steps":[{"ok":true}]}`},
+		{"step duplicate op mismatch", `{"id":0,"steps":[{"op":"in_scope","op":"projected_placement_matched","ok":true}]}`},
 	}
 	for _, tc := range invalidLines {
 		if _, err := decodeEsrResult([]byte(tc.line)); err == nil {
@@ -4609,7 +7651,25 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 		}
 	}
 
-	validLine := `{"id":7,"steps":[{"op":"reconcile_placement","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":4,"has_spec":true,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[["spec","placement","epoch"],["spec","placement","node"]],"projection_error":"","status_paths":[],"placement":{"node":"node-a","epoch":2},"workload_status":null,"status_ops":[],"in_scope":true}]}]}`
+	validRankLine := `{"id":8,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":4,"workload_status_bad":1,"workload_rank":5},{"op":"placement_rank","ok":true,"placement_spec_rank":2,"placement_status_rank":1,"placement_rank":3},{"op":"projected_workload_matched","ok":false,"well_formed":true},{"op":"projected_placement_matched","ok":true}]}`
+	gotRank, err := decodeEsrResult([]byte(validRankLine))
+	if err != nil {
+		t.Fatalf("decodeEsrResult(valid rank): %v", err)
+	}
+	wantRank := esrResult{
+		ID: 8,
+		Steps: []esrStep{
+			{Op: "workload_rank", OK: true, WorkloadSpecRank: 4, WorkloadStatusBad: 1, WorkloadRank: 5},
+			{Op: "placement_rank", OK: true, PlacementSpecRank: 2, PlacementStatusRank: 1, PlacementRank: 3},
+			{Op: "projected_workload_matched", OK: false, WellFormed: true},
+			{Op: "projected_placement_matched", OK: true},
+		},
+	}
+	if diff := compareEsrResult(wantRank, gotRank); diff != "" {
+		t.Fatalf("decodeEsrResult(valid rank) differs from expected: %s", diff)
+	}
+
+	validLine := `{"id":7,"steps":[{"op":"reconcile_placement","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":4,"has_spec":true,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[["spec","placement","epoch"],["spec","placement","node"]],"projection_error":"","status_paths":[],"placement":{"node":"node-a","epoch":2,"devices":[],"for_topology":[]},"workload_status":null,"status_ops":[],"in_scope":true}]}]}`
 	got, err := decodeEsrResult([]byte(validLine))
 	if err != nil {
 		t.Fatalf("decodeEsrResult(valid): %v", err)
@@ -4624,7 +7684,7 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 				UnitRefs:    []esrRefEntryWire{},
 				LeafPaths:   [][]string{{"spec", "placement", "epoch"}, {"spec", "placement", "node"}},
 				StatusPaths: [][]string{},
-				Placement:   &esrPlacementWire{Node: "node-a", Epoch: 2},
+				Placement:   &esrPlacementWire{Node: "node-a", Epoch: 2, Devices: []esrDeviceAllocWire{}, ForTopology: []esrLeafWire{}},
 				StatusOps:   []esrStatusOpWire{}, InScope: true,
 			}},
 		}},
@@ -4670,9 +7730,15 @@ func esrBrokenVariants() []esrHookVariant {
 		{"workload drops a workload status path", esrHooks{wlDropStatusPath: true}},
 		{"workload emits observedGeneration status path when generation is 0", esrHooks{wlEmitObsGenOnGenZero: true}},
 		{"workload triggers Prune on shadowed duplicate mount options", esrHooks{wlShadowedMountOptionTriggersPrune: true}},
+		{"workload ignores removed container instead of pruning", esrHooks{wlIgnoreRemovedContainerNoPrune: true}},
+		{"workload ignores runtimeClass in template equivalence", esrHooks{wlIgnoreRuntimeClassEquiv: true}},
+		{"workload ignores container order in template equivalence", esrHooks{wlIgnoreContainerOrderEquiv: true}},
+		{"workload accepts duplicate container order", esrHooks{wlAcceptDuplicateOrder: true}},
 		{"placement picks lexicographically largest node", esrHooks{plPickMaxLexNode: true}},
 		{"placement keeps epoch 1 on reassignment", esrHooks{plKeepEpochOneOnReassign: true}},
 		{"placement evicts NotReady node before Evictable permit", esrHooks{plEvictNotReadyNonEvictable: true}},
+		{"placement ignores node cordon", esrHooks{plIgnoreCordon: true}},
+		{"placement ignores spec/devices unsupported guard", esrHooks{plIgnoreDevicesGuard: true}},
 		{"placement drops Unschedulable status patch", esrHooks{plDropUnschedulableStatus: true}},
 		{"placement skips Prune when no replacement node exists", esrHooks{plSkipPruneWhenNoReplacement: true}},
 		{"placement misclassifies invalid_name error as invalid_tenant", esrHooks{plCorruptErrorClass: true}},
@@ -4685,11 +7751,29 @@ func esrBrokenVariants() []esrHookVariant {
 		{"InScope treats empty status prefix as wildcard", esrHooks{inScopeTreatEmptyStatusPrefixAsWildcard: true}},
 		{"InScope uses first-wins on duplicate ownership_scopes GroupKind", esrHooks{inScopeFirstWinsOwnershipGK: true}},
 		{"InScope uses first-wins on duplicate status_prefixes GroupKind", esrHooks{inScopeFirstWinsStatusGK: true}},
+		{"InScope drops spec/deviceTopology rule from WorkloadControllerScope", esrHooks{inScopeDropDeviceTopologyRule: true}},
 		{"ScopesDisjoint allows two controllers both holding Delete", esrHooks{disjointAllowDoubleDelete: true}},
 		{"ScopesDisjoint treats empty status prefix as wildcard", esrHooks{disjointTreatEmptyStatusPrefixAsWildcard: true}},
 		{"ScopesDisjoint uses first-wins on duplicate ownership_scopes GroupKind", esrHooks{disjointFirstWinsOwnershipGK: true}},
 		{"ScopesDisjoint uses first-wins on duplicate status_prefixes GroupKind", esrHooks{disjointFirstWinsStatusGK: true}},
 		{"DecideRetry retries K201 ownership conflict", esrHooks{retryOwnershipConflict: true}},
+		{"WorkloadSpecRank drops retired desired term", esrHooks{wlRankDropRetiredTerm: true}},
+		{"WorkloadSpecRank counts unowned rogue units", esrHooks{wlRankIncludeUnowned: true}},
+		{"WorkloadStatusBad always returns 0", esrHooks{wlRankIgnoreStatusBad: true}},
+		{"WorkloadRank omits status term", esrHooks{wlRankDropStatusFromTotal: true}},
+		{"WorkloadStatusBad projects by desired.Name instead of wl.Name", esrHooks{wlRankProjectStatusByDesiredName: true}},
+		{"PlacementRank filters out unowned rogue units", esrHooks{plRankFilterOwnedOnly: true}},
+		{"PlacementSpecRank uses weight 1 instead of 2", esrHooks{plRankUnweightedSpec: true}},
+		{"PlacementStatusRank always returns 0", esrHooks{plRankIgnoreStatus: true}},
+		{"PlacementRank omits status term", esrHooks{plRankDropStatusFromTotal: true}},
+		{"ProjectedWorkloadStoreWellFormed skips pre-dedup duplicate owned unit check", esrHooks{wlMatchedSkipDupOwnedCheck: true}},
+		{"ProjectedWorkloadMatched uses TemplateEquivalent instead of exact WorkloadSpecsEqual", esrHooks{wlMatchedUseTemplateEquivalent: true}},
+		{"ProjectedWorkloadMatched ignores generation mismatch", esrHooks{wlMatchedIgnoreGeneration: true}},
+		{"ProjectedWorkloadStoreWellFormed allows 60-byte workload name", esrHooks{wlMatchedAllowNameLen60: true}},
+		{"ProjectedWorkloadStoreWellFormed rejects unowned rogue units", esrHooks{wlMatchedRejectRogue: true}},
+		{"ProjectedPlacementMatched ignores node candidate ordering", esrHooks{plMatchedIgnoreNodeOrder: true}},
+		{"ProjectedPlacementMatched checks PlacementRank over unowned units", esrHooks{plMatchedIncludeUnowned: true}},
+		{"ProjectedPlacementMatched ignores placement status rank", esrHooks{plMatchedIgnoreStatus: true}},
 	}
 }
 
@@ -4808,7 +7892,7 @@ func TestEsrKnownModelDivergencesReproduce(t *testing.T) {
 					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
 				}
 				a := s.Actions[0]
-				if !a.InScope || a.UnitTemplate == nil || len(a.UnitTemplate.Mounts) != 1 || a.UnitTemplate.Mounts[0].Source != "/host/s" {
+				if !a.InScope || a.UnitTemplate == nil || len(a.UnitTemplate.Containers) != 1 || len(a.UnitTemplate.Containers[0].Mounts) != 1 || a.UnitTemplate.Containers[0].Mounts[0].Source != "/host/s" {
 					t.Fatalf("unexpected deduped mount action: %+v", a)
 				}
 			},
@@ -4830,7 +7914,7 @@ func TestEsrKnownModelDivergencesReproduce(t *testing.T) {
 					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
 				}
 				a := s.Actions[0]
-				if a.UnitTemplate == nil || len(a.UnitTemplate.Env) != 1 || a.UnitTemplate.Env[0].Value != "new" {
+				if a.UnitTemplate == nil || len(a.UnitTemplate.Containers) != 1 || len(a.UnitTemplate.Containers[0].Env) != 1 || a.UnitTemplate.Containers[0].Env[0].Value != "new" {
 					t.Fatalf("unexpected deduped env: %+v", a.UnitTemplate)
 				}
 				if len(a.UnitRefs) != 1 || a.UnitRefs[0].Name != "new-cfg" {
@@ -5029,7 +8113,7 @@ func TestEsrKnownModelDivergencesReproduce(t *testing.T) {
 					t.Fatalf("got (ok=%v, actions=%d), want (true, >0)", s.OK, len(s.Actions))
 				}
 				a := s.Actions[0]
-				if a.Kind != "prune" || a.ExpectedRev != 7 || !a.InScope || a.UnitTemplate == nil || a.UnitTemplate.Image != "registry.local/app:v2" {
+				if a.Kind != "prune" || a.ExpectedRev != 7 || !a.InScope || a.UnitTemplate == nil || len(a.UnitTemplate.Containers) != 1 || a.UnitTemplate.Containers[0].Image != "registry.local/app:v2" {
 					t.Fatalf("unexpected prune action: %+v", a)
 				}
 			},
@@ -5272,7 +8356,7 @@ func esrInvalidScopeRuleCases() []esrInvalidScopeCase {
 				},
 				{
 					Group: work.GroupWork, Kind: work.KindUnit,
-					Rules: []esrScopeRuleWire{{MatchKind: "subtree", PrefixPath: []string{"spec", "template"}, AllowDelete: true}},
+					Rules: esrWorkloadTemplateScopeRules(),
 				},
 			}),
 		},
@@ -5286,7 +8370,7 @@ func TestEsrInvalidScopeRuleRejectedByBothGoAndLean(t *testing.T) {
 		Object:      esrObjRefWire{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"},
 		Entrance:    "spec",
 		Verb:        "apply",
-		LeafPaths:   [][]string{{"spec", "template", "image"}},
+		LeafPaths:   [][]string{{"spec", "containers", "main", "image"}},
 		StatusPaths: [][]string{},
 	}
 	for _, tc := range esrInvalidScopeRuleCases() {
@@ -5353,9 +8437,226 @@ func TestEsrDRTCatchesBrokenImplementations(t *testing.T) {
 	}
 }
 
+func assertEsrRankEncodedRequestsValid(t *testing.T, encoded [][]byte) {
+	t.Helper()
+	checkArr := func(ctx string, raw json.RawMessage) []json.RawMessage {
+		t.Helper()
+		var elems []json.RawMessage
+		if err := decodeStrictJSON(raw, &elems); err != nil || elems == nil {
+			t.Fatalf("%s: expected non-null JSON array, got %s (err=%v)", ctx, raw, err)
+		}
+		return elems
+	}
+	checkTmpl := func(ctx string, raw json.RawMessage) {
+		t.Helper()
+		obj, err := decodeObject(raw, "containers", "runtime_class", "restart",
+			"stop_grace_ms", "backoff_base_ms", "backoff_max_ms", "backoff_reset_ms",
+			"devices", "device_topology")
+		if err != nil {
+			t.Fatalf("%s: %v", ctx, err)
+		}
+		for _, k := range []string{"devices", "device_topology"} {
+			if _, err := decodeEsrLeafSlice(obj[k]); err != nil {
+				t.Fatalf("%s.%s: %v", ctx, k, err)
+			}
+		}
+		for ci, cr := range checkArr(ctx+".containers", obj["containers"]) {
+			cctx := fmt.Sprintf("%s.containers[%d]", ctx, ci)
+			co, err := decodeObject(cr, "name", "order", "image", "command", "args", "env", "mounts", "working_dir")
+			if err != nil {
+				t.Fatalf("%s: %v", cctx, err)
+			}
+			if _, err := decodeString(co["name"]); err != nil {
+				t.Fatalf("%s.name: %v", cctx, err)
+			}
+			if _, err := decodeEsrInt64(co["order"]); err != nil {
+				t.Fatalf("%s.order: %v", cctx, err)
+			}
+			if _, err := decodeString(co["image"]); err != nil {
+				t.Fatalf("%s.image: %v", cctx, err)
+			}
+			for _, k := range []string{"command", "args", "env"} {
+				checkArr(cctx+"."+k, co[k])
+			}
+			for i, mr := range checkArr(cctx+".mounts", co["mounts"]) {
+				mo, err := decodeObject(mr, "key", "source", "destination", "mount_type", "options")
+				if err != nil {
+					t.Fatalf("%s.mounts[%d]: %v", cctx, i, err)
+				}
+				checkArr(fmt.Sprintf("%s.mounts[%d].options", cctx, i), mo["options"])
+			}
+			if _, err := decodeString(co["working_dir"]); err != nil {
+				t.Fatalf("%s.working_dir: %v", cctx, err)
+			}
+		}
+		if _, err := decodeString(obj["runtime_class"]); err != nil {
+			t.Fatalf("%s.runtime_class: %v", ctx, err)
+		}
+		if _, err := decodeString(obj["restart"]); err != nil {
+			t.Fatalf("%s.restart: %v", ctx, err)
+		}
+		for _, k := range []string{"stop_grace_ms", "backoff_base_ms", "backoff_max_ms", "backoff_reset_ms"} {
+			if _, err := decodeOptNonNegInt64(obj[k]); err != nil {
+				t.Fatalf("%s.%s: %v", ctx, k, err)
+			}
+		}
+	}
+	checkSpec := func(ctx string, raw json.RawMessage) {
+		t.Helper()
+		obj, err := decodeObject(raw, "replicas", "template", "refs")
+		if err != nil {
+			t.Fatalf("%s: %v", ctx, err)
+		}
+		if _, err := decodeNonNegInt64(obj["replicas"]); err != nil {
+			t.Fatalf("%s.replicas: %v", ctx, err)
+		}
+		checkTmpl(ctx+".template", obj["template"])
+		checkArr(ctx+".refs", obj["refs"])
+	}
+	checkDesired := func(ctx string, raw json.RawMessage) {
+		t.Helper()
+		obj, err := decodeObject(raw, "name", "generation", "spec")
+		if err != nil {
+			t.Fatalf("%s: %v", ctx, err)
+		}
+		if _, err := decodeNonNegInt64(obj["generation"]); err != nil {
+			t.Fatalf("%s.generation: %v", ctx, err)
+		}
+		checkSpec(ctx+".spec", obj["spec"])
+	}
+	checkWorkload := func(ctx string, raw json.RawMessage) {
+		t.Helper()
+		obj, err := decodeObject(raw, "name", "generation", "revision", "spec", "status", "has_status")
+		if err != nil {
+			t.Fatalf("%s: %v", ctx, err)
+		}
+		for _, k := range []string{"generation", "revision"} {
+			if _, err := decodeNonNegInt64(obj[k]); err != nil {
+				t.Fatalf("%s.%s: %v", ctx, k, err)
+			}
+		}
+		checkSpec(ctx+".spec", obj["spec"])
+		if _, err := decodeEsrWorkloadStatus(obj["status"]); err != nil {
+			t.Fatalf("%s.status: %v", ctx, err)
+		}
+		if _, err := decodeBool(obj["has_status"]); err != nil {
+			t.Fatalf("%s.has_status: %v", ctx, err)
+		}
+	}
+	checkUnits := func(ctx string, raw json.RawMessage) {
+		t.Helper()
+		for i, ur := range checkArr(ctx, raw) {
+			uo, err := decodeObject(ur, "name", "generation", "revision", "spec", "status", "has_status")
+			if err != nil {
+				t.Fatalf("%s[%d]: %v", ctx, i, err)
+			}
+			for _, k := range []string{"generation", "revision"} {
+				if _, err := decodeNonNegInt64(uo[k]); err != nil {
+					t.Fatalf("%s[%d].%s: %v", ctx, i, k, err)
+				}
+			}
+			so, err := decodeObject(uo["spec"], "owner", "template", "refs", "placement")
+			if err != nil {
+				t.Fatalf("%s[%d].spec: %v", ctx, i, err)
+			}
+			checkArr(fmt.Sprintf("%s[%d].spec.owner", ctx, i), so["owner"])
+			checkTmpl(fmt.Sprintf("%s[%d].spec.template", ctx, i), so["template"])
+			checkArr(fmt.Sprintf("%s[%d].spec.refs", ctx, i), so["refs"])
+			if _, err := decodeEsrPlacement(so["placement"]); err != nil {
+				t.Fatalf("%s[%d].spec.placement: %v", ctx, i, err)
+			}
+			sto, err := decodeObject(uo["status"], "phase", "conditions")
+			if err != nil {
+				t.Fatalf("%s[%d].status: %v", ctx, i, err)
+			}
+			ph, err := decodeString(sto["phase"])
+			if err != nil || !slices.Contains(esrUnitPhases, ph) {
+				t.Fatalf("%s[%d].status.phase: invalid %q (err=%v)", ctx, i, ph, err)
+			}
+			if _, err := decodeEsrCondSlice(sto["conditions"]); err != nil {
+				t.Fatalf("%s[%d].status.conditions: %v", ctx, i, err)
+			}
+			if _, err := decodeBool(uo["has_status"]); err != nil {
+				t.Fatalf("%s[%d].has_status: %v", ctx, i, err)
+			}
+		}
+	}
+	checkNodes := func(ctx string, raw json.RawMessage) {
+		t.Helper()
+		for i, nr := range checkArr(ctx, raw) {
+			no, err := decodeObject(nr, "name", "state", "evictable", "cordoned")
+			if err != nil {
+				t.Fatalf("%s[%d]: %v", ctx, i, err)
+			}
+			st, err := decodeString(no["state"])
+			if err != nil || !slices.Contains(esrNodeStates, st) {
+				t.Fatalf("%s[%d].state: invalid %q (err=%v)", ctx, i, st, err)
+			}
+			if _, err := decodeBool(no["evictable"]); err != nil {
+				t.Fatalf("%s[%d].evictable: %v", ctx, i, err)
+			}
+			if _, err := decodeBool(no["cordoned"]); err != nil {
+				t.Fatalf("%s[%d].cordoned: %v", ctx, i, err)
+			}
+		}
+	}
+	for ci, line := range encoded {
+		top, err := decodeObject(line, "id", "ops")
+		if err != nil {
+			t.Fatalf("case %d: %v", ci, err)
+		}
+		for oi, or := range checkArr(fmt.Sprintf("case[%d].ops", ci), top["ops"]) {
+			var peek struct {
+				Op string `json:"op"`
+			}
+			if err := json.Unmarshal(or, &peek); err != nil {
+				t.Fatalf("case %d op %d: %v", ci, oi, err)
+			}
+			ctx := fmt.Sprintf("case[%d].ops[%d](%s)", ci, oi, peek.Op)
+			switch peek.Op {
+			case "workload_rank":
+				obj, err := decodeObject(or, "op", "tenant", "desired", "workload", "units")
+				if err != nil {
+					t.Fatalf("%s: %v", ctx, err)
+				}
+				checkDesired(ctx+".desired", obj["desired"])
+				checkWorkload(ctx+".workload", obj["workload"])
+				checkUnits(ctx+".units", obj["units"])
+			case "placement_rank":
+				obj, err := decodeObject(or, "op", "nodes", "units")
+				if err != nil {
+					t.Fatalf("%s: %v", ctx, err)
+				}
+				checkNodes(ctx+".nodes", obj["nodes"])
+				checkUnits(ctx+".units", obj["units"])
+			case "projected_workload_matched":
+				obj, err := decodeObject(or, "op", "expected_tenant", "store_rev", "tenant", "desired", "workload", "units")
+				if err != nil {
+					t.Fatalf("%s: %v", ctx, err)
+				}
+				if _, err := decodeNonNegInt64(obj["store_rev"]); err != nil {
+					t.Fatalf("%s.store_rev: %v", ctx, err)
+				}
+				checkDesired(ctx+".desired", obj["desired"])
+				checkWorkload(ctx+".workload", obj["workload"])
+				checkUnits(ctx+".units", obj["units"])
+			case "projected_placement_matched":
+				obj, err := decodeObject(or, "op", "workload_name", "desired_nodes", "store_nodes", "units")
+				if err != nil {
+					t.Fatalf("%s: %v", ctx, err)
+				}
+				checkNodes(ctx+".desired_nodes", obj["desired_nodes"])
+				checkNodes(ctx+".store_nodes", obj["store_nodes"])
+				checkUnits(ctx+".units", obj["units"])
+			}
+		}
+	}
+}
+
 func TestEsrGoCorpusAndHooksSelfCheck(t *testing.T) {
 	cases := generateEsrCases(1, 50)
-	_ = encodeEsrCases(t, cases)
+	encoded := encodeEsrCases(t, cases)
+	assertEsrRankEncodedRequestsValid(t, encoded)
 	results := make([]esrResult, len(cases))
 	var firstLine []byte
 	for i, tc := range cases {

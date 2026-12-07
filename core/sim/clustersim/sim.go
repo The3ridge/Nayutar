@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/liveness"
 	"github.com/Kaikei-e/Nayutar/core/liveness/agent"
 	"github.com/Kaikei-e/Nayutar/core/liveness/budget"
@@ -388,14 +389,14 @@ const (
 )
 
 var (
-	actorAlice = refs.Principal{Type: "User", ID: "alice"}
-	actorBob   = refs.Principal{Type: "User", ID: "bob"}
-	actorHPA   = refs.Principal{Type: "ServiceAccount", ID: "hpa"}
+	actorAlice = identity.Principal{Type: "User", ID: "alice"}
+	actorBob   = identity.Principal{Type: "User", ID: "bob"}
+	actorHPA   = identity.Principal{Type: "ServiceAccount", ID: "hpa"}
 )
 
 func compileClusterSchemas() (resource.Schemas, error) {
 	workloadSchema, err := resource.CompileKindSchema("workload.schema.lkal", []byte(`@lkal "0.1"
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 
 root {
   field "spec" {
@@ -442,7 +443,7 @@ root {
 		return nil, err
 	}
 	secretSchema, err := resource.CompileKindSchema("secret.schema.lkal", []byte(`@lkal "0.1"
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 
 root {
   field "spec" {
@@ -462,7 +463,7 @@ root {
 	}, nil
 }
 
-func clusterScopeResolver(p refs.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+func clusterScopeResolver(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 	switch p {
 	case actorAlice:
 		return "User:alice", ownership.RootScope(ownership.PermAll), nil
@@ -611,8 +612,8 @@ func New(cfg Config) (*Sim, error) {
 	initialRecs := make([]liveness.Record, 0, len(nodeNames))
 	wall0 := q.Clock().Now().UnixMilli()
 	for i, nName := range nodeNames {
-		rack := fmt.Sprintf("rack-%d", i%2)
-		r, err := liveReg.Register(ctx, nName, rack, wall0)
+		topo := []string{fmt.Sprintf("rack-%d", i%2)}
+		r, err := liveReg.Register(ctx, nName, topo, wall0)
 		if err != nil {
 			caches.Close()
 			return nil, err
@@ -659,6 +660,7 @@ func New(cfg Config) (*Sim, error) {
 		BackoffMaxMs:   800,
 		BackoffResetMs: 2_000,
 		CNICount:       2,
+		ContainerCount: 1,
 	}
 
 	for i, nName := range nodeNames {
@@ -686,7 +688,7 @@ func New(cfg Config) (*Sim, error) {
 					tenant:   stTen.name,
 					workload: w,
 					spec:     unitSpec,
-					state:    lifecycle.InitState(),
+					state:    lifecycle.InitState(unitSpec.ContainerCount),
 				}
 				sn.units = append(sn.units, u)
 				s.allUnits = append(s.allUnits, u)
@@ -821,7 +823,7 @@ func (s *Sim) reconcileUnit(n *simNode, u *simUnit) {
 		return
 	}
 	if u.state.Phase == lifecycle.PhaseStopped && !s.cfg.Mutations.NeverReviveStoppedUnits {
-		u.state = lifecycle.InitState()
+		u.state = lifecycle.InitState(u.spec.ContainerCount)
 		u.generation++
 		u.inFlight = false
 		u.faultStop = false
@@ -1074,8 +1076,8 @@ func (s *Sim) StopAllUnitsAndVerifyTeardown(horizonMs int64) error {
 		if u.state.Phase != lifecycle.PhaseStopped {
 			return fmt.Errorf("unit %s phase = %s, want stopped", u.id, u.state.Phase)
 		}
-		if !u.state.Resources.Empty() {
-			return fmt.Errorf("unit %s leaked resources after stop: %+v", u.id, u.state.Resources)
+		if !u.state.ResourcesEmpty() {
+			return fmt.Errorf("unit %s leaked resources after stop: %+v", u.id, u.state)
 		}
 	}
 	s.q.Record("teardown_verified", strconv.Itoa(len(s.allUnits)))
@@ -1343,8 +1345,8 @@ func (s *Sim) applyUnitEvent(u *simUnit, ev lifecycle.Event) {
 	if !lifecycle.WellFormed(u.spec, u.state) {
 		s.recordErr(fmt.Errorf("unit %s broke WellFormed after %s: %+v", u.id, ev.Kind, u.state))
 	}
-	if u.state.Phase == lifecycle.PhaseStopped && !u.state.Resources.Empty() {
-		s.recordErr(fmt.Errorf("unit %s entered stopped with held resources: %+v", u.id, u.state.Resources))
+	if u.state.Phase == lifecycle.PhaseStopped && !u.state.ResourcesEmpty() {
+		s.recordErr(fmt.Errorf("unit %s entered stopped with held resources: %+v", u.id, u.state))
 	}
 	if prevPhase != lifecycle.PhaseRunning && u.state.Phase == lifecycle.PhaseRunning {
 		s.stats.UnitsStarted++
@@ -1428,34 +1430,34 @@ func (s *Sim) driveUnit(u *simUnit) {
 			}
 		case lifecycle.ActionEnsureImage:
 			if fail {
-				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvImageFailed, NowMs: now})
+				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvImageFailed, NowMs: now, ContainerIndex: act.ContainerIndex})
 			} else {
-				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvImageReady, NowMs: now})
+				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvImageReady, NowMs: now, ContainerIndex: act.ContainerIndex})
 			}
 		case lifecycle.ActionCreateContainer:
 			if fail {
-				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvContainerCreateFailed, NowMs: now})
+				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvContainerCreateFailed, NowMs: now, ContainerIndex: act.ContainerIndex})
 			} else {
-				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvContainerCreated, NowMs: now})
+				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvContainerCreated, NowMs: now, ContainerIndex: act.ContainerIndex})
 			}
 		case lifecycle.ActionStartTask:
 			if fail {
-				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTaskStartFailed, NowMs: now})
+				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTaskStartFailed, NowMs: now, ContainerIndex: act.ContainerIndex})
 			} else {
-				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTaskStarted, NowMs: now})
+				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTaskStarted, NowMs: now, ContainerIndex: act.ContainerIndex})
 			}
 		case lifecycle.ActionTermTask:
-			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTermSent, NowMs: now})
+			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTermSent, NowMs: now, ContainerIndex: act.ContainerIndex})
 			if !fail {
-				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTaskExited, NowMs: now, ExitCode: 0})
+				s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTaskExited, NowMs: now, ContainerIndex: act.ContainerIndex, ExitCode: 0})
 			}
 		case lifecycle.ActionKillTask:
-			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvKillSent, NowMs: now})
-			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTaskExited, NowMs: now, ExitCode: 137})
+			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvKillSent, NowMs: now, ContainerIndex: act.ContainerIndex})
+			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTaskExited, NowMs: now, ContainerIndex: act.ContainerIndex, ExitCode: 137})
 		case lifecycle.ActionDeleteTask:
-			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTaskDeleted, NowMs: now, OK: !fail})
+			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvTaskDeleted, NowMs: now, ContainerIndex: act.ContainerIndex, OK: !fail})
 		case lifecycle.ActionDeleteContainer:
-			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvContainerDeleted, NowMs: now, OK: !fail})
+			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvContainerDeleted, NowMs: now, ContainerIndex: act.ContainerIndex, OK: !fail})
 		case lifecycle.ActionDelCNI:
 			s.applyUnitEvent(u, lifecycle.Event{Kind: lifecycle.EvCNIDeleted, NowMs: now, CNIIndex: act.CNIIndex, OK: !fail})
 		case lifecycle.ActionRemoveNetns:
@@ -1485,7 +1487,7 @@ func (s *Sim) runWorkloadOp() {
 	switch choice {
 	case 0, 1, 6:
 		// Multi-actor Apply (alice, bob, or hpa) creating or contending on leaves.
-		actors := []refs.Principal{actorAlice, actorBob, actorHPA}
+		actors := []identity.Principal{actorAlice, actorBob, actorHPA}
 		actor := actors[s.q.Rand().Int64N(int64(len(actors)))]
 		var decl lkal.Record
 		if actor == actorHPA {
@@ -1579,7 +1581,7 @@ func (s *Sim) runWorkloadOp() {
 				if lf.Path.String() != "spec/payload" || lf.State != ownership.StateOwned {
 					continue
 				}
-				var curOwner, nextOwner refs.Principal
+				var curOwner, nextOwner identity.Principal
 				switch lf.Owner {
 				case "User:alice":
 					curOwner, nextOwner = actorAlice, actorBob
@@ -1717,7 +1719,7 @@ const (
 
 const staleOwnerRevDetail = "ownerRevision mismatch"
 
-func (s *Sim) apply(ctx context.Context, t *simTenant, actor refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+func (s *Sim) apply(ctx context.Context, t *simTenant, actor identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 	if err := s.rejectOwnerRev(opts.ExpectedOwnerRev); err != nil {
 		return resource.ApplyResult{}, err
 	}

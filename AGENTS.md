@@ -19,7 +19,7 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
   - ノード死活監視：ADR 0008→0024
   - リソース封筒：ADR 0009→0025
   - 参照検査・逆参照索引：ADR 0010→0026（`Binding` 解決と読み取り制限は Export/`Binding` ADR）
-  - LKAL v0.2 スキーマ検査・既定値補完・作成時 `meta` 検証：ADR 0027・0088（`/x/` 保存は Export/`Binding` ADR）
+  - LKAL v0.3 スキーマ検査・既定値補完・作成時 `meta` 検証：ADR 0027・0088（`/x/` 保存は Export/`Binding` ADR）
   - 順序付きレコード集合（`core/resource/orderedset`）：ADR 0011→0028
   - HTTP/2 LKAL-JSON ワイヤ層（`core/wire`）・2 入口 Patch/Diff（`core/resource/patch`）：ADR 0012→0029（CBOR は G2）
   - 葉パス所有権（`core/resource/ownership`）・10 入口書き込み契約（`K502`/`ErrReadFailed`/不在版競合/`CreateOnly`）：ADR 0013→0030・0052
@@ -28,7 +28,7 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
   - 既定拒否 `nftables` ネットワークポリシー・テナント別ブリッジ（`core/netpol`・`core/node`）：ADR 0016→0033・0034（G2 で `cilium/ebpf` 比較）
   - 最小ワークロード種別（`core/work`：`workload`・`unit`・`secret`・`configmap`、59B 名上限）：ADR 0037・0071・0088
   - コントローラ SDK（`core/controller`：`InScope`・3 類失敗処理・5 入口 RoC・`RunnerCore`・`KindCasConflict`）：ADR 0051・0069（`InScope` はクライアント境界限定、製品実行系未配線、実 etcd 試験は CI で実行）
-  - Lean 4 時相核・2 層 ESR 強化モデル 19 保護定理・`esr` DRT（`spec/Nayutar/{Temporal,Esr}.lean`）：ADR 0039・0053〜0057・0067・0071・0072（ADR 0046 決定 2(e) の `ClassifyWriteError` 統合と置換 ADR まで強い主張は名乗らず、`clustersim` 実行時検証は ADR 0062〜0066 `proposed`）
+  - Lean 4 時相核・2 層 ESR 強化モデル 19 保護定理・`esr` DRT（`spec/Nayutar/{Temporal,Esr}.lean`）および `clustersim` 実行時検証（`core/sim/clustersim`）：ADR 0039・0053〜0057・0062〜0067・0070〜0074（ADR 0066 の rank/述語 `esr` DRT 実照合は CI/`lake` 待ち；ADR 0046 決定 2(e) の `ClassifyWriteError` 統合と置換 ADR まで強い主張は名乗らず）
   - KRM ↔ LKAL パス写像変換・Lean モデル・DRT（`core/k8smap`・`K8sMap.lean`）：ADR 0040・0047
   - `Statements/` 推移的 import 閉包の保護同期・ハーネス配線検査（`core/theoremguard.go`・`cmd/nayutar-harness`）：ADR 0042・0049・0087
   - CI 重複排除・並列化（`core/drt/etcddrt` 等）・テスト専用キャッシュ：ADR 0043・0044
@@ -47,7 +47,9 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
 | ストア契約 | `core/store/AGENTS.md` | `Store` の契約、etcd の試験と障害の注入、テナントのビューと登録簿、キーの文法 |
 | watch キャッシュ | `core/store/watchcache/AGENTS.md` | 3 層の構成、閉じたリビジョン、保持とコンパクション、4 不変条件 |
 | ノードの死活監視 | `core/liveness/AGENTS.md` | 判定の規則、ノードの記録、退避の許可、シミュレーション |
+| ノードの健全性と cordon | `core/nodehealth/AGENTS.md` | `/sys/node-health/<node>` 登録簿、確定遷移、CAS・自動削除、fail-closed |
 | リソースの封筒 | `core/resource/AGENTS.md` | 封筒の形、2 つの書き込みの入口、更新規則、ストア結合 |
+| ワークロード主体・SPIFFE ID | `core/identity/AGENTS.md` | 正準 SPIFFE ID 文法、Cedar 主体・`ActorID` の 1 対 1 写像、`CheckTenant`、Lean モデル |
 | HTTP/2 ワイヤ層 | `core/wire/AGENTS.md` | HTTP/2 LKAL-JSON ハンドラ・スキーマ・クライアント・`410 Gone`・DoS 防止 |
 | ノードのコンテナ実行 | `core/node/AGENTS.md` | 純粋ライフサイクル核、containerd v2.3・netns・CNI、`nodesim`、`cmd/lk-node` |
 | シミュレーション基盤 | `core/sim/AGENTS.md` | `Clock`・`Net`・`Disk`・`Rand`、決定論 PRNG、離散イベントキュー、`clustersim` |
@@ -109,7 +111,7 @@ test -z "$(gofmt -l .)" && go vet ./...
 go test ./...
 govulncheck -test ./... && govulncheck -test -tags drt,etcd ./...   # 既知脆弱性の検査（標準ライブラリの指摘は最新の 1.27 系でないと消えない。v1.10.0 を 1.27 系の toolchain でビルドして入れる）
 go test -tags drt ./core/drt/...   # Lean–Go DRT（lake が必要）
-go test -tags etcd ./core/store/... ./core/liveness/ ./core/resource/ ./core/wire/ ./core/controller/ # 契約テスト・線形化可能性検査・障害注入・相乗り計測・ノード登録簿・封筒・ワイヤ層・コントローラ SDK を 3 メンバー etcd にかける（NAYUTAR_ETCD_BIN か PATH の etcd）
+go test -tags etcd ./core/store/... ./core/liveness/ ./core/nodehealth/... ./core/resource/ ./core/wire/ ./core/controller/ # 契約テスト・線形化可能性検査・障害注入・相乗り計測・ノード登録簿・ノード健全性・封筒・ワイヤ層・コントローラ SDK を 3 メンバー etcd にかける（NAYUTAR_ETCD_BIN か PATH の etcd）
 go test -tags "drt etcd" ./core/drt/...        # Lean–Go DRT を 3 メンバーの etcd にもかける（lake と etcd が必要）
 (cd spec && lake build)
 go build -o "${TMPDIR:-/tmp}/check-protected-theorems" ./cmd/check-protected-theorems && "${TMPDIR:-/tmp}/check-protected-theorems" # 欠落を終了コード 1 で拒否する

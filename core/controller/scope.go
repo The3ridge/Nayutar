@@ -96,6 +96,8 @@ type SysResource string
 const (
 	// SysNodes grants read-only access to /sys/nodes/* liveness records.
 	SysNodes SysResource = "/sys/nodes/"
+	// SysNodeHealth grants read-only access to /sys/node-health/* node-health records.
+	SysNodeHealth SysResource = "/sys/node-health/"
 )
 
 // GroupKind identifies a resource kind within a group.
@@ -543,9 +545,11 @@ func statusPrefixesOverlap(a, b []ownership.Path) bool {
 	return false
 }
 
-// WorkloadControllerScope returns the canonical ADR 0038 scope for the workload controller:
+// WorkloadControllerScope returns the canonical scope for the workload controller:
 //   - Writes: work.nayutar/workload EntranceStatus (UpdateStatus/PatchStatus),
-//     work.nayutar/unit EntranceSpec (Apply/Prune on spec/owner, spec/template/**, spec/refs/**; Delete).
+//     work.nayutar/unit EntranceSpec (Apply/Prune on spec/owner, spec/containers/**,
+//     spec/runtimeClass, spec/restart, spec/stopGraceMs, spec/backoffBaseMs,
+//     spec/backoffMaxMs, spec/backoffResetMs, spec/refs/**; Delete).
 //   - Reads: work.nayutar/workload, work.nayutar/unit, plus intra-tenant Ref targets via RefProof.
 //   - /sys/: none.
 func WorkloadControllerScope(tenants ...string) ControllerScope {
@@ -573,13 +577,13 @@ func WorkloadControllerScope(tenants ...string) ControllerScope {
 // UnitPlacementControllerScope returns the canonical ADR 0038 scope for the unit-placement controller:
 //   - Writes: work.nayutar/unit EntranceSpec (Apply/Prune on spec/placement/**),
 //     work.nayutar/unit EntranceStatus (PatchStatus on status/condition/Scheduled and status/condition/Evicted).
-//   - Reads: work.nayutar/unit and read-only /sys/nodes/*.
+//   - Reads: work.nayutar/unit and read-only /sys/nodes/*, /sys/node-health/*.
 func UnitPlacementControllerScope(tenants ...string) ControllerScope {
 	unitGK := GroupKind{Group: work.GroupWork, Kind: work.KindUnit}
 	return ControllerScope{
 		Name:         "unit-placement",
 		Tenants:      slices.Clone(tenants),
-		ReadOnlySys:  []SysResource{SysNodes},
+		ReadOnlySys:  []SysResource{SysNodes, SysNodeHealth},
 		PrimaryKinds: []GroupKind{unitGK},
 		Writes: []WritePerm{
 			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: EntranceSpec, Verb: VerbApply},

@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"time"
 
 	"github.com/Kaikei-e/Nayutar/core/liveness/budget"
@@ -52,12 +53,16 @@ func nodeKey(node string) (string, error) {
 	return (keyspace.Key{Family: keyspace.FamilyNode, Node: node}).Encode()
 }
 
+func nodeHealthKey(node string) (string, error) {
+	return (keyspace.Key{Family: keyspace.FamilyNodeHealth, Node: node}).Encode()
+}
+
 func budgetKey() (string, error) {
 	return (keyspace.Key{Family: keyspace.FamilyEvictionBudget}).Encode()
 }
 
-// Register creates a pending liveness record for node in rack at wall time if absent.
-func (r *Registry) Register(ctx context.Context, node, rack string, wall int64) (Record, error) {
+// Register creates a pending liveness record for node with topology at wall time if absent.
+func (r *Registry) Register(ctx context.Context, node string, topology []string, wall int64) (Record, error) {
 	if err := validateWall(wall); err != nil {
 		return Record{}, err
 	}
@@ -69,7 +74,7 @@ func (r *Registry) Register(ctx context.Context, node, rack string, wall int64) 
 		Node:      node,
 		State:     detector.StatePending,
 		Since:     wall,
-		Rack:      rack,
+		Topology:  slices.Clone(topology),
 		Evictable: false,
 	}
 	val, err := encodeRecord(rec)
@@ -159,9 +164,13 @@ func (r *Registry) list(ctx context.Context, strict bool, perCallTimeout time.Du
 	}
 }
 
-// Delete removes the liveness record for node using compare-and-delete retries.
+// Delete removes the liveness record and any associated node-health record for node atomically using compare-and-delete retries.
 func (r *Registry) Delete(ctx context.Context, node string) error {
 	key, err := nodeKey(node)
+	if err != nil {
+		return err
+	}
+	healthKey, err := nodeHealthKey(node)
 	if err != nil {
 		return err
 	}
@@ -175,7 +184,10 @@ func (r *Registry) Delete(ctx context.Context, node string) error {
 		}
 		ok, _, err := r.root.Txn(ctx,
 			[]store.Cmp{{Key: key, Op: store.CmpEqual, ModRev: kv.ModRev}},
-			[]store.Op{{Type: store.OpDelete, Key: key}},
+			[]store.Op{
+				{Type: store.OpDelete, Key: key},
+				{Type: store.OpDelete, Key: healthKey},
+			},
 		)
 		if err != nil {
 			return err
@@ -186,24 +198,56 @@ func (r *Registry) Delete(ctx context.Context, node string) error {
 	}
 }
 
+func (r *Registry) loadAtModRev(ctx context.Context, key, node string, modRev store.Rev) (Record, bool, error) {
+	kv, _, err := r.root.Get(ctx, key, 0)
+	if err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			return Record{}, false, nil
+		}
+		return Record{}, false, err
+	}
+	if kv.ModRev != modRev {
+		return Record{}, false, nil
+	}
+	stored, err := DecodeRecord(node, kv.Value, kv.ModRev)
+	if err != nil {
+		return Record{}, false, err
+	}
+	return stored, true, nil
+}
+
 func (r *Registry) setState(ctx context.Context, rec Record, state detector.State, wall int64) (Outcome, error) {
 	key, err := nodeKey(rec.Node)
 	if err != nil {
 		return 0, err
 	}
+	stored, ok, err := r.loadAtModRev(ctx, key, rec.Node, rec.ModRev)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return Conflict, nil
+	}
+	if !slices.Equal(rec.Topology, stored.Topology) {
+		return 0, fmt.Errorf("%w: topology is immutable for node %s", ErrInvalidTopology, rec.Node)
+	}
+	if (state == detector.StateReady && stored.State == detector.StateReady) ||
+		(state == detector.StateNotReady && stored.State != detector.StateReady) {
+		return Stale, nil
+	}
 	next := Record{
-		Node:      rec.Node,
+		Node:      stored.Node,
 		State:     state,
 		Since:     wall,
-		Rack:      rec.Rack,
+		Topology:  slices.Clone(stored.Topology),
 		Evictable: false,
 	}
 	val, err := encodeRecord(next)
 	if err != nil {
 		return 0, err
 	}
-	ok, _, err := r.root.Txn(ctx,
-		[]store.Cmp{{Key: key, Op: store.CmpEqual, ModRev: rec.ModRev}},
+	ok, _, err = r.root.Txn(ctx,
+		[]store.Cmp{{Key: key, Op: store.CmpEqual, ModRev: stored.ModRev}},
 		[]store.Op{{Type: store.OpPut, Key: key, Value: val}},
 	)
 	if err != nil {
@@ -249,7 +293,21 @@ func (r *Registry) GrantEviction(ctx context.Context, rec Record, wall int64, to
 	if err != nil {
 		return 0, err
 	}
-	nextRec := rec
+	stored, ok, err := r.loadAtModRev(ctx, nKey, rec.Node, rec.ModRev)
+	if err != nil {
+		return 0, err
+	}
+	if !ok {
+		return Conflict, nil
+	}
+	if !slices.Equal(rec.Topology, stored.Topology) {
+		return 0, fmt.Errorf("%w: topology is immutable for node %s", ErrInvalidTopology, rec.Node)
+	}
+	if stored.State != detector.StateNotReady || stored.Evictable {
+		return Stale, nil
+	}
+	nextRec := stored
+	nextRec.Topology = slices.Clone(stored.Topology)
 	nextRec.Evictable = true
 	recVal, err := encodeRecord(nextRec)
 	if err != nil {
@@ -287,9 +345,9 @@ func (r *Registry) GrantEviction(ctx context.Context, rec Record, wall int64, to
 		return 0, err
 	}
 
-	ok, _, err := r.root.Txn(ctx,
+	ok, _, err = r.root.Txn(ctx,
 		[]store.Cmp{
-			{Key: nKey, Op: store.CmpEqual, ModRev: rec.ModRev},
+			{Key: nKey, Op: store.CmpEqual, ModRev: stored.ModRev},
 			{Key: bKey, Op: store.CmpEqual, ModRev: bModRev},
 		},
 		[]store.Op{

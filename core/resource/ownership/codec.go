@@ -26,7 +26,7 @@ func init() {
 	}
 }
 
-// Schema returns the compiled LKAL v0.2 schema for compact ownership trie documents.
+// Schema returns the compiled LKAL v0.3 schema for compact ownership trie documents.
 func Schema() *schema.Schema { return ownershipSchema }
 
 // SchemaBytes returns a copy of the embedded ownership.schema.lkal source.
@@ -495,15 +495,9 @@ func parseTrieNode(rec lkal.Record, actors []ActorID, p Path) (*trieNode, error)
 		if hasA || hasO || hasW {
 			return nil, newError(CodeInvalidInput, p, "trie node without s must not set a, o, or w", "")
 		}
-		if !hasC || len(childrenRec.Fields) == 0 {
-			return nil, newError(CodeInvalidInput, p, "empty trie node must set s or non-empty c", "")
-		}
 	}
 
 	if hasC {
-		if len(childrenRec.Fields) == 0 {
-			return nil, newError(CodeInvalidInput, p, "trie node children c must not be empty", "")
-		}
 		ch, err := parseTrieMap(childrenRec, actors, p)
 		if err != nil {
 			return nil, err
