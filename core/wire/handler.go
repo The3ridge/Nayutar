@@ -14,6 +14,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
@@ -37,11 +38,13 @@ const (
 type Config struct {
 	Registry         *tenant.Registry
 	Caches           *watchcache.Manager
+	TrustDomain      identity.TrustDomain
 	Schemas          resource.Schemas
+	SpecValidators   resource.SpecValidators
 	Authorizer       refs.Authorizer
 	ScopeResolver    resource.ScopeResolver
-	Authenticate     func(*http.Request) (refs.Principal, error)
-	DefaultPrincipal refs.Principal
+	Authenticate     func(*http.Request) (identity.Principal, error)
+	DefaultPrincipal identity.Principal
 	Now              func() time.Time
 	Rand             io.Reader
 	MaxBodyBytes     int64
@@ -52,11 +55,13 @@ type Config struct {
 type Handler struct {
 	registry         *tenant.Registry
 	caches           *watchcache.Manager
+	trustDomain      identity.TrustDomain
 	schemas          resource.Schemas
+	specValidators   resource.SpecValidators
 	authorizer       refs.Authorizer
 	scopeResolver    resource.ScopeResolver
-	authenticate     func(*http.Request) (refs.Principal, error)
-	defaultPrincipal refs.Principal
+	authenticate     func(*http.Request) (identity.Principal, error)
+	defaultPrincipal identity.Principal
 	now              func() time.Time
 	rand             io.Reader
 	maxBodyBytes     int64
@@ -86,6 +91,15 @@ func New(cfg Config) (*Handler, error) {
 			return nil, fmt.Errorf("wire: nil schema for kind %q", qkind)
 		}
 	}
+	clonedValidators := maps.Clone(cfg.SpecValidators)
+	for qkind, fn := range clonedValidators {
+		if _, _, err := keyspace.ParseQualifiedKind(qkind); err != nil {
+			return nil, fmt.Errorf("wire: invalid spec validator kind %q: %w", qkind, err)
+		}
+		if fn == nil {
+			return nil, fmt.Errorf("wire: nil spec validator for kind %q", qkind)
+		}
+	}
 	maxBody := cfg.MaxBodyBytes
 	if maxBody == 0 {
 		maxBody = DefaultMaxBodyBytes
@@ -105,7 +119,9 @@ func New(cfg Config) (*Handler, error) {
 	return &Handler{
 		registry:         cfg.Registry,
 		caches:           cfg.Caches,
+		trustDomain:      cfg.TrustDomain,
 		schemas:          clonedSchemas,
+		specValidators:   clonedValidators,
 		authorizer:       cfg.Authorizer,
 		scopeResolver:    cfg.ScopeResolver,
 		authenticate:     cfg.Authenticate,
@@ -273,6 +289,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	if err := h.authorizePrincipal(principal, route.tenant); err != nil {
+		h.writeError(w, err)
+		return
+	}
+
 	query, err := parseStrictQuery(r.URL.RawQuery)
 	if err != nil {
 		h.writeError(w, err)
@@ -322,20 +343,49 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func (h *Handler) authenticateRequest(r *http.Request) (refs.Principal, *Error) {
+func (h *Handler) authenticateRequest(r *http.Request) (identity.Principal, *Error) {
 	if h.authenticate == nil {
 		// TODO(security): require client authentication and per-principal rate limiting once authn lands.
 		return h.defaultPrincipal, nil
 	}
 	principal, err := h.authenticate(r)
 	if err != nil {
-		return refs.Principal{}, &Error{
+		return identity.Principal{}, &Error{
 			Kind:    KindUnauthorized,
 			Status:  http.StatusUnauthorized,
 			Message: "unauthorized",
 		}
 	}
 	return principal, nil
+}
+
+func (h *Handler) authorizePrincipal(principal identity.Principal, routeTenant string) *Error {
+	if identity.IsReservedPrincipalType(principal.Type) {
+		return &Error{
+			Kind:    KindForbidden,
+			Status:  http.StatusForbidden,
+			Message: "forbidden",
+		}
+	}
+	if principal.Type != identity.PrincipalTypeUnit {
+		return nil
+	}
+	id, err := identity.FromPrincipal(principal, h.trustDomain)
+	if err != nil {
+		return &Error{
+			Kind:    KindForbidden,
+			Status:  http.StatusForbidden,
+			Message: "forbidden",
+		}
+	}
+	if err := id.CheckTenant(routeTenant); err != nil {
+		return &Error{
+			Kind:    KindForbidden,
+			Status:  http.StatusForbidden,
+			Message: "forbidden",
+		}
+	}
+	return nil
 }
 
 func validateRouteSegments(route parsedRoute) *Error {
@@ -597,12 +647,14 @@ func (h *Handler) openWriteObjects(ctx context.Context, tenantName string) (*res
 		return nil, mapBackendError(wrapWriteTenantReadErr(err))
 	}
 	return resource.NewObjects(view, resource.Config{
-		Now:           h.now,
-		Rand:          h.rand,
-		Tenant:        tenantName,
-		Schemas:       h.schemas,
-		Authorizer:    h.authorizer,
-		ScopeResolver: h.scopeResolver,
+		Now:            h.now,
+		Rand:           h.rand,
+		Tenant:         tenantName,
+		TrustDomain:    h.trustDomain,
+		Schemas:        h.schemas,
+		SpecValidators: h.specValidators,
+		Authorizer:     h.authorizer,
+		ScopeResolver:  h.scopeResolver,
 	}), nil
 }
 
@@ -650,7 +702,7 @@ func patchSchemaError(err error) *Error {
 	}
 }
 
-func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, route parsedRoute, query map[string]string, principal refs.Principal) {
+func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, route parsedRoute, query map[string]string, principal identity.Principal) {
 	if err := rejectUnknownParams(query); err != nil {
 		h.writeError(w, err)
 		return
@@ -995,7 +1047,7 @@ func (h *Handler) handleWatch(w http.ResponseWriter, r *http.Request, route pars
 	}
 }
 
-func (h *Handler) handleUpdate(w http.ResponseWriter, r *http.Request, route parsedRoute, query map[string]string, principal refs.Principal) {
+func (h *Handler) handleUpdate(w http.ResponseWriter, r *http.Request, route parsedRoute, query map[string]string, principal identity.Principal) {
 	h.handleUpdateEntrance(w, r, route, query, func(objects *resource.Objects, cand lkal.Record) (lkal.Record, error) {
 		return objects.Update(r.Context(), principal, cand)
 	})
@@ -1069,7 +1121,7 @@ func (h *Handler) handleUpdateEntrance(
 	h.writeJSON(w, http.StatusOK, encoded)
 }
 
-func (h *Handler) handlePatch(w http.ResponseWriter, r *http.Request, route parsedRoute, query map[string]string, principal refs.Principal) {
+func (h *Handler) handlePatch(w http.ResponseWriter, r *http.Request, route parsedRoute, query map[string]string, principal identity.Principal) {
 	h.handlePatchEntrance(w, r, route, query, func(objects *resource.Objects, ops []patch.Op) (lkal.Record, error) {
 		return objects.Patch(r.Context(), principal, route.object(), ops)
 	})
@@ -1187,7 +1239,7 @@ func (h *Handler) handleApplyOrPrune(
 	r *http.Request,
 	route parsedRoute,
 	query map[string]string,
-	principal refs.Principal,
+	principal identity.Principal,
 	isApply bool,
 ) {
 	if isApply {
@@ -1358,7 +1410,7 @@ func (h *Handler) handleResolve(
 	r *http.Request,
 	route parsedRoute,
 	query map[string]string,
-	principal refs.Principal,
+	principal identity.Principal,
 	isAdopt bool,
 ) {
 	if err := rejectUnknownParams(query); err != nil {

@@ -22,9 +22,11 @@ import (
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/controller"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/k8smap"
 	"github.com/Kaikei-e/Nayutar/core/liveness"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
+	"github.com/Kaikei-e/Nayutar/core/nodehealth"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
@@ -285,7 +287,7 @@ func newNayutarHarness(t *testing.T, cacheCfg watchcache.Config) *nayutarHarness
 		t.Fatalf("ownership.NewRootRule: %v", err)
 	}
 	rootScope := ownership.MustNewScope(rootRule)
-	scopeResolver := func(p refs.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+	scopeResolver := func(p identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 		actor := ownership.ActorID(p.Type + ":" + p.ID)
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
 			if actor == "controller:workload" {
@@ -303,17 +305,17 @@ func newNayutarHarness(t *testing.T, cacheCfg watchcache.Config) *nayutarHarness
 		Caches:           caches,
 		Schemas:          schemas,
 		Authorizer:       allowAllRefsAuth{},
-		DefaultPrincipal: refs.Principal{Type: "user", ID: "alice"},
-		Authenticate: func(r *http.Request) (refs.Principal, error) {
+		DefaultPrincipal: identity.Principal{Type: "user", ID: "alice"},
+		Authenticate: func(r *http.Request) (identity.Principal, error) {
 			raw := strings.TrimSpace(r.Header.Get(actorHeader))
 			if raw == "" {
-				return refs.Principal{Type: "user", ID: "alice"}, nil
+				return identity.Principal{Type: "user", ID: "alice"}, nil
 			}
 			typ, id, ok := strings.Cut(raw, ":")
 			if !ok || typ == "" || id == "" {
-				return refs.Principal{Type: "user", ID: raw}, nil
+				return identity.Principal{Type: "user", ID: raw}, nil
 			}
-			return refs.Principal{Type: typ, ID: id}, nil
+			return identity.Principal{Type: typ, ID: id}, nil
 		},
 		ScopeResolver: scopeResolver,
 		Now:           clk.Now,
@@ -374,10 +376,10 @@ func (nh *nayutarHarness) newControllerClients(t *testing.T, tenantName string) 
 	})
 	backend := controller.NewObjectsBackend(map[string]controller.TenantObjects{
 		tenantName: {Objects: objs, Store: view},
-	}, nh.liveness)
+	}, nh.liveness, nodehealth.NewRegistryWithClock(nh.store, nh.clock))
 	wlClient, err := controller.NewScopedClient(controller.ClientConfig{
 		Scope:     controller.WorkloadControllerScope(tenantName),
-		Principal: refs.Principal{Type: "controller", ID: "workload"},
+		Principal: identity.Principal{Type: "controller", ID: "workload"},
 		Backend:   backend,
 		Clock:     nh.clock,
 		Rand:      sim.NewDetRand(101),
@@ -387,7 +389,7 @@ func (nh *nayutarHarness) newControllerClients(t *testing.T, tenantName string) 
 	}
 	plClient, err := controller.NewScopedClient(controller.ClientConfig{
 		Scope:     controller.UnitPlacementControllerScope(tenantName),
-		Principal: refs.Principal{Type: "controller", ID: "placement"},
+		Principal: identity.Principal{Type: "controller", ID: "placement"},
 		Backend:   backend,
 		Clock:     nh.clock,
 		Rand:      sim.NewDetRand(202),
@@ -531,7 +533,11 @@ func secretEnvelope(name string, labels map[string]string, data map[string]strin
 func workloadEnvelope(name string, labels map[string]string, replicas int64, image string, uid string, rev int64) lkal.Record {
 	spec, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
 		Replicas: replicas,
-		Template: work.ContainerTemplate{Image: image},
+		Template: work.UnitTemplate{
+			Containers: map[string]work.ContainerSpec{
+				"main": {Order: orderedset.Step, Image: image},
+			},
+		},
 	})
 	if err != nil {
 		panic(err)
@@ -545,8 +551,10 @@ func workloadEnvelope(name string, labels map[string]string, replicas int64, ima
 func workloadEnvelopeAlways(name string, replicas int64, image string, uid string, rev int64) lkal.Record {
 	spec, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
 		Replicas: replicas,
-		Template: work.ContainerTemplate{
-			Image:   image,
+		Template: work.UnitTemplate{
+			Containers: map[string]work.ContainerSpec{
+				"main": {Order: orderedset.Step, Image: image},
+			},
 			Restart: "always",
 		},
 	})
@@ -3083,9 +3091,12 @@ func TestK8sDiff_S23_IntraTenantAllowedUnderBaseline(t *testing.T) {
 	if err := k8s.WaitNetworkPolicyReady(ctx, nsA, a1.name, a2.ip, 9000, 20*time.Second); err != nil {
 		t.Fatalf("positive-control barrier: %v", err)
 	}
-	// Per-pod negative-control barriers: prove both a1 egress and b1 ingress are enforced.
+	// Per-pod negative-control barriers: prove a1 egress, a2 ingress, and b1 ingress are enforced.
 	if err := k8s.WaitNetworkPolicyDenied(ctx, nsA, a1.name, ctrl.ip, netpolControlPort, 20*time.Second); err != nil {
 		t.Fatalf("negative-control barrier a1 egress: %v", err)
+	}
+	if err := k8s.WaitNetworkPolicyDenied(ctx, ctrl.ns, ctrl.name, a2.ip, 8080, 20*time.Second); err != nil {
+		t.Fatalf("negative-control barrier a2 ingress: %v", err)
 	}
 	if err := k8s.WaitNetworkPolicyDenied(ctx, ctrl.ns, ctrl.name, b1.ip, 8080, 20*time.Second); err != nil {
 		t.Fatalf("negative-control barrier b1 ingress: %v", err)
@@ -3218,6 +3229,9 @@ func TestK8sDiff_S25_CrossTenantOneSidedAllowDenied(t *testing.T) {
 	// Per-pod negative-control barriers: b1 ingress is the sole blocker for a1 -> b1:8080.
 	if err := k8s.WaitNetworkPolicyDenied(ctx, nsA, a1.name, ctrl.ip, netpolControlPort, 20*time.Second); err != nil {
 		t.Fatalf("negative-control barrier a1 egress: %v", err)
+	}
+	if err := k8s.WaitNetworkPolicyDenied(ctx, ctrl.ns, ctrl.name, aCtrl.ip, 9000, 20*time.Second); err != nil {
+		t.Fatalf("negative-control barrier actrl ingress: %v", err)
 	}
 	if err := k8s.WaitNetworkPolicyDenied(ctx, ctrl.ns, ctrl.name, b1.ip, 8080, 20*time.Second); err != nil {
 		t.Fatalf("negative-control barrier b1 ingress: %v", err)
@@ -3623,35 +3637,47 @@ func TestK8sDiff_S30_UnitLifecycleRunExitCodeAndStop(t *testing.T) {
 	}
 
 	spec0 := encodeSpec(work.UnitSpec{
-		Template: work.ContainerTemplate{
-			Image:   busyboxImage(),
-			Command: []string{"sh", "-c", "exit 0"},
-			Restart: "never",
+		Containers: map[string]work.ContainerSpec{
+			"main": {
+				Order:   orderedset.Step,
+				Image:   busyboxImage(),
+				Command: []string{"sh", "-c", "exit 0"},
+			},
 		},
+		Restart: "never",
 	})
 	spec7 := encodeSpec(work.UnitSpec{
-		Template: work.ContainerTemplate{
-			Image:   busyboxImage(),
-			Command: []string{"sh", "-c", "exit 7"},
-			Restart: "never",
+		Containers: map[string]work.ContainerSpec{
+			"main": {
+				Order:   orderedset.Step,
+				Image:   busyboxImage(),
+				Command: []string{"sh", "-c", "exit 7"},
+			},
 		},
+		Restart: "never",
 	})
 	stopGraceMs := int64(2000)
 	specStop := encodeSpec(work.UnitSpec{
-		Template: work.ContainerTemplate{
-			Image:       busyboxImage(),
-			Command:     []string{"sh", "-c", "trap 'exit 0' TERM; sleep 300 & wait"},
-			Restart:     "never",
-			StopGraceMs: &stopGraceMs,
+		Containers: map[string]work.ContainerSpec{
+			"main": {
+				Order:   orderedset.Step,
+				Image:   busyboxImage(),
+				Command: []string{"sh", "-c", "trap 'exit 0' TERM; sleep 300 & wait"},
+			},
 		},
+		Restart:     "never",
+		StopGraceMs: &stopGraceMs,
 	})
 	specStopUntrapped := encodeSpec(work.UnitSpec{
-		Template: work.ContainerTemplate{
-			Image:       busyboxImage(),
-			Command:     []string{"sh", "-c", "sleep 300 & wait"},
-			Restart:     "never",
-			StopGraceMs: &stopGraceMs,
+		Containers: map[string]work.ContainerSpec{
+			"main": {
+				Order:   orderedset.Step,
+				Image:   busyboxImage(),
+				Command: []string{"sh", "-c", "sleep 300 & wait"},
+			},
 		},
+		Restart:     "never",
+		StopGraceMs: &stopGraceMs,
 	})
 
 	const stopObserveFinalizer = "k8sdiff.nayutar.test/observe-exit"
@@ -4078,7 +4104,7 @@ func runNayutarNodeFailureOutcome(
 		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, tenantName, "evict"); err != nil {
 			t.Fatalf("ExecuteWorkloadReconcile (%s): %v", tenantName, err)
 		}
-		initRec, err := nh.liveness.Register(ctx, failedNode, "rack-1", 100)
+		initRec, err := nh.liveness.Register(ctx, failedNode, []string{"rack-1"}, 100)
 		if err != nil {
 			t.Fatalf("register %s: %v", failedNode, err)
 		}
@@ -4088,7 +4114,7 @@ func runNayutarNodeFailureOutcome(
 		if err := controller.ExecutePlacementReconcile(ctx, plClient, tenantName, unitName); err != nil {
 			t.Fatalf("initial ExecutePlacementReconcile (%s): %v", tenantName, err)
 		}
-		altRec, err := nh.liveness.Register(ctx, healthyNode, "rack-1", 102)
+		altRec, err := nh.liveness.Register(ctx, healthyNode, []string{"rack-1"}, 102)
 		if err != nil {
 			t.Fatalf("register %s: %v", healthyNode, err)
 		}
@@ -4099,7 +4125,9 @@ func runNayutarNodeFailureOutcome(
 	} else {
 		unitName = "placed"
 		uSpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
-			Template: work.ContainerTemplate{Image: busyboxImage()},
+			Containers: map[string]work.ContainerSpec{
+				"main": {Order: orderedset.Step, Image: busyboxImage()},
+			},
 		})
 		if err != nil {
 			t.Fatalf("EncodeUnitSpec: %v", err)
@@ -4111,7 +4139,7 @@ func runNayutarNodeFailureOutcome(
 		if _, err := nc.Create(ctx, tenantName, work.GroupWork, work.KindUnit, unitDoc); err != nil {
 			t.Fatalf("nayutar create unit (%s): %v", tenantName, err)
 		}
-		recF, err := nh.liveness.Register(ctx, failedNode, "rack-1", 100)
+		recF, err := nh.liveness.Register(ctx, failedNode, []string{"rack-1"}, 100)
 		if err != nil {
 			t.Fatalf("register %s: %v", failedNode, err)
 		}
@@ -4125,7 +4153,7 @@ func runNayutarNodeFailureOutcome(
 		if _, err := nh.liveness.SetNotReady(ctx, recF, 102); err != nil {
 			t.Fatalf("notready %s: %v", failedNode, err)
 		}
-		recH, err := nh.liveness.Register(ctx, healthyNode, "rack-1", 100)
+		recH, err := nh.liveness.Register(ctx, healthyNode, []string{"rack-1"}, 100)
 		if err != nil {
 			t.Fatalf("register %s: %v", healthyNode, err)
 		}
@@ -4290,15 +4318,32 @@ func crossCheckProjectedPodStatus(rawPod map[string]any, uStatus work.UnitStatus
 	}
 
 	activeStateKey := "lastState"
-	if rawPhase == "Succeeded" || rawPhase == "Failed" {
-		activeStateKey = "state"
-	}
 	var hasRawExit bool
 	var rawExit int64
 	if hasC0 {
-		if _, ok := K8sNested(c0, activeStateKey, "terminated", "exitCode"); ok {
+		if _, ok := K8sNested(c0, "state", "terminated", "exitCode"); ok {
+			activeStateKey = "state"
 			hasRawExit = true
-			rawExit = K8sInt64(c0, activeStateKey, "terminated", "exitCode")
+			rawExit = K8sInt64(c0, "state", "terminated", "exitCode")
+		} else if _, ok := K8sNested(c0, "lastState", "terminated", "exitCode"); ok {
+			activeStateKey = "lastState"
+			hasRawExit = true
+			rawExit = K8sInt64(c0, "lastState", "terminated", "exitCode")
+		}
+		if cName, _ := c0["name"].(string); cName != "" {
+			cs, present := uStatus.Containers[cName]
+			if !present {
+				return fmt.Errorf("projected status.containers missing entry for %q", cName)
+			}
+			wantState := work.ContainerStatePending
+			if _, ok := K8sNested(c0, "state", "running"); ok {
+				wantState = work.ContainerStateRunning
+			} else if _, ok := K8sNested(c0, "state", "terminated"); ok {
+				wantState = work.ContainerStateExited
+			}
+			if cs.State != wantState {
+				return fmt.Errorf("projected status.containers[%q].state = %q, want %q", cName, cs.State, wantState)
+			}
 		}
 	}
 	if hasRawExit {
@@ -4396,7 +4441,9 @@ func TestK8sDiff_S31_KWOKFakeNodeTaintPlacement(t *testing.T) {
 	defer func() { _ = podStream.Close() }()
 
 	uSpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
-		Template: work.ContainerTemplate{Image: busyboxImage()},
+		Containers: map[string]work.ContainerSpec{
+			"main": {Order: orderedset.Step, Image: busyboxImage()},
+		},
 	})
 	if err != nil {
 		t.Fatalf("EncodeUnitSpec: %v", err)
@@ -4717,7 +4764,7 @@ func TestK8sDiff_HarnessSelfCheck(t *testing.T) {
 			t.Fatalf("ExecuteWorkloadReconcile: %v", err)
 		}
 	}
-	r0, err := nh.liveness.Register(ctx, "node-a", "rack-1", 10)
+	r0, err := nh.liveness.Register(ctx, "node-a", []string{"rack-1"}, 10)
 	if err != nil {
 		t.Fatalf("register node-a: %v", err)
 	}
@@ -4727,7 +4774,7 @@ func TestK8sDiff_HarnessSelfCheck(t *testing.T) {
 	if err := controller.ExecutePlacementReconcile(ctx, plClient, ns, "sc-wl-0"); err != nil {
 		t.Fatalf("initial placement: %v", err)
 	}
-	r1, err := nh.liveness.Register(ctx, "node-b", "rack-1", 12)
+	r1, err := nh.liveness.Register(ctx, "node-b", []string{"rack-1"}, 12)
 	if err != nil {
 		t.Fatalf("register node-b: %v", err)
 	}
@@ -4800,6 +4847,11 @@ func TestK8sDiff_HarnessSelfCheck(t *testing.T) {
 	}
 	if ok, perr := badK8s.ProbeTCPFromPod(ctx, "default", "missing", "127.0.0.1", 8080); perr == nil || ok {
 		t.Fatalf("ProbeTCPFromPod(broken kubeconfig) = (%v, %v), want (false, non-nil error)", ok, perr)
+	}
+	canceledCtx, cancelProbe := context.WithCancel(ctx)
+	cancelProbe()
+	if ok, perr := badK8s.ProbeTCPFromPod(canceledCtx, "default", "missing", "127.0.0.1", 8080); !errors.Is(perr, context.Canceled) || ok {
+		t.Fatalf("ProbeTCPFromPod(canceled ctx) = (%v, %v), want (false, context.Canceled)", ok, perr)
 	}
 	if ok, perr := badK8s.ProbeTCPEchoFromPod(ctx, "default", "missing", "127.0.0.1", 8080, "ok"); perr == nil || ok {
 		t.Fatalf("ProbeTCPEchoFromPod(broken kubeconfig) = (%v, %v), want (false, non-nil error)", ok, perr)

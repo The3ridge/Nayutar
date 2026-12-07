@@ -20,7 +20,7 @@ func init() {
 	patchSchema = s
 }
 
-// Schema returns the compiled LKAL v0.2 schema describing ordered-set patch documents.
+// Schema returns the compiled LKAL v0.3 schema describing ordered-set patch documents.
 func Schema() *schema.Schema {
 	return patchSchema
 }

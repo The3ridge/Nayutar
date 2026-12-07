@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"sync/atomic"
 	"syscall"
 	"time"
@@ -42,16 +43,38 @@ type Runner struct {
 	started        atomic.Bool
 }
 
+type indexedExit struct {
+	index int
+	res   ExitResult
+	ok    bool
+}
+
 // NewRunner validates cfg and constructs a single-use Runner.
 func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	if cfg.Unit.ID == "" {
 		return nil, errors.New("node: unit id must be non-empty")
 	}
-	if cfg.Unit.Image == "" {
-		return nil, errors.New("node: unit image must be non-empty")
+	if len(cfg.Unit.Containers) < 1 || len(cfg.Unit.Containers) > MaxContainers {
+		return nil, fmt.Errorf("node: unit container count %d must be in 1..%d", len(cfg.Unit.Containers), MaxContainers)
+	}
+	seenNames := make(map[string]struct{}, len(cfg.Unit.Containers))
+	for i, c := range cfg.Unit.Containers {
+		if c.Name == "" {
+			return nil, fmt.Errorf("node: unit container[%d] name must be non-empty", i)
+		}
+		if _, dup := seenNames[c.Name]; dup {
+			return nil, fmt.Errorf("node: duplicate unit container name %q", c.Name)
+		}
+		seenNames[c.Name] = struct{}{}
+		if c.Image == "" {
+			return nil, fmt.Errorf("node: unit container %q image must be non-empty", c.Name)
+		}
 	}
 	if err := cfg.Unit.Lifecycle.Validate(); err != nil {
 		return nil, err
+	}
+	if cfg.Unit.Lifecycle.ContainerCount != len(cfg.Unit.Containers) {
+		return nil, fmt.Errorf("node: unit container count %d != lifecycle container count %d", len(cfg.Unit.Containers), cfg.Unit.Lifecycle.ContainerCount)
 	}
 	if cfg.Runtime == nil {
 		return nil, errors.New("node: runtime must be non-nil")
@@ -93,11 +116,17 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 // Run executes the unit lifecycle until terminal PhaseStopped with all acquired resources released.
 // Canceling ctx initiates strict LIFO teardown using a detached bounded cleanup context.
 func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
+	containerCount := len(r.unit.Containers)
 	if !r.started.CompareAndSwap(false, true) {
-		return lifecycle.InitState(), ErrAlreadyRun
+		return lifecycle.InitState(containerCount), ErrAlreadyRun
 	}
 
 	spec := r.unit.Lifecycle
+	containerIDs := make([]string, containerCount)
+	for i, c := range r.unit.Containers {
+		containerIDs[i] = ContainerID(r.unit.ID, c.Name)
+	}
+
 	startTime := r.clock.Now()
 	nowMs := func() int64 {
 		return max(0, r.clock.Now().Sub(startTime).Milliseconds())
@@ -108,7 +137,7 @@ func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
 		}
 	}
 
-	st := lifecycle.InitState()
+	st := lifecycle.InitState(containerCount)
 	apply := func(ev lifecycle.Event) {
 		st = lifecycle.ApplyEvent(spec, st, ev)
 		if r.onTransition != nil {
@@ -126,10 +155,14 @@ func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
 	var (
 		netnsPath     string
 		cniLastResult []byte
-		exitCh        <-chan ExitResult
 		setupErr      error
 		cleanupErrs   []error
+		forwardWG     sync.WaitGroup
 	)
+	defer forwardWG.Wait()
+
+	// Each running peer container sends at most one exit event before the next cycle can start.
+	exitEvents := make(chan indexedExit, containerCount)
 
 	recordSetupErr := func(err error) {
 		if setupErr == nil {
@@ -146,6 +179,22 @@ func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
 		return sim.WithTimeout(context.WithoutCancel(ctx), r.clock, r.cleanupTimeout)
 	}
 
+	handleTaskExit := func(ev indexedExit) {
+		var code uint32
+		if ev.ok {
+			code = ev.res.ExitCode
+			if ev.res.Err != nil {
+				recordCleanupErr(fmt.Errorf("wait task %s (%s): %w", r.unit.Containers[ev.index].Name, containerIDs[ev.index], ev.res.Err))
+			}
+		}
+		apply(lifecycle.Event{
+			Kind:           lifecycle.EvTaskExited,
+			NowMs:          nowMs(),
+			ContainerIndex: ev.index,
+			ExitCode:       code,
+		})
+	}
+
 	for st.Phase != lifecycle.PhaseStopped {
 		if !stopSignaled {
 			select {
@@ -156,21 +205,11 @@ func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
 			default:
 			}
 		}
-		if exitCh != nil {
-			select {
-			case res, ok := <-exitCh:
-				exitCh = nil
-				var code uint32
-				if ok {
-					code = res.ExitCode
-					if res.Err != nil {
-						recordCleanupErr(fmt.Errorf("wait task %s: %w", r.unit.ID, res.Err))
-					}
-				}
-				apply(lifecycle.Event{Kind: lifecycle.EvTaskExited, NowMs: nowMs(), ExitCode: code})
-				continue
-			default:
-			}
+		select {
+		case ev := <-exitEvents:
+			handleTaskExit(ev)
+			continue
+		default:
 		}
 
 		now := nowMs()
@@ -193,16 +232,8 @@ func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
 				stopCh = ctx.Done()
 			}
 			select {
-			case res, ok := <-exitCh:
-				exitCh = nil
-				var code uint32
-				if ok {
-					code = res.ExitCode
-					if res.Err != nil {
-						recordCleanupErr(fmt.Errorf("wait task %s: %w", r.unit.ID, res.Err))
-					}
-				}
-				apply(lifecycle.Event{Kind: lifecycle.EvTaskExited, NowMs: nowMs(), ExitCode: code})
+			case ev := <-exitEvents:
+				handleTaskExit(ev)
 			case <-stopCh:
 				stopSignaled = true
 				apply(lifecycle.Event{Kind: lifecycle.EvStopRequested, NowMs: nowMs()})
@@ -232,79 +263,104 @@ func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
 			apply(lifecycle.Event{Kind: lifecycle.EvCNIAdded, NowMs: nowMs(), CNIIndex: act.CNIIndex})
 
 		case lifecycle.ActionEnsureImage:
-			if err := r.runtime.EnsureImage(ctx, r.unit.Image); err != nil {
-				recordSetupErr(fmt.Errorf("ensure image %s: %w", r.unit.Image, err))
-				apply(lifecycle.Event{Kind: lifecycle.EvImageFailed, NowMs: nowMs()})
+			idx := act.ContainerIndex
+			c := r.unit.Containers[idx]
+			if err := r.runtime.EnsureImage(ctx, c.Image); err != nil {
+				recordSetupErr(fmt.Errorf("ensure image %s for %s: %w", c.Image, c.Name, err))
+				apply(lifecycle.Event{Kind: lifecycle.EvImageFailed, NowMs: nowMs(), ContainerIndex: idx})
 				continue
 			}
-			apply(lifecycle.Event{Kind: lifecycle.EvImageReady, NowMs: nowMs()})
+			apply(lifecycle.Event{Kind: lifecycle.EvImageReady, NowMs: nowMs(), ContainerIndex: idx})
 
 		case lifecycle.ActionCreateContainer:
+			idx := act.ContainerIndex
+			c := r.unit.Containers[idx]
+			cid := containerIDs[idx]
 			err := r.runtime.CreateContainer(ctx, ContainerSpec{
-				ID:         r.unit.ID,
-				Image:      r.unit.Image,
-				Command:    r.unit.Command,
-				Args:       r.unit.Args,
-				Env:        r.unit.Env,
-				Mounts:     r.unit.Mounts,
-				NetnsPath:  netnsPath,
-				WorkingDir: r.unit.WorkingDir,
+				ID:           cid,
+				UnitID:       r.unit.ID,
+				Name:         c.Name,
+				RuntimeClass: r.unit.RuntimeClass,
+				Image:        c.Image,
+				Command:      c.Command,
+				Args:         c.Args,
+				Env:          c.Env,
+				Mounts:       c.Mounts,
+				NetnsPath:    netnsPath,
+				WorkingDir:   c.WorkingDir,
+				CDIDevices:   c.CDIDevices,
 			})
 			if err != nil {
-				recordSetupErr(fmt.Errorf("create container %s: %w", r.unit.ID, err))
-				apply(lifecycle.Event{Kind: lifecycle.EvContainerCreateFailed, NowMs: nowMs()})
+				recordSetupErr(fmt.Errorf("create container %s (%s): %w", c.Name, cid, err))
+				apply(lifecycle.Event{Kind: lifecycle.EvContainerCreateFailed, NowMs: nowMs(), ContainerIndex: idx})
 				continue
 			}
-			apply(lifecycle.Event{Kind: lifecycle.EvContainerCreated, NowMs: nowMs()})
+			apply(lifecycle.Event{Kind: lifecycle.EvContainerCreated, NowMs: nowMs(), ContainerIndex: idx})
 
 		case lifecycle.ActionStartTask:
-			ch, err := r.runtime.StartTask(ctx, r.unit.ID)
+			idx := act.ContainerIndex
+			c := r.unit.Containers[idx]
+			cid := containerIDs[idx]
+			ch, err := r.runtime.StartTask(ctx, cid)
 			if err == nil && ch == nil {
 				err = errors.New("runtime returned nil exit channel")
 			}
 			if err != nil {
-				recordSetupErr(fmt.Errorf("start task %s: %w", r.unit.ID, err))
-				apply(lifecycle.Event{Kind: lifecycle.EvTaskStartFailed, NowMs: nowMs()})
+				recordSetupErr(fmt.Errorf("start task %s (%s): %w", c.Name, cid, err))
+				apply(lifecycle.Event{Kind: lifecycle.EvTaskStartFailed, NowMs: nowMs(), ContainerIndex: idx})
 				continue
 			}
-			exitCh = ch
-			apply(lifecycle.Event{Kind: lifecycle.EvTaskStarted, NowMs: nowMs()})
+			forwardWG.Add(1)
+			go func(idx int, ch <-chan ExitResult) {
+				defer forwardWG.Done()
+				res, ok := <-ch
+				exitEvents <- indexedExit{index: idx, res: res, ok: ok}
+			}(idx, ch)
+			apply(lifecycle.Event{Kind: lifecycle.EvTaskStarted, NowMs: nowMs(), ContainerIndex: idx})
 
 		case lifecycle.ActionTermTask:
+			idx := act.ContainerIndex
+			cid := containerIDs[idx]
 			opCtx, cancel := cleanupOpCtx()
-			err := r.runtime.SignalTask(opCtx, r.unit.ID, syscall.SIGTERM)
+			err := r.runtime.SignalTask(opCtx, cid, syscall.SIGTERM)
 			cancel()
 			if err != nil {
-				reportErr(fmt.Errorf("signal SIGTERM %s: %w", r.unit.ID, err))
+				reportErr(fmt.Errorf("signal SIGTERM %s (%s): %w", r.unit.Containers[idx].Name, cid, err))
 			}
-			apply(lifecycle.Event{Kind: lifecycle.EvTermSent, NowMs: nowMs()})
+			apply(lifecycle.Event{Kind: lifecycle.EvTermSent, NowMs: nowMs(), ContainerIndex: idx})
 
 		case lifecycle.ActionKillTask:
+			idx := act.ContainerIndex
+			cid := containerIDs[idx]
 			opCtx, cancel := cleanupOpCtx()
-			err := r.runtime.SignalTask(opCtx, r.unit.ID, syscall.SIGKILL)
+			err := r.runtime.SignalTask(opCtx, cid, syscall.SIGKILL)
 			cancel()
 			if err != nil {
-				reportErr(fmt.Errorf("signal SIGKILL %s: %w", r.unit.ID, err))
+				reportErr(fmt.Errorf("signal SIGKILL %s (%s): %w", r.unit.Containers[idx].Name, cid, err))
 			}
-			apply(lifecycle.Event{Kind: lifecycle.EvKillSent, NowMs: nowMs()})
+			apply(lifecycle.Event{Kind: lifecycle.EvKillSent, NowMs: nowMs(), ContainerIndex: idx})
 
 		case lifecycle.ActionDeleteTask:
+			idx := act.ContainerIndex
+			cid := containerIDs[idx]
 			opCtx, cancel := cleanupOpCtx()
-			err := r.runtime.DeleteTask(opCtx, r.unit.ID)
+			err := r.runtime.DeleteTask(opCtx, cid)
 			cancel()
 			if err != nil {
-				recordCleanupErr(fmt.Errorf("delete task %s: %w", r.unit.ID, err))
+				recordCleanupErr(fmt.Errorf("delete task %s (%s): %w", r.unit.Containers[idx].Name, cid, err))
 			}
-			apply(lifecycle.Event{Kind: lifecycle.EvTaskDeleted, NowMs: nowMs(), OK: err == nil})
+			apply(lifecycle.Event{Kind: lifecycle.EvTaskDeleted, NowMs: nowMs(), ContainerIndex: idx, OK: err == nil})
 
 		case lifecycle.ActionDeleteContainer:
+			idx := act.ContainerIndex
+			cid := containerIDs[idx]
 			opCtx, cancel := cleanupOpCtx()
-			err := r.runtime.DeleteContainer(opCtx, r.unit.ID)
+			err := r.runtime.DeleteContainer(opCtx, cid)
 			cancel()
 			if err != nil {
-				recordCleanupErr(fmt.Errorf("delete container %s: %w", r.unit.ID, err))
+				recordCleanupErr(fmt.Errorf("delete container %s (%s): %w", r.unit.Containers[idx].Name, cid, err))
 			}
-			apply(lifecycle.Event{Kind: lifecycle.EvContainerDeleted, NowMs: nowMs(), OK: err == nil})
+			apply(lifecycle.Event{Kind: lifecycle.EvContainerDeleted, NowMs: nowMs(), ContainerIndex: idx, OK: err == nil})
 
 		case lifecycle.ActionDelCNI:
 			opCtx, cancel := cleanupOpCtx()

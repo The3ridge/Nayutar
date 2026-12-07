@@ -1,30 +1,37 @@
 @lkal "0.1"
 
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 id = "nayutar:core/wire-explain/0.1"
 version = "0.1.0"
 doc = "Ownership explain response schema."
 
 def "leaf" {
   type = .record
+  discriminator = "state"
   field "state" {
     type = .enum
     required = true
     values = [.owned, .unowned, .defaulted]
-  }
-  field "owner" {
-    type = .string
-    min-length = 1
-  }
-  field "origin" {
-    type = .enum
-    values = [.created, .modified]
   }
   field "expect" {
     type = .string
     required = true
     pattern = "ksg-tok-v1:[0-9a-f]{64}"
   }
+  variant "owned" {
+    field "owner" {
+      type = .string
+      required = true
+      min-length = 1
+    }
+    field "origin" {
+      type = .enum
+      required = true
+      values = [.created, .modified]
+    }
+  }
+  variant "unowned" {}
+  variant "defaulted" {}
 }
 
 root {

@@ -6,6 +6,7 @@ import (
 	"encoding/json/jsontext"
 	"errors"
 	"fmt"
+	"slices"
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/LKAL/schema"
@@ -45,6 +46,13 @@ const (
 	// EvictionPercent is the percentage of nodes allowed eviction permits per window.
 	EvictionPercent = 1
 
+	// MinTopologyDepth is the minimum number of segments in a node topology path.
+	MinTopologyDepth = 1
+	// MaxTopologyDepth is the maximum number of segments in a node topology path.
+	MaxTopologyDepth = 16
+	// MaxTopologySegmentLen is the maximum length in bytes of each topology segment.
+	MaxTopologySegmentLen = 63
+
 	emptyLKALJSON = `{"$lkal":"0.1"}`
 	maxSafeInt    = int64(1) << 53
 )
@@ -56,8 +64,8 @@ var (
 	ErrNotRegistered = errors.New("liveness: node not registered")
 	// ErrCorruptRecord is returned when a record key or value cannot be decoded.
 	ErrCorruptRecord = errors.New("liveness: unreadable record")
-	// ErrInvalidRack is returned when a rack name is not a valid RFC 1123 label.
-	ErrInvalidRack = errors.New("liveness: invalid rack")
+	// ErrInvalidTopology is returned when a topology path violates depth or RFC 1123 label bounds.
+	ErrInvalidTopology = errors.New("liveness: invalid topology")
 	// ErrInvalidTime is returned when a wall time argument is outside [0, 2^53).
 	ErrInvalidTime = errors.New("liveness: invalid wall time")
 )
@@ -74,27 +82,47 @@ type Record struct {
 	Node      string
 	State     detector.State // StatePending, StateReady, StateNotReady
 	Since     int64          // wall ms of the last state change
-	Rack      string
+	Topology  []string
 	Evictable bool
 	ModRev    store.Rev
 }
 
-func validateRack(rack string) error {
-	if len(rack) < 1 || len(rack) > 63 {
-		return fmt.Errorf("%w: rack length %d must be 1..63", ErrInvalidRack, len(rack))
+// ValidateTopology checks that path has 1..16 RFC 1123 label segments of 1..63 ASCII bytes each.
+func ValidateTopology(path []string) error {
+	if len(path) < MinTopologyDepth || len(path) > MaxTopologyDepth {
+		return fmt.Errorf("%w: depth %d must be %d..%d", ErrInvalidTopology, len(path), MinTopologyDepth, MaxTopologyDepth)
 	}
-	for i := range len(rack) {
-		b := rack[i]
-		alnum := (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
-		if alnum {
-			continue
+	for idx, seg := range path {
+		if len(seg) < 1 || len(seg) > MaxTopologySegmentLen {
+			return fmt.Errorf("%w: segment %d length %d must be 1..%d", ErrInvalidTopology, idx, len(seg), MaxTopologySegmentLen)
 		}
-		if b == '-' && i > 0 && i < len(rack)-1 {
-			continue
+		for i := range len(seg) {
+			b := seg[i]
+			alnum := (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+			if alnum {
+				continue
+			}
+			if b == '-' && i > 0 && i < len(seg)-1 {
+				continue
+			}
+			return fmt.Errorf("%w: segment %d invalid byte %q at index %d", ErrInvalidTopology, idx, b, i)
 		}
-		return fmt.Errorf("%w: invalid byte %q at index %d", ErrInvalidRack, b, i)
 	}
 	return nil
+}
+
+// FailureDomain returns a copy of the failure-domain prefix of path at depth;
+// depth <= 0 returns the full path, and depth >= 1 returns the first min(depth, len(path)) segments.
+func FailureDomain(path []string, depth int) []string {
+	if depth <= 0 || depth >= len(path) {
+		return slices.Clone(path)
+	}
+	return slices.Clone(path[:depth])
+}
+
+// SameDomainAtDepth reports whether a and b share the exact root-to-depth prefix of length depth.
+func SameDomainAtDepth(a, b []string, depth int) bool {
+	return depth >= 1 && len(a) >= depth && len(b) >= depth && slices.Equal(a[:depth], b[:depth])
 }
 
 func stateString(s detector.State) (string, error) {
@@ -148,19 +176,23 @@ func encodeCompactLKAL(s *schema.Schema, doc lkal.Record) ([]byte, error) {
 }
 
 func encodeRecord(rec Record) ([]byte, error) {
-	if err := validateRack(rec.Rack); err != nil {
+	if err := ValidateTopology(rec.Topology); err != nil {
 		return nil, err
 	}
 	st, err := stateString(rec.State)
 	if err != nil {
 		return nil, err
 	}
+	topo := make(lkal.List, len(rec.Topology))
+	for i, seg := range rec.Topology {
+		topo[i] = lkal.String(seg)
+	}
 	doc := lkal.Record{
 		Fields: []lkal.Field{
 			{Key: "evictable", Value: lkal.Bool(rec.Evictable)},
-			{Key: "rack", Value: lkal.String(rec.Rack)},
 			{Key: "since", Value: lkal.Int(rec.Since)},
 			{Key: "state", Value: lkal.Enum(st)},
+			{Key: "topology", Value: topo},
 		},
 	}
 	raw, err := encodeCompactLKAL(nodeSchema, doc)
@@ -186,7 +218,7 @@ func DecodeRecord(node string, value []byte, modRev store.Rev) (Record, error) {
 
 	var (
 		evictable bool
-		rack      string
+		topology  []string
 		since     int64
 		stateName string
 	)
@@ -194,12 +226,16 @@ func DecodeRecord(node string, value []byte, modRev store.Rev) (Record, error) {
 		switch fld.Key {
 		case "evictable":
 			evictable = bool(fld.Value.(lkal.Bool))
-		case "rack":
-			rack = string(fld.Value.(lkal.String))
 		case "since":
 			since = int64(fld.Value.(lkal.Int))
 		case "state":
 			stateName = string(fld.Value.(lkal.Enum))
+		case "topology":
+			list := fld.Value.(lkal.List)
+			topology = make([]string, len(list))
+			for i, el := range list {
+				topology[i] = string(el.(lkal.String))
+			}
 		}
 	}
 	st, err := parseState(stateName)
@@ -210,7 +246,7 @@ func DecodeRecord(node string, value []byte, modRev store.Rev) (Record, error) {
 		Node:      node,
 		State:     st,
 		Since:     since,
-		Rack:      rack,
+		Topology:  topology,
 		Evictable: evictable,
 		ModRev:    modRev,
 	}

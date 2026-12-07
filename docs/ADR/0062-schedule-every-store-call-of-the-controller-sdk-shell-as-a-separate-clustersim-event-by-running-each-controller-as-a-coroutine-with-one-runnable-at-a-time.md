@@ -1,6 +1,6 @@
 ---
 title: コントローラ SDK 外殻のストア呼び出しを 1 回ずつ別の clustersim イベントにするため、各コントローラをコルーチンとして動かし、同時に走れるものを 1 つに限る
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0032", "0046", "0051", "0069"]
 ---

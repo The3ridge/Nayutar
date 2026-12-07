@@ -9,6 +9,7 @@ inductive Family where
   | tenant
   | node
   | evictionBudget
+  | nodeHealth
   deriving Repr, DecidableEq
 
 structure Object where
@@ -140,6 +141,7 @@ private def relBody (k : Key) : Option String :=
   | .tenant => none
   | .node => none
   | .evictionBudget => none
+  | .nodeHealth => none
 
 /-- Encode `k` as a canonical tenant-relative key, or `none` if invalid or cluster-scoped. -/
 def rel (k : Key) : Option String :=
@@ -171,6 +173,11 @@ def encode (k : Key) : Option String :=
     if k.tenant == "" && isEmptyObject k.object && isEmptyObject k.source
         && k.identityHash == "" && k.version == "" && k.node == "" then
       some "/sys/liveness/evictions"
+    else none
+  | .nodeHealth =>
+    if isSubdomain k.node && k.tenant == "" && isEmptyObject k.object
+        && isEmptyObject k.source && k.identityHash == "" && k.version == "" then
+      some s!"/sys/node-health/{k.node}"
     else none
 
 private def parseRelSegments (tenant : String) : List String → Option Key
@@ -268,6 +275,18 @@ def parse (s : String) : Option Key :=
     if isSubdomain node then
       some {
         family := .node
+        tenant := ""
+        object := emptyObject
+        source := emptyObject
+        identityHash := ""
+        version := ""
+        node := node
+      }
+    else none
+  | ["", "sys", "node-health", node] =>
+    if isSubdomain node then
+      some {
+        family := .nodeHealth
         tenant := ""
         object := emptyObject
         source := emptyObject

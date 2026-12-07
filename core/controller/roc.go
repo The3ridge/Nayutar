@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/liveness"
+	"github.com/Kaikei-e/Nayutar/core/nodehealth"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
@@ -133,6 +135,7 @@ func hasReadFailureExclusion(err error) bool {
 		errors.Is(err, resource.ErrExists) ||
 		errors.Is(err, resource.ErrCorrupt) ||
 		errors.Is(err, liveness.ErrCorruptRecord) ||
+		errors.Is(err, nodehealth.ErrCorruptRecord) ||
 		errors.Is(err, tenant.ErrCorruptRecord) ||
 		errors.Is(err, tenant.ErrNotRegistered) ||
 		errors.Is(err, tenant.ErrInvalidName) ||
@@ -343,8 +346,9 @@ type Backend interface {
 	List(ctx context.Context, tenantName, group, kind string, opts resource.ListOptions) (resource.ListResult, error)
 	HasBackRef(ctx context.Context, tenantName string, target, source keyspace.Object) (bool, error)
 	ListNodes(ctx context.Context) ([]liveness.Record, store.Rev, error)
-	Apply(ctx context.Context, tenantName string, principal refs.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
-	Prune(ctx context.Context, tenantName string, principal refs.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
+	ListNodeHealth(ctx context.Context, atRev store.Rev) ([]nodehealth.Record, error)
+	Apply(ctx context.Context, tenantName string, principal identity.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
+	Prune(ctx context.Context, tenantName string, principal identity.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
 	Delete(ctx context.Context, tenantName string, obj keyspace.Object, rev int64) error
 	UpdateStatus(ctx context.Context, tenantName string, candidate lkal.Record) (lkal.Record, error)
 	PatchStatus(ctx context.Context, tenantName string, obj keyspace.Object, ops []patch.Op) (lkal.Record, error)
@@ -356,19 +360,20 @@ type TenantObjects struct {
 	Store   tenant.Store
 }
 
-// ObjectsBackend adapts in-process *resource.Objects handles and an optional *liveness.Registry to Backend.
+// ObjectsBackend adapts in-process *resource.Objects handles and optional node/health registries to Backend.
 type ObjectsBackend struct {
 	tenants map[string]TenantObjects
 	nodes   *liveness.Registry
+	health  *nodehealth.Registry
 }
 
-// NewObjectsBackend builds an ObjectsBackend serving the given per-tenant handles and optional node registry.
-func NewObjectsBackend(tenants map[string]TenantObjects, nodes *liveness.Registry) *ObjectsBackend {
+// NewObjectsBackend builds an ObjectsBackend serving the given per-tenant handles and optional node/health registries.
+func NewObjectsBackend(tenants map[string]TenantObjects, nodes *liveness.Registry, health *nodehealth.Registry) *ObjectsBackend {
 	cp := make(map[string]TenantObjects, len(tenants))
 	for k, v := range tenants {
 		cp[k] = v
 	}
-	return &ObjectsBackend{tenants: cp, nodes: nodes}
+	return &ObjectsBackend{tenants: cp, nodes: nodes, health: health}
 }
 
 func (b *ObjectsBackend) tenantHandle(name string) (TenantObjects, error) {
@@ -436,7 +441,14 @@ func (b *ObjectsBackend) ListNodes(ctx context.Context) ([]liveness.Record, stor
 	return b.nodes.List(ctx)
 }
 
-func (b *ObjectsBackend) Apply(ctx context.Context, tenantName string, principal refs.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+func (b *ObjectsBackend) ListNodeHealth(ctx context.Context, atRev store.Rev) ([]nodehealth.Record, error) {
+	if b.health == nil {
+		return nil, errors.New("controller: node health registry unavailable")
+	}
+	return b.health.ListAt(ctx, atRev)
+}
+
+func (b *ObjectsBackend) Apply(ctx context.Context, tenantName string, principal identity.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 	h, err := b.tenantHandle(tenantName)
 	if err != nil {
 		return resource.ApplyResult{}, err
@@ -444,7 +456,7 @@ func (b *ObjectsBackend) Apply(ctx context.Context, tenantName string, principal
 	return h.Objects.Apply(ctx, principal, declaration, opts)
 }
 
-func (b *ObjectsBackend) Prune(ctx context.Context, tenantName string, principal refs.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+func (b *ObjectsBackend) Prune(ctx context.Context, tenantName string, principal identity.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 	h, err := b.tenantHandle(tenantName)
 	if err != nil {
 		return resource.ApplyResult{}, err
@@ -479,7 +491,7 @@ func (b *ObjectsBackend) PatchStatus(ctx context.Context, tenantName string, obj
 // ClientConfig configures a ScopedClient with InScope enforcement and CAS-only RoC.
 type ClientConfig struct {
 	Scope               ControllerScope
-	Principal           refs.Principal
+	Principal           identity.Principal
 	Backend             Backend
 	Clock               sim.Clock
 	Rand                sim.Rand
@@ -493,7 +505,7 @@ type ClientConfig struct {
 // check-then-update Retry-on-Conflict (RoC) strictly on transient CAS conflicts.
 type ScopedClient struct {
 	scope            ControllerScope
-	principal        refs.Principal
+	principal        identity.Principal
 	backend          Backend
 	clock            sim.Clock
 	randMu           sync.Mutex
@@ -695,6 +707,22 @@ func (c *ScopedClient) ListNodes(ctx context.Context) ([]liveness.Record, store.
 		return nil, 0, wrapReadFailure(false, err)
 	}
 	return recs, rev, nil
+}
+
+// ListNodeHealth reads /sys/node-health/* records at atRev after checking read-only SysNodeHealth scope.
+func (c *ScopedClient) ListNodeHealth(ctx context.Context, atRev store.Rev) ([]nodehealth.Record, error) {
+	if err := c.checkScope(Request{
+		SysResource: SysNodeHealth,
+		Entrance:    EntranceNone,
+		Verb:        VerbList,
+	}); err != nil {
+		return nil, err
+	}
+	recs, err := c.backend.ListNodeHealth(ctx, atRev)
+	if err != nil {
+		return nil, wrapReadFailure(false, err)
+	}
+	return recs, nil
 }
 
 // ApplyOutcome reports the result of a CheckThenApply or CheckThenPrune transaction.
@@ -1228,13 +1256,24 @@ func decodeUnitList(items []lkal.Record) ([]UnitItem, map[string]lkal.Record, er
 }
 
 func listNodeCandidates(ctx context.Context, client *ScopedClient) ([]work.NodeCandidate, error) {
-	nodeRecs, _, err := client.ListNodes(ctx)
+	nodeRecs, snapRev, err := client.ListNodes(ctx)
 	if err != nil {
 		return nil, err
 	}
+	healthRecs, err := client.ListNodeHealth(ctx, snapRev)
+	if err != nil {
+		return nil, err
+	}
+	var healthByNode map[string]*nodehealth.Record
+	if len(healthRecs) > 0 {
+		healthByNode = make(map[string]*nodehealth.Record, len(healthRecs))
+		for i := range healthRecs {
+			healthByNode[healthRecs[i].Node] = &healthRecs[i]
+		}
+	}
 	candidates := make([]work.NodeCandidate, len(nodeRecs))
 	for i, r := range nodeRecs {
-		candidates[i] = work.NodeCandidateFromRecord(r)
+		candidates[i] = work.NodeCandidateFromRecords(r, healthByNode[r.Node])
 	}
 	return candidates, nil
 }

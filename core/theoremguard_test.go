@@ -3,6 +3,7 @@ package core
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -1905,4 +1906,141 @@ func TestProtectedModelClosureRejectsInvalidUTF8(t *testing.T) {
 			}
 		})
 	}
+}
+
+var esrStoreTxnCorrespondenceLemmas = []string{
+	"Nayutar.Esr.ProofBase.esr_create_rev_matches_store_txn",
+	"Nayutar.Esr.ProofBase.esr_update_rev_matches_store_txn",
+	"Nayutar.Esr.ProofBase.esr_delete_rev_matches_store_txn",
+	"Nayutar.Esr.ProofBase.esr_cas_mismatch_matches_store_txn",
+}
+
+func checkEsrStoreTxnCorrespondenceLemmas(src string) error {
+	var errs []error
+	if !slices.Contains(leanImports(src), "Nayutar.Store") {
+		errs = append(errs, errors.New("spec/Nayutar/Proofs/Esr/Base.lean must import Nayutar.Store"))
+	}
+	if leanUsesSorry(src) {
+		errs = append(errs, errors.New("spec/Nayutar/Proofs/Esr/Base.lean uses sorry"))
+	}
+	if leanHasAxiom(src) {
+		errs = append(errs, errors.New("spec/Nayutar/Proofs/Esr/Base.lean declares an axiom"))
+	}
+	decls := scanLeanTheorems(src)
+	for _, want := range esrStoreTxnCorrespondenceLemmas {
+		matches := 0
+		for _, d := range decls {
+			if d.name == want {
+				matches++
+				if d.usesSorry {
+					errs = append(errs, fmt.Errorf("lemma %s uses sorry", want))
+				}
+			}
+		}
+		if matches != 1 {
+			errs = append(errs, fmt.Errorf("lemma %s matched %d declarations, want 1", want, matches))
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func TestEsrStoreTxnCorrespondenceLemmas(t *testing.T) {
+	src := readRepoFile(t, "spec/Nayutar/Proofs/Esr/Base.lean")
+	if err := checkEsrStoreTxnCorrespondenceLemmas(src); err != nil {
+		t.Fatal(err)
+	}
+	proofDecls, err := theoremDeclsInModule(repoRoot(t), "Nayutar.Proofs")
+	if err != nil {
+		t.Fatalf("theoremDeclsInModule(Nayutar.Proofs): %v", err)
+	}
+	for _, want := range esrStoreTxnCorrespondenceLemmas {
+		if n := countTheoremMatches(want, proofDecls); n != 1 {
+			t.Errorf("lemma %s matched %d reachable declarations in Nayutar.Proofs, want 1", want, n)
+		}
+	}
+
+	t.Run("rejects mutations", func(t *testing.T) {
+		cases := []struct {
+			name   string
+			mutate func(string) string
+			needle string
+		}{
+			{
+				name: "deleted lemma",
+				mutate: func(s string) string {
+					return deleteTheoremBlock(s, "esr_create_rev_matches_store_txn")
+				},
+				needle: "esr_create_rev_matches_store_txn matched 0 declarations",
+			},
+			{
+				name: "private lemma",
+				mutate: func(s string) string {
+					return strings.Replace(s, "theorem esr_update_rev_matches_store_txn", "private theorem esr_update_rev_matches_store_txn", 1)
+				},
+				needle: "esr_update_rev_matches_store_txn matched 0 declarations",
+			},
+			{
+				name: "commented lemma",
+				mutate: func(s string) string {
+					return strings.Replace(s, "theorem esr_delete_rev_matches_store_txn", "-- theorem esr_delete_rev_matches_store_txn", 1)
+				},
+				needle: "esr_delete_rev_matches_store_txn matched 0 declarations",
+			},
+			{
+				name: "sorry in lemma",
+				mutate: func(s string) string {
+					return strings.Replace(
+						s,
+						"st.txn [{ key := k, op := .eq, modRev := expectedRev }] [w] = (.ok (false, st.rev), st) := by",
+						"st.txn [{ key := k, op := .eq, modRev := expectedRev }] [w] = (.ok (false, st.rev), st) := by\n  sorry",
+						1,
+					)
+				},
+				needle: "esr_cas_mismatch_matches_store_txn uses sorry",
+			},
+			{
+				name: "sorry in helper",
+				mutate: func(s string) string {
+					return strings.Replace(
+						s,
+						"private theorem beq_empty_false",
+						"private theorem fake_helper : True := by sorry\n\nprivate theorem beq_empty_false",
+						1,
+					)
+				},
+				needle: "Base.lean uses sorry",
+			},
+			{
+				name: "axiom declaration",
+				mutate: func(s string) string {
+					return strings.Replace(
+						s,
+						"namespace Nayutar.Esr.ProofBase\n",
+						"namespace Nayutar.Esr.ProofBase\naxiom fake_ax : True\n",
+						1,
+					)
+				},
+				needle: "Base.lean declares an axiom",
+			},
+			{
+				name: "missing Nayutar.Store import",
+				mutate: func(s string) string {
+					return strings.Replace(s, "import Nayutar.Store\n", "", 1)
+				},
+				needle: "must import Nayutar.Store",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				mutated := tc.mutate(src)
+				if mutated == src {
+					t.Fatal("fixture was not changed")
+				}
+				err := checkEsrStoreTxnCorrespondenceLemmas(mutated)
+				if err == nil || !strings.Contains(err.Error(), tc.needle) {
+					t.Fatalf("checkEsrStoreTxnCorrespondenceLemmas() = %v, want substring %q", err, tc.needle)
+				}
+			})
+		}
+	})
 }

@@ -12,6 +12,7 @@ import (
 
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/node"
+	"github.com/Kaikei-e/Nayutar/core/node/cgroup"
 	"github.com/Kaikei-e/Nayutar/core/node/cni"
 	ctrd "github.com/Kaikei-e/Nayutar/core/node/containerd"
 	"github.com/Kaikei-e/Nayutar/core/node/netns"
@@ -19,6 +20,7 @@ import (
 )
 
 type runtimeDeps struct {
+	checkCgroupV2 func() error
 	signalContext func(context.Context) (context.Context, context.CancelFunc)
 	buildAdapters func(node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error)
 	buildNetpol   func(node.NetpolConfig) (netpol.NftRunner, error)
@@ -29,6 +31,9 @@ type runtimeDeps struct {
 
 func defaultDeps() runtimeDeps {
 	return runtimeDeps{
+		checkCgroupV2: func() error {
+			return node.CheckCgroupV2(cgroup.OSProbe())
+		},
 		signalContext: func(parent context.Context) (context.Context, context.CancelFunc) {
 			return signal.NotifyContext(parent, syscall.SIGINT, syscall.SIGTERM)
 		},
@@ -69,6 +74,8 @@ func buildRealAdapters(cfg node.Config) (node.Runtime, node.NetnsManager, node.C
 		Address:     cfg.Containerd.Socket,
 		Namespace:   cfg.Containerd.Namespace,
 		Snapshotter: cfg.Containerd.Snapshotter,
+		Runtimes:    cfg.Runtimes,
+		CDISpecDirs: cfg.CDISpecDirs,
 	})
 	if err != nil {
 		return nil, nil, nil, nil, err
@@ -107,6 +114,16 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer, d run
 }
 
 func runFile(ctx context.Context, configPath string, stdout, stderr io.Writer, d runtimeDeps) (int, error) {
+	checkCgroupV2 := d.checkCgroupV2
+	if checkCgroupV2 == nil {
+		checkCgroupV2 = func() error {
+			return node.CheckCgroupV2(cgroup.OSProbe())
+		}
+	}
+	if err := checkCgroupV2(); err != nil {
+		return 1, err
+	}
+
 	disk := d.disk
 	if disk == nil {
 		disk = sim.OSDisk()
@@ -204,6 +221,15 @@ func runFile(ctx context.Context, configPath string, stdout, stderr io.Writer, d
 	st, runErr := runner.Run(sigCtx)
 	_, _ = fmt.Fprintf(stdout, "unit=%s phase=%s restarts=%d exited=%t exitCode=%d\n",
 		cfg.Unit.ID, st.Phase, st.RestartCount, st.HasExited, st.LastExitCode)
+	for i, c := range cfg.Unit.Containers {
+		exited := false
+		var code uint32
+		if i < len(st.Containers) {
+			exited = st.Containers[i].HasExited
+			code = st.Containers[i].LastExitCode
+		}
+		_, _ = fmt.Fprintf(stdout, "container=%s exited=%t exitCode=%d\n", c.Name, exited, code)
+	}
 
 	if runErr != nil || st.Failed {
 		if runErr == nil {

@@ -45,7 +45,7 @@ func init() {
 	compiledKindSchema = ks
 }
 
-// Schema returns the compiled embedded LKAL v0.2 schema for standalone PolicyBundle files.
+// Schema returns the compiled embedded LKAL v0.3 schema for standalone PolicyBundle files.
 func Schema() *schema.Schema {
 	return compiledBundleSchema
 }
@@ -94,10 +94,20 @@ func DecodeBundle(name string, src []byte) (PolicyBundle, error) {
 	return out, nil
 }
 
-// DecodeTenantPolicySpec decodes a validated networkpolicy spec record into a TenantPolicy,
-// taking the tenant's CIDRs from the caller because the kind does not carry them.
+// DecodeTenantPolicySpec completes defaults, validates against the compiled kind spec schema,
+// and decodes a networkpolicy spec record into a TenantPolicy, taking the tenant's CIDRs from
+// the caller because the kind does not carry them.
 func DecodeTenantPolicySpec(tenant string, spec lkal.Record, cidrs []Prefix) (TenantPolicy, error) {
-	tp, err := decodeTenantPolicyBody(tenant, spec)
+	wrapper := lkal.Record{Fields: []lkal.Field{{Key: "spec", Value: spec}}}
+	completed, err := compiledKindSchema.Schema().Complete(wrapper)
+	if err != nil {
+		return TenantPolicy{}, fmt.Errorf("complete spec: %w", err)
+	}
+	if err := compiledKindSchema.Schema().ValidateValue(completed); err != nil {
+		return TenantPolicy{}, fmt.Errorf("validate spec: %w", err)
+	}
+	completedSpec, _ := recordField(completed.(lkal.Record), "spec")
+	tp, err := decodeTenantPolicyBody(tenant, completedSpec)
 	if err != nil {
 		return TenantPolicy{}, err
 	}
@@ -189,21 +199,16 @@ func decodeRuleRecord(rec lkal.Record) (Rule, error) {
 		return Rule{}, fmt.Errorf("invalid protocol %q", proto)
 	}
 
-	peerTenant, hasPeerTenant := stringField(rec, "peerTenant")
-	peerCIDRStr, hasPeerCIDR := stringField(rec, "peerCIDR")
-	if hasPeerTenant == hasPeerCIDR {
-		return Rule{}, fmt.Errorf("rule must specify exactly one of peerTenant or peerCIDR")
-	}
-
 	r := Rule{
 		Order:     orderVal,
 		Direction: dir,
 		Protocol:  proto,
 	}
-	if hasPeerTenant {
+	if peerTenant, hasPeerTenant := stringField(rec, "peerTenant"); hasPeerTenant {
 		r.PeerKind = PeerKindTenant
 		r.PeerTenant = peerTenant
 	} else {
+		peerCIDRStr, _ := stringField(rec, "peerCIDR")
 		pfx, err := ParsePrefix(peerCIDRStr)
 		if err != nil {
 			return Rule{}, fmt.Errorf("peerCIDR: %w", err)

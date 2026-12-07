@@ -11,10 +11,11 @@ import (
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/controller"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/liveness"
+	"github.com/Kaikei-e/Nayutar/core/nodehealth"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
-	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
@@ -33,7 +34,7 @@ type gapHookBackend struct {
 	beforeDelete func(ctx context.Context, obj keyspace.Object, rev int64)
 }
 
-func (b *gapHookBackend) Apply(ctx context.Context, t string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+func (b *gapHookBackend) Apply(ctx context.Context, t string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 	if b.beforeApply != nil {
 		b.beforeApply(ctx, decl)
 	}
@@ -44,7 +45,7 @@ func (b *gapHookBackend) Apply(ctx context.Context, t string, p refs.Principal, 
 	return res, err
 }
 
-func (b *gapHookBackend) Prune(ctx context.Context, t string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+func (b *gapHookBackend) Prune(ctx context.Context, t string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 	if b.beforePrune != nil {
 		b.beforePrune(ctx, decl)
 	}
@@ -139,11 +140,11 @@ func setupGapEnv(t *testing.T, clk *sim.FakeClock) (context.Context, tenant.Stor
 	nReg := liveness.NewRegistryWithClock(root, clk)
 	base := controller.NewObjectsBackend(map[string]controller.TenantObjects{
 		"alpha": {Objects: objs, Store: view},
-	}, nReg)
+	}, nReg, nodehealth.NewRegistryWithClock(root, clk))
 	return ctx, view, objs, base
 }
 
-func createWorkloadAndUnit(t *testing.T, ctx context.Context, objs *resource.Objects, wlSpec work.WorkloadSpec, unitName string, unitTemplate work.ContainerTemplate) (lkal.Record, lkal.Record) {
+func createWorkloadAndUnit(t *testing.T, ctx context.Context, objs *resource.Objects, wlSpec work.WorkloadSpec, unitName string, unitTemplate work.UnitTemplate) (lkal.Record, lkal.Record) {
 	t.Helper()
 	wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "web"}
 	wlSpecRec, err := work.EncodeWorkloadSpec(wlSpec)
@@ -155,10 +156,12 @@ func createWorkloadAndUnit(t *testing.T, ctx context.Context, objs *resource.Obj
 		t.Fatalf("create workload: %v", err)
 	}
 	uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: unitName}
-	uSpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
-		Owner:    lkal.Ref{work.QualifiedWorkload, "web"},
-		Template: unitTemplate,
-	})
+	uSpecRec, err := work.EncodeUnitSpec(work.UnitSpecFromTemplate(
+		lkal.Ref{work.QualifiedWorkload, "web"},
+		unitTemplate,
+		nil,
+		nil,
+	))
 	if err != nil {
 		t.Fatalf("encode unit spec: %v", err)
 	}
@@ -179,17 +182,19 @@ func TestApplyAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 		clk := sim.NewFakeClock(sim.DefaultEpoch)
 		ctx, _, objs, base := setupGapEnv(t, clk)
 
-		v1 := work.ContainerTemplate{Image: "ghcr.io/example/web:v1"}
-		v2 := work.ContainerTemplate{Image: "ghcr.io/example/web:v2"}
-		v3 := work.ContainerTemplate{Image: "ghcr.io/example/web:v3"}
+		v1 := singleContainerTpl("ghcr.io/example/web:v1")
+		v2 := singleContainerTpl("ghcr.io/example/web:v2")
+		v3 := singleContainerTpl("ghcr.io/example/web:v3")
 		_, initialDoc := createWorkloadAndUnit(t, ctx, objs, work.WorkloadSpec{Replicas: 2, Template: v1}, "web-1", v1)
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-1"}
 
 		// Advance web-1 so initialDoc carries a stale revision, forcing RoC to hit a real CAS conflict and re-read.
-		v2Spec, err := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "web"},
-			Template: v2,
-		})
+		v2Spec, err := work.EncodeUnitSpec(work.UnitSpecFromTemplate(
+			lkal.Ref{work.QualifiedWorkload, "web"},
+			v2,
+			nil,
+			nil,
+		))
 		if err != nil {
 			t.Fatalf("encode v2 spec: %v", err)
 		}
@@ -199,10 +204,12 @@ func TestApplyAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 		}
 		bumpedRev := controller.EnvelopeRevision(bumped.Object)
 
-		v3Spec, err := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "web"},
-			Template: v3,
-		})
+		v3Spec, err := work.EncodeUnitSpec(work.UnitSpecFromTemplate(
+			lkal.Ref{work.QualifiedWorkload, "web"},
+			v3,
+			nil,
+			nil,
+		))
 		if err != nil {
 			t.Fatalf("encode v3 spec: %v", err)
 		}
@@ -281,8 +288,8 @@ func TestApplyAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 				if derr != nil {
 					t.Fatalf("decode converged unit: %v", derr)
 				}
-				if !controller.TemplateEquivalent(v3, uItem.Spec.Template) {
-					t.Fatalf("converged unit template = %+v, want %+v", uItem.Spec.Template, v3)
+				if !controller.TemplateEquivalent(v3, uItem.Spec.UnitTemplate()) {
+					t.Fatalf("converged unit template = %+v, want %+v", uItem.Spec.UnitTemplate(), v3)
 				}
 				return
 			default:
@@ -302,23 +309,35 @@ func TestPruneAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 		clk := sim.NewFakeClock(sim.DefaultEpoch)
 		ctx, view, objs, base := setupGapEnv(t, clk)
 
-		v1 := work.ContainerTemplate{
-			Image: "ghcr.io/example/web:v1",
-			Env:   map[string]string{"MODE": "init", "TMP": "1"},
+		v1 := work.UnitTemplate{
+			Containers: map[string]work.ContainerSpec{
+				"main": {
+					Order: 10,
+					Image: "ghcr.io/example/web:v1",
+					Env:   map[string]string{"MODE": "init", "TMP": "1"},
+				},
+			},
 		}
-		v2 := work.ContainerTemplate{
-			Image: "ghcr.io/example/web:v2",
-			Env:   map[string]string{"MODE": "wave1"},
+		v2 := work.UnitTemplate{
+			Containers: map[string]work.ContainerSpec{
+				"main": {
+					Order: 10,
+					Image: "ghcr.io/example/web:v2",
+					Env:   map[string]string{"MODE": "wave1"},
+				},
+			},
 		}
 		wlDoc, u0Doc := createWorkloadAndUnit(t, ctx, objs, work.WorkloadSpec{Replicas: 1, Template: v1}, "web-0", v1)
 		u0Obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}
 		u1Obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-1"}
 
 		// Create surplus web-1 to confirm CheckThenDelete still treats write-time ErrNotFound as success.
-		u1SpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "web"},
-			Template: v1,
-		})
+		u1SpecRec, err := work.EncodeUnitSpec(work.UnitSpecFromTemplate(
+			lkal.Ref{work.QualifiedWorkload, "web"},
+			v1,
+			nil,
+			nil,
+		))
 		if err != nil {
 			t.Fatalf("encode web-1 spec: %v", err)
 		}
@@ -507,8 +526,8 @@ func TestPruneAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 		if derr != nil {
 			t.Fatalf("decode recreated web-0: %v", derr)
 		}
-		if !controller.TemplateEquivalent(v2, u0Item.Spec.Template) {
-			t.Fatalf("recreated web-0 template = %+v, want %+v", u0Item.Spec.Template, v2)
+		if !controller.TemplateEquivalent(v2, u0Item.Spec.UnitTemplate()) {
+			t.Fatalf("recreated web-0 template = %+v, want %+v", u0Item.Spec.UnitTemplate(), v2)
 		}
 
 		cancel()

@@ -108,7 +108,7 @@ func (w *closedWatchStream) Err() error { return store.ErrCompacted }
 type conflictFirstSetReadyStore struct {
 	store.Store
 	node     string
-	rack     string
+	topology string
 	injected atomic.Bool
 }
 
@@ -118,7 +118,7 @@ func (c *conflictFirstSetReadyStore) Txn(ctx context.Context, cmps []store.Cmp, 
 		if _, _, err := c.Store.Txn(ctx, nil, []store.Op{{
 			Type:  store.OpPut,
 			Key:   "/sys/nodes/" + c.node,
-			Value: []byte(`{"$lkal":"0.1","evictable":false,"rack":"` + c.rack + `","since":100,"state":{"$enum":"pending"}}`),
+			Value: []byte(`{"$lkal":"0.1","evictable":false,"since":100,"state":{"$enum":"pending"},"topology":["` + c.topology + `"]}`),
 		}}); err != nil {
 			return false, 0, err
 		}
@@ -179,7 +179,7 @@ func TestAggregatorAndNodeLifecycle(t *testing.T) {
 
 		ctx := context.Background()
 		for _, id := range nodes {
-			if _, err := reg.Register(ctx, id, "r1", time.Now().UnixMilli()); err != nil {
+			if _, err := reg.Register(ctx, id, []string{"r1"}, time.Now().UnixMilli()); err != nil {
 				t.Fatalf("Register(%s): %v", id, err)
 			}
 		}
@@ -301,10 +301,10 @@ func TestAggregatorWatchReloadAndCASRetry(t *testing.T) {
 			reg := liveness.NewRegistry(raw)
 
 			ctx := context.Background()
-			if _, err := reg.Register(ctx, "n1", "r1", time.Now().UnixMilli()); err != nil {
+			if _, err := reg.Register(ctx, "n1", []string{"r1"}, time.Now().UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := reg.Register(ctx, "n2", "r1", time.Now().UnixMilli()); err != nil {
+			if _, err := reg.Register(ctx, "n2", []string{"r1"}, time.Now().UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
 
@@ -385,14 +385,14 @@ func TestAggregatorWatchReloadAndCASRetry(t *testing.T) {
 			clk := offsetClock{offset: time.Until(startWall)}
 
 			ctx := context.Background()
-			if _, err := reg.Register(ctx, "n1", "r1", clk.Now().UnixMilli()); err != nil {
+			if _, err := reg.Register(ctx, "n1", []string{"r1"}, clk.Now().UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
 
 			conflictStore := &conflictFirstSetReadyStore{
-				Store: raw,
-				node:  "n1",
-				rack:  "r1",
+				Store:    raw,
+				node:     "n1",
+				topology: "r1",
 			}
 
 			cfg := liveness.DefaultAggregatorEngineConfig("agg-a", aggs)
@@ -473,7 +473,7 @@ func TestAggregatorWatchReloadAndCASRetry(t *testing.T) {
 			reg := liveness.NewRegistry(st)
 
 			ctx := context.Background()
-			if _, err := reg.Register(ctx, "n1", "r1", time.Now().UnixMilli()); err != nil {
+			if _, err := reg.Register(ctx, "n1", []string{"r1"}, time.Now().UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
 			n2Key, err := (keyspace.Key{Family: keyspace.FamilyNode, Node: "n2"}).Encode()
@@ -536,7 +536,7 @@ func TestAggregatorWatchReloadAndCASRetry(t *testing.T) {
 				t.Fatalf("n1 = %+v, want StateReady despite corrupt n2", n1Rec)
 			}
 
-			validPending := []byte(`{"$lkal":"0.1","evictable":false,"rack":"r1","since":1000,"state":{"$enum":"pending"}}`)
+			validPending := []byte(`{"$lkal":"0.1","evictable":false,"since":1000,"state":{"$enum":"pending"},"topology":["r1"]}`)
 			if ok, _, err := st.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: n2Key, Value: validPending}}); err != nil || !ok {
 				t.Fatalf("repair n2 = (%v, %v)", ok, err)
 			}
@@ -630,7 +630,7 @@ func TestAggregatorStoreOutageRetries(t *testing.T) {
 			reg := liveness.NewRegistry(raw)
 
 			ctx := context.Background()
-			if _, err := reg.Register(ctx, "n1", "r1", time.Now().UnixMilli()); err != nil {
+			if _, err := reg.Register(ctx, "n1", []string{"r1"}, time.Now().UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
 
@@ -713,7 +713,7 @@ func TestAggregatorStoreOutageRetries(t *testing.T) {
 			reg := liveness.NewRegistry(raw)
 
 			ctx := context.Background()
-			if _, err := reg.Register(ctx, "n1", "r1", time.Now().UnixMilli()); err != nil {
+			if _, err := reg.Register(ctx, "n1", []string{"r1"}, time.Now().UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
 
@@ -767,7 +767,7 @@ func TestAggregatorStoreOutageRetries(t *testing.T) {
 
 			faulty.failAlways.Store(true)
 			faulty.breakWatch()
-			if _, err := reg.Register(ctx, "n2", "r1", time.Now().UnixMilli()); err != nil {
+			if _, err := reg.Register(ctx, "n2", []string{"r1"}, time.Now().UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
 
@@ -1003,7 +1003,7 @@ func TestAggregatorNonBlockingStore(t *testing.T) {
 			reg := liveness.NewRegistry(raw)
 
 			ctx := context.Background()
-			rec1, err := reg.Register(ctx, "n1", "r1", time.Now().UnixMilli())
+			rec1, err := reg.Register(ctx, "n1", []string{"r1"}, time.Now().UnixMilli())
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1098,7 +1098,7 @@ func TestAggregatorNonBlockingStore(t *testing.T) {
 				t.Fatalf("responses while store blocked: gotVote=%v gotPing=%v", gotVote, gotPing)
 			}
 
-			if _, err := reg.Register(ctx, "n2", "r1", time.Now().UnixMilli()); err != nil {
+			if _, err := reg.Register(ctx, "n2", []string{"r1"}, time.Now().UnixMilli()); err != nil {
 				t.Fatal(err)
 			}
 			if blockWatch {
@@ -1490,11 +1490,11 @@ func TestAggregatorOnError(t *testing.T) {
 		reg := liveness.NewRegistry(raw)
 
 		ctx := context.Background()
-		nWriteRec, err := reg.Register(ctx, "n-write", "r1", time.Now().UnixMilli())
+		nWriteRec, err := reg.Register(ctx, "n-write", []string{"r1"}, time.Now().UnixMilli())
 		if err != nil {
 			t.Fatal(err)
 		}
-		nEvictRec, err := reg.Register(ctx, "n-evict", "r1", time.Now().UnixMilli())
+		nEvictRec, err := reg.Register(ctx, "n-evict", []string{"r1"}, time.Now().UnixMilli())
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -1644,7 +1644,7 @@ func TestAggregatorRoundBase(t *testing.T) {
 			raw := memstore.New()
 			reg := liveness.NewRegistry(raw)
 			ctx := context.Background()
-			rec, err := reg.Register(ctx, "n1", "r1", t0.UnixMilli())
+			rec, err := reg.Register(ctx, "n1", []string{"r1"}, t0.UnixMilli())
 			if err != nil {
 				t.Fatal(err)
 			}

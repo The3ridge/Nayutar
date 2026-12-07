@@ -882,6 +882,7 @@ var productionEffectAdapters = map[string]exemption{
 	"core/drt/drt.go":                            {reason: "locates and spawns the Lean oracle process and reads its seed variables", keys: names("import:os/exec", "os.Getenv", "os.Getwd", "os.Stat", "os.UserHomeDir")},
 	"core/k8sdiff/k8sclient_k8sdiff.go":          {reason: "loads kubeconfig via kubectl/env and invokes kubectl exec against a live kind cluster", keys: names("import:os/exec", "os.Getenv", "os.ReadFile")},
 	"core/netpol/enforcer.go":                    {reason: "runs nft against the real kernel and checks the binary", keys: names("import:os/exec", "os.Stat", "path/filepath.EvalSymlinks", "syscall.Stat_t")},
+	"core/node/cgroup/cgroup_linux.go":           {reason: "queries the Linux cgroup mount filesystem magic via statfs", keys: names("import:golang.org/x/sys/unix")},
 	"core/node/cni/cni.go":                       {reason: "invokes real CNI plugin binaries and resolves their paths", keys: names("import:os/exec", "os.Stat", "path/filepath.EvalSymlinks")},
 	"core/node/containerd/adapter.go":            {reason: "the containerd client opens the real containerd unix socket", keys: names("import:github.com/containerd/containerd/v2/client")},
 	"core/node/netns/netns_linux.go":             {reason: "creates and pins real network namespaces", keys: names("import:golang.org/x/sys/unix", "os.Getpid", "os.Lstat", "os.MkdirAll", "os.OpenFile", "os.Remove", "os.Stat")},
@@ -917,7 +918,7 @@ var realTimeTestFiles = map[string]exemption{
 	"core/netpol/netpol_test.go":                   {reason: "exercises the nft enforcer against fake binaries and symlinks under t.TempDir", keys: names("os.Geteuid", "os.ReadFile", "os.Symlink", "os.WriteFile")},
 	"core/netpol/render_test.go":                   {reason: "exercises the nft enforcer against fake binaries under t.TempDir", keys: names("os.Geteuid", "os.WriteFile")},
 	"core/node/cni/cni_test.go":                    {reason: "exercises the CNI adapter against fake plugin binaries and symlinks under t.TempDir", keys: names("os.ReadFile", "os.Symlink", "os.WriteFile")},
-	"core/node/containerd/adapter_test.go":         {reason: "type-level checks of the containerd adapter; the client is never dialled", keys: names("import:github.com/containerd/containerd/v2/client")},
+	"core/node/containerd/adapter_test.go":         {reason: "type-level checks of the containerd adapter and CDI order contract test writing a fake CDI spec under t.TempDir; the client is never dialled", keys: names("import:github.com/containerd/containerd/v2/client", "os.WriteFile")},
 	"core/node/netns/netns_test.go":                {reason: "exercises the netns adapter against /proc and files under t.TempDir", keys: names("os.Getpid", "os.Stat", "os.Symlink", "os.WriteFile")},
 	"core/resource/objects_ownership_test.go":      {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
 	"core/resource/objects_patch_test.go":          {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
@@ -1424,6 +1425,7 @@ var controllerPureCoreFiles = []string{
 	"core/controller/reconciler.go",
 	"core/controller/workload.go",
 	"core/controller/placement.go",
+	"core/controller/rank.go",
 }
 
 var controllerPureCoreBannedImports = names(

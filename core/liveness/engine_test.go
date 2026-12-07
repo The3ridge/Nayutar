@@ -21,7 +21,8 @@ func TestEngineConfigValidation(t *testing.T) {
 	}
 	if cfg.Detector.Owners != detDefault.Owners ||
 		cfg.Detector.PeerProbers != detDefault.PeerProbers ||
-		cfg.Detector.RackProbers != detDefault.RackProbers ||
+		cfg.Detector.DomainProbers != detDefault.DomainProbers ||
+		cfg.Detector.FailureDomainDepth != detDefault.FailureDomainDepth ||
 		cfg.Detector.WitnessProbers != detDefault.WitnessProbers ||
 		cfg.Detector.MinFailedProbes != detDefault.MinFailedProbes ||
 		cfg.Detector.RoundTimeout != detDefault.RoundTimeout ||
@@ -120,7 +121,7 @@ func TestAggregatorEngineRoundBasePassthrough(t *testing.T) {
 			if err != nil {
 				t.Fatalf("NewAggregatorEngine: %v", err)
 			}
-			eng.Observed(0, liveness.Record{Node: "n1", State: detector.StateReady, Rack: "r1", ModRev: 1})
+			eng.Observed(0, liveness.Record{Node: "n1", State: detector.StateReady, Topology: []string{"r1"}, ModRev: 1})
 			msgs, _ := eng.Tick(10_000)
 			var gotRound uint64
 			for _, m := range msgs {
@@ -180,7 +181,7 @@ func TestAggregatorEngineMappings(t *testing.T) {
 			t.Fatal("failed to find test nodes")
 		}
 
-		eng.Observed(0, liveness.Record{Node: otherNode, State: detector.StatePending, Rack: "r1", ModRev: 1})
+		eng.Observed(0, liveness.Record{Node: otherNode, State: detector.StatePending, Topology: []string{"r1"}, ModRev: 1})
 		if msgs := eng.Handle(0, liveness.Message{
 			Kind: liveness.MsgHeartbeat,
 			From: liveness.Addr{ID: otherNode, Node: true},
@@ -190,8 +191,8 @@ func TestAggregatorEngineMappings(t *testing.T) {
 			t.Fatalf("non-owner heartbeat msgs = %+v, want nil", msgs)
 		}
 
-		eng.Observed(0, liveness.Record{Node: earlyNotReady, State: detector.StateNotReady, Since: 0, Rack: "r1", ModRev: 5})
-		eng.Observed(0, liveness.Record{Node: ownedNode, State: detector.StatePending, Since: 0, Rack: "r1", ModRev: 9})
+		eng.Observed(0, liveness.Record{Node: earlyNotReady, State: detector.StateNotReady, Since: 0, Topology: []string{"r1"}, ModRev: 5})
+		eng.Observed(0, liveness.Record{Node: ownedNode, State: detector.StatePending, Since: 0, Topology: []string{"r1"}, ModRev: 9})
 
 		// Send 3 heartbeats for ownedNode; 3rd buffers ProposeReady.
 		for i := range 3 {
@@ -243,7 +244,7 @@ func TestAggregatorEngineMappings(t *testing.T) {
 		cfg := liveness.DefaultAggregatorEngineConfig("agg-a", aggs)
 		cfg.Detector.Owners = 3
 		cfg.Detector.PeerProbers = 1
-		cfg.Detector.RackProbers = 1
+		cfg.Detector.DomainProbers = 1
 		cfg.Detector.WitnessProbers = 1
 		cfg.Detector.RoundTimeout = 500
 		cfg.PingTimeout = 400
@@ -266,12 +267,12 @@ func TestAggregatorEngineMappings(t *testing.T) {
 			t.Fatalf("unknown kind = %+v, want nil", msgs)
 		}
 
-		// Observe suspected targets n1, n2 (rack r1), healthy rack-mate n3 (rack r1),
-		// and healthy cross-rack witness w1 (rack r2).
-		eng.Observed(0, liveness.Record{Node: "n1", State: detector.StateReady, Rack: "r1", ModRev: 10})
-		eng.Observed(0, liveness.Record{Node: "n2", State: detector.StateReady, Rack: "r1", ModRev: 11})
-		eng.Observed(0, liveness.Record{Node: "n3", State: detector.StateReady, Rack: "r1", ModRev: 12})
-		eng.Observed(0, liveness.Record{Node: "w1", State: detector.StateReady, Rack: "r2", ModRev: 13})
+		// Observe suspected targets n1, n2 (domain ["r1"]), healthy domain-mate n3 (["r1"]),
+		// and healthy cross-domain witness w1 (["r2"]).
+		eng.Observed(0, liveness.Record{Node: "n1", State: detector.StateReady, Topology: []string{"r1"}, ModRev: 10})
+		eng.Observed(0, liveness.Record{Node: "n2", State: detector.StateReady, Topology: []string{"r1"}, ModRev: 11})
+		eng.Observed(0, liveness.Record{Node: "n3", State: detector.StateReady, Topology: []string{"r1"}, ModRev: 12})
+		eng.Observed(0, liveness.Record{Node: "w1", State: detector.StateReady, Topology: []string{"r2"}, ModRev: 13})
 
 		// Bootstrapped node without heartbeat -> Suspect: false, Alive: false.
 		voteBoot := eng.Handle(100, liveness.Message{
@@ -548,7 +549,7 @@ func TestAggregatorEngineMappings(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, n := range []string{"n1", "n2", "n3"} {
-			eng.Observed(0, liveness.Record{Node: n, State: detector.StateReady, Rack: "r1", ModRev: 1})
+			eng.Observed(0, liveness.Record{Node: n, State: detector.StateReady, Topology: []string{"r1"}, ModRev: 1})
 		}
 		if eng.Suspended() {
 			t.Fatal("Suspended() initially true")
@@ -745,16 +746,16 @@ func TestEndToEndEngineLoop(t *testing.T) {
 		}
 		records := make(map[string]liveness.Record, len(nodeIDs))
 		for _, id := range nodeIDs {
-			rack := "r1"
+			topo := []string{"r1"}
 			if id == "n4" {
-				rack = "r2"
+				topo = []string{"r2"}
 			}
 			rec := liveness.Record{
-				Node:   id,
-				State:  detector.StatePending,
-				Since:  1700000000000,
-				Rack:   rack,
-				ModRev: 1,
+				Node:     id,
+				State:    detector.StatePending,
+				Since:    1700000000000,
+				Topology: topo,
+				ModRev:   1,
 			}
 			records[id] = rec
 			for _, eng := range aggs {

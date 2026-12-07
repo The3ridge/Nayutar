@@ -632,12 +632,17 @@ theorem open_placement_spec_machine_closed_proof (cfg : ClusterConfig) (n : Nat)
 
 /-! ### Spec Realizability -/
 
+private theorem defaultTemplate_valid : validUnitTemplate defaultTemplate = true := by decide
+private theorem defaultTemplate_keys_valid : validSpecMapKeys defaultTemplate [] = true := by decide
+
 theorem spec_is_realizable_proof (cfg : ClusterConfig) :
     ∃ tr : Trace ClusterState, Spec cfg tr := by
   let s0 := initState cfg
   let tr : Trace ClusterState := fun _ => s0
   have hInit : Init cfg s0 := by
-    refine ⟨⟨rfl, rfl, Nat.le_succ 1, Nat.le_refl 2, ⟨Nat.zero_le _, rfl, rfl⟩,
+    have hTpl : validUnitTemplate defaultTemplate = true := defaultTemplate_valid
+    have hKeys : validSpecMapKeys defaultTemplate [] = true := defaultTemplate_keys_valid
+    refine ⟨⟨rfl, rfl, Nat.le_succ 1, Nat.le_refl 2, ⟨Nat.zero_le _, hTpl, hKeys⟩,
       trivial, fun _ hu => by cases hu⟩,
       ⟨(fun _ hm => by cases hm), trivial⟩,
       rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
@@ -669,7 +674,8 @@ theorem spec_is_realizable_proof (cfg : ClusterConfig) :
       rw [hSnap, hSnapU]
       have hLab : isLabel s0.tenant = true := cfg.validTenant
       have hSub : isSubdomain (currentStoreSnap s0).workload.name = true := cfg.validName
-      have hTpl : validTemplate (currentStoreSnap s0).workload.spec.template = true := rfl
+      have hTpl : validUnitTemplate (currentStoreSnap s0).workload.spec.template = true :=
+        defaultTemplate_valid
       simp only [hLab, hSub, hTpl, Bool.not_true, Bool.false_eq_true, ite_false]
       have hOwnNil : collectOwnedUnits (currentStoreSnap s0).workload.name (currentStoreSnap s0).units = [] := rfl
       have hUNil : wlUnitActs s0.tenant (currentStoreSnap s0).workload [] = [] := rfl
@@ -832,12 +838,16 @@ private theorem unitName_zero_isSubdomain {name : String}
 /-! ### Explicit 16-Step Cross-Controller Stale-Cache CAS-Retry Witness -/
 
 private def wNode : NodeCandidate :=
-  { name := "node-a", state := .ready, evictable := false }
+  { name := "node-a", state := .ready, evictable := false, cordoned := false }
 
 private def wNodes : List NodeCandidate := [wNode]
 
-private def wOldTemplate : ContainerTemplate :=
-  { defaultTemplate with image := "registry.local/app:v0" }
+private def wOldTemplate : UnitTemplate :=
+  { defaultTemplate with
+    containers := [("main", { defaultContainerSpec with image := "registry.local/app:v0" })] }
+
+private theorem wOldTemplate_valid : validUnitTemplate wOldTemplate = true := by decide
+private theorem wOldTemplate_keys_valid : validSpecMapKeys wOldTemplate [] = true := by decide
 
 private def wDesiredSpec : WorkloadSpec :=
   { replicas := 1, template := defaultTemplate, refs := [] }
@@ -858,7 +868,7 @@ private def wWlObj (cfg : ClusterConfig) : ObjRef :=
   { group := groupWork, kind := kindWorkload, name := cfg.workloadName }
 
 private def wDesUnitSpec (cfg : ClusterConfig) : UnitSpec :=
-  { owner := wOwner cfg, template := defaultTemplate, refs := [], placement := none }
+  unitSpecFromTemplate (wOwner cfg) defaultTemplate [] none
 
 private def wLeafPaths (cfg : ClusterConfig) : List (List String) :=
   desiredUnitLeafPaths (wDesUnitSpec cfg)
@@ -902,7 +912,7 @@ private def wU2 (cfg : ClusterConfig) : UnitItem := {
   name := wUName cfg
   generation := 1
   revision := 2
-  spec := { owner := wOwner cfg, template := wOldTemplate, refs := [], placement := none }
+  spec := unitSpecFromTemplate (wOwner cfg) wOldTemplate [] none
   status := { phase := .pending, conditions := [] }
   hasStatus := false
 }
@@ -914,7 +924,7 @@ private def wU4 (cfg : ClusterConfig) : UnitItem :=
   { wU3 cfg with
     generation := 2
     revision := 4
-    spec := { (wU3 cfg).spec with owner := wOwner cfg, template := defaultTemplate, refs := [] }
+    spec := unitSpecFromTemplate (wOwner cfg) defaultTemplate [] (some wPlacement)
   }
 
 private def wU6 (cfg : ClusterConfig) : UnitItem :=
@@ -1176,22 +1186,23 @@ private theorem wUName_isSubdomain (cfg : ClusterConfig) : isSubdomain (wUName c
 private theorem wUnitOwned_old_false (cfg : ClusterConfig) :
     unitOwnedSpecMatches (wDesUnitSpec cfg) (wU2 cfg).spec = false := by
   unfold unitOwnedSpecMatches
-  have hTpl : templateEquivalent defaultTemplate wOldTemplate = false := rfl
-  simp only [wDesUnitSpec, wU2, hTpl, Bool.and_false]
+  have hTpl : templateEquivalent defaultTemplate wOldTemplate = false := by decide
+  simp only [wDesUnitSpec, wU2, unitSpecFromTemplate, UnitSpec.unitTemplate, hTpl, Bool.and_false]
 
 private theorem wUnitOwned_u3_false (cfg : ClusterConfig) :
     unitOwnedSpecMatches (wDesUnitSpec cfg) (wU3 cfg).spec = false := by
   unfold unitOwnedSpecMatches
-  have hTpl : templateEquivalent defaultTemplate wOldTemplate = false := rfl
-  simp only [wDesUnitSpec, wU3, wU2, hTpl, Bool.and_false]
+  have hTpl : templateEquivalent defaultTemplate wOldTemplate = false := by decide
+  simp only [wDesUnitSpec, wU3, wU2, unitSpecFromTemplate, UnitSpec.unitTemplate, hTpl, Bool.and_false]
 
 private theorem wUnitOwned_u6_true (cfg : ClusterConfig) :
     unitOwnedSpecMatches (wDesUnitSpec cfg) (wU6 cfg).spec = true := by
   unfold unitOwnedSpecMatches
   have hOwn : (wOwner cfg == wOwner cfg) = true := beq_self_eq_true _
   have hRef : refMapEqual [] [] = true := rfl
-  have hTpl : templateEquivalent defaultTemplate defaultTemplate = true := rfl
-  simp only [wDesUnitSpec, wU6, wU4, wU3, wU2, hOwn, hRef, hTpl, Bool.and_self]
+  have hTpl : templateEquivalent defaultTemplate defaultTemplate = true := by decide
+  simp only [wDesUnitSpec, wU6, wU4, wU3, wU2, unitSpecFromTemplate, UnitSpec.unitTemplate,
+    hOwn, hRef, hTpl, Bool.and_self]
 
 private theorem wWlUnitAction_u6 (cfg : ClusterConfig) :
     wlUnitAction cfg.tenant (wWl5 cfg).name (wDesUnitSpec cfg) (wLeafPaths cfg) [wU6 cfg] 0 = none := by
@@ -1214,11 +1225,11 @@ private theorem wWl5_uActs_nil (cfg : ClusterConfig) :
     wlUnitActs cfg.tenant (wWl5 cfg) [wU6 cfg] = [] := by
   have hR1 : List.range (wWl5 cfg).spec.replicas = [0] := rfl
   have hAct : wlUnitAction cfg.tenant (wWl5 cfg).name
-      { owner := [qualifiedWorkload, (wWl5 cfg).name], template := (wWl5 cfg).spec.template,
-        refs := (wWl5 cfg).spec.refs, placement := none }
+      (unitSpecFromTemplate [qualifiedWorkload, (wWl5 cfg).name] (wWl5 cfg).spec.template
+        (wWl5 cfg).spec.refs none)
       (desiredUnitLeafPaths
-        { owner := [qualifiedWorkload, (wWl5 cfg).name], template := (wWl5 cfg).spec.template,
-          refs := (wWl5 cfg).spec.refs, placement := none })
+        (unitSpecFromTemplate [qualifiedWorkload, (wWl5 cfg).name] (wWl5 cfg).spec.template
+          (wWl5 cfg).spec.refs none))
       [wU6 cfg] 0 = none := wWlUnitAction_u6 cfg
   simp only [wlUnitActs, hR1, List.filterMap, hAct]
 
@@ -1239,8 +1250,8 @@ private theorem wWl5_sActs_nil (cfg : ClusterConfig) :
     have hFind : findUnit [wU6 cfg] (unitName (wWl5 cfg).name 0) = some (wU6 cfg) :=
       wFindUnit_singleton (wU6 cfg)
     have hMat : unitOwnedSpecMatches
-        { owner := [qualifiedWorkload, (wWl5 cfg).name], template := (wWl5 cfg).spec.template,
-          refs := (wWl5 cfg).spec.refs, placement := none } (wU6 cfg).spec = true :=
+        (unitSpecFromTemplate [qualifiedWorkload, (wWl5 cfg).name] (wWl5 cfg).spec.template
+          (wWl5 cfg).spec.refs none) (wU6 cfg).spec = true :=
       wUnitOwned_u6_true cfg
     have hPh : ((wU6 cfg).status.phase == UnitPhase.running) = false := rfl
     simp only [wlReadyCount, hR1, List.filter, hFind, hMat, hPh, Bool.and_false, List.length_nil]
@@ -1257,7 +1268,7 @@ private theorem wReconcileWorkload_old (cfg : ClusterConfig) :
   unfold reconcileWorkload
   have hLab : isLabel cfg.tenant = true := cfg.validTenant
   have hSub : isSubdomain (wWl2 cfg).name = true := cfg.validName
-  have hTpl : validTemplate (wWl2 cfg).spec.template = true := rfl
+  have hTpl : validUnitTemplate (wWl2 cfg).spec.template = true := defaultTemplate_valid
   simp only [hLab, hSub, hTpl, Bool.not_true, Bool.false_eq_true, ite_false]
   have hOwn : collectOwnedUnits (wWl2 cfg).name [wU2 cfg] = [wU2 cfg] :=
     wCollectOwned_singleton cfg (wU2 cfg) rfl
@@ -1265,11 +1276,11 @@ private theorem wReconcileWorkload_old (cfg : ClusterConfig) :
   have hUActs : wlUnitActs cfg.tenant (wWl2 cfg) [wU2 cfg] = [wActWlApply cfg 2] := by
     have hR1 : List.range (wWl2 cfg).spec.replicas = [0] := rfl
     have hAct : wlUnitAction cfg.tenant (wWl2 cfg).name
-        { owner := [qualifiedWorkload, (wWl2 cfg).name], template := (wWl2 cfg).spec.template,
-          refs := (wWl2 cfg).spec.refs, placement := none }
+        (unitSpecFromTemplate [qualifiedWorkload, (wWl2 cfg).name] (wWl2 cfg).spec.template
+          (wWl2 cfg).spec.refs none)
         (desiredUnitLeafPaths
-          { owner := [qualifiedWorkload, (wWl2 cfg).name], template := (wWl2 cfg).spec.template,
-            refs := (wWl2 cfg).spec.refs, placement := none })
+          (unitSpecFromTemplate [qualifiedWorkload, (wWl2 cfg).name] (wWl2 cfg).spec.template
+            (wWl2 cfg).spec.refs none))
         [wU2 cfg] 0 = some (wActWlApply cfg 2) := wWlUnitAction_u2 cfg
     simp only [wlUnitActs, hR1, List.filterMap, hAct]
   have hDActs : wlDeleteActs cfg.tenant (wWl2 cfg) [wU2 cfg] = [] := by
@@ -1286,8 +1297,8 @@ private theorem wReconcileWorkload_old (cfg : ClusterConfig) :
       have hFind : findUnit [wU2 cfg] (unitName (wWl2 cfg).name 0) = some (wU2 cfg) :=
         wFindUnit_singleton (wU2 cfg)
       have hMat : unitOwnedSpecMatches
-          { owner := [qualifiedWorkload, (wWl2 cfg).name], template := (wWl2 cfg).spec.template,
-            refs := (wWl2 cfg).spec.refs, placement := none } (wU2 cfg).spec = false :=
+          (unitSpecFromTemplate [qualifiedWorkload, (wWl2 cfg).name] (wWl2 cfg).spec.template
+            (wWl2 cfg).spec.refs none) (wU2 cfg).spec = false :=
         wUnitOwned_old_false cfg
       simp only [wlReadyCount, hR1, List.filter, hFind, hMat, Bool.false_and, List.length_nil]
     have hDes : wlDesiredStatus (wWl2 cfg) [wU2 cfg] true = wStatusReconciling := by
@@ -1306,7 +1317,7 @@ private theorem wReconcileWorkload_done (cfg : ClusterConfig) :
   unfold reconcileWorkload
   have hLab : isLabel cfg.tenant = true := cfg.validTenant
   have hSub : isSubdomain (wWl5 cfg).name = true := cfg.validName
-  have hTpl : validTemplate (wWl5 cfg).spec.template = true := rfl
+  have hTpl : validUnitTemplate (wWl5 cfg).spec.template = true := defaultTemplate_valid
   simp only [hLab, hSub, hTpl, Bool.not_true, Bool.false_eq_true, ite_false]
   have hOwn : collectOwnedUnits (wWl5 cfg).name [wU6 cfg] = [wU6 cfg] :=
     wCollectOwned_singleton cfg (wU6 cfg) rfl
@@ -1597,24 +1608,25 @@ private theorem wStoreWellFormed_mk (cfg : ClusterConfig) (s : ClusterState) (u 
     (hURevHi : u.revision ≤ s.rev)
     (hUOwn : u.spec.owner = wOwner cfg)
     (hUTpl : validUnitOwnedSpec u.spec)
-    (hUName : u.name = wUName cfg) :
+    (hUName : u.name = wUName cfg)
+    (hUPl : validPlacementLeafPaths u.spec.placement = true := by rfl) :
     StoreWellFormed cfg s := by
   unfold StoreWellFormed StoreSnapWellFormed currentStoreSnap
   dsimp only
   refine ⟨hTen, hWlName, hWlRevLo, hWlRevHi, ?_, ?_, ?_⟩
   · rw [hWlSpec]
-    exact ⟨by decide, rfl, rfl⟩
+    exact ⟨by decide, by decide, by decide⟩
   · rw [hUnits]
     exact ⟨rfl, trivial⟩
   · intro x hx
     rw [hUnits, List.mem_singleton] at hx
     subst hx
-    exact ⟨hURevLo, hURevHi, hUOwn, hUTpl, by rw [hUName]; exact wUName_isSubdomain cfg⟩
+    exact ⟨hURevLo, hURevHi, hUOwn, hUTpl, hUPl, by rw [hUName]; exact wUName_isSubdomain cfg⟩
 
 private theorem wTrace_desiredStable (cfg : ClusterConfig) (k : Nat) :
     workloadDesiredStable cfg (wDesired cfg) (wTrace cfg k) := by
-  have hOldOk : validUnitOwnedSpec (wU2 cfg).spec := ⟨rfl, rfl⟩
-  have hNewOk : validUnitOwnedSpec (wU4 cfg).spec := ⟨rfl, rfl⟩
+  have hOldOk : validUnitOwnedSpec (wU2 cfg).spec := ⟨wOldTemplate_valid, wOldTemplate_keys_valid⟩
+  have hNewOk : validUnitOwnedSpec (wU4 cfg).spec := ⟨defaultTemplate_valid, defaultTemplate_keys_valid⟩
   have h12 : 1 ≤ 2 := by decide
   have h22 : 2 ≤ 2 := by decide
   have h23 : 2 ≤ 3 := by decide

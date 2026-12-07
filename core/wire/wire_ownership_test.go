@@ -12,44 +12,44 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
-	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
 	"github.com/Kaikei-e/Nayutar/core/wire"
 )
 
-func ownershipAuthAndResolver() (func(*http.Request) (refs.Principal, error), resource.ScopeResolver) {
-	authFn := func(r *http.Request) (refs.Principal, error) {
+func ownershipAuthAndResolver() (func(*http.Request) (identity.Principal, error), resource.ScopeResolver) {
+	authFn := func(r *http.Request) (identity.Principal, error) {
 		switch r.Header.Get("X-Test-Actor") {
 		case "alice":
-			return refs.Principal{Type: "User", ID: "alice"}, nil
+			return identity.Principal{Type: "User", ID: "alice"}, nil
 		case "bob":
-			return refs.Principal{Type: "User", ID: "bob"}, nil
+			return identity.Principal{Type: "User", ID: "bob"}, nil
 		case "hpa":
-			return refs.Principal{Type: "ServiceAccount", ID: "hpa"}, nil
+			return identity.Principal{Type: "ServiceAccount", ID: "hpa"}, nil
 		case "readonly":
-			return refs.Principal{Type: "User", ID: "readonly"}, nil
+			return identity.Principal{Type: "User", ID: "readonly"}, nil
 		default:
-			return refs.Principal{}, errors.New("missing actor")
+			return identity.Principal{}, errors.New("missing actor")
 		}
 	}
-	resolver := func(p refs.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+	resolver := func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 		switch p {
-		case refs.Principal{Type: "User", ID: "alice"}:
+		case identity.Principal{Type: "User", ID: "alice"}:
 			return "User:alice", ownership.RootScope(ownership.PermAll), nil
-		case refs.Principal{Type: "User", ID: "bob"}:
+		case identity.Principal{Type: "User", ID: "bob"}:
 			return "User:bob", ownership.RootScope(ownership.PermAll), nil
-		case refs.Principal{Type: "ServiceAccount", ID: "hpa"}:
+		case identity.Principal{Type: "ServiceAccount", ID: "hpa"}:
 			r, err := ownership.NewExactRule(ownership.Path{"spec", "replicas"}, ownership.PermSet|ownership.PermDelete|ownership.PermOwn)
 			if err != nil {
 				return "", ownership.Scope{}, err
 			}
 			return "ServiceAccount:hpa", ownership.MustNewScope(r), nil
-		case refs.Principal{Type: "User", ID: "readonly"}:
+		case identity.Principal{Type: "User", ID: "readonly"}:
 			return "User:readonly", ownership.Scope{}, nil
 		default:
 			return "", ownership.Scope{}, errors.New("denied")
@@ -436,10 +436,10 @@ func TestWireOwnershipSanitizesK401K502AndRejectsCorruptOwn(t *testing.T) {
 		// 1. Raw ScopeResolver callback error must never leak in 403 K401 response body or diagnostics.
 		rawSecretErr := "secret-db-dsn=postgres://internal-host/prod"
 		envLeak := startTestEnv(t, envOpts{
-			authFn: func(_ *http.Request) (refs.Principal, error) {
-				return refs.Principal{Type: "User", ID: "alice"}, nil
+			authFn: func(_ *http.Request) (identity.Principal, error) {
+				return identity.Principal{Type: "User", ID: "alice"}, nil
 			},
-			scopeResolver: func(_ refs.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+			scopeResolver: func(_ identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 				return "", ownership.Scope{}, errors.New(rawSecretErr)
 			},
 		})

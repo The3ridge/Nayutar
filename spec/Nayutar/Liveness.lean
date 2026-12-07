@@ -125,7 +125,7 @@ inductive NodeState where
 structure Record where
   state : NodeState
   since : Nat
-  rack : String
+  topology : List String
   evictable : Bool
   modRev : Nat
   deriving Repr, DecidableEq
@@ -135,7 +135,8 @@ structure Config where
   self : String
   owners : Nat
   peerProbers : Nat
-  rackProbers : Nat
+  domainProbers : Nat
+  failureDomainDepth : Nat
   witnessProbers : Nat
   minFailedProbes : Nat
   roundTimeout : Nat
@@ -289,21 +290,28 @@ def peerProbers (cfg : Config) (node : String) : List String :=
 def rotate (cands : List String) (node : String) : List String :=
   cands.filter (fun m => decide (node < m)) ++ cands.filter (fun m => decide (m < node))
 
-/-- Ready nodes in the same rack as `node` that this detector does not itself suspect, rotated past
-`node` and truncated to `rackProbers`. -/
-def rackProbers (cfg : Config) (s : State) (node : String) (now : Nat) : List String :=
+/-- Failure-domain prefix derived from a node's topology path; depth 0 uses the full path. -/
+def failureDomain (depth : Nat) (path : List String) : List String :=
+  if depth == 0 then path else path.take depth
+
+/-- Ready nodes in the same failure domain as `node` that this detector does not itself suspect,
+rotated past `node` and truncated to `domainProbers`. -/
+def domainProbers (cfg : Config) (s : State) (node : String) (now : Nat) : List String :=
   match assocLookup node s.known with
   | none => []
   | some rec =>
     let candidates :=
       (s.known.filter fun p =>
-        p.1 != node && p.2.rack == rec.rack && p.2.state == .ready &&
+        p.1 != node &&
+        failureDomain cfg.failureDomainDepth p.2.topology ==
+          failureDomain cfg.failureDomainDepth rec.topology &&
+        p.2.state == .ready &&
         match assocLookup p.1 s.tracks with
         | some tr => !tr.window.suspect cfg.phi now
         | none => true).map (fun p => p.1)
-    (rotate candidates node).take cfg.rackProbers
+    (rotate candidates node).take cfg.domainProbers
 
-/-- Ready nodes in other racks, skipping those this detector tracks and has not heard from or
+/-- Ready nodes in other failure domains, skipping those this detector tracks and has not heard from or
 suspects, rotated past `node` and truncated to `witnessProbers`. A node this detector does not track
 is a candidate. -/
 def witnessProbers (cfg : Config) (s : State) (node : String) (now : Nat) : List String :=
@@ -312,16 +320,18 @@ def witnessProbers (cfg : Config) (s : State) (node : String) (now : Nat) : List
   | some rec =>
     let candidates :=
       (s.known.filter fun p =>
-        p.1 != node && p.2.state == .ready && p.2.rack != rec.rack &&
+        p.1 != node && p.2.state == .ready &&
+        failureDomain cfg.failureDomainDepth p.2.topology !=
+          failureDomain cfg.failureDomainDepth rec.topology &&
         match assocLookup p.1 s.tracks with
         | some tr => tr.heard && !tr.window.suspect cfg.phi now
         | none => true).map (fun p => p.1)
     (rotate candidates node).take cfg.witnessProbers
 
-/-- Combined list of peer, rack, and witness probers for `node`. -/
+/-- Combined list of peer, failure-domain, and witness probers for `node`. -/
 def probers (cfg : Config) (s : State) (node : String) (now : Nat) : List Prober :=
   (peerProbers cfg node).map (fun id => ({ id := id, isNode := false } : Prober)) ++
-    (rackProbers cfg s node now).map (fun id => ({ id := id, isNode := true } : Prober)) ++
+    (domainProbers cfg s node now).map (fun id => ({ id := id, isNode := true } : Prober)) ++
     (witnessProbers cfg s node now).map (fun id => ({ id := id, isNode := true } : Prober))
 
 /-- Exponential round backoff delay capped at `maxRoundBackoff`. -/

@@ -1,9 +1,9 @@
 @lkal "0.1"
 
-lkal-schema = "0.2"
-id = "nayutar:node/config/0.1"
-version = "0.1.0"
-doc = "Schema for lk-node containerd, CNI, and single-container unit configuration."
+lkal-schema = "0.3"
+id = "nayutar:node/config/0.3"
+version = "0.3.0"
+doc = "Schema for lk-node containerd, CNI, runtime allowlist, CDI, and multi-container unit configuration."
 
 def "cni-range" {
   type = .record
@@ -117,6 +117,18 @@ def "cni" {
   }
 }
 
+def "cdi" {
+  type = .record
+  field "specDirs" {
+    type = .list
+    min-items = 1
+    items {
+      type = .string
+      min-length = 1
+    }
+  }
+}
+
 def "netpol" {
   type = .record
   field "policyFile" {
@@ -131,20 +143,11 @@ def "netpol" {
   }
 }
 
-def "unit" {
+def "container-spec" {
   type = .record
-  field "id" {
-    type = .string
+  field "order" {
+    type = .int
     required = true
-    min-length = 1
-    max-length = 63
-    pattern = "[a-z0-9]([a-z0-9._-]*[a-z0-9])?"
-  }
-  field "tenant" {
-    type = .string
-    min-length = 1
-    max-length = 63
-    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
   }
   field "image" {
     type = .string
@@ -181,6 +184,52 @@ def "unit" {
     type = .string
     min-length = 1
   }
+  field "cdiDevices" {
+    type = .list
+    unique = true
+    items {
+      type = .string
+      min-length = 1
+      max-length = 253
+    }
+  }
+}
+
+def "unit" {
+  type = .record
+  field "id" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9._-]*[a-z0-9])?"
+  }
+  field "tenant" {
+    type = .string
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+  }
+  field "runtimeClass" {
+    type = .string
+    default = "runc"
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+  }
+  field "containers" {
+    type = .map
+    required = true
+    min-entries = 1
+    max-entries = 32
+    unique-by = ["order"]
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    value { use = &def/container-spec }
+  }
   field "restart" {
     type = .enum
     default = .onFailure
@@ -210,6 +259,25 @@ def "unit" {
     min = 0
     max = 86400000
   }
+  non-decreasing "backoff" = ["backoffBaseMs", "backoffMaxMs"]
+}
+
+def "device-catalog-entry" {
+  type = .record
+  field "class" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+  }
+  field "cdiName" {
+    type = .string
+    required = true
+    min-length = 5
+    max-length = 253
+    pattern = "[A-Za-z]([A-Za-z0-9._-]*[A-Za-z0-9])?/[A-Za-z]([A-Za-z0-9._-]*[A-Za-z0-9])?=[A-Za-z0-9]([A-Za-z0-9._:-]*[A-Za-z0-9])?"
+  }
 }
 
 root {
@@ -221,9 +289,37 @@ root {
     required = true
     use = &def/cni
   }
+  field "runtimes" {
+    type = .map
+    min-entries = 1
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    value {
+      type = .string
+      min-length = 1
+      max-length = 128
+      pattern = "[a-z0-9]([a-z0-9._-]*[a-z0-9])?"
+    }
+  }
+  field "cdi" { use = &def/cdi }
   field "unit" {
     required = true
     use = &def/unit
   }
   field "netpol" { use = &def/netpol }
+  field "deviceCatalog" {
+    type = .map
+    min-entries = 1
+    max-entries = 256
+    unique-by = ["cdiName"]
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    value { use = &def/device-catalog-entry }
+  }
 }

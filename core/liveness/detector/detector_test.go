@@ -14,6 +14,12 @@ func fixedRanked(table map[string][]string) func(string) []string {
 func TestConfigValidateAndNew(t *testing.T) {
 	ranked := fixedRanked(nil)
 	valid := DefaultConfig("a", ranked)
+	if valid.DomainProbers != 2 {
+		t.Fatalf("DefaultConfig.DomainProbers = %d, want 2", valid.DomainProbers)
+	}
+	if valid.FailureDomainDepth != 0 {
+		t.Fatalf("DefaultConfig.FailureDomainDepth = %d, want 0", valid.FailureDomainDepth)
+	}
 	if valid.WitnessProbers != 3 {
 		t.Fatalf("DefaultConfig.WitnessProbers = %d, want 3", valid.WitnessProbers)
 	}
@@ -35,8 +41,11 @@ func TestConfigValidateAndNew(t *testing.T) {
 		{"owners 1", func(c *Config) { c.Owners = 1 }, false},
 		{"peer probers -1", func(c *Config) { c.PeerProbers = -1 }, true},
 		{"peer probers 0", func(c *Config) { c.PeerProbers = 0 }, false},
-		{"rack probers -1", func(c *Config) { c.RackProbers = -1 }, true},
-		{"rack probers 0", func(c *Config) { c.RackProbers = 0 }, false},
+		{"domain probers -1", func(c *Config) { c.DomainProbers = -1 }, true},
+		{"domain probers 0", func(c *Config) { c.DomainProbers = 0 }, false},
+		{"failure domain depth -1", func(c *Config) { c.FailureDomainDepth = -1 }, true},
+		{"failure domain depth 0", func(c *Config) { c.FailureDomainDepth = 0 }, false},
+		{"failure domain depth 2", func(c *Config) { c.FailureDomainDepth = 2 }, false},
 		{"witness probers -1", func(c *Config) { c.WitnessProbers = -1 }, true},
 		{"witness probers 0", func(c *Config) { c.WitnessProbers = 0 }, false},
 		{"min failed probes 0", func(c *Config) { c.MinFailedProbes = 0 }, true},
@@ -379,7 +388,7 @@ func TestExplicitFailuresAndRoundConfirmation(t *testing.T) {
 			"n1": {"a", "b", "c", "d"},
 		}))
 		cfg.PeerProbers = 1 // only d
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.MinFailedProbes = 2
 		core, _ := New(cfg)
 		core.Observed(0, "n1", Record{State: StateReady, ModRev: 12})
@@ -520,7 +529,7 @@ func TestWitnessProbersSelfSuspicionAndHonestVotes(t *testing.T) {
 	}))
 	cfg.Owners = 1
 	cfg.PeerProbers = 1
-	cfg.RackProbers = 1
+	cfg.DomainProbers = 1
 	cfg.WitnessProbers = 2
 	cfg.MinFailedProbes = 2
 	cfg.SelfSuspectPercent = 40
@@ -529,26 +538,26 @@ func TestWitnessProbersSelfSuspicionAndHonestVotes(t *testing.T) {
 	cfg.EvictionRetryInterval = 5000
 	core, _ := New(cfg)
 
-	// Target rack "rA": n1, n2, n3, n4 (n4 is same-rack Ready mate), plus NotReady nr1 on "rA".
-	core.Observed(0, "n1", Record{State: StateReady, Rack: "rA", ModRev: 1})
-	core.Observed(0, "n2", Record{State: StateReady, Rack: "rA", ModRev: 1})
-	core.Observed(4000, "n3", Record{State: StateReady, Rack: "rA", ModRev: 1})
-	core.Observed(4000, "n4", Record{State: StateReady, Rack: "rA", ModRev: 1})
-	core.Observed(0, "nr1", Record{State: StateNotReady, Rack: "rA", ModRev: 1})
+	// Target domain ["r-a"]: n1, n2, n3, n4 (n4 is same-domain Ready mate), plus NotReady nr1 on ["r-a"].
+	core.Observed(0, "n1", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 1})
+	core.Observed(0, "n2", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 1})
+	core.Observed(4000, "n3", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 1})
+	core.Observed(4000, "n4", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 1})
+	core.Observed(0, "nr1", Record{State: StateNotReady, Topology: []string{"r-a"}, ModRev: 1})
 
-	// Other-rack witness candidates on "rB":
+	// Other-domain witness candidates on ["r-b"]:
 	// w1: heard & not suspect, Ready, name "w1" > "n1" -> eligible
 	// w2: NOT heard (bootstrapped only) -> ineligible
 	// w3: heard & not suspect, Ready -> eligible
 	// w4: heard & not suspect, NotReady -> ineligible
-	core.Observed(4000, "w1", Record{State: StateReady, Rack: "rB", ModRev: 1})
+	core.Observed(4000, "w1", Record{State: StateReady, Topology: []string{"r-b"}, ModRev: 1})
 	core.Heartbeat(5000, "w1")
-	core.Observed(4000, "w2", Record{State: StateReady, Rack: "rB", ModRev: 1})
-	core.Observed(4000, "w3", Record{State: StateReady, Rack: "rB", ModRev: 1})
+	core.Observed(4000, "w2", Record{State: StateReady, Topology: []string{"r-b"}, ModRev: 1})
+	core.Observed(4000, "w3", Record{State: StateReady, Topology: []string{"r-b"}, ModRev: 1})
 	core.Heartbeat(5000, "w3")
-	core.Observed(4000, "w4", Record{State: StateReady, Rack: "rB", ModRev: 1})
+	core.Observed(4000, "w4", Record{State: StateReady, Topology: []string{"r-b"}, ModRev: 1})
 	core.Heartbeat(5000, "w4")
-	core.Observed(5000, "w4", Record{State: StateNotReady, Rack: "rB", ModRev: 2})
+	core.Observed(5000, "w4", Record{State: StateNotReady, Topology: []string{"r-b"}, ModRev: 2})
 
 	// Keep n3, n4, w1, w3 alive; only n1 and n2 become suspect at 5404 (2 < minNodes 3 -> NOT suspended).
 	acts := core.Tick(5404)
@@ -679,12 +688,12 @@ func TestProberSelectionAndConfirmationRules(t *testing.T) {
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 2 // d, e
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 2
 		cfg.MinFailedProbes = 1
 		core, _ := New(cfg)
-		core.Observed(0, "n1", Record{State: StateReady, Rack: "rA", ModRev: 7})
-		core.Observed(4000, "w1", Record{State: StateReady, Rack: "rB", ModRev: 1})
+		core.Observed(0, "n1", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 7})
+		core.Observed(4000, "w1", Record{State: StateReady, Topology: []string{"r-b"}, ModRev: 1})
 		core.Heartbeat(5000, "w1")
 
 		acts := core.Tick(5404)
@@ -707,12 +716,12 @@ func TestProberSelectionAndConfirmationRules(t *testing.T) {
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 1
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 1
 		cfg.MinFailedProbes = 2
 		core, _ := New(cfg)
-		core.Observed(0, "n1", Record{State: StateReady, Rack: "rA", ModRev: 9})
-		core.Observed(4000, "w1", Record{State: StateReady, Rack: "rB", ModRev: 1})
+		core.Observed(0, "n1", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 9})
+		core.Observed(4000, "w1", Record{State: StateReady, Topology: []string{"r-b"}, ModRev: 1})
 		core.Heartbeat(5000, "w1")
 
 		core.Tick(5404)
@@ -732,7 +741,7 @@ func TestProberSelectionAndConfirmationRules(t *testing.T) {
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 2 // b, c
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 0
 		cfg.MinFailedProbes = 2
 		cfg.SelfSuspectPercent = 50
@@ -786,7 +795,7 @@ func TestProberSelectionAndConfirmationRules(t *testing.T) {
 		}
 	})
 
-	t.Run("rack probers skip tracked-and-suspected rack-mates and keep untracked ones", func(t *testing.T) {
+	t.Run("domain probers skip tracked-and-suspected domain-mates and keep untracked ones", func(t *testing.T) {
 		cfg := DefaultConfig("a", fixedRanked(map[string][]string{
 			"n1":          {"a"},
 			"r_ok":        {"a"},
@@ -795,14 +804,14 @@ func TestProberSelectionAndConfirmationRules(t *testing.T) {
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 0
-		cfg.RackProbers = 3
+		cfg.DomainProbers = 3
 		cfg.WitnessProbers = 0
 		core, _ := New(cfg)
 
-		core.Observed(0, "n1", Record{State: StateReady, Rack: "rA", ModRev: 1})
-		core.Observed(0, "r_sus", Record{State: StateReady, Rack: "rA", ModRev: 1})
-		core.Observed(4000, "r_ok", Record{State: StateReady, Rack: "rA", ModRev: 1})
-		core.Observed(0, "r_untracked", Record{State: StateReady, Rack: "rA", ModRev: 1})
+		core.Observed(0, "n1", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 1})
+		core.Observed(0, "r_sus", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 1})
+		core.Observed(4000, "r_ok", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 1})
+		core.Observed(0, "r_untracked", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 1})
 
 		acts := core.Tick(5404)
 		var n1Probes []Action
@@ -832,7 +841,7 @@ func TestWitnessRotationAndEvictionRetryInterval(t *testing.T) {
 	}))
 	cfg.Owners = 1
 	cfg.PeerProbers = 0
-	cfg.RackProbers = 0
+	cfg.DomainProbers = 0
 	cfg.WitnessProbers = 2
 	cfg.SelfSuspectPercent = 1
 	cfg.SelfSuspectMinNodes = 1
@@ -844,9 +853,9 @@ func TestWitnessRotationAndEvictionRetryInterval(t *testing.T) {
 	// Witnesses in rack "r2", sorted: "a1", "b1", "n1", "z1". Target "m" is between "b1" and "n1",
 	// so rotate(["a1","b1","n1","z1"], "m") = ["n1","z1","a1","b1"], taking ["n1","z1"].
 	for _, w := range []string{"a1", "b1", "n1", "z1"} {
-		core.Observed(4000, w, Record{State: StateReady, Rack: "r2", ModRev: 1})
+		core.Observed(4000, w, Record{State: StateReady, Topology: []string{"r2"}, ModRev: 1})
 	}
-	core.Observed(4000, "m", Record{State: StateReady, Rack: "r1", ModRev: 1})
+	core.Observed(4000, "m", Record{State: StateReady, Topology: []string{"r1"}, ModRev: 1})
 	for _, w := range []string{"a1", "b1", "n1", "z1"} {
 		core.Heartbeat(5000, w)
 	}
@@ -907,7 +916,7 @@ func TestFailThenOKFromSameProberEndsRound(t *testing.T) {
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 1
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 0
 		cfg.RetryInterval = 1000
 		cfg.MaxRoundBackoff = 10000
@@ -934,14 +943,14 @@ func TestFailThenOKFromSameProberEndsRound(t *testing.T) {
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 0
-		cfg.RackProbers = 1
+		cfg.DomainProbers = 1
 		cfg.WitnessProbers = 0
 		cfg.RetryInterval = 1000
 		cfg.MaxRoundBackoff = 10000
 		core, _ := New(cfg)
 
-		core.Observed(0, "n1", Record{State: StateReady, Rack: "r1", ModRev: 1})
-		core.Observed(4000, "n2", Record{State: StateReady, Rack: "r1", ModRev: 1})
+		core.Observed(0, "n1", Record{State: StateReady, Topology: []string{"r1"}, ModRev: 1})
+		core.Observed(4000, "n2", Record{State: StateReady, Topology: []string{"r1"}, ModRev: 1})
 		core.Tick(5404)
 		core.ProbeResult(5500, "n2", true, "n1", 1, false)
 		core.ProbeResult(5501, "n2", true, "n1", 1, true)
@@ -960,13 +969,13 @@ func TestProbeResultMatchesProberKindAndDeduplicatesFailures(t *testing.T) {
 	}))
 	cfg.Owners = 1
 	cfg.PeerProbers = 1
-	cfg.RackProbers = 1
+	cfg.DomainProbers = 1
 	cfg.WitnessProbers = 0
 	cfg.MinFailedProbes = 1
 	core, _ := New(cfg)
 
-	core.Observed(0, "n1", Record{State: StateReady, Rack: "r1", ModRev: 1})
-	core.Observed(4000, "n2", Record{State: StateReady, Rack: "r1", ModRev: 1})
+	core.Observed(0, "n1", Record{State: StateReady, Topology: []string{"r1"}, ModRev: 1})
+	core.Observed(4000, "n2", Record{State: StateReady, Topology: []string{"r1"}, ModRev: 1})
 	core.Tick(5404)
 
 	// Matching id with wrong fromNode must be ignored for both ok and failure results.
@@ -987,7 +996,7 @@ func TestSuspectThenAliveFromSameVoterEndsRound(t *testing.T) {
 		}))
 		cfg.Owners = 3
 		cfg.PeerProbers = 1
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 0
 		cfg.MinFailedProbes = 1
 		cfg.RetryInterval = 1000
@@ -1014,7 +1023,7 @@ func TestSuspectThenAliveFromSameVoterEndsRound(t *testing.T) {
 		}))
 		cfg.Owners = 5 // quorum = 3 (self + 2)
 		cfg.PeerProbers = 1
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 0
 		cfg.MinFailedProbes = 1
 		core, _ := New(cfg)
@@ -1038,7 +1047,7 @@ func TestAllSuspectedTriggersSelfSuspicionOnlyWithTwoOrMoreReadyNodes(t *testing
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 1
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 0
 		cfg.MinFailedProbes = 1
 		cfg.SelfSuspectMinNodes = 3
@@ -1066,7 +1075,7 @@ func TestAllSuspectedTriggersSelfSuspicionOnlyWithTwoOrMoreReadyNodes(t *testing
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 1
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 0
 		cfg.MinFailedProbes = 1
 		cfg.SelfSuspectMinNodes = 2
@@ -1093,7 +1102,7 @@ func TestHeartbeatResetsNextRoundAtAfterBackoff(t *testing.T) {
 	}))
 	cfg.Owners = 1
 	cfg.PeerProbers = 1
-	cfg.RackProbers = 0
+	cfg.DomainProbers = 0
 	cfg.WitnessProbers = 0
 	cfg.RetryInterval = 5000
 	cfg.MaxRoundBackoff = 100000
@@ -1233,7 +1242,7 @@ func TestRoundBaseStartsIDsAndIgnoresOtherBase(t *testing.T) {
 	}))
 	cfg.Owners = 3
 	cfg.PeerProbers = 1
-	cfg.RackProbers = 0
+	cfg.DomainProbers = 0
 	cfg.WitnessProbers = 0
 	cfg.MinFailedProbes = 1
 	cfg.RetryInterval = 1000
@@ -1275,7 +1284,7 @@ func TestBackoffExponentAndCapReach16(t *testing.T) {
 	}))
 	cfg.Owners = 1
 	cfg.PeerProbers = 1
-	cfg.RackProbers = 0
+	cfg.DomainProbers = 0
 	cfg.WitnessProbers = 0
 	cfg.RetryInterval = 10
 	cfg.MaxRoundBackoff = 3_600_000
@@ -1304,7 +1313,7 @@ func TestObservedStateChangeSameModRevClearsRound(t *testing.T) {
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 1
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 0
 		cfg.MinFailedProbes = 1
 		core, _ := New(cfg)
@@ -1330,7 +1339,7 @@ func TestDoubtedRoundRefusesAggregatorConfirmationAfterSelfSuspicionClears(t *te
 		}))
 		cfg.Owners = 3
 		cfg.PeerProbers = 2
-		cfg.RackProbers = 2
+		cfg.DomainProbers = 2
 		cfg.WitnessProbers = 3
 		cfg.MinFailedProbes = 2
 		cfg.RoundTimeout = 1000
@@ -1338,8 +1347,8 @@ func TestDoubtedRoundRefusesAggregatorConfirmationAfterSelfSuspicionClears(t *te
 		cfg.SelfSuspectPercent = 30
 		core, _ := New(cfg)
 
-		core.Observed(0, "nA", Record{State: StateReady, Rack: "rA", ModRev: 1})
-		core.Observed(0, "nB", Record{State: StateReady, Rack: "rB", ModRev: 1})
+		core.Observed(0, "nA", Record{State: StateReady, Topology: []string{"r-a"}, ModRev: 1})
+		core.Observed(0, "nB", Record{State: StateReady, Topology: []string{"r-b"}, ModRev: 1})
 
 		acts := core.Tick(5404)
 		if !core.Suspended() {
@@ -1382,7 +1391,7 @@ func TestDoubtedRoundRefusesAggregatorConfirmationAfterSelfSuspicionClears(t *te
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 2
-		cfg.RackProbers = 2
+		cfg.DomainProbers = 2
 		cfg.WitnessProbers = 3
 		cfg.MinFailedProbes = 2
 		cfg.RoundTimeout = 5000
@@ -1390,9 +1399,9 @@ func TestDoubtedRoundRefusesAggregatorConfirmationAfterSelfSuspicionClears(t *te
 		cfg.SelfSuspectPercent = 50
 		core, _ := New(cfg)
 
-		core.Observed(0, "n1", Record{State: StateReady, Rack: "r1", ModRev: 1})
-		core.Observed(3000, "n2", Record{State: StateReady, Rack: "r2", ModRev: 1})
-		core.Observed(3000, "n3", Record{State: StateReady, Rack: "r3", ModRev: 1})
+		core.Observed(0, "n1", Record{State: StateReady, Topology: []string{"r1"}, ModRev: 1})
+		core.Observed(3000, "n2", Record{State: StateReady, Topology: []string{"r2"}, ModRev: 1})
+		core.Observed(3000, "n3", Record{State: StateReady, Topology: []string{"r3"}, ModRev: 1})
 
 		core.Tick(5404)
 		if core.Suspended() {
@@ -1436,7 +1445,7 @@ func TestDoubtedRoundRefusesAggregatorConfirmationAfterSelfSuspicionClears(t *te
 		}))
 		cfg.Owners = 1
 		cfg.PeerProbers = 1
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 0
 		cfg.MinFailedProbes = 1
 		cfg.RoundTimeout = 1000
@@ -1474,15 +1483,15 @@ func TestUntrackedWitnessProbers(t *testing.T) {
 		cfg := DefaultConfig("a", ranked)
 		cfg.Owners = 3
 		cfg.PeerProbers = 2
-		cfg.RackProbers = 2
+		cfg.DomainProbers = 2
 		cfg.WitnessProbers = 3
 		cfg.MinFailedProbes = 2
 		core, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		core.Observed(0, "nodeA", Record{State: StateReady, Rack: "r1", ModRev: 1})
-		core.Observed(0, "nodeB", Record{State: StateReady, Rack: "r2", ModRev: 1})
+		core.Observed(0, "nodeA", Record{State: StateReady, Topology: []string{"r1"}, ModRev: 1})
+		core.Observed(0, "nodeB", Record{State: StateReady, Topology: []string{"r2"}, ModRev: 1})
 		return core
 	}
 
@@ -1547,17 +1556,17 @@ func TestUntrackedWitnessProbers(t *testing.T) {
 		cfg := DefaultConfig("a", ranked)
 		cfg.Owners = 3
 		cfg.PeerProbers = 0
-		cfg.RackProbers = 0
+		cfg.DomainProbers = 0
 		cfg.WitnessProbers = 5
 		core, err := New(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
-		core.Observed(0, "nodeA", Record{State: StateReady, Rack: "r1", ModRev: 1})
-		core.Observed(0, "nodeB", Record{State: StateReady, Rack: "r2", ModRev: 1})
-		core.Observed(0, "pending", Record{State: StatePending, Rack: "r2", ModRev: 1})
-		core.Observed(0, "dead", Record{State: StateNotReady, Rack: "r2", ModRev: 1})
-		core.Observed(4000, "tracked", Record{State: StateReady, Rack: "r2", ModRev: 1})
+		core.Observed(0, "nodeA", Record{State: StateReady, Topology: []string{"r1"}, ModRev: 1})
+		core.Observed(0, "nodeB", Record{State: StateReady, Topology: []string{"r2"}, ModRev: 1})
+		core.Observed(0, "pending", Record{State: StatePending, Topology: []string{"r2"}, ModRev: 1})
+		core.Observed(0, "dead", Record{State: StateNotReady, Topology: []string{"r2"}, ModRev: 1})
+		core.Observed(4000, "tracked", Record{State: StateReady, Topology: []string{"r2"}, ModRev: 1})
 
 		acts := core.Tick(5404)
 		var probes []Action
@@ -1588,6 +1597,112 @@ func TestUntrackedWitnessProbers(t *testing.T) {
 		}
 		if !slices.Equal(probes, want) {
 			t.Fatalf("suspected tracked + non-Ready untracked: probes = %+v, want %+v", probes, want)
+		}
+	})
+}
+
+func TestFailureDomainDepthAndHeterogeneousPaths(t *testing.T) {
+	ranked := fixedRanked(map[string][]string{
+		"a-target":        {"a"},
+		"b-same-nv":       {"b"},
+		"c-other-nv":      {"b"},
+		"d-cpu-same-rack": {"b"},
+		"e-other-zone":    {"b"},
+		"f-shallow-zone":  {"b"},
+	})
+
+	seedNodes := func(core *Core) {
+		targetTopo := []string{"zone-a", "rack-1", "nvlink-0"}
+		core.Observed(0, "a-target", Record{State: StateReady, Topology: targetTopo, ModRev: 1})
+		// Mutating caller slice after Observed must not affect stored topology.
+		targetTopo[0] = "mutated"
+
+		core.Observed(0, "b-same-nv", Record{State: StateReady, Topology: []string{"zone-a", "rack-1", "nvlink-0"}, ModRev: 1})
+		core.Observed(0, "c-other-nv", Record{State: StateReady, Topology: []string{"zone-a", "rack-1", "nvlink-1"}, ModRev: 1})
+		core.Observed(0, "d-cpu-same-rack", Record{State: StateReady, Topology: []string{"zone-a", "rack-1"}, ModRev: 1})
+		core.Observed(0, "e-other-zone", Record{State: StateReady, Topology: []string{"zone-b", "rack-1", "nvlink-0"}, ModRev: 1})
+		core.Observed(0, "f-shallow-zone", Record{State: StateReady, Topology: []string{"zone-a"}, ModRev: 1})
+	}
+
+	t.Run("depth 0 uses full path", func(t *testing.T) {
+		cfg := DefaultConfig("a", ranked)
+		cfg.Owners = 1
+		cfg.PeerProbers = 0
+		cfg.DomainProbers = 10
+		cfg.FailureDomainDepth = 0
+		cfg.WitnessProbers = 0
+		core, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedNodes(core)
+
+		acts := core.Tick(5404)
+		wantDomain := []Action{
+			{Kind: ActProbeRequest, To: "b-same-nv", ToNode: true, Node: "a-target", Round: 1},
+		}
+		if !slices.Equal(acts, wantDomain) {
+			t.Fatalf("depth 0 domain probers = %+v, want %+v", acts, wantDomain)
+		}
+
+		cfg.DomainProbers = 0
+		cfg.WitnessProbers = 10
+		coreW, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedNodes(coreW)
+
+		actsW := coreW.Tick(5404)
+		wantWitness := []Action{
+			{Kind: ActProbeRequest, To: "c-other-nv", ToNode: true, Node: "a-target", Round: 1},
+			{Kind: ActProbeRequest, To: "d-cpu-same-rack", ToNode: true, Node: "a-target", Round: 1},
+			{Kind: ActProbeRequest, To: "e-other-zone", ToNode: true, Node: "a-target", Round: 1},
+			{Kind: ActProbeRequest, To: "f-shallow-zone", ToNode: true, Node: "a-target", Round: 1},
+		}
+		if !slices.Equal(actsW, wantWitness) {
+			t.Fatalf("depth 0 witness probers = %+v, want %+v", actsW, wantWitness)
+		}
+	})
+
+	t.Run("depth 2 groups rack across nvlink and cpu depths while distinguishing other zone and shallow path", func(t *testing.T) {
+		cfg := DefaultConfig("a", ranked)
+		cfg.Owners = 1
+		cfg.PeerProbers = 0
+		cfg.DomainProbers = 10
+		cfg.FailureDomainDepth = 2
+		cfg.WitnessProbers = 0
+		core, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedNodes(core)
+
+		acts := core.Tick(5404)
+		wantDomain := []Action{
+			{Kind: ActProbeRequest, To: "b-same-nv", ToNode: true, Node: "a-target", Round: 1},
+			{Kind: ActProbeRequest, To: "c-other-nv", ToNode: true, Node: "a-target", Round: 1},
+			{Kind: ActProbeRequest, To: "d-cpu-same-rack", ToNode: true, Node: "a-target", Round: 1},
+		}
+		if !slices.Equal(acts, wantDomain) {
+			t.Fatalf("depth 2 domain probers = %+v, want %+v", acts, wantDomain)
+		}
+
+		cfg.DomainProbers = 0
+		cfg.WitnessProbers = 10
+		coreW, err := New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		seedNodes(coreW)
+
+		actsW := coreW.Tick(5404)
+		wantWitness := []Action{
+			{Kind: ActProbeRequest, To: "e-other-zone", ToNode: true, Node: "a-target", Round: 1},
+			{Kind: ActProbeRequest, To: "f-shallow-zone", ToNode: true, Node: "a-target", Round: 1},
+		}
+		if !slices.Equal(actsW, wantWitness) {
+			t.Fatalf("depth 2 witness probers = %+v, want %+v", actsW, wantWitness)
 		}
 	})
 }

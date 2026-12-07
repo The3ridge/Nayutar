@@ -1,6 +1,6 @@
 @lkal "0.1"
 
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 id = "nayutar:core/ownership/0.1"
 version = "0.1.0"
 doc = "Compact leaf-path ownership trie schema."
@@ -24,8 +24,10 @@ def "node" {
   }
   field "c" {
     type = .map
+    min-entries = 1
     value { use = &def/node }
   }
+  at-least-one "content" = ["s", "c"]
 }
 
 root {

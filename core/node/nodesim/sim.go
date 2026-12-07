@@ -30,25 +30,35 @@ type TaskScript struct {
 
 // Faults configures deterministic failure injection for World.
 type Faults struct {
-	FailCreateNetns       bool
-	FailAddCNIStep        int  // < 0 disables
-	LeakIPBeforeStep1Fail bool // allocates IPAM lease before step 1 fails to test rollback DEL
-	FailEnsureImage       bool
-	FailCreateContainer   bool
-	FailStartTask         bool
-	FailDeleteTask        bool
-	FailDeleteContainer   bool
-	FailDelCNIStep        int // < 0 disables
-	FailRemoveNetns       bool
-	VanishNetnsAfterStart bool // simulates externally disappeared netns before teardown
-	TaskBehavior          func(attempt int, spec node.ContainerSpec) TaskScript
+	FailCreateNetns          bool
+	FailAddCNIStep           int  // < 0 disables
+	LeakIPBeforeStep1Fail    bool // allocates IPAM lease before step 1 fails to test rollback DEL
+	FailEnsureImage          bool
+	FailEnsureImageIndex     int // < 0 disables
+	FailCreateContainer      bool
+	FailCreateContainerIndex int // < 0 disables
+	FailStartTask            bool
+	FailStartTaskIndex       int // < 0 disables
+	FailDeleteTask           bool
+	FailDeleteTaskIndex      int // < 0 disables
+	FailDeleteContainer      bool
+	FailDeleteContainerIndex int // < 0 disables
+	FailDelCNIStep           int // < 0 disables
+	FailRemoveNetns          bool
+	VanishNetnsAfterStart    bool // simulates externally disappeared netns before teardown
+	TaskBehavior             func(attempt int, spec node.ContainerSpec) TaskScript
 }
 
 // DefaultFaults returns a Faults value with no failures enabled.
 func DefaultFaults() Faults {
 	return Faults{
-		FailAddCNIStep: -1,
-		FailDelCNIStep: -1,
+		FailAddCNIStep:           -1,
+		FailEnsureImageIndex:     -1,
+		FailCreateContainerIndex: -1,
+		FailStartTaskIndex:       -1,
+		FailDeleteTaskIndex:      -1,
+		FailDeleteContainerIndex: -1,
+		FailDelCNIStep:           -1,
 	}
 }
 
@@ -71,24 +81,31 @@ type simTask struct {
 // World implements node.NetnsManager, node.CNIRunner, and node.Runtime in memory
 // while checking strict setup/teardown ordering invariants and leak absence.
 type World struct {
+	// Runtimes is the allowed runtimeClass -> shim mapping enforced by CreateContainer.
+	Runtimes map[string]string
+
 	mu       sync.Mutex
 	clock    node.Clock
 	start    time.Time
 	cniCount int
 	faults   Faults
 
-	netns         map[string]string
-	netnsVanished map[string]bool
-	cniSteps      map[string]map[int]bool
-	ipamLeases    map[string]string
-	images        map[string]bool
-	containers    map[string]node.ContainerSpec
-	tasks         map[string]*simTask
-	startAttempts int
-	nextIP        int
-	ops           []OpRecord
-	violations    []string
-	activeWaiters sync.WaitGroup
+	netns             map[string]string
+	netnsVanished     map[string]bool
+	cniSteps          map[string]map[int]bool
+	ipamLeases        map[string]string
+	images            map[string]bool
+	containers        map[string]node.ContainerSpec
+	containerUnit     map[string]string
+	containerIndex    map[string]int
+	containerAttempts map[string]int
+	tasks             map[string]*simTask
+	taskUnit          map[string]string
+	ensureImageCalls  int
+	nextIP            int
+	ops               []OpRecord
+	violations        []string
+	activeWaiters     sync.WaitGroup
 }
 
 // NewWorld constructs an in-memory simulated environment with cniCount plugins and fault rules.
@@ -97,18 +114,25 @@ func NewWorld(clk node.Clock, cniCount int, faults Faults) *World {
 		clk = node.RealClock()
 	}
 	return &World{
-		clock:         clk,
-		start:         clk.Now(),
-		cniCount:      cniCount,
-		faults:        faults,
-		netns:         make(map[string]string),
-		netnsVanished: make(map[string]bool),
-		cniSteps:      make(map[string]map[int]bool),
-		ipamLeases:    make(map[string]string),
-		images:        make(map[string]bool),
-		containers:    make(map[string]node.ContainerSpec),
-		tasks:         make(map[string]*simTask),
-		nextIP:        2,
+		Runtimes: map[string]string{
+			node.DefaultRuntimeClass: node.DefaultRuntimeShim,
+		},
+		clock:             clk,
+		start:             clk.Now(),
+		cniCount:          cniCount,
+		faults:            faults,
+		netns:             make(map[string]string),
+		netnsVanished:     make(map[string]bool),
+		cniSteps:          make(map[string]map[int]bool),
+		ipamLeases:        make(map[string]string),
+		images:            make(map[string]bool),
+		containers:        make(map[string]node.ContainerSpec),
+		containerUnit:     make(map[string]string),
+		containerIndex:    make(map[string]int),
+		containerAttempts: make(map[string]int),
+		tasks:             make(map[string]*simTask),
+		taskUnit:          make(map[string]string),
+		nextIP:            2,
 	}
 }
 
@@ -127,6 +151,26 @@ func (w *World) recordLocked(op, detail string, ok bool) {
 
 func (w *World) violateLocked(msg string) {
 	w.violations = append(w.violations, msg)
+}
+
+func (w *World) unitContainerCountLocked(unitID string) int {
+	n := 0
+	for cid := range w.containers {
+		if w.containerUnit[cid] == unitID {
+			n++
+		}
+	}
+	return n
+}
+
+func (w *World) unitTaskCountLocked(unitID string) int {
+	n := 0
+	for cid := range w.tasks {
+		if w.taskUnit[cid] == unitID {
+			n++
+		}
+	}
+	return n
 }
 
 // Ops returns a snapshot copy of all recorded adapter operations.
@@ -194,8 +238,14 @@ func (w *World) AssertClean() error {
 	if len(w.containers) > 0 {
 		problems = append(problems, fmt.Sprintf("leaked containers: %d", len(w.containers)))
 	}
+	if len(w.containerUnit) > 0 {
+		problems = append(problems, fmt.Sprintf("leaked containerUnit entries: %d", len(w.containerUnit)))
+	}
 	if len(w.tasks) > 0 {
 		problems = append(problems, fmt.Sprintf("leaked tasks: %d", len(w.tasks)))
+	}
+	if len(w.taskUnit) > 0 {
+		problems = append(problems, fmt.Sprintf("leaked taskUnit entries: %d", len(w.taskUnit)))
 	}
 	if len(problems) > 0 {
 		return errors.New("nodesim invariant failure: " + strings.Join(problems, "; "))
@@ -227,11 +277,11 @@ func (w *World) Create(ctx context.Context, name string) (string, error) {
 func (w *World) Remove(_ context.Context, name string) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if _, ok := w.containers[name]; ok {
-		w.violateLocked("remove_netns while container still exists: " + name)
+	if n := w.unitContainerCountLocked(name); n > 0 {
+		w.violateLocked(fmt.Sprintf("remove_netns while %d containers still exist for unit %s", n, name))
 	}
-	if _, ok := w.tasks[name]; ok {
-		w.violateLocked("remove_netns while task still exists: " + name)
+	if n := w.unitTaskCountLocked(name); n > 0 {
+		w.violateLocked(fmt.Sprintf("remove_netns while %d tasks still exist for unit %s", n, name))
 	}
 	if len(w.cniSteps[name]) > 0 {
 		w.violateLocked(fmt.Sprintf("remove_netns while CNI steps still active for %s: %v", name, w.cniSteps[name]))
@@ -255,31 +305,31 @@ func (w *World) Count() int {
 }
 
 // Add implements node.CNIRunner.
-func (w *World) Add(ctx context.Context, step int, containerID, netnsPath string, prevResult []byte) ([]byte, error) {
+func (w *World) Add(ctx context.Context, step int, unitID, netnsPath string, prevResult []byte) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.netns[containerID] != netnsPath {
-		w.violateLocked(fmt.Sprintf("cni_add(%d) without matching netns for %s", step, containerID))
+	if w.netns[unitID] != netnsPath {
+		w.violateLocked(fmt.Sprintf("cni_add(%d) without matching netns for %s", step, unitID))
 	}
-	steps := w.cniSteps[containerID]
+	steps := w.cniSteps[unitID]
 	if steps == nil {
 		steps = make(map[int]bool)
-		w.cniSteps[containerID] = steps
+		w.cniSteps[unitID] = steps
 	}
 	for i := range step {
 		if !steps[i] {
-			w.violateLocked(fmt.Sprintf("cni_add(%d) called before step %d for %s", step, i, containerID))
+			w.violateLocked(fmt.Sprintf("cni_add(%d) called before step %d for %s", step, i, unitID))
 		}
 	}
 	if step == 1 && w.faults.FailAddCNIStep == 1 && w.faults.LeakIPBeforeStep1Fail {
-		w.ipamLeases[containerID] = fmt.Sprintf("10.88.0.%d/24", w.nextIP)
+		w.ipamLeases[unitID] = fmt.Sprintf("10.88.0.%d/24", w.nextIP)
 		w.nextIP++
 	}
 	if step == w.faults.FailAddCNIStep {
-		w.recordLocked("add_cni", fmt.Sprintf("%s:%d", containerID, step), false)
+		w.recordLocked("add_cni", fmt.Sprintf("%s:%d", unitID, step), false)
 		return nil, fmt.Errorf("injected cni add failure at step %d", step)
 	}
 	steps[step] = true
@@ -291,44 +341,44 @@ func (w *World) Add(ctx context.Context, step int, containerID, netnsPath string
 	if step == 1 {
 		ip := fmt.Sprintf("10.88.0.%d/24", w.nextIP)
 		w.nextIP++
-		w.ipamLeases[containerID] = ip
+		w.ipamLeases[unitID] = ip
 		resObj["ip"] = ip
 	}
 	raw, _ := json.Marshal(resObj)
-	w.recordLocked("add_cni", fmt.Sprintf("%s:%d", containerID, step), true)
+	w.recordLocked("add_cni", fmt.Sprintf("%s:%d", unitID, step), true)
 	return raw, nil
 }
 
 // Del implements node.CNIRunner.
-func (w *World) Del(_ context.Context, step int, containerID, _ string, _ []byte) error {
+func (w *World) Del(_ context.Context, step int, unitID, _ string, _ []byte) error {
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if _, ok := w.containers[containerID]; ok {
-		w.violateLocked(fmt.Sprintf("cni_del(%d) while container still exists: %s", step, containerID))
+	if n := w.unitContainerCountLocked(unitID); n > 0 {
+		w.violateLocked(fmt.Sprintf("cni_del(%d) while %d containers still exist for unit %s", step, n, unitID))
 	}
-	if _, ok := w.tasks[containerID]; ok {
-		w.violateLocked(fmt.Sprintf("cni_del(%d) while task still exists: %s", step, containerID))
+	if n := w.unitTaskCountLocked(unitID); n > 0 {
+		w.violateLocked(fmt.Sprintf("cni_del(%d) while %d tasks still exist for unit %s", step, n, unitID))
 	}
 	for higher := step + 1; higher < w.cniCount; higher++ {
-		if w.cniSteps[containerID][higher] {
-			w.violateLocked(fmt.Sprintf("cni_del(%d) called before higher step %d for %s", step, higher, containerID))
+		if w.cniSteps[unitID][higher] {
+			w.violateLocked(fmt.Sprintf("cni_del(%d) called before higher step %d for %s", step, higher, unitID))
 		}
 	}
 	// IPAM release must succeed even if netns vanished externally.
 	if step == 1 {
-		delete(w.ipamLeases, containerID)
+		delete(w.ipamLeases, unitID)
 	}
-	if steps := w.cniSteps[containerID]; steps != nil {
+	if steps := w.cniSteps[unitID]; steps != nil {
 		delete(steps, step)
 		if len(steps) == 0 {
-			delete(w.cniSteps, containerID)
+			delete(w.cniSteps, unitID)
 		}
 	}
 	if step == w.faults.FailDelCNIStep {
-		w.recordLocked("del_cni", fmt.Sprintf("%s:%d", containerID, step), false)
+		w.recordLocked("del_cni", fmt.Sprintf("%s:%d", unitID, step), false)
 		return fmt.Errorf("injected cni del failure at step %d", step)
 	}
-	w.recordLocked("del_cni", fmt.Sprintf("%s:%d", containerID, step), true)
+	w.recordLocked("del_cni", fmt.Sprintf("%s:%d", unitID, step), true)
 	return nil
 }
 
@@ -339,7 +389,9 @@ func (w *World) EnsureImage(ctx context.Context, image string) error {
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.faults.FailEnsureImage {
+	idx := w.ensureImageCalls
+	w.ensureImageCalls++
+	if w.faults.FailEnsureImage || idx == w.faults.FailEnsureImageIndex {
 		w.recordLocked("ensure_image", image, false)
 		return errors.New("injected ensure_image failure")
 	}
@@ -355,15 +407,23 @@ func (w *World) CreateContainer(ctx context.Context, spec node.ContainerSpec) er
 	}
 	w.mu.Lock()
 	defer w.mu.Unlock()
-	if w.netnsVanished[spec.ID] {
+	if _, err := node.ResolveRuntime(w.Runtimes, spec.RuntimeClass); err != nil {
+		w.recordLocked("create_container", spec.ID, false)
+		return err
+	}
+	unitID := spec.UnitID
+	if unitID == "" {
+		w.violateLocked("create_container with empty unitID: " + spec.ID)
+	}
+	if w.netnsVanished[unitID] {
 		w.recordLocked("create_container", spec.ID, false)
 		return errors.New("netns disappeared externally")
 	}
-	if w.netns[spec.ID] != spec.NetnsPath {
+	if w.netns[unitID] != spec.NetnsPath {
 		w.violateLocked("create_container without active netns: " + spec.ID)
 	}
-	if len(w.cniSteps[spec.ID]) != w.cniCount {
-		w.violateLocked(fmt.Sprintf("create_container with %d/%d CNI steps for %s", len(w.cniSteps[spec.ID]), w.cniCount, spec.ID))
+	if len(w.cniSteps[unitID]) != w.cniCount {
+		w.violateLocked(fmt.Sprintf("create_container with %d/%d CNI steps for %s", len(w.cniSteps[unitID]), w.cniCount, unitID))
 	}
 	if !w.images[spec.Image] {
 		w.violateLocked("create_container before ensure_image: " + spec.Image)
@@ -371,11 +431,14 @@ func (w *World) CreateContainer(ctx context.Context, spec node.ContainerSpec) er
 	if _, exists := w.containers[spec.ID]; exists {
 		w.violateLocked("duplicate create_container: " + spec.ID)
 	}
-	if w.faults.FailCreateContainer {
+	idx := w.unitContainerCountLocked(unitID)
+	if w.faults.FailCreateContainer || idx == w.faults.FailCreateContainerIndex {
 		w.recordLocked("create_container", spec.ID, false)
 		return errors.New("injected create_container failure")
 	}
 	w.containers[spec.ID] = spec
+	w.containerUnit[spec.ID] = unitID
+	w.containerIndex[spec.ID] = idx
 	w.recordLocked("create_container", spec.ID, true)
 	return nil
 }
@@ -393,9 +456,10 @@ func (w *World) StartTask(ctx context.Context, containerID string) (<-chan node.
 	if _, exists := w.tasks[containerID]; exists {
 		w.violateLocked("duplicate start_task: " + containerID)
 	}
-	attempt := w.startAttempts
-	w.startAttempts++
-	if w.faults.FailStartTask {
+	idx, hasIdx := w.containerIndex[containerID]
+	attempt := w.containerAttempts[containerID]
+	w.containerAttempts[containerID] = attempt + 1
+	if w.faults.FailStartTask || (hasIdx && idx == w.faults.FailStartTaskIndex) {
 		w.recordLocked("start_task", containerID, false)
 		w.mu.Unlock()
 		return nil, errors.New("injected start_task failure")
@@ -410,10 +474,12 @@ func (w *World) StartTask(ctx context.Context, containerID string) (<-chan node.
 		exitCh:  make(chan node.ExitResult, 1),
 		sigCh:   make(chan syscall.Signal, 4),
 	}
+	unitID := w.containerUnit[containerID]
 	w.tasks[containerID] = tk
-	if w.faults.VanishNetnsAfterStart && attempt == 0 {
-		delete(w.netns, containerID)
-		w.netnsVanished[containerID] = true
+	w.taskUnit[containerID] = unitID
+	if w.faults.VanishNetnsAfterStart && attempt == 0 && !w.netnsVanished[unitID] {
+		delete(w.netns, unitID)
+		w.netnsVanished[unitID] = true
 	}
 	w.recordLocked("start_task", fmt.Sprintf("%s#%d", containerID, attempt), true)
 	w.activeWaiters.Add(1)
@@ -495,8 +561,10 @@ func (w *World) DeleteTask(_ context.Context, containerID string) error {
 	if ok && tk.running {
 		w.violateLocked("delete_task while task still running: " + containerID)
 	}
+	idx, hasIdx := w.containerIndex[containerID]
 	delete(w.tasks, containerID)
-	if w.faults.FailDeleteTask {
+	delete(w.taskUnit, containerID)
+	if w.faults.FailDeleteTask || (hasIdx && idx == w.faults.FailDeleteTaskIndex) {
 		w.recordLocked("delete_task", containerID, false)
 		return errors.New("injected delete_task failure")
 	}
@@ -511,8 +579,11 @@ func (w *World) DeleteContainer(_ context.Context, containerID string) error {
 	if _, ok := w.tasks[containerID]; ok {
 		w.violateLocked("delete_container while task still exists: " + containerID)
 	}
+	idx, hasIdx := w.containerIndex[containerID]
 	delete(w.containers, containerID)
-	if w.faults.FailDeleteContainer {
+	delete(w.containerUnit, containerID)
+	delete(w.containerIndex, containerID)
+	if w.faults.FailDeleteContainer || (hasIdx && idx == w.faults.FailDeleteContainerIndex) {
 		w.recordLocked("delete_container", containerID, false)
 		return errors.New("injected delete_container failure")
 	}
@@ -529,7 +600,7 @@ type SimReport struct {
 	RunErr     error
 }
 
-// RunSeed executes a single seed-reproducible workload and fault injection scenario against node.Runner.
+// RunSeed executes a single seed-reproducible multi-container workload and fault injection scenario against node.Runner.
 // Callers should invoke RunSeed inside testing/synctest.Test so virtual time runs instantly and deterministically.
 func RunSeed(seed uint64) (SimReport, error) {
 	rng := sim.NewDetRandStream(seed, 0x6e6f646573696d)
@@ -539,6 +610,7 @@ func RunSeed(seed uint64) (SimReport, error) {
 		lifecycle.RestartAlways,
 	}
 	policy := policies[sim.IntN(rng, len(policies))]
+	containerCount := 1 + sim.IntN(rng, 4)
 	stopGraceMs := int64(50 + sim.IntN(rng, 450))
 	backoffBaseMs := int64(20 + sim.IntN(rng, 180))
 	backoffMaxMs := backoffBaseMs * int64(1+sim.IntN(rng, 8))
@@ -554,48 +626,66 @@ func RunSeed(seed uint64) (SimReport, error) {
 		faults.FailAddCNIStep = 1
 		faults.LeakIPBeforeStep1Fail = true
 	case r < 40:
-		faults.FailEnsureImage = true
+		faults.FailEnsureImageIndex = sim.IntN(rng, containerCount)
 	case r < 50:
-		faults.FailCreateContainer = true
+		faults.FailCreateContainerIndex = sim.IntN(rng, containerCount)
 	case r < 60:
-		faults.FailStartTask = true
+		faults.FailStartTaskIndex = sim.IntN(rng, containerCount)
 	case r < 70:
 		faults.VanishNetnsAfterStart = true
 	}
 
-	// Pre-generate deterministic per-attempt task scripts so concurrent goroutines never share rng.
+	// Pre-generate deterministic per-container scripts with disjoint mod-10 ms residues
+	// so peer containers started in the same cycle never race at an identical virtual instant.
 	const maxScripts = 16
-	scripts := make([]TaskScript, maxScripts)
-	for i := range maxScripts {
-		durMs := int64(0)
-		if sim.IntN(rng, 100) < 80 {
-			if sim.IntN(rng, 100) < 35 {
-				durMs = backoffResetMs + int64(sim.IntN(rng, 300))
-			} else {
-				durMs = int64(10 + sim.IntN(rng, int(max(int64(20), backoffResetMs/2))))
+	scripts := make([][]TaskScript, containerCount)
+	nameToIdx := make(map[string]int, containerCount)
+	containers := make([]node.UnitContainerSpec, containerCount)
+	for cIdx := range containerCount {
+		cname := fmt.Sprintf("c%d", cIdx)
+		nameToIdx[cname] = cIdx
+		containers[cIdx] = node.UnitContainerSpec{
+			Name:  cname,
+			Order: int64(10 * (cIdx + 1)),
+			Image: fmt.Sprintf("oci.local/sim-%d:v1", cIdx),
+		}
+		scripts[cIdx] = make([]TaskScript, maxScripts)
+		for i := range maxScripts {
+			durMs := int64(0)
+			if sim.IntN(rng, 100) < 80 {
+				var base int64
+				if sim.IntN(rng, 100) < 35 {
+					base = backoffResetMs + int64(sim.IntN(rng, 300))
+				} else {
+					base = int64(10 + sim.IntN(rng, int(max(int64(20), backoffResetMs/2))))
+				}
+				durMs = (base/10)*10 + int64(cIdx+1)
+			}
+			code := uint32(0)
+			if sim.IntN(rng, 100) < 60 {
+				code = uint32(1 + sim.IntN(rng, 5))
+			}
+			scripts[cIdx][i] = TaskScript{
+				RunDuration:   time.Duration(durMs) * time.Millisecond,
+				ExitCode:      code,
+				IgnoreSIGTERM: sim.IntN(rng, 100) < 40,
+				TermDelay:     time.Duration(sim.IntN(rng, 30)) * time.Millisecond,
 			}
 		}
-		code := uint32(0)
-		if sim.IntN(rng, 100) < 60 {
-			code = uint32(1 + sim.IntN(rng, 5))
-		}
-		scripts[i] = TaskScript{
-			RunDuration:   time.Duration(durMs) * time.Millisecond,
-			ExitCode:      code,
-			IgnoreSIGTERM: sim.IntN(rng, 100) < 40,
-			TermDelay:     time.Duration(sim.IntN(rng, 30)) * time.Millisecond,
-		}
 	}
-	faults.TaskBehavior = func(attempt int, _ node.ContainerSpec) TaskScript {
-		return scripts[attempt%len(scripts)]
+	faults.TaskBehavior = func(attempt int, spec node.ContainerSpec) TaskScript {
+		cIdx := nameToIdx[spec.Name]
+		return scripts[cIdx][attempt%len(scripts[cIdx])]
 	}
 
-	stopAfter := time.Duration(300+sim.IntN(rng, 3000)) * time.Millisecond
+	// Offset context cancellation by 500us so it never ties with integer-millisecond task timers.
+	stopAfter := time.Duration(300+sim.IntN(rng, 3000))*time.Millisecond + 500*time.Microsecond
 	world := NewWorld(node.RealClock(), 2, faults)
 
 	unit := node.UnitSpec{
-		ID:    fmt.Sprintf("unit-%d", seed),
-		Image: "oci.local/sim:v1",
+		ID:           fmt.Sprintf("unit-%d", seed),
+		RuntimeClass: node.DefaultRuntimeClass,
+		Containers:   containers,
 		Lifecycle: lifecycle.Spec{
 			RestartPolicy:  policy,
 			StopGraceMs:    stopGraceMs,
@@ -603,6 +693,7 @@ func RunSeed(seed uint64) (SimReport, error) {
 			BackoffMaxMs:   backoffMaxMs,
 			BackoffResetMs: backoffResetMs,
 			CNICount:       2,
+			ContainerCount: containerCount,
 		},
 	}
 
@@ -633,7 +724,7 @@ func RunSeed(seed uint64) (SimReport, error) {
 		return SimReport{Seed: seed, FinalState: finalState, Ops: world.Ops(), TraceHash: world.TraceHash(), RunErr: runErr},
 			errors.New(strings.Join(transitionViolations, "; "))
 	}
-	if finalState.Phase != lifecycle.PhaseStopped || !finalState.Resources.Empty() {
+	if finalState.Phase != lifecycle.PhaseStopped || !finalState.ResourcesEmpty() {
 		return SimReport{Seed: seed, FinalState: finalState, Ops: world.Ops(), TraceHash: world.TraceHash(), RunErr: runErr},
 			fmt.Errorf("seed %d: final state not cleanly stopped: %+v", seed, finalState)
 	}

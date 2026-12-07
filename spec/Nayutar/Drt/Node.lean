@@ -55,6 +55,7 @@ private def parseSpec (j : Json) : Except String Spec := do
     backoffMaxMs := ← nat j "backoff_max_ms"
     backoffResetMs := ← nat j "backoff_reset_ms"
     cniCount := ← nat j "cni_count"
+    containerCount := ← nat j "container_count"
   }
 
 private def parseEventKind : String → Except String EventKind
@@ -86,6 +87,7 @@ private def parseOp (j : Json) : Except String DrtOp := do
       kind := ← parseEventKind (← str j "kind")
       nowMs := ← nat j "now_ms"
       cniIndex := ← nat j "cni_index"
+      containerIndex := ← nat j "container_index"
       exitCode := ← nat j "exit_code"
       ok := ← bool j "ok"
     }
@@ -122,7 +124,7 @@ def run (c : Case) : List Step :=
     | op :: ops =>
       let (out, s') := drtStep c.spec s op
       out :: go s' ops
-  go State.init c.ops
+  go (initState c.spec.containerCount) c.ops
 
 private def phaseName : Phase → String
   | .init => "init"
@@ -133,53 +135,57 @@ private def phaseName : Phase → String
   | .stopping => "stopping"
   | .stopped => "stopped"
 
-private def mkActionJson (kind : String) (cniIndex waitUntilMs : Nat) : Json :=
+private def mkActionJson (kind : String) (cniIndex containerIndex waitUntilMs : Nat) : Json :=
   Json.mkObj [
     ("kind", toJson kind),
     ("cni_index", toJson cniIndex),
+    ("container_index", toJson containerIndex),
     ("wait_until_ms", toJson waitUntilMs)
   ]
 
 private def actionToJson : Action → Json
-  | .none => mkActionJson "none" 0 0
-  | .wait u => mkActionJson "wait" 0 u
-  | .createNetns => mkActionJson "create_netns" 0 0
-  | .addCNI i => mkActionJson "add_cni" i 0
-  | .ensureImage => mkActionJson "ensure_image" 0 0
-  | .createContainer => mkActionJson "create_container" 0 0
-  | .startTask => mkActionJson "start_task" 0 0
-  | .termTask => mkActionJson "term_task" 0 0
-  | .killTask => mkActionJson "kill_task" 0 0
-  | .deleteTask => mkActionJson "delete_task" 0 0
-  | .deleteContainer => mkActionJson "delete_container" 0 0
-  | .delCNI i => mkActionJson "del_cni" i 0
-  | .removeNetns => mkActionJson "remove_netns" 0 0
+  | .none => mkActionJson "none" 0 0 0
+  | .wait u => mkActionJson "wait" 0 0 u
+  | .createNetns => mkActionJson "create_netns" 0 0 0
+  | .addCNI i => mkActionJson "add_cni" i 0 0
+  | .ensureImage i => mkActionJson "ensure_image" 0 i 0
+  | .createContainer i => mkActionJson "create_container" 0 i 0
+  | .startTask i => mkActionJson "start_task" 0 i 0
+  | .termTask i => mkActionJson "term_task" 0 i 0
+  | .killTask i => mkActionJson "kill_task" 0 i 0
+  | .deleteTask i => mkActionJson "delete_task" 0 i 0
+  | .deleteContainer i => mkActionJson "delete_container" 0 i 0
+  | .delCNI i => mkActionJson "del_cni" i 0 0
+  | .removeNetns => mkActionJson "remove_netns" 0 0 0
 
-private def resourcesToJson (r : Resources) : Json :=
+private def containerSlotToJson (c : ContainerSlot) : Json :=
   Json.mkObj [
-    ("netns_created", toJson r.netnsCreated),
-    ("cni_added", toJson r.cniAdded),
-    ("image_ready", toJson r.imageReady),
-    ("container_created", toJson r.containerCreated),
-    ("task_created", toJson r.taskCreated),
-    ("task_running", toJson r.taskRunning),
-    ("stop_sent", toJson r.stopSent),
-    ("kill_sent", toJson r.killSent)
+    ("image_ready", toJson c.imageReady),
+    ("container_created", toJson c.containerCreated),
+    ("task_created", toJson c.taskCreated),
+    ("task_running", toJson c.taskRunning),
+    ("stop_sent", toJson c.stopSent),
+    ("kill_sent", toJson c.killSent),
+    ("has_exited", toJson c.hasExited),
+    ("last_exit_code", toJson c.lastExitCode),
+    ("stop_sent_at_ms", toJson c.stopSentAtMs)
   ]
 
 private def stateToJson (s : State) : Json :=
   Json.mkObj [
     ("phase", toJson (phaseName s.phase)),
     ("desired_running", toJson s.desiredRunning),
-    ("resources", resourcesToJson s.resources),
+    ("netns_created", toJson s.netnsCreated),
+    ("cni_added", toJson s.cniAdded),
+    ("containers", Json.arr (s.containers.map containerSlotToJson).toArray),
     ("failed", toJson s.failed),
     ("cleanup_errors", toJson s.cleanupErrors),
     ("restart_count", toJson s.restartCount),
     ("backoff_attempt", toJson s.backoffAttempt),
     ("has_exited", toJson s.hasExited),
     ("last_exit_code", toJson s.lastExitCode),
+    ("exit_recorded_for_cycle", toJson s.exitRecordedForCycle),
     ("started_at_ms", toJson s.startedAtMs),
-    ("stop_sent_at_ms", toJson s.stopSentAtMs),
     ("next_start_at_ms", toJson s.nextStartAtMs)
   ]
 

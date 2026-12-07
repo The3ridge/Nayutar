@@ -7,9 +7,12 @@ import (
 	"fmt"
 	"io"
 	"maps"
+	"slices"
+	"strings"
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
@@ -36,35 +39,48 @@ const (
 	deleteBackRefBatch  = 64
 	defaultListPageSize = 512
 	anonymousActorID    = ownership.ActorID("system:anonymous")
+	spiffeActorPrefix   = identity.Scheme + "://"
 )
 
 // ScopeResolver binds an authenticated principal and target object to a server-side
 // ownership actor ID and path permission scope.
-type ScopeResolver func(principal refs.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error)
+type ScopeResolver func(principal identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error)
 
-// Config configures clock, randomness, tenant identity, per-kind LKAL v0.2 schemas,
-// reference authorization, and leaf-path ownership scope resolution for an Objects handle.
+// SpecValidator validates kind-specific semantic invariants on a completed candidate spec record.
+type SpecValidator func(spec lkal.Record) error
+
+// SpecValidators maps qualified kinds ("<kind>" for core, "<kind>.<group>" otherwise)
+// to their semantic spec validator hooks.
+type SpecValidators map[string]SpecValidator
+
+// Config configures clock, randomness, tenant identity, per-kind LKAL v0.3 schemas,
+// per-kind semantic spec validators, reference authorization, and leaf-path ownership
+// scope resolution for an Objects handle.
 // Rand is read from every goroutine that calls Create or Apply and must be safe for concurrent use.
 type Config struct {
-	Now           func() time.Time // defaults to sim.RealClock().Now
-	Rand          io.Reader        // defaults to sim.RandReader(sim.CryptoRand())
-	Tenant        string
-	Schemas       Schemas
-	Authorizer    refs.Authorizer
-	ScopeResolver ScopeResolver
+	Now            func() time.Time // defaults to sim.RealClock().Now
+	Rand           io.Reader        // defaults to sim.RandReader(sim.CryptoRand())
+	Tenant         string
+	TrustDomain    identity.TrustDomain
+	Schemas        Schemas
+	SpecValidators SpecValidators
+	Authorizer     refs.Authorizer
+	ScopeResolver  ScopeResolver
 }
 
 // Objects reads and writes envelopes and leaf-path ownership records under one tenant view.
 type Objects struct {
-	st            tenant.Store
-	now           func() time.Time
-	rand          io.Reader
-	tenant        string
-	schemas       Schemas
-	references    refs.Schema
-	schemaErr     error
-	authorizer    refs.Authorizer
-	scopeResolver ScopeResolver
+	st             tenant.Store
+	now            func() time.Time
+	rand           io.Reader
+	tenant         string
+	trustDomain    identity.TrustDomain
+	schemas        Schemas
+	specValidators SpecValidators
+	references     refs.Schema
+	schemaErr      error
+	authorizer     refs.Authorizer
+	scopeResolver  ScopeResolver
 }
 
 // NewObjects binds a tenant-scoped store (a tenant view or a registry view; keys are tenant-relative).
@@ -78,21 +94,139 @@ func NewObjects(st tenant.Store, cfg Config) *Objects {
 		randReader = sim.RandReader(sim.CryptoRand())
 	}
 	clonedSchemas := maps.Clone(cfg.Schemas)
+	clonedValidators := maps.Clone(cfg.SpecValidators)
 	derivedRefs, schemaErr := validateSchemasMap(clonedSchemas)
+	if schemaErr == nil {
+		schemaErr = validateSpecValidatorsMap(clonedValidators)
+	}
 	return &Objects{
-		st:            st,
-		now:           nowFn,
-		rand:          randReader,
-		tenant:        cfg.Tenant,
-		schemas:       clonedSchemas,
-		references:    derivedRefs,
-		schemaErr:     schemaErr,
-		authorizer:    cfg.Authorizer,
-		scopeResolver: cfg.ScopeResolver,
+		st:             st,
+		now:            nowFn,
+		rand:           randReader,
+		tenant:         cfg.Tenant,
+		trustDomain:    cfg.TrustDomain,
+		schemas:        clonedSchemas,
+		specValidators: clonedValidators,
+		references:     derivedRefs,
+		schemaErr:      schemaErr,
+		authorizer:     cfg.Authorizer,
+		scopeResolver:  cfg.ScopeResolver,
 	}
 }
 
-func (o *Objects) resolveOwnership(principal refs.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+func validateSpecValidatorsMap(v SpecValidators) error {
+	if len(v) == 0 {
+		return nil
+	}
+	keys := make([]string, 0, len(v))
+	for k := range v {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	for _, qkind := range keys {
+		if _, _, err := keyspace.ParseQualifiedKind(qkind); err != nil {
+			return fmt.Errorf("resource: invalid spec validator kind %q: %w", qkind, err)
+		}
+		if v[qkind] == nil {
+			return fmt.Errorf("resource: invalid spec validator for kind %q: nil validator", qkind)
+		}
+	}
+	return nil
+}
+
+type specValidationPath interface {
+	ValidationPath() string
+}
+
+func (o *Objects) runSpecValidator(obj keyspace.Object, doc lkal.Record) error {
+	if len(o.specValidators) == 0 {
+		return nil
+	}
+	qkind, err := keyspace.QualifiedKind(obj.Group, obj.Kind)
+	if err != nil {
+		return &envelope.Error{Kind: envelope.ErrMalformed, Path: "meta/kind", Detail: err.Error()}
+	}
+	validator := o.specValidators[qkind]
+	if validator == nil {
+		return nil
+	}
+	var specRec lkal.Record
+	if specVal, ok := findValue(doc, "spec"); ok {
+		if rec, ok := specVal.(lkal.Record); ok {
+			specRec = rec
+		}
+	}
+	if err := validator(specRec); err != nil {
+		return mapSpecValidatorErr(err)
+	}
+	return nil
+}
+
+func mapSpecValidatorErr(err error) error {
+	var ee *envelope.Error
+	if errors.As(err, &ee) {
+		path := ee.Path
+		if path == "" {
+			path = "spec"
+		}
+		detail := ee.Detail
+		if detail == "" {
+			detail = err.Error()
+		}
+		return &envelope.Error{
+			Kind:   envelope.ErrMalformed,
+			Path:   path,
+			Detail: detail,
+		}
+	}
+	path := "spec"
+	var pc specValidationPath
+	if errors.As(err, &pc) && pc.ValidationPath() != "" {
+		path = pc.ValidationPath()
+	}
+	return &envelope.Error{
+		Kind:   envelope.ErrMalformed,
+		Path:   path,
+		Detail: err.Error(),
+	}
+}
+
+func policyDeniedError(detail string) *ownership.Error {
+	return &ownership.Error{
+		Code:   ownership.CodePolicyDenied,
+		Detail: detail,
+		Diagnostics: []ownership.Diagnostic{{
+			Code:   ownership.CodePolicyDenied,
+			Reason: detail,
+		}},
+	}
+}
+
+func (o *Objects) checkPrincipal(principal identity.Principal) (identity.ID, bool, error) {
+	if identity.IsReservedPrincipalType(principal.Type) {
+		return identity.ID{}, false, policyDeniedError("reserved principal type rejected")
+	}
+	if principal.Type == identity.PrincipalTypeUnit {
+		id, err := identity.FromPrincipal(principal, o.trustDomain)
+		if err != nil {
+			return identity.ID{}, false, policyDeniedError("unit principal rejected")
+		}
+		if err := id.CheckTenant(o.tenant); err != nil {
+			return identity.ID{}, false, policyDeniedError("unit principal tenant mismatch")
+		}
+		return id, true, nil
+	}
+	if principal.Type != "" && principal.ID != "" && strings.HasPrefix(principal.Type+":"+principal.ID, spiffeActorPrefix) {
+		return identity.ID{}, false, policyDeniedError("spiffe actor ID reserved for unit principal")
+	}
+	return identity.ID{}, false, nil
+}
+
+func (o *Objects) resolveOwnership(principal identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+	unitID, isUnit, err := o.checkPrincipal(principal)
+	if err != nil {
+		return "", ownership.Scope{}, err
+	}
 	if o.scopeResolver != nil {
 		actor, sc, err := o.scopeResolver(principal, obj)
 		if err != nil {
@@ -100,14 +234,10 @@ func (o *Objects) resolveOwnership(principal refs.Principal, obj keyspace.Object
 			if errors.As(err, &oe) {
 				return "", ownership.Scope{}, oe
 			}
-			return "", ownership.Scope{}, &ownership.Error{
-				Code:   ownership.CodePolicyDenied,
-				Detail: "ownership scope denied",
-				Diagnostics: []ownership.Diagnostic{{
-					Code:   ownership.CodePolicyDenied,
-					Reason: "ownership scope denied",
-				}},
-			}
+			return "", ownership.Scope{}, policyDeniedError("ownership scope denied")
+		}
+		if strings.HasPrefix(string(actor), spiffeActorPrefix) && (!isUnit || string(actor) != unitID.ActorID()) {
+			return "", ownership.Scope{}, policyDeniedError("spiffe actor ID reserved for matching unit principal")
 		}
 		if err := ownership.ValidateActorID(actor); err != nil {
 			return "", ownership.Scope{}, err
@@ -118,7 +248,9 @@ func (o *Objects) resolveOwnership(principal refs.Principal, obj keyspace.Object
 		return actor, sc, nil
 	}
 	actor := anonymousActorID
-	if principal.Type != "" && principal.ID != "" {
+	if isUnit {
+		actor = ownership.ActorID(unitID.ActorID())
+	} else if principal.Type != "" && principal.ID != "" {
 		actor = ownership.ActorID(principal.Type + ":" + principal.ID)
 	}
 	if err := ownership.ValidateActorID(actor); err != nil {
@@ -352,7 +484,7 @@ func (o *Objects) readTargets(ctx context.Context, targets []keyspace.Object) (m
 func (o *Objects) checkRefs(
 	ctx context.Context,
 	source keyspace.Object,
-	principal refs.Principal,
+	principal identity.Principal,
 	stored lkal.Record,
 	hasStored bool,
 	next lkal.Record,
@@ -495,7 +627,7 @@ func buildWriteTxn(
 // Create authorizes initial leaf ownership, completes declared spec defaults (marking
 // newly materialized defaults as .defaulted), validates the schema and references,
 // assigns a version-4 UUID and generation 1, and stores o/ and own/ atomically if absent.
-func (o *Objects) Create(ctx context.Context, principal refs.Principal, candidate lkal.Record) (lkal.Record, error) {
+func (o *Objects) Create(ctx context.Context, principal identity.Principal, candidate lkal.Record) (lkal.Record, error) {
 	obj, err := envelope.Object(candidate)
 	if err != nil {
 		return lkal.Record{}, err
@@ -540,6 +672,9 @@ func (o *Objects) Create(ctx context.Context, principal refs.Principal, candidat
 		return lkal.Record{}, err
 	}
 	if err := ks.validateSpec(doc); err != nil {
+		return lkal.Record{}, err
+	}
+	if err := o.runSpecValidator(obj, doc); err != nil {
 		return lkal.Record{}, err
 	}
 	delta, infos, err := o.checkRefs(ctx, obj, principal, lkal.Record{}, false, doc)
@@ -670,7 +805,7 @@ func (o *Objects) List(ctx context.Context, group, kind string, opts ListOptions
 
 // Update enforces leaf-path ownership over EntranceSpec, completes declared spec defaults,
 // validates the schema and references, and atomically updates o/, own/, and back-references via CAS.
-func (o *Objects) Update(ctx context.Context, principal refs.Principal, candidate lkal.Record) (lkal.Record, error) {
+func (o *Objects) Update(ctx context.Context, principal identity.Principal, candidate lkal.Record) (lkal.Record, error) {
 	obj, err := envelope.Object(candidate)
 	if err != nil {
 		return lkal.Record{}, err
@@ -706,10 +841,12 @@ func (o *Objects) Update(ctx context.Context, principal refs.Principal, candidat
 	if err != nil {
 		return lkal.Record{}, err
 	}
-	completed, err := ks.completeCandidate(canonical)
+	stripped := stripDefaultedFn(canonical, old, oldOwn, nil)
+	completed, err := ks.completeCandidate(stripped)
 	if err != nil {
 		return lkal.Record{}, err
 	}
+	completed = restoreSpecFieldOrder(completed, canonical)
 	next, err := envelope.Update(old, int64(modRev), completed)
 	if err != nil {
 		return lkal.Record{}, err
@@ -717,11 +854,14 @@ func (o *Objects) Update(ctx context.Context, principal refs.Principal, candidat
 	if err := ks.validateSpec(next); err != nil {
 		return lkal.Record{}, err
 	}
-	checkedOwn, err := ownership.CheckUpdate(actor, sc, old, oldOwn, canonical)
+	if err := o.runSpecValidator(obj, next); err != nil {
+		return lkal.Record{}, err
+	}
+	checkedOwn, err := ownership.CheckUpdate(actor, sc, old, oldOwn, stripped)
 	if err != nil {
 		return lkal.Record{}, err
 	}
-	nextOwn := ownership.MarkCompletedDefaults(checkedOwn, canonical, next)
+	nextOwn := ownership.MarkCompletedDefaults(checkedOwn, stripped, next)
 	delta, infos, err := o.checkRefs(ctx, obj, principal, old, true, next)
 	if err != nil {
 		return lkal.Record{}, err
@@ -796,7 +936,7 @@ func (o *Objects) UpdateStatus(ctx context.Context, candidate lkal.Record) (lkal
 	if err := ks.validateStatus(next); err != nil {
 		return lkal.Record{}, err
 	}
-	delta, infos, err := o.checkRefs(ctx, obj, refs.Principal{}, old, true, next)
+	delta, infos, err := o.checkRefs(ctx, obj, identity.Principal{}, old, true, next)
 	if err != nil {
 		return lkal.Record{}, err
 	}
@@ -827,7 +967,7 @@ func (o *Objects) UpdateStatus(ctx context.Context, candidate lkal.Record) (lkal
 // Patch applies an ordered patch sequence through the spec/labels entrance to obj,
 // enforcing leaf-path ownership, completing declared spec defaults, validating the kind schema
 // and references, and committing o/ and own/ with CAS.
-func (o *Objects) Patch(ctx context.Context, principal refs.Principal, obj keyspace.Object, ops []patch.Op) (lkal.Record, error) {
+func (o *Objects) Patch(ctx context.Context, principal identity.Principal, obj keyspace.Object, ops []patch.Op) (lkal.Record, error) {
 	key, err := objectKey(obj)
 	if err != nil {
 		return lkal.Record{}, &envelope.Error{Kind: envelope.ErrMalformed, Path: "meta", Detail: err.Error()}
@@ -871,10 +1011,12 @@ func (o *Objects) Patch(ctx context.Context, principal refs.Principal, obj keysp
 	if err != nil {
 		return lkal.Record{}, err
 	}
-	completed, err := ks.completeCandidate(canonical)
+	stripped := stripDefaultedFn(canonical, old, oldOwn, patchSetPaths(canonicalOps))
+	completed, err := ks.completeCandidate(stripped)
 	if err != nil {
 		return lkal.Record{}, err
 	}
+	completed = restoreSpecFieldOrder(completed, canonical)
 	next, err := envelope.Update(old, int64(modRev), completed)
 	if err != nil {
 		return lkal.Record{}, err
@@ -882,11 +1024,14 @@ func (o *Objects) Patch(ctx context.Context, principal refs.Principal, obj keysp
 	if err := ks.validateSpec(next); err != nil {
 		return lkal.Record{}, err
 	}
-	checkedOwn, err := ownership.CheckPatch(actor, sc, old, oldOwn, canonical)
+	if err := o.runSpecValidator(obj, next); err != nil {
+		return lkal.Record{}, err
+	}
+	checkedOwn, err := ownership.CheckPatch(actor, sc, old, oldOwn, stripped)
 	if err != nil {
 		return lkal.Record{}, err
 	}
-	nextOwn := ownership.MarkCompletedDefaults(checkedOwn, canonical, next)
+	nextOwn := ownership.MarkCompletedDefaults(checkedOwn, stripped, next)
 	delta, infos, err := o.checkRefs(ctx, obj, principal, old, true, next)
 	if err != nil {
 		return lkal.Record{}, err
@@ -970,7 +1115,7 @@ func (o *Objects) PatchStatus(ctx context.Context, obj keyspace.Object, ops []pa
 	if err := ks.validateStatus(next); err != nil {
 		return lkal.Record{}, err
 	}
-	delta, infos, err := o.checkRefs(ctx, obj, refs.Principal{}, old, true, next)
+	delta, infos, err := o.checkRefs(ctx, obj, identity.Principal{}, old, true, next)
 	if err != nil {
 		return lkal.Record{}, err
 	}
@@ -1033,7 +1178,7 @@ type ApplyResult struct {
 }
 
 // Apply declaratively creates or updates an object's EntranceSpec leaves under leaf-path ownership.
-func (o *Objects) Apply(ctx context.Context, principal refs.Principal, declaration lkal.Record, opts ApplyOptions) (ApplyResult, error) {
+func (o *Objects) Apply(ctx context.Context, principal identity.Principal, declaration lkal.Record, opts ApplyOptions) (ApplyResult, error) {
 	if opts.ExpectedOwnerRev < 0 {
 		return ApplyResult{}, &ownership.Error{
 			Code:   ownership.CodeInvalidInput,
@@ -1112,7 +1257,7 @@ func (o *Objects) Apply(ctx context.Context, principal refs.Principal, declarati
 }
 
 // Prune conservatively deletes only the caller's retired Origin=Created leaves under EntranceSpec.
-func (o *Objects) Prune(ctx context.Context, principal refs.Principal, declaration lkal.Record, opts ApplyOptions) (ApplyResult, error) {
+func (o *Objects) Prune(ctx context.Context, principal identity.Principal, declaration lkal.Record, opts ApplyOptions) (ApplyResult, error) {
 	if opts.CreateOnly {
 		return ApplyResult{}, &ownership.Error{
 			Code:   ownership.CodeInvalidInput,
@@ -1168,7 +1313,7 @@ func (o *Objects) Prune(ctx context.Context, principal refs.Principal, declarati
 
 func (o *Objects) applyCreate(
 	ctx context.Context,
-	principal refs.Principal,
+	principal identity.Principal,
 	obj keyspace.Object,
 	key, ownKey string,
 	ks *KindSchema,
@@ -1224,6 +1369,9 @@ func (o *Objects) applyCreate(
 	if err := ks.validateSpec(doc); err != nil {
 		return ApplyResult{}, err
 	}
+	if err := o.runSpecValidator(obj, doc); err != nil {
+		return ApplyResult{}, err
+	}
 	delta, infos, err := o.checkRefs(ctx, obj, principal, lkal.Record{}, false, doc)
 	if err != nil {
 		return ApplyResult{}, err
@@ -1261,7 +1409,7 @@ func (o *Objects) applyCreate(
 
 func (o *Objects) applyExisting(
 	ctx context.Context,
-	principal refs.Principal,
+	principal identity.Principal,
 	obj keyspace.Object,
 	key, ownKey string,
 	ks *KindSchema,
@@ -1309,10 +1457,12 @@ func (o *Objects) applyExisting(
 		return ApplyResult{}, planRes.Err()
 	}
 
-	completed, err := ks.completeCandidate(planRes.NextDoc)
+	stripped := stripDefaultedFn(planRes.NextDoc, old, planRes.NextState, nil)
+	completed, err := ks.completeCandidate(stripped)
 	if err != nil {
 		return ApplyResult{}, err
 	}
+	completed = restoreSpecFieldOrder(completed, planRes.NextDoc)
 	next, err := envelope.Update(old, int64(oModRev), completed)
 	if err != nil {
 		return ApplyResult{}, err
@@ -1320,7 +1470,10 @@ func (o *Objects) applyExisting(
 	if err := ks.validateSpec(next); err != nil {
 		return ApplyResult{}, err
 	}
-	nextOwn := ownership.MarkCompletedDefaults(planRes.NextState, planRes.NextDoc, next)
+	if err := o.runSpecValidator(obj, next); err != nil {
+		return ApplyResult{}, err
+	}
+	nextOwn := ownership.MarkCompletedDefaults(planRes.NextState, stripped, next)
 	delta, infos, err := o.checkRefs(ctx, obj, principal, old, true, next)
 	if err != nil {
 		return ApplyResult{}, err
@@ -1416,16 +1569,16 @@ type ResolveResult struct {
 }
 
 // Adopt explicitly claims ownership of an existing leaf with Origin=Modified via metadata-only CAS.
-func (o *Objects) Adopt(ctx context.Context, principal refs.Principal, obj keyspace.Object, opts ResolveOptions) (ResolveResult, error) {
+func (o *Objects) Adopt(ctx context.Context, principal identity.Principal, obj keyspace.Object, opts ResolveOptions) (ResolveResult, error) {
 	return o.runResolve(ctx, principal, obj, opts, true)
 }
 
 // Release explicitly relinquishes self-owned leaf ownership via metadata-only CAS.
-func (o *Objects) Release(ctx context.Context, principal refs.Principal, obj keyspace.Object, opts ResolveOptions) (ResolveResult, error) {
+func (o *Objects) Release(ctx context.Context, principal identity.Principal, obj keyspace.Object, opts ResolveOptions) (ResolveResult, error) {
 	return o.runResolve(ctx, principal, obj, opts, false)
 }
 
-func (o *Objects) runResolve(ctx context.Context, principal refs.Principal, obj keyspace.Object, opts ResolveOptions, isAdopt bool) (ResolveResult, error) {
+func (o *Objects) runResolve(ctx context.Context, principal identity.Principal, obj keyspace.Object, opts ResolveOptions, isAdopt bool) (ResolveResult, error) {
 	if opts.ExpectedOwnerRev < 0 {
 		return ResolveResult{}, &ownership.Error{
 			Code:   ownership.CodeInvalidInput,

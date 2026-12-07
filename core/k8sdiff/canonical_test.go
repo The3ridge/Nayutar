@@ -472,6 +472,21 @@ func TestNormalizeExpiryErrorADR0068(t *testing.T) {
 	if got := NormalizeK8sExpiryError(410, "Expired"); got != (CanonicalError{HTTPStatus: 410, Category: "expired"}) {
 		t.Fatalf("NormalizeK8sExpiryError(410, Expired) = %+v", got)
 	}
+	for _, tc := range []struct {
+		code   int
+		reason string
+		want   string
+	}{
+		{410, "Gone", "unexpected:410:Gone"},
+		{410, "", "unexpected:410:"},
+		{409, "Conflict", "unexpected:409:Conflict"},
+		{400, "Expired", "unexpected:400:Expired"},
+	} {
+		want := CanonicalError{HTTPStatus: tc.code, Category: tc.want}
+		if got := NormalizeK8sExpiryError(tc.code, tc.reason); got != want {
+			t.Fatalf("NormalizeK8sExpiryError(%d, %q) = %+v, want %+v", tc.code, tc.reason, got, want)
+		}
+	}
 	if got := NormalizeNayutarExpiryError(410, "gone"); got != (CanonicalError{HTTPStatus: 410, Category: "expired"}) {
 		t.Fatalf("NormalizeNayutarExpiryError(410, gone) = %+v", got)
 	}
@@ -721,6 +736,162 @@ func TestEventuallyAndConsistentlyWithFakeClock(t *testing.T) {
 					runtime.Gosched()
 				}
 			}
+		}
+	})
+
+	t.Run("Consistently enforces minimum probe count when each probe exceeds window", func(t *testing.T) {
+		clk := sim.NewFakeClock(time.Time{})
+		var checks atomic.Int32
+		var starts []time.Time
+		done := make(chan error, 1)
+		go func() {
+			done <- Consistently(context.Background(), clk, 2*time.Second, 200*time.Millisecond, func(context.Context) (bool, error) {
+				starts = append(starts, clk.Now())
+				checks.Add(1)
+				clk.Advance(2500 * time.Millisecond)
+				return true, nil
+			})
+		}()
+
+		for {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Consistently() = %v, want nil", err)
+				}
+				if checks.Load() < 3 {
+					t.Fatalf("checks = %d, want >= 3 sequential probes even when each probe exceeds window", checks.Load())
+				}
+				if span := starts[len(starts)-1].Sub(starts[0]); span < time.Second {
+					t.Fatalf("probe start span = %s, want >= 1s", span)
+				}
+				return
+			default:
+				if clk.PendingTimers() >= 1 {
+					clk.Advance(200 * time.Millisecond)
+				} else {
+					runtime.Gosched()
+				}
+			}
+		}
+	})
+
+	t.Run("Consistently fails immediately when slow second probe becomes false", func(t *testing.T) {
+		clk := sim.NewFakeClock(time.Time{})
+		var checks atomic.Int32
+		done := make(chan error, 1)
+		go func() {
+			done <- Consistently(context.Background(), clk, 2*time.Second, 200*time.Millisecond, func(context.Context) (bool, error) {
+				n := checks.Add(1)
+				clk.Advance(2500 * time.Millisecond)
+				return n < 2, nil
+			})
+		}()
+
+		for {
+			select {
+			case err := <-done:
+				if err == nil || !strings.Contains(err.Error(), "became false") {
+					t.Fatalf("Consistently() = %v, want condition became false on second slow probe", err)
+				}
+				if checks.Load() != 2 {
+					t.Fatalf("checks = %d, want 2", checks.Load())
+				}
+				return
+			default:
+				if clk.PendingTimers() >= 1 {
+					clk.Advance(200 * time.Millisecond)
+				} else {
+					runtime.Gosched()
+				}
+			}
+		}
+	})
+
+	t.Run("Consistently fails immediately when slow second probe errors", func(t *testing.T) {
+		clk := sim.NewFakeClock(time.Time{})
+		var checks atomic.Int32
+		infraErr := errors.New("spdy exec failed")
+		done := make(chan error, 1)
+		go func() {
+			done <- Consistently(context.Background(), clk, 2*time.Second, 200*time.Millisecond, func(context.Context) (bool, error) {
+				n := checks.Add(1)
+				clk.Advance(2500 * time.Millisecond)
+				if n == 2 {
+					return false, infraErr
+				}
+				return true, nil
+			})
+		}()
+
+		for {
+			select {
+			case err := <-done:
+				if !errors.Is(err, infraErr) {
+					t.Fatalf("Consistently() = %v, want %v", err, infraErr)
+				}
+				if checks.Load() != 2 {
+					t.Fatalf("checks = %d, want 2", checks.Load())
+				}
+				return
+			default:
+				if clk.PendingTimers() >= 1 {
+					clk.Advance(200 * time.Millisecond)
+				} else {
+					runtime.Gosched()
+				}
+			}
+		}
+	})
+
+	t.Run("Consistently honors full window and minimum count on fast probes", func(t *testing.T) {
+		clk := sim.NewFakeClock(time.Time{})
+		var checks atomic.Int32
+		done := make(chan error, 1)
+		go func() {
+			done <- Consistently(context.Background(), clk, 2*time.Second, 200*time.Millisecond, func(context.Context) (bool, error) {
+				checks.Add(1)
+				return true, nil
+			})
+		}()
+
+		for {
+			select {
+			case err := <-done:
+				if err != nil {
+					t.Fatalf("Consistently() = %v, want nil", err)
+				}
+				if checks.Load() < 11 {
+					t.Fatalf("checks = %d, want >= 11 across 2s/200ms window", checks.Load())
+				}
+				if elapsed := clk.Now().Sub(time.Time{}); elapsed < 2*time.Second {
+					t.Fatalf("elapsed = %s, want >= 2s", elapsed)
+				}
+				return
+			default:
+				if clk.PendingTimers() >= 1 {
+					clk.Advance(200 * time.Millisecond)
+				} else {
+					runtime.Gosched()
+				}
+			}
+		}
+	})
+
+	t.Run("Consistently returns context error when canceled", func(t *testing.T) {
+		clk := sim.NewFakeClock(time.Time{})
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+		var checks atomic.Int32
+		err := Consistently(ctx, clk, 2*time.Second, 200*time.Millisecond, func(context.Context) (bool, error) {
+			checks.Add(1)
+			return true, nil
+		})
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Consistently(canceled) = %v, want context.Canceled", err)
+		}
+		if checks.Load() != 0 {
+			t.Fatalf("checks = %d, want 0", checks.Load())
 		}
 	})
 }

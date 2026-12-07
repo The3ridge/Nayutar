@@ -272,9 +272,16 @@ private theorem plRecomputeFrom_nodes {tenant : String} {baseU : UnitItem} {node
       | some act' => simp only [hFind] at h; cases h; rfl
       | none => simp only [hFind] at h; exact ih h
 
+def workloadDesiredStableCore (cfg : ClusterConfig) (d : DesiredWorkload) (s : ClusterState) : Prop :=
+  CoreStoreWF cfg s ∧
+  s.workload.name = d.name ∧
+  s.workload.generation = d.generation ∧
+  s.workload.spec = d.spec ∧
+  d.name = cfg.workloadName
+
 def BaseQ (cfg : ClusterConfig) (d : DesiredWorkload) (ns : List NodeCandidate) (s : ClusterState) : Prop :=
   ClusterInv cfg s ∧
-  workloadDesiredStable cfg d s ∧
+  workloadDesiredStableCore cfg d s ∧
   nodesStable ns s ∧
   s.faultsStopped = true
 
@@ -528,8 +535,8 @@ private theorem s1b_step_units_or_lex3_lt {cfg : ClusterConfig} {d : DesiredWork
     (hNext : Next cfg s s') (h1b : S1bInv cfg d ns p0 s) :
     s'.units = s.units ∨
     lex3Lt
-      (workloadSpecRank d s'.units) (placementSpecRank ns s'.units) (placementStatusRank ns s'.units)
-      (workloadSpecRank d s.units) (placementSpecRank ns s.units) (placementStatusRank ns s.units) := by
+      (workloadSpecRank d s'.units) (placementSpecMeasure ns s'.units) (placementStatusRank ns s'.units)
+      (workloadSpecRank d s.units) (placementSpecMeasure ns s.units) (placementStatusRank ns s.units) := by
   obtain ⟨h1a, hWlCur, hPlCur⟩ := h1b
   obtain ⟨⟨⟨hInv, hDes, hNd, hF⟩, _, _⟩, _⟩ := h1a.1
   rcases hNext with hCom | hWl | hPl
@@ -589,7 +596,8 @@ private theorem s2Inv_step_units_eq {cfg : ClusterConfig} {d : DesiredWorkload}
     s'.units = s.units := by
   rcases s1b_step_units_or_lex3_lt hNext h2.1 with hEq | hLt
   · exact hEq
-  · rw [h2.2.1, h2.2.2.1, h2.2.2.2] at hLt
+  · have hPm0 : placementSpecMeasure ns s.units = 0 := (placementSpecMeasure_eq_zero_iff ns s.units).mpr h2.2.2.1
+    rw [h2.2.1, hPm0, h2.2.2.2] at hLt
     exact False.elim (lex3Lt_zero_false hLt)
 
 private theorem s2Inv_step {cfg : ClusterConfig} {d : DesiredWorkload}
@@ -688,11 +696,11 @@ private theorem applyPlacementAction_some_of_units_eq {s s' : ClusterState} {act
 
 private theorem reconcileWorkload_head_spec_succeeds {cfg : ClusterConfig} {d : DesiredWorkload}
     {s : ClusterState} {wl : WorkloadItem}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hDName : d.name = cfg.workloadName)
     (hWlName : wl.name = d.name)
     (hWlSpec : wl.spec = d.spec)
-    (hValidTpl : validTemplate wl.spec.template = true)
+    (hValidTpl : validUnitTemplate wl.spec.template = true)
     (hRankPos : 0 < workloadSpecRank d s.units) :
     ∃ act rest,
       reconcileWorkload { tenant := s.tenant, workload := wl, units := s.units } = .ok (act :: rest) ∧
@@ -728,8 +736,8 @@ private theorem reconcileWorkload_head_spec_succeeds {cfg : ClusterConfig} {d : 
         split at hiAct
         · cases hiAct
           cases hasRetiredUnitOwnedFields
-              { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-                refs := wl.spec.refs, placement := none } existing.spec <;>
+              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+                wl.spec.refs none) existing.spec <;>
             (intro h; cases h)
         · cases hiAct
     · obtain ⟨i, _, hiAct⟩ := filterMap_cons_head _ _ act rest1 hU
@@ -750,8 +758,8 @@ private theorem reconcileWorkload_head_spec_succeeds {cfg : ClusterConfig} {d : 
         split at hiAct
         · cases hiAct
           cases hasRetiredUnitOwnedFields
-              { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-                refs := wl.spec.refs, placement := none } existing.spec
+              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+                wl.spec.refs none) existing.spec
           · unfold applyWorkloadAction
             simp only [hBeq0, Bool.false_eq_true, ite_false, hFind, hBneSelf]
             exact ⟨_, rfl⟩
@@ -778,8 +786,8 @@ private theorem reconcileWorkload_head_spec_succeeds {cfg : ClusterConfig} {d : 
           exact (hWf.2.2.2.2.2.2 existing (findUnit_mem hFind).1).2.2.1
         have hMatch : unitOwnedSpecMatches (desiredUnitSpecOf d) existing.spec = true := by
           cases hM : unitOwnedSpecMatches
-              { owner := [qualifiedWorkload, d.name], template := wl.spec.template,
-                refs := wl.spec.refs, placement := none } existing.spec
+              (unitSpecFromTemplate [qualifiedWorkload, d.name] wl.spec.template
+                wl.spec.refs none) existing.spec
           · simp only [hM, Bool.not_false, ite_true] at hNone; cases hNone
           · rw [hWlSpec] at hM; exact hM
         simp only [unitMatchesDesired, hFind, hExOwn, beq_self_eq_true, hMatch, Bool.and_true, Bool.not_true]
@@ -816,7 +824,7 @@ private theorem reconcileWorkload_head_spec_succeeds {cfg : ClusterConfig} {d : 
 
 private theorem reconcilePlacement_nonEmpty_of_rank_pos {cfg : ClusterConfig}
     {ns : List NodeCandidate} {s : ClusterState}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hRankPos : 0 < placementSpecRank ns s.units + placementStatusRank ns s.units) :
     ∃ u act rest,
       u ∈ s.units ∧
@@ -890,7 +898,7 @@ private theorem applyPlacementAction_some_of_reconcile {s : ClusterState} {tenan
 
 private theorem wlUnitActs_nil_of_badDesiredCount_zero {cfg : ClusterConfig} {d : DesiredWorkload}
     {s : ClusterState} {tenant : String} {wl : WorkloadItem}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hDName : d.name = cfg.workloadName)
     (hWlName : wl.name = d.name)
     (hWlSpec : wl.spec = d.spec)
@@ -915,14 +923,14 @@ private theorem wlUnitActs_nil_of_badDesiredCount_zero {cfg : ClusterConfig} {d 
   | some existing =>
     simp only [unitMatchesDesired, hFind, Bool.not_eq_false', Bool.and_eq_true] at hNotBad
     have hM : unitOwnedSpecMatches
-        { owner := [qualifiedWorkload, d.name], template := wl.spec.template,
-          refs := wl.spec.refs, placement := none } existing.spec = true := by
+        (unitSpecFromTemplate [qualifiedWorkload, d.name] wl.spec.template
+          wl.spec.refs none) existing.spec = true := by
       rw [hWlSpec]; exact hNotBad.2
     simp only [hM, Bool.not_true, Bool.false_eq_true, ite_false]
 
 private theorem wlDeleteActs_nil_of_surplusCount_zero {cfg : ClusterConfig} {d : DesiredWorkload}
     {s : ClusterState} {tenant : String} {wl : WorkloadItem}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hDName : d.name = cfg.workloadName)
     (hWlName : wl.name = d.name)
     (hWlSpec : wl.spec = d.spec)
@@ -959,12 +967,12 @@ private theorem workloadStatusMatches_target (d : DesiredWorkload) (uStar : List
 
 private theorem reconcileWorkload_of_specRank_zero {cfg : ClusterConfig} {d : DesiredWorkload}
     {s : ClusterState} {wl : WorkloadItem}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hDName : d.name = cfg.workloadName)
     (hWlName : wl.name = d.name)
     (hWlGen : wl.generation = d.generation)
     (hWlSpec : wl.spec = d.spec)
-    (hValidTpl : validTemplate wl.spec.template = true)
+    (hValidTpl : validUnitTemplate wl.spec.template = true)
     (hRank0 : workloadSpecRank d s.units = 0) :
     reconcileWorkload { tenant := s.tenant, workload := wl, units := s.units } =
       .ok (if !wl.hasStatus || !workloadStatusMatches (targetWlStatus d s.units) wl.status then
@@ -988,7 +996,7 @@ private theorem reconcileWorkload_of_specRank_zero {cfg : ClusterConfig} {d : De
 
 private theorem workloadStatusSettled_of_specRank_zero {cfg : ClusterConfig} {d : DesiredWorkload}
     {s : ClusterState}
-    (hDes : workloadDesiredStable cfg d s)
+    (hDes : workloadDesiredStableCore cfg d s)
     (hRank0 : workloadSpecRank d s.units = 0) :
     workloadStatusSettled s =
       (s.workload.hasStatus && workloadStatusMatches (targetWlStatus d s.units) s.workload.status) := by
@@ -1019,7 +1027,7 @@ private theorem s3Inv_step {cfg : ClusterConfig} {d : DesiredWorkload} {ns : Lis
       unfold wlPcInputCurrent at hWlCur; rw [hPc] at hWlCur
       have hCB := h2f.1.1.1.1.1.1.1.2.2.2.1
       have hCacheU : wlCacheUnits s = uStar := h2f.2.2.2.2 s.wlCacheUnitsRev hp2Cache hCB.1.2.2
-      have hValidTpl : validTemplate wl.spec.template = true := by
+      have hValidTpl : validUnitTemplate wl.spec.template = true := by
         rw [hWlCur.2.2, ← h2f.1.1.1.1.1.1.2.1.2.2.2.1]
         exact h2f.1.1.1.1.1.1.1.1.2.2.2.2.1.2.1
       have hRec := reconcileWorkload_of_specRank_zero h2f.1.1.1.1.1.1.1.1
@@ -1240,11 +1248,11 @@ private theorem stage_s2_step_wl {cfg : ClusterConfig} {d : DesiredWorkload}
     (hf : ClosedFair cfg tr)
     (h1b0 : S1bInv cfg d ns p0 (tr 0))
     (hW0 : workloadSpecRank d (tr 0).units = n1)
-    (hPs0 : placementSpecRank ns (tr 0).units = n2)
+    (hPs0 : placementSpecMeasure ns (tr 0).units = n2)
     (hPt0 : placementStatusRank ns (tr 0).units = n3)
     (hPos : 0 < n1) :
     eventually (liftState (fun s => S1bInv cfg d ns p0 s ∧
-      lex3Lt (workloadSpecRank d s.units) (placementSpecRank ns s.units) (placementStatusRank ns s.units)
+      lex3Lt (workloadSpecRank d s.units) (placementSpecMeasure ns s.units) (placementStatusRank ns s.units)
         n1 n2 n3)) tr := by
   let u0 := (tr 0).units
   let p' := (tr 0).rev
@@ -1252,7 +1260,7 @@ private theorem stage_s2_step_wl {cfg : ClusterConfig} {d : DesiredWorkload}
     S1bInv cfg d ns p0 s ∧ s.units = u0 ∧ SnapPropSince (fun snap => snap.units = u0) p' s
   let Esc : ClusterState → Prop := fun s =>
     S1bInv cfg d ns p0 s ∧
-    lex3Lt (workloadSpecRank d s.units) (placementSpecRank ns s.units) (placementStatusRank ns s.units)
+    lex3Lt (workloadSpecRank d s.units) (placementSpecMeasure ns s.units) (placementStatusRank ns s.units)
       n1 n2 n3
   have hSameSafe : ∀ s s', Next cfg s s' → SameU s → SameU s' ∨ Esc s' := by
     intro s s' hN ⟨h1b, hU, hSP⟩
@@ -1318,7 +1326,7 @@ private theorem stage_s2_step_wl {cfg : ClusterConfig} {d : DesiredWorkload}
       have hCB := hS.1.1.1.1.1.1.2.2.2.1
       have hCacheU : wlCacheUnits s = s.units := by
         rw [hS.2.1]; exact hS.2.2.2.2 s.wlCacheUnitsRev hC hCB.1.2.2
-      have hValidTpl : validTemplate (wlCacheWl s).spec.template = true := by
+      have hValidTpl : validUnitTemplate (wlCacheWl s).spec.template = true := by
         rw [hWlIn.2.2, ← hS.1.1.1.1.1.2.1.2.2.2.1]
         exact hS.1.1.1.1.1.1.1.2.2.2.2.1.2.1
       have hRPos : 0 < workloadSpecRank d s.units := by rw [hS.2.1, hW0]; exact hPos
@@ -1348,7 +1356,7 @@ private theorem stage_s2_step_wl {cfg : ClusterConfig} {d : DesiredWorkload}
             have hCB := hS.1.1.1.1.1.1.2.2.2.1
             have hCacheU : wlCacheUnits s = s.units := by
               rw [hS.2.1]; exact hS.2.2.2.2 s.wlCacheUnitsRev hC hCB.1.2.2
-            have hValidTpl : validTemplate wl.spec.template = true := by
+            have hValidTpl : validUnitTemplate wl.spec.template = true := by
               rw [hWlCur.2.2, ← hS.1.1.1.1.1.2.1.2.2.2.1]
               exact hS.1.1.1.1.1.1.1.2.2.2.2.1.2.1
             have hRPos : 0 < workloadSpecRank d s.units := by rw [hS.2.1, hW0]; exact hPos
@@ -1371,7 +1379,7 @@ private theorem stage_s2_step_wl {cfg : ClusterConfig} {d : DesiredWorkload}
           have hCB := hS.1.1.1.1.1.1.2.2.2.1
           have hCacheU : wlCacheUnits s = s.units := by
             rw [hS.2.1]; exact hS.2.2.2.2 s.wlCacheUnitsRev hC hCB.1.2.2
-          have hValidTpl : validTemplate wl.spec.template = true := by
+          have hValidTpl : validUnitTemplate wl.spec.template = true := by
             rw [hWlCur.2.2, ← hS.1.1.1.1.1.2.1.2.2.2.1]
             exact hS.1.1.1.1.1.1.1.2.2.2.2.1.2.1
           have hRPos : 0 < workloadSpecRank d s.units := by rw [hS.2.1, hW0]; exact hPos
@@ -1436,11 +1444,11 @@ private theorem stage_s2_step_pl {cfg : ClusterConfig} {d : DesiredWorkload}
     (hf : ClosedFair cfg tr)
     (h1b0 : S1bInv cfg d ns p0 (tr 0))
     (hW0 : workloadSpecRank d (tr 0).units = n1)
-    (hPs0 : placementSpecRank ns (tr 0).units = n2)
+    (hPs0 : placementSpecMeasure ns (tr 0).units = n2)
     (hPt0 : placementStatusRank ns (tr 0).units = n3)
     (hPos : 0 < n2 + n3) :
     eventually (liftState (fun s => S1bInv cfg d ns p0 s ∧
-      lex3Lt (workloadSpecRank d s.units) (placementSpecRank ns s.units) (placementStatusRank ns s.units)
+      lex3Lt (workloadSpecRank d s.units) (placementSpecMeasure ns s.units) (placementStatusRank ns s.units)
         n1 n2 n3)) tr := by
   let u0 := (tr 0).units
   let p' := (tr 0).rev
@@ -1448,7 +1456,7 @@ private theorem stage_s2_step_pl {cfg : ClusterConfig} {d : DesiredWorkload}
     S1bInv cfg d ns p0 s ∧ s.units = u0 ∧ SnapPropSince (fun snap => snap.units = u0) p' s
   let Esc : ClusterState → Prop := fun s =>
     S1bInv cfg d ns p0 s ∧
-    lex3Lt (workloadSpecRank d s.units) (placementSpecRank ns s.units) (placementStatusRank ns s.units)
+    lex3Lt (workloadSpecRank d s.units) (placementSpecMeasure ns s.units) (placementStatusRank ns s.units)
       n1 n2 n3
   have hSameSafe : ∀ s s', Next cfg s s' → SameU s → SameU s' ∨ Esc s' := by
     intro s s' hN ⟨h1b, hU, hSP⟩
@@ -1523,7 +1531,12 @@ private theorem stage_s2_step_pl {cfg : ClusterConfig} {d : DesiredWorkload}
       · exact Or.inr hE
     · intro s ⟨⟨hS, hC⟩, hIdle⟩
       have hRPos : 0 < placementSpecRank ns s.units + placementStatusRank ns s.units := by
-        rw [hS.2.1, hPs0, hPt0]; exact hPos
+        by_cases h0 : placementSpecRank ns s.units = 0
+        · have hM0 : placementSpecMeasure ns s.units = 0 := (placementSpecMeasure_eq_zero_iff ns s.units).mpr h0
+          rw [hS.2.1, hPs0] at hM0
+          have hPt : placementStatusRank ns s.units = n3 := by rw [hS.2.1, hPt0]
+          omega
+        · omega
       obtain ⟨u, act, rest, huMem, hRec⟩ := reconcilePlacement_nonEmpty_of_rank_pos hS.1.1.1.1.1.1.1 hRPos
       have hCB := hS.1.1.1.1.1.1.2.2.2.1
       have hCacheU : plCacheUnits s = s.units := by
@@ -1626,12 +1639,12 @@ private theorem stage_s2 {cfg : ClusterConfig} {d : DesiredWorkload} {ns : List 
   have hReach : leadsTo (liftState (S1bInv cfg d ns p0)) (liftState (S2Inv cfg d ns p0)) tr := by
     apply leadsTo_lex3_rank
       (r1 := fun s => workloadSpecRank d s.units)
-      (r2 := fun s => placementSpecRank ns s.units)
+      (r2 := fun s => placementSpecMeasure ns s.units)
       (r3 := fun s => placementStatusRank ns s.units)
     intro n1 n2 n3 m ⟨h1bM, hW, hPs, hPt⟩
     by_cases hAll0 : n1 = 0 ∧ n2 = 0 ∧ n3 = 0
     · obtain ⟨rfl, rfl, rfl⟩ := hAll0
-      exact eventually_now (Or.inl ⟨h1bM, hW, hPs, hPt⟩)
+      exact eventually_now (Or.inl ⟨h1bM, hW, (placementSpecMeasure_eq_zero_iff ns _).mp hPs, hPt⟩)
     · have hfm := closedFair_suffix hf m
       by_cases hPos1 : 0 < n1
       · exact eventually_mono (fun _ h => Or.inr h)
@@ -1758,7 +1771,7 @@ private theorem stage_s4 {cfg : ClusterConfig} {d : DesiredWorkload} {ns : List 
           }] := by
       intro s ⟨h3, hB1, hWlEq, _⟩
       have hDes := h3.1.1.1.1.1.1.1.2.1
-      have hValidTpl : validTemplate wl0.spec.template = true := by
+      have hValidTpl : validUnitTemplate wl0.spec.template = true := by
         rw [← hWlEq]; exact hDes.1.2.2.2.2.1.2.1
       have hRec := reconcileWorkload_of_specRank_zero hDes.1 hDes.2.2.2.2
         (by rw [← hWlEq]; exact hDes.2.1)
@@ -1964,38 +1977,46 @@ theorem two_layer_composed_core_esr_proof (cfg : ClusterConfig) (d : DesiredWork
       exact h1
     have hStabKF := hStab kF
     have hF0 : (suffix (suffix tr k) kF 0).faultsStopped = true := always_now hkF
-    exact ⟨hInvKF, hStabKF.1, hStabKF.2, hF0⟩
+    exact ⟨hInvKF, ⟨storeWellFormed_to_core hStabKF.1.1, hStabKF.1.2⟩, hStabKF.2, hF0⟩
   have hf0 := closedFair_suffix (closedFair_suffix hFair k) kF
+  have hStab0 := always_suffix hStab kF
   -- S0: faults stopped & both controllers running
   obtain ⟨k0, hk0⟩ := stage_s0 hf0 hQ0
   apply eventually_always_shift (k := k0)
   have hf1 := closedFair_suffix hf0 k0
+  have hStab1 := always_suffix hStab0 k0
   -- S1a: workload & node caches caught up to p0
   obtain ⟨k1, hk1⟩ := stage_s1a hf1 (always_now hk0)
   apply eventually_always_shift (k := k1)
   have hf2 := closedFair_suffix hf1 k1
+  have hStab2 := always_suffix hStab1 k1
   -- S1b: stale in-progress passes drained; inputs current permanently
   obtain ⟨k2, hk2⟩ := stage_s1b hf2 (always_now hk1)
   apply eventually_always_shift (k := k2)
   have hf3 := closedFair_suffix hf2 k2
+  have hStab3 := always_suffix hStab2 k2
   -- S2: lexicographic (W, Ps, Pt) -> (0, 0, 0)
   obtain ⟨k3, hk3⟩ := stage_s2 hf3 (always_now hk2)
   apply eventually_always_shift (k := k3)
   have hf4 := closedFair_suffix hf3 k3
+  have hStab4 := always_suffix hStab3 k3
   -- S3: units permanently frozen; wlCacheUnits caught up & wlUnitsInputCurrent
   obtain ⟨k4, hk4⟩ := stage_s3 hf4 (always_now hk3)
   apply eventually_always_shift (k := k4)
   have hf5 := closedFair_suffix hf4 k4
+  have hStab5 := always_suffix hStab4 k4
   -- S4: wlStatusBad -> 0 permanently
-  have hS4 := stage_s4 hf5 (always_now hk4)
-  refine eventually_mono (fun _ hAlw => always_mono (fun _ ⟨h3, hBad0⟩ => ?_) hAlw) hS4
+  obtain ⟨k5, hk5⟩ := stage_s4 hf5 (always_now hk4)
+  refine ⟨k5, fun j => ?_⟩
+  obtain ⟨h3, hBad0⟩ := hk5 j
+  have hStabJ := always_suffix hStab5 k5 j
   have hDes := h3.1.1.1.1.1.1.1.2.1
   have hNd := h3.1.1.1.1.1.1.1.2.2.1
   have hW0 := h3.1.1.2.1
   have hPs0 := h3.1.1.2.2.1
   have hPt0 := h3.1.1.2.2.2
   have hWlMatch : workloadMatched cfg d _ :=
-    ⟨hDes.1, hDes.2.1, hDes.2.2.1, hDes.2.2.2.1,
+    ⟨hStabJ.1.1, hDes.2.1, hDes.2.2.1, hDes.2.2.2.1,
      by unfold workloadRank; rw [hW0, hBad0]⟩
   have hPlMatch : placementMatched ns _ :=
     ⟨hNd.1, by unfold placementRank; rw [hPs0, hPt0]⟩

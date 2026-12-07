@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/LKAL/schema"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
 )
@@ -723,4 +724,106 @@ func getString(t *testing.T, doc lkal.Record, path ...string) string {
 		t.Fatalf("value at %v is %T, want lkal.String", path, cur)
 	}
 	return string(s)
+}
+
+func TestPatchSchemaVariantRuleAndDecode(t *testing.T) {
+	validDocs := []struct {
+		name string
+		raw  string
+	}{
+		{"set_with_value", `{"$lkal":"0.1","patch":{"0":{"order":10,"op":{"$enum":"set"},"path":"spec/a","value":1}}}`},
+		{"test_with_value", `{"$lkal":"0.1","patch":{"0":{"order":10,"op":{"$enum":"test"},"path":"spec/a","value":"ok"}}}`},
+		{"del_without_value", `{"$lkal":"0.1","patch":{"0":{"order":10,"op":{"$enum":"del"},"path":"spec/a"}}}`},
+	}
+	for _, tc := range validDocs {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			f, err := lkal.FromJSON([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("FromJSON: %v", err)
+			}
+			if err := patch.Schema().Validate(f); err != nil {
+				t.Fatalf("Schema().Validate: %v", err)
+			}
+			if _, err := patch.Decode([]byte(tc.raw)); err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+		})
+	}
+
+	invalidDocs := []struct {
+		name     string
+		raw      string
+		wantCode string
+		wantPath string
+	}{
+		{
+			name:     "del_with_value",
+			raw:      `{"$lkal":"0.1","patch":{"0":{"order":10,"op":{"$enum":"del"},"path":"spec/a","value":1}}}`,
+			wantCode: "L503",
+			wantPath: "patch/0/value",
+		},
+		{
+			name:     "set_without_value",
+			raw:      `{"$lkal":"0.1","patch":{"0":{"order":10,"op":{"$enum":"set"},"path":"spec/a"}}}`,
+			wantCode: "L502",
+			wantPath: "patch/0/value",
+		},
+		{
+			name:     "test_without_value",
+			raw:      `{"$lkal":"0.1","patch":{"0":{"order":10,"op":{"$enum":"test"},"path":"spec/a"}}}`,
+			wantCode: "L502",
+			wantPath: "patch/0/value",
+		},
+	}
+	for _, tc := range invalidDocs {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			f, err := lkal.FromJSON([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("FromJSON: %v", err)
+			}
+			err = patch.Schema().Validate(f)
+			var el *lkal.ErrorList
+			if !errors.As(err, &el) || len(el.Errors) == 0 {
+				t.Fatalf("Schema().Validate(%s) = %v, want *lkal.ErrorList", tc.raw, err)
+			}
+			if el.Errors[0].Code != tc.wantCode || el.Errors[0].Path != tc.wantPath {
+				t.Fatalf("Schema().Validate(%s) = (%s, %q), want (%s, %q)", tc.raw, el.Errors[0].Code, el.Errors[0].Path, tc.wantCode, tc.wantPath)
+			}
+
+			_, err = patch.Decode([]byte(tc.raw))
+			mustPatchErr(t, err, patch.Malformed, patch.ErrMalformed)
+			var pe *patch.Error
+			errors.As(err, &pe)
+			if pe.Path != tc.wantPath || !strings.Contains(pe.Detail, tc.wantCode) {
+				t.Fatalf("Decode(%s) = (path=%q detail=%q), want path=%q containing %s", tc.raw, pe.Path, pe.Detail, tc.wantPath, tc.wantCode)
+			}
+		})
+	}
+
+	t.Run("mutation_control", func(t *testing.T) {
+		src := string(patch.SchemaBytes())
+		mutatedSrc := strings.Replace(src, "  discriminator = \"op\"\n", "", 1)
+		variantIdx := strings.Index(mutatedSrc, "  variant \"test\"")
+		if variantIdx < 0 {
+			t.Fatalf("embedded patch.schema.lkal missing discriminator/variant block")
+		}
+		endIdx := strings.Index(mutatedSrc[variantIdx:], "\n}\n")
+		if endIdx < 0 {
+			t.Fatalf("embedded patch.schema.lkal missing def op closing brace")
+		}
+		mutatedSrc = mutatedSrc[:variantIdx] + "  field \"value\" { type = .any }" + mutatedSrc[variantIdx+endIdx:]
+		mutated, err := schema.Compile("mutated-patch.schema.lkal", []byte(mutatedSrc))
+		if err != nil {
+			t.Fatalf("Compile mutated schema: %v", err)
+		}
+		for _, tc := range invalidDocs {
+			f, err := lkal.FromJSON([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("FromJSON(%s): %v", tc.name, err)
+			}
+			if err := mutated.Validate(f); err != nil {
+				t.Fatalf("mutated schema without discriminator/variant still rejected %s: %v", tc.name, err)
+			}
+		}
+	})
 }

@@ -59,31 +59,31 @@ func init() {
 	}
 }
 
-// ErrorSchema returns the compiled LKAL v0.2 schema for wire error responses.
+// ErrorSchema returns the compiled LKAL v0.3 schema for wire error responses.
 func ErrorSchema() *schema.Schema { return errorSchema }
 
 // ErrorSchemaBytes returns a copy of the embedded error.schema.lkal source.
 func ErrorSchemaBytes() []byte { return slices.Clone(errorSchemaBytes) }
 
-// ListSchema returns the compiled LKAL v0.2 schema for wire list responses.
+// ListSchema returns the compiled LKAL v0.3 schema for wire list responses.
 func ListSchema() *schema.Schema { return listSchema }
 
 // ListSchemaBytes returns a copy of the embedded list.schema.lkal source.
 func ListSchemaBytes() []byte { return slices.Clone(listSchemaBytes) }
 
-// WatchEventSchema returns the compiled LKAL v0.2 schema for wire watch events.
+// WatchEventSchema returns the compiled LKAL v0.3 schema for wire watch events.
 func WatchEventSchema() *schema.Schema { return watchEventSchema }
 
 // WatchEventSchemaBytes returns a copy of the embedded watch_event.schema.lkal source.
 func WatchEventSchemaBytes() []byte { return slices.Clone(watchEventSchemaBytes) }
 
-// ExplainSchema returns the compiled LKAL v0.2 schema for ownership explain responses.
+// ExplainSchema returns the compiled LKAL v0.3 schema for ownership explain responses.
 func ExplainSchema() *schema.Schema { return explainSchema }
 
 // ExplainSchemaBytes returns a copy of the embedded explain.schema.lkal source.
 func ExplainSchemaBytes() []byte { return slices.Clone(explainSchemaBytes) }
 
-// ResolveSchema returns the compiled LKAL v0.2 schema for adopt/release requests.
+// ResolveSchema returns the compiled LKAL v0.3 schema for adopt/release requests.
 func ResolveSchema() *schema.Schema { return resolveSchema }
 
 // ResolveSchemaBytes returns a copy of the embedded resolve.schema.lkal source.

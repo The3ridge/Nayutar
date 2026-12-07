@@ -61,6 +61,9 @@ func TestK8sDiff_S33_IntraTenantDenyBlocksSameTenantTraffic(t *testing.T) {
 	if err := k8s.WaitNetworkPolicyDenied(ctx, nsB, clientB.name, ctrl.ip, netpolControlPort, 20*time.Second); err != nil {
 		t.Fatalf("negative-control barrier client-b egress: %v", err)
 	}
+	if err := k8s.WaitNetworkPolicyDenied(ctx, ctrl.ns, ctrl.name, serverB.ip, 8080, 20*time.Second); err != nil {
+		t.Fatalf("negative-control barrier server-b ingress: %v", err)
+	}
 
 	if err := k8s.AssertNetworkPolicyDeniedConsistently(ctx, nsA, clientA.name, serverA.ip, 8080); err != nil {
 		t.Fatalf("consistent deny intra-tenant A: %v", err)

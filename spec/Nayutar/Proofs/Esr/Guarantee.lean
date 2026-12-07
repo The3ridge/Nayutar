@@ -365,7 +365,7 @@ theorem selectPlacementNode_not_evict {nodes : List NodeCandidate} {target : Str
   rcases selectPlacementNode_foldl_spec nodes none target hSel with hNone | ⟨c, hcMem, hcName, hcElig⟩
   · cases hNone
   · simp only [isPlacementEligible, Bool.and_eq_true, Bool.not_eq_true'] at hcElig
-    have hEvF : c.evictable = false := hcElig.1.2
+    have hEvF : c.evictable = false := hcElig.1.1.2
     have hLab : isLabel target = true := by rw [← hcName]; exact hcElig.2
     have hNeEmpty : (target == "") = false := by
       cases h : (target == "")
@@ -402,12 +402,21 @@ theorem plPlan_statusOps_independent_tenant (t1 t2 : String) (u : UnitItem)
   unfold plPlan
   dsimp only
   cases u.spec.placement with
-  | none => cases selectPlacementNode nodes <;> rfl
+  | none =>
+    cases (!u.spec.devices.isEmpty)
+    · cases selectPlacementNode nodes <;> rfl
+    · rfl
   | some cur =>
     dsimp only
     cases shouldEvictPlacement cur.node nodes
-    · rfl
-    · cases selectPlacementNode nodes <;> rfl
+    · cases (!u.spec.devices.isEmpty && !deviceAllocationCurrent u.spec cur)
+      · cases (hasOrphanDeviceAlloc u.spec cur || hasStalePlacementTopology u.spec cur) <;> rfl
+      · rfl
+    · cases (!u.spec.devices.isEmpty)
+      · cases (!cur.devices.isEmpty)
+        · cases selectPlacementNode nodes <;> rfl
+        · rfl
+      · rfl
 
 theorem plPlan_specActs_nonEmpty_iff (tenant : String) (u : UnitItem)
     (nodes : List NodeCandidate) :
@@ -415,18 +424,27 @@ theorem plPlan_specActs_nonEmpty_iff (tenant : String) (u : UnitItem)
   unfold plPlan unitPlacementSpecBad
   dsimp only
   cases u.spec.placement with
-  | none => cases selectPlacementNode nodes <;> rfl
+  | none =>
+    cases (!u.spec.devices.isEmpty)
+    · cases selectPlacementNode nodes <;> rfl
+    · rfl
   | some cur =>
     dsimp only
     cases shouldEvictPlacement cur.node nodes
-    · rfl
-    · cases selectPlacementNode nodes <;> rfl
+    · cases (!u.spec.devices.isEmpty && !deviceAllocationCurrent u.spec cur)
+      · cases (hasOrphanDeviceAlloc u.spec cur || hasStalePlacementTopology u.spec cur) <;> rfl
+      · rfl
+    · cases (!u.spec.devices.isEmpty)
+      · cases (!cur.devices.isEmpty)
+        · cases selectPlacementNode nodes <;> rfl
+        · rfl
+      · rfl
 
 theorem plStatusOps_after_applyCondOps (conds : List (String × Condition))
     (ws : Condition) (we : Option Condition) :
     let conds' := applyCondOps conds (plStatusOps
       { name := "", generation := 0, revision := 0,
-        spec := { owner := [], template := defaultTemplate, refs := [], placement := none },
+        spec := unitSpecFromTemplate [] defaultTemplate [] none,
         status := { phase := .pending, conditions := conds }, hasStatus := true } ws we)
     conditionMatches conds' "Scheduled" ws = true ∧
     (match we with
@@ -559,10 +577,7 @@ theorem historyNodesNoDup_append {s s' : ClusterState} {k : Nat} {snap : StoreSn
 /-! ### Section 3: PC Well-Formedness (`WlPcWellFormed`, `PlPcWellFormed`) -/
 
 def desiredUnitSpec (wl : WorkloadItem) : UnitSpec :=
-  { owner := [qualifiedWorkload, wl.name]
-    template := wl.spec.template
-    refs := wl.spec.refs
-    placement := none }
+  unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template wl.spec.refs none
 
 def WlActionWellFormed (cfg : ClusterConfig) (s : ClusterState) (wl : WorkloadItem) (a : Action) : Prop :=
   a.tenant = cfg.tenant ∧
@@ -640,7 +655,7 @@ theorem wlSnap_props {cfg : ClusterConfig} {s : ClusterState} {wl : WorkloadItem
     1 ≤ wl.revision ∧ wl.revision ≤ s.rev ∧
     validWorkloadSpec wl.spec := by
   have hWf := snapAt_wellFormed hHist hLo
-  unfold StoreSnapWellFormed at hWf
+  unfold CoreStoreSnapWF at hWf
   rw [hEq] at hWf
   exact ⟨hWf.1, hWf.2.1, Nat.le_trans hWf.2.2.1 hHi, hWf.2.2.2.1⟩
 
@@ -740,7 +755,7 @@ theorem wlActionWellFormed_inScope {cfg : ClusterConfig} {s : ClusterState}
     unfold Action.toRequest
     simp only [hk, hTen, hlp]
     rw [hObjEq]
-    exact inScope_wl_unit_apply cfg.validTenant hTenAny hSub hWlSpec.2.2
+    exact inScope_wl_unit_apply cfg.validTenant hTenAny hSub rfl hWlSpec.2.2
   · obtain ⟨hg, hkd, ⟨i, hiLt, hiNm⟩, _, hlp, _, _⟩ := hBody
     have hSub : isSubdomain a.object.name = true := by
       rw [hiNm, hWlName]
@@ -783,20 +798,33 @@ theorem wlActionWellFormed_validWlAction {cfg : ClusterConfig} {s : ClusterState
     · rw [hiNm, hWlName]
       exact unitName_isSubdomain cfg.validName cfg.validNameLen (by have := hWlSpec.1; omega)
     · rw [hus] at hds; cases hds
-      exact ⟨by simp only [desiredUnitSpec, hWlName], ⟨hWlSpec.2.1, hWlSpec.2.2⟩⟩
+      exact ⟨by simp only [desiredUnitSpec, unitSpecFromTemplate, hWlName], ⟨hWlSpec.2.1, hWlSpec.2.2⟩⟩
   · obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, hus, _, _, _⟩ := hBody
     refine ⟨?_, fun ds hds => ?_⟩
     · rw [hiNm, hWlName]
       exact unitName_isSubdomain cfg.validName cfg.validNameLen (by have := hWlSpec.1; omega)
     · rw [hus] at hds; cases hds
-      exact ⟨by simp only [desiredUnitSpec, hWlName], ⟨hWlSpec.2.1, hWlSpec.2.2⟩⟩
+      exact ⟨by simp only [desiredUnitSpec, unitSpecFromTemplate, hWlName], ⟨hWlSpec.2.1, hWlSpec.2.2⟩⟩
 
 theorem plActionWellFormed_inScope {cfg : ClusterConfig} {s : ClusterState}
     {baseUnit : UnitItem} {nodes : List NodeCandidate} {a : Action}
+    (hHist : HistoryWellFormed cfg s)
     (hAct : PlActionWellFormed cfg s baseUnit nodes a) :
     inScope (unitPlacementControllerScope [cfg.tenant]) a.toRequest = true := by
-  obtain ⟨_, acts, _, _, _, hRec, hMem⟩ := hAct
-  exact reconcilePlacement_inScope (tenants := [cfg.tenant]) List.mem_cons_self hRec a hMem
+  obtain ⟨rU, acts, hLo, _, hFind, hRec, hMem⟩ := hAct
+  have hWfU := snapAt_wellFormed hHist hLo
+  have hPlValid := (hWfU.2.2.2.2.2 baseUnit (findUnit_mem hFind).1).2.2.2.1
+  exact reconcilePlacement_inScope (tenants := [cfg.tenant]) List.mem_cons_self hPlValid hRec a hMem
+
+theorem plActionWellFormed_validPlacementLeafPaths {cfg : ClusterConfig} {s : ClusterState}
+    {baseUnit : UnitItem} {nodes : List NodeCandidate} {a : Action}
+    (hHist : HistoryWellFormed cfg s)
+    (hAct : PlActionWellFormed cfg s baseUnit nodes a) :
+    validPlacementLeafPaths a.placement = true := by
+  obtain ⟨rU, acts, hLo, _, hFind, hRec, hMem⟩ := hAct
+  have hWfU := snapAt_wellFormed hHist hLo
+  have hPlValid := (hWfU.2.2.2.2.2 baseUnit (findUnit_mem hFind).1).2.2.2.1
+  exact reconcilePlacement_validPlacementLeafPaths hPlValid hRec a hMem
 
 theorem reconcileWorkload_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterState}
     {wl : WorkloadItem} {rU : Nat} {acts : List Action}
@@ -820,7 +848,7 @@ theorem reconcileWorkload_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterS
     cases hSub : isSubdomain wl.name
     · simp only [hSub, Bool.not_false, ite_true] at hRec; cases hRec
     · simp only [hSub, Bool.not_true, Bool.false_eq_true, ite_false] at hRec
-      cases hVT : validTemplate wl.spec.template
+      cases hVT : validUnitTemplate wl.spec.template
       · simp only [hVT, Bool.not_false, ite_true] at hRec; cases hRec
       · simp only [hVT, Bool.not_true, Bool.false_eq_true, ite_false] at hRec
         cases hRec
@@ -843,24 +871,24 @@ theorem reconcileWorkload_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterS
             cases hMatch : unitOwnedSpecMatches (desiredUnitSpec wl) existing.spec with
             | true =>
               have hM : unitOwnedSpecMatches
-                  { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-                    refs := wl.spec.refs, placement := none } existing.spec = true := hMatch
+                  (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+                    wl.spec.refs none) existing.spec = true := hMatch
               simp only [hM, Bool.not_true, Bool.false_eq_true, ite_false] at hiAct; cases hiAct
             | false =>
               have hM : unitOwnedSpecMatches
-                  { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-                    refs := wl.spec.refs, placement := none } existing.spec = false := hMatch
+                  (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+                    wl.spec.refs none) existing.spec = false := hMatch
               simp only [hM, Bool.not_false, ite_true] at hiAct
               cases hRet : hasRetiredUnitOwnedFields (desiredUnitSpec wl) existing.spec
               · have hR : hasRetiredUnitOwnedFields
-                    { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-                      refs := wl.spec.refs, placement := none } existing.spec = false := hRet
+                    (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+                      wl.spec.refs none) existing.spec = false := hRet
                 simp only [hR, Bool.false_eq_true, ite_false] at hiAct; cases hiAct
                 exact ⟨rfl, rfl, rfl, ⟨i, hiLt, rfl⟩, rfl, rfl,
                   Or.inr ⟨rU, existing, hLoU, hHiU, hFind, rfl, hMatch, hRet⟩⟩
               · have hR : hasRetiredUnitOwnedFields
-                    { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-                      refs := wl.spec.refs, placement := none } existing.spec = true := hRet
+                    (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+                      wl.spec.refs none) existing.spec = true := hRet
                 simp only [hR, ite_true] at hiAct; cases hiAct
                 exact ⟨rfl, rfl, rfl, ⟨i, hiLt, rfl⟩, rfl, rfl, by dsimp only; omega,
                   ⟨rU, existing, hLoU, hHiU, hFind, rfl, hMatch, hRet⟩⟩
@@ -881,7 +909,7 @@ theorem reconcileWorkload_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterS
 
 theorem wlRecomputeAction_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterState}
     {wl : WorkloadItem} {act act' : Action}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hHist : HistoryWellFormed cfg s)
     (hAct : WlActionWellFormed cfg s wl act)
     (hRecomp : wlRecomputeAction cfg.tenant wl act s = some act') :
@@ -901,23 +929,23 @@ theorem wlRecomputeAction_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterS
       cases hM : unitOwnedSpecMatches (desiredUnitSpec wl) cur.spec with
       | true =>
         have hM' : unitOwnedSpecMatches
-            { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-              refs := wl.spec.refs, placement := none } cur.spec = true := hM
+            (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+              wl.spec.refs none) cur.spec = true := hM
         simp only [hM', Bool.true_or, ite_true] at hRecomp; cases hRecomp
       | false =>
         have hM' : unitOwnedSpecMatches
-            { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-              refs := wl.spec.refs, placement := none } cur.spec = false := hM
+            (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+              wl.spec.refs none) cur.spec = false := hM
         cases hRet : hasRetiredUnitOwnedFields (desiredUnitSpec wl) cur.spec with
         | true =>
           have hR' : hasRetiredUnitOwnedFields
-              { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-                refs := wl.spec.refs, placement := none } cur.spec = true := hRet
+              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+                wl.spec.refs none) cur.spec = true := hRet
           simp only [hM', hR', Bool.false_or, ite_true] at hRecomp; cases hRecomp
         | false =>
           have hR' : hasRetiredUnitOwnedFields
-              { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-                refs := wl.spec.refs, placement := none } cur.spec = false := hRet
+              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+                wl.spec.refs none) cur.spec = false := hRet
           simp only [hM', hR', Bool.false_or, Bool.false_eq_true, ite_false] at hRecomp; cases hRecomp
           refine ⟨rfl, hg, hkd, hi, rfl, rfl,
             Or.inr ⟨s.rev, cur, hBaseLe, Nat.le_refl _, ?_, rfl, hM, hRet⟩⟩
@@ -931,23 +959,23 @@ theorem wlRecomputeAction_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterS
       cases hM : unitOwnedSpecMatches (desiredUnitSpec wl) cur.spec with
       | true =>
         have hM' : unitOwnedSpecMatches
-            { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-              refs := wl.spec.refs, placement := none } cur.spec = true := hM
+            (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+              wl.spec.refs none) cur.spec = true := hM
         simp only [hM', Bool.true_or, ite_true] at hRecomp; cases hRecomp
       | false =>
         have hM' : unitOwnedSpecMatches
-            { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-              refs := wl.spec.refs, placement := none } cur.spec = false := hM
+            (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+              wl.spec.refs none) cur.spec = false := hM
         cases hRet : hasRetiredUnitOwnedFields (desiredUnitSpec wl) cur.spec with
         | false =>
           have hR' : hasRetiredUnitOwnedFields
-              { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-                refs := wl.spec.refs, placement := none } cur.spec = false := hRet
+              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+                wl.spec.refs none) cur.spec = false := hRet
           simp only [hM', hR', Bool.not_false, Bool.false_or, ite_true] at hRecomp; cases hRecomp
         | true =>
           have hR' : hasRetiredUnitOwnedFields
-              { owner := [qualifiedWorkload, wl.name], template := wl.spec.template,
-                refs := wl.spec.refs, placement := none } cur.spec = true := hRet
+              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
+                wl.spec.refs none) cur.spec = true := hRet
           simp only [hM', hR', Bool.not_true, Bool.false_or, Bool.false_eq_true, ite_false] at hRecomp; cases hRecomp
           refine ⟨rfl, hg, hkd, hi, rfl, rfl, by dsimp only; omega,
             ⟨s.rev, cur, hBaseLe, Nat.le_refl _, ?_, rfl, hM, hRet⟩⟩
@@ -1012,7 +1040,7 @@ theorem plRecomputeFrom_plPcWellFormed {cfg : ClusterConfig} {s : ClusterState}
 /-! ### Section 4: `ClusterInv`, `OpenWlInv`, `OpenPlInv` and Preservation -/
 
 def ClusterInv (cfg : ClusterConfig) (s : ClusterState) : Prop :=
-  StoreWellFormed cfg s ∧
+  CoreStoreWF cfg s ∧
   HistoryWellFormed cfg s ∧
   RevStableInterval s ∧
   CacheBoundsInv s ∧
@@ -1022,14 +1050,14 @@ def ClusterInv (cfg : ClusterConfig) (s : ClusterState) : Prop :=
   ReqsInScopeInv cfg s
 
 def OpenWlInv (cfg : ClusterConfig) (s : ClusterState) : Prop :=
-  StoreWellFormed cfg s ∧
+  CoreStoreWF cfg s ∧
   HistoryWellFormed cfg s ∧
   RevStableInterval s ∧
   WlCacheBoundsInv s ∧
   WlPcWellFormed cfg s
 
 def OpenPlInv (cfg : ClusterConfig) (s : ClusterState) : Prop :=
-  StoreWellFormed cfg s ∧
+  CoreStoreWF cfg s ∧
   HistoryWellFormed cfg s ∧
   RevStableInterval s ∧
   PlCacheBoundsInv s ∧
@@ -1050,7 +1078,7 @@ theorem init_reqsInScopeInv {cfg : ClusterConfig} {s : ClusterState}
 
 theorem init_clusterInv {cfg : ClusterConfig} {s : ClusterState}
     (hInit : Init cfg s) : ClusterInv cfg s :=
-  ⟨hInit.1, init_historyWellFormed hInit, init_revStableInterval hInit,
+  ⟨storeWellFormed_to_core hInit.1, init_historyWellFormed hInit, init_revStableInterval hInit,
    init_cacheBoundsInv hInit, init_historyNodesNoDup hInit,
    by unfold WlPcWellFormed; rw [hInit.2.2.2.2.2.2.2.1]; trivial,
    by unfold PlPcWellFormed; rw [hInit.2.2.2.2.2.2.2.2.1]; trivial,
@@ -1058,22 +1086,22 @@ theorem init_clusterInv {cfg : ClusterConfig} {s : ClusterState}
 
 theorem init_openWlInv {cfg : ClusterConfig} {s : ClusterState}
     (hInit : Init cfg s) : OpenWlInv cfg s :=
-  ⟨hInit.1, init_historyWellFormed hInit, init_revStableInterval hInit,
+  ⟨storeWellFormed_to_core hInit.1, init_historyWellFormed hInit, init_revStableInterval hInit,
    (init_cacheBoundsInv hInit).1,
    by unfold WlPcWellFormed; rw [hInit.2.2.2.2.2.2.2.1]; trivial⟩
 
 theorem init_openPlInv {cfg : ClusterConfig} {s : ClusterState}
     (hInit : Init cfg s) : OpenPlInv cfg s :=
-  ⟨hInit.1, init_historyWellFormed hInit, init_revStableInterval hInit,
+  ⟨storeWellFormed_to_core hInit.1, init_historyWellFormed hInit, init_revStableInterval hInit,
    (init_cacheBoundsInv hInit).2,
    by unfold PlPcWellFormed; rw [hInit.2.2.2.2.2.2.2.2.1]; trivial⟩
 
 private theorem commonStep_preserves_invs {cfg : ClusterConfig} {s s' : ClusterState}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hHist : HistoryWellFormed cfg s)
     (hRSI : RevStableInterval s)
     (hStep : commonStep cfg s s') :
-    StoreWellFormed cfg s' ∧
+    CoreStoreWF cfg s' ∧
     HistoryWellFormed cfg s' ∧
     RevStableInterval s' ∧
     (WlCacheBoundsInv s → WlCacheBoundsInv s') ∧
@@ -1122,13 +1150,13 @@ private theorem commonStep_preserves_invs {cfg : ClusterConfig} {s s' : ClusterS
         fun _ => ⟨(fun h => by cases h), (fun h => by cases h)⟩⟩
 
 private theorem wlOwnStep_preserves_invs {cfg : ClusterConfig} {s s' : ClusterState}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hHist : HistoryWellFormed cfg s)
     (hRSI : RevStableInterval s)
     (hWlCB : WlCacheBoundsInv s)
     (hWlPc : WlPcWellFormed cfg s)
     (hStep : wlOwnStep cfg s s') :
-    StoreWellFormed cfg s' ∧
+    CoreStoreWF cfg s' ∧
     HistoryWellFormed cfg s' ∧
     RevStableInterval s' ∧
     WlCacheBoundsInv s' ∧
@@ -1312,13 +1340,13 @@ private theorem wlOwnStep_preserves_invs {cfg : ClusterConfig} {s s' : ClusterSt
            fun h => by change sApp.lastActor = some .placement at h; rw [hLA'] at h; cases h⟩⟩
 
 private theorem plOwnStep_preserves_invs {cfg : ClusterConfig} {s s' : ClusterState}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hHist : HistoryWellFormed cfg s)
     (hRSI : RevStableInterval s)
     (hPlCB : PlCacheBoundsInv s)
     (hPlPc : PlPcWellFormed cfg s)
     (hStep : plOwnStep cfg s s') :
-    StoreWellFormed cfg s' ∧
+    CoreStoreWF cfg s' ∧
     HistoryWellFormed cfg s' ∧
     RevStableInterval s' ∧
     PlCacheBoundsInv s' ∧
@@ -1375,7 +1403,9 @@ private theorem plOwnStep_preserves_invs {cfg : ClusterConfig} {s s' : ClusterSt
           | cons a rest =>
             dsimp only
             rw [hWf.1] at hRec
-            have hInAll := reconcilePlacement_inScope (tenants := [cfg.tenant]) List.mem_cons_self hRec
+            have hWfU := snapAt_wellFormed hHist hLoU
+            have hPlValid := (hWfU.2.2.2.2.2 u (findUnit_mem hFindU).1).2.2.2.1
+            have hInAll := reconcilePlacement_inScope (tenants := [cfg.tenant]) List.mem_cons_self hPlValid hRec
             refine ⟨⟨s.plCacheNodesRev, hPlCB.2.1, hPlCB.2.2, rfl⟩, Nat.zero_le _,
               ⟨rU, a :: rest, hLoU, hHiU, hFindU, hRec, List.mem_cons_self⟩,
               fun b hb => hInAll b (List.mem_cons_of_mem a hb)⟩
@@ -1429,12 +1459,13 @@ private theorem plOwnStep_preserves_invs {cfg : ClusterConfig} {s s' : ClusterSt
     unfold PlPcWellFormed at hPlPc
     rw [hPcEq] at hPlPc
     obtain ⟨⟨rN, hLoN, hHiN, hNodesEq⟩, hRetLe, hActWf, hRestInScope⟩ := hPlPc
-    have hInScope := plActionWellFormed_inScope hActWf
+    have hInScope := plActionWellFormed_inScope hHist hActWf
+    have hActPl := plActionWellFormed_validPlacementLeafPaths hHist hActWf
     cases hApp : applyPlacementAction s act with
     | some sApp =>
       simp only [hApp] at hBody
       subst hBody
-      have hInvApp := applyPlacementAction_preserves_invs hWf hHist hRSI hApp
+      have hInvApp := applyPlacementAction_preserves_invs hWf hHist hRSI hActPl hApp
       obtain ⟨hRev', hHist', _, _, hNodes', _, _, _, _, _, _, _, hWlPc', _, _, hLA', hLR'⟩ :=
         applyPlacementAction_props hApp
       have hExt : HistoryExtends s sApp :=
@@ -1491,7 +1522,8 @@ private theorem plOwnStep_preserves_invs {cfg : ClusterConfig} {s s' : ClusterSt
       unfold PlPcWellFormed at hPlPc
       rw [hPcEq] at hPlPc
       obtain ⟨⟨rN, hLoN, hHiN, hNodesEq⟩, hRetLe, hActWf, hRestInScope⟩ := hPlPc
-      have hInScope := plActionWellFormed_inScope hActWf
+      have hInScope := plActionWellFormed_inScope hHist hActWf
+      have hActPl := plActionWellFormed_validPlacementLeafPaths hHist hActWf
       rcases hBranch with rfl | ⟨sApp, hApp, rfl⟩
       · have hExt := historyExtends_of_eq hHist rfl rfl
         have hPc' : PlPcWellFormed cfg { s with
@@ -1508,7 +1540,7 @@ private theorem plOwnStep_preserves_invs {cfg : ClusterConfig} {s s' : ClusterSt
         exact ⟨hWf, hHist, hRSI, hPlCB, hPc', id, id,
           historyExtends_preserves_wlPcWellFormed hExt rfl,
           ⟨(fun h => by cases h), (fun h => by cases h)⟩⟩
-      · have hInvApp := applyPlacementAction_preserves_invs hWf hHist hRSI hApp
+      · have hInvApp := applyPlacementAction_preserves_invs hWf hHist hRSI hActPl hApp
         obtain ⟨hRev', hHist', _, _, hNodes', _, _, _, _, _, _, _, hWlPc', _, _, hLA', hLR'⟩ :=
           applyPlacementAction_props hApp
         have hExt : HistoryExtends s sApp :=
@@ -1558,7 +1590,7 @@ theorem openWorkloadNext_preserves_openWlInv {cfg : ClusterConfig} {s s' : Clust
   · have hFrame := peerStoreBudgetFrame_preserves_history_and_rsi hHist hRSI hPeer.1
     have hCB' := wlPeerEnvStep_preserves_wlCacheBounds hHist hRSI hWlCB hPeer
     have hExt := historyExtends_of_peerFrame hHist hPeer.1
-    exact ⟨hFrame.1, hFrame.2.1, hFrame.2.2.1, hCB',
+    exact ⟨storeWellFormed_to_core hFrame.1, hFrame.2.1, hFrame.2.2.1, hCB',
       historyExtends_preserves_wlPcWellFormed hExt hPeer.2.2.2.1 hWlPc⟩
 
 theorem openPlacementNext_preserves_openPlInv {cfg : ClusterConfig} {s s' : ClusterState}
@@ -1572,7 +1604,7 @@ theorem openPlacementNext_preserves_openPlInv {cfg : ClusterConfig} {s s' : Clus
   · have hFrame := peerStoreBudgetFrame_preserves_history_and_rsi hHist hRSI hPeer.1
     have hCB' := plPeerEnvStep_preserves_plCacheBounds hHist hRSI hPlCB hPeer
     have hExt := historyExtends_of_peerFrame hHist hPeer.1
-    exact ⟨hFrame.1, hFrame.2.1, hFrame.2.2.1, hCB',
+    exact ⟨storeWellFormed_to_core hFrame.1, hFrame.2.1, hFrame.2.2.1, hCB',
       historyExtends_preserves_plPcWellFormed hExt hPeer.2.2.2.1 hPlPc⟩
 
 theorem always_clusterInv {cfg : ClusterConfig} {tr : Trace ClusterState}
@@ -1796,14 +1828,13 @@ theorem entails_plGuarantee_wlRely (cfg : ClusterConfig) :
 
 private theorem unitOwnedSpecMatches_desired (d : DesiredWorkload) (pl : Option Placement) :
     unitOwnedSpecMatches (desiredUnitSpecOf d)
-      { owner := [qualifiedWorkload, d.name], template := d.spec.template,
-        refs := d.spec.refs, placement := pl } = true := by
-  simp only [desiredUnitSpecOf, unitOwnedSpecMatches, beq_self_eq_true,
-    refMapEqual_refl, templateEquivalent_refl, Bool.and_self]
+      (unitSpecFromTemplate [qualifiedWorkload, d.name] d.spec.template d.spec.refs pl) = true := by
+  simp only [desiredUnitSpecOf, unitSpecFromTemplate, UnitSpec.unitTemplate, unitOwnedSpecMatches,
+    beq_self_eq_true, refMapEqual_refl, templateEquivalent_refl, Bool.and_self]
 
 theorem applyWorkloadAction_specRank_le {cfg : ClusterConfig} {d : DesiredWorkload}
     {s s' : ClusterState} {wl : WorkloadItem} {act : Action}
-    (_hWf : StoreWellFormed cfg s)
+    (_hWf : CoreStoreWF cfg s)
     (hWlName : wl.name = d.name) (hWlSpec : wl.spec = d.spec)
     (hAct : WlActionWellFormed cfg s wl act)
     (hApp : applyWorkloadAction s act = some s') :
@@ -1828,17 +1859,15 @@ theorem applyWorkloadAction_specRank_le {cfg : ClusterConfig} {d : DesiredWorklo
         simp only [hf] at hApp; cases hApp
         let newU : UnitItem := {
           name := act.object.name, generation := 1, revision := s.rev + 1,
-          spec := { owner := [qualifiedWorkload, d.name], template := d.spec.template,
-                    refs := d.spec.refs, placement := none },
+          spec := unitSpecFromTemplate [qualifiedWorkload, d.name] d.spec.template d.spec.refs none,
           status := { phase := .pending, conditions := [] }, hasStatus := false
         }
         have hUnitsEq : (commitStore s s.workload (s.units ++ [{
             name := act.object.name, generation := 1, revision := s.rev + 1,
-            spec := { owner := (desiredUnitSpec wl).owner, template := (desiredUnitSpec wl).template,
-                      refs := (desiredUnitSpec wl).refs, placement := none },
+            spec := { desiredUnitSpec wl with placement := none },
             status := { phase := .pending, conditions := [] }, hasStatus := false
           }]) s.nodes (some .workload) (some act.toRequest)).units = s.units ++ [newU] := by
-          simp only [commitStore, newU, hDesiredEq, desiredUnitSpecOf]
+          simp only [commitStore, newU, hDesiredEq, desiredUnitSpecOf, unitSpecFromTemplate]
         rw [hUnitsEq]
         have hBadLe : badDesiredCount d (s.units ++ [newU]) ≤ badDesiredCount d s.units := by
           unfold badDesiredCount
@@ -1847,8 +1876,8 @@ theorem applyWorkloadAction_specRank_le {cfg : ClusterConfig} {d : DesiredWorklo
           rw [findUnit_append_none (uNew := newU) (unitName d.name j) hf] at hj
           cases hjn : (newU.name == unitName d.name j)
           · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-          · simp only [hjn, ite_true, newU, beq_self_eq_true, Bool.true_and,
-              unitOwnedSpecMatches_desired, Bool.not_true] at hj
+          · simp only [hjn, ite_true, newU, unitOwnedSpecMatches_desired] at hj
+            simp only [unitSpecFromTemplate, beq_self_eq_true, Bool.true_and, Bool.not_true] at hj
             cases hj
         have hRetLe : retiredDesiredCount d (s.units ++ [newU]) ≤ retiredDesiredCount d s.units := by
           unfold retiredDesiredCount
@@ -1857,8 +1886,8 @@ theorem applyWorkloadAction_specRank_le {cfg : ClusterConfig} {d : DesiredWorklo
           rw [findUnit_append_none (uNew := newU) (unitName d.name j) hf] at hj
           cases hjn : (newU.name == unitName d.name j)
           · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-          · simp only [hjn, ite_true, newU, beq_self_eq_true, Bool.true_and,
-              unitOwnedSpecMatches_desired, Bool.not_true, Bool.false_and] at hj
+          · simp only [hjn, ite_true, newU, unitOwnedSpecMatches_desired] at hj
+            simp only [unitSpecFromTemplate, beq_self_eq_true, Bool.true_and, Bool.not_true, Bool.false_and] at hj
             cases hj
         have hSurEq : surplusCount d (s.units ++ [newU]) = surplusCount d s.units := by
           unfold surplusCount
@@ -2057,7 +2086,7 @@ theorem applyWorkloadAction_specRank_le {cfg : ClusterConfig} {d : DesiredWorklo
 
 theorem applyWorkloadAction_specRank_lt {cfg : ClusterConfig} {d : DesiredWorkload}
     {s s' : ClusterState} {wl : WorkloadItem} {act : Action}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hHist : HistoryWellFormed cfg s)
     (hRSI : RevStableInterval s)
     (hDName : d.name = cfg.workloadName)
@@ -2086,17 +2115,15 @@ theorem applyWorkloadAction_specRank_lt {cfg : ClusterConfig} {d : DesiredWorklo
         simp only [hf] at hApp; cases hApp
         let newU : UnitItem := {
           name := act.object.name, generation := 1, revision := s.rev + 1,
-          spec := { owner := [qualifiedWorkload, d.name], template := d.spec.template,
-                    refs := d.spec.refs, placement := none },
+          spec := unitSpecFromTemplate [qualifiedWorkload, d.name] d.spec.template d.spec.refs none,
           status := { phase := .pending, conditions := [] }, hasStatus := false
         }
         have hUnitsEq : (commitStore s s.workload (s.units ++ [{
             name := act.object.name, generation := 1, revision := s.rev + 1,
-            spec := { owner := (desiredUnitSpec wl).owner, template := (desiredUnitSpec wl).template,
-                      refs := (desiredUnitSpec wl).refs, placement := none },
+            spec := { desiredUnitSpec wl with placement := none },
             status := { phase := .pending, conditions := [] }, hasStatus := false
           }]) s.nodes (some .workload) (some act.toRequest)).units = s.units ++ [newU] := by
-          simp only [commitStore, newU, hDesiredEq, desiredUnitSpecOf]
+          simp only [commitStore, newU, hDesiredEq, desiredUnitSpecOf, unitSpecFromTemplate]
         rw [hUnitsEq]
         have hBadLt : badDesiredCount d (s.units ++ [newU]) < badDesiredCount d s.units := by
           unfold badDesiredCount
@@ -2106,14 +2133,14 @@ theorem applyWorkloadAction_specRank_lt {cfg : ClusterConfig} {d : DesiredWorklo
             rw [findUnit_append_none (uNew := newU) (unitName d.name j) hf] at hj
             cases hjn : (newU.name == unitName d.name j)
             · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-            · simp only [hjn, ite_true, newU, beq_self_eq_true, Bool.true_and,
-                unitOwnedSpecMatches_desired, Bool.not_true] at hj
+            · simp only [hjn, ite_true, newU, unitOwnedSpecMatches_desired] at hj
+              simp only [unitSpecFromTemplate, beq_self_eq_true, Bool.true_and, Bool.not_true] at hj
               cases hj
           · simp only [unitMatchesDesired, ← hNmEq, hf, Bool.not_false]
           · unfold unitMatchesDesired
             rw [← hNmEq, findUnit_append_none (uNew := newU) act.object.name hf]
-            simp only [newU, beq_self_eq_true, ite_true, Bool.true_and,
-              unitOwnedSpecMatches_desired, Bool.not_true]
+            simp only [newU, beq_self_eq_true, ite_true, unitOwnedSpecMatches_desired]
+            simp only [unitSpecFromTemplate, beq_self_eq_true, Bool.true_and, Bool.not_true]
         have hRetLe : retiredDesiredCount d (s.units ++ [newU]) ≤ retiredDesiredCount d s.units := by
           unfold retiredDesiredCount
           refine filter_length_le_of_imp (List.range d.spec.replicas) _ _ (fun j hj => ?_)
@@ -2121,8 +2148,8 @@ theorem applyWorkloadAction_specRank_lt {cfg : ClusterConfig} {d : DesiredWorklo
           rw [findUnit_append_none (uNew := newU) (unitName d.name j) hf] at hj
           cases hjn : (newU.name == unitName d.name j)
           · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-          · simp only [hjn, ite_true, newU, beq_self_eq_true, Bool.true_and,
-              unitOwnedSpecMatches_desired, Bool.not_true, Bool.false_and] at hj
+          · simp only [hjn, ite_true, newU, unitOwnedSpecMatches_desired] at hj
+            simp only [unitSpecFromTemplate, beq_self_eq_true, Bool.true_and, Bool.not_true, Bool.false_and] at hj
             cases hj
         have hSurEq : surplusCount d (s.units ++ [newU]) = surplusCount d s.units := by
           unfold surplusCount
@@ -2365,6 +2392,115 @@ theorem applyWorkloadAction_specRank_lt {cfg : ClusterConfig} {d : DesiredWorklo
         omega
   · exact False.elim (hSpecOp hk)
 
+def unitPlacementEvictDevices (nodes : List NodeCandidate) (u : UnitItem) : Bool :=
+  match u.spec.placement with
+  | some p => shouldEvictPlacement p.node nodes && !p.devices.isEmpty
+  | none => false
+
+def placementSpecMeasure (nodes : List NodeCandidate) (units : List UnitItem) : Nat :=
+  placementSpecRank nodes units + (units.filter (unitPlacementEvictDevices nodes)).length
+
+theorem placementSpecMeasure_eq_zero_iff (nodes : List NodeCandidate) (units : List UnitItem) :
+    placementSpecMeasure nodes units = 0 ↔ placementSpecRank nodes units = 0 := by
+  unfold placementSpecMeasure placementSpecRank
+  constructor
+  · intro h; omega
+  · intro h
+    have hBad0 : (units.filter (unitPlacementSpecBad nodes)).length = 0 := by omega
+    have hEv0 : (units.filter (unitPlacementEvictDevices nodes)).length = 0 := by
+      rw [filter_length_zero_iff]
+      intro u hu
+      have hNotBad := (filter_length_zero_iff _ _).mp hBad0 u hu
+      unfold unitPlacementEvictDevices
+      cases hPl : u.spec.placement with
+      | none => rfl
+      | some p =>
+        unfold unitPlacementSpecBad at hNotBad
+        simp only [hPl] at hNotBad
+        cases hEv : shouldEvictPlacement p.node nodes
+        · simp only [hEv, Bool.false_and]
+        · simp only [hEv, ite_true] at hNotBad; cases hNotBad
+    omega
+
+private theorem unitPlacementSpecBad_cleaned {ns : List NodeCandidate} {u : UnitItem}
+    {cur : Placement} {newRev : Nat}
+    (hEv : shouldEvictPlacement cur.node ns = false)
+    (hNotD2 : (!u.spec.devices.isEmpty && !deviceAllocationCurrent u.spec cur) = false) :
+    unitPlacementSpecBad ns
+      { u with
+        revision := newRev
+        spec := { u.spec with placement := some {
+          node := cur.node
+          epoch := cur.epoch
+          devices := keptDeviceAllocs u.spec cur
+          forTopology := if u.spec.deviceTopology.isEmpty then [] else cur.forTopology
+        } } } = false := by
+  let cleaned : Placement := {
+    node := cur.node
+    epoch := cur.epoch
+    devices := keptDeviceAllocs u.spec cur
+    forTopology := if u.spec.deviceTopology.isEmpty then [] else cur.forTopology
+  }
+  have hOrphan : hasOrphanDeviceAlloc u.spec cleaned = false := by
+    unfold hasOrphanDeviceAlloc
+    cases hAny : (dedupLast cleaned.devices).any (fun (k, _) => !hasDeviceRequestKey k u.spec.devices)
+    · rfl
+    · obtain ⟨⟨k, v⟩, hMem, hNotKey⟩ := List.any_eq_true.mp hAny
+      have hMemC : (k, v) ∈ cleaned.devices := mem_dedupLast_mem hMem
+      have hKey : hasDeviceRequestKey k u.spec.devices = true :=
+        (List.mem_filter.mp hMemC).2
+      simp only [hKey, Bool.not_true] at hNotKey
+      cases hNotKey
+  have hStale : hasStalePlacementTopology u.spec cleaned = false := by
+    unfold hasStalePlacementTopology
+    cases hTopo : u.spec.deviceTopology.isEmpty
+    · rfl
+    · dsimp only [cleaned]
+      rw [hTopo]
+      rfl
+  have hD2 : (!u.spec.devices.isEmpty && !deviceAllocationCurrent u.spec cleaned) = false := by
+    cases hDev : (!u.spec.devices.isEmpty)
+    · rfl
+    · simp only [hDev, Bool.true_and, Bool.not_eq_false'] at hNotD2 ⊢
+      unfold deviceAllocationCurrent at hNotD2 ⊢
+      obtain ⟨hTopoEq, hAllCur⟩ := Bool.and_eq_true _ _ |>.mp hNotD2
+      rw [Bool.and_eq_true]
+      constructor
+      · cases hTopo : u.spec.deviceTopology.isEmpty
+        · simp only [cleaned, hTopo, Bool.false_eq_true, ite_false]
+          exact hTopoEq
+        · have hEmpty : u.spec.deviceTopology = [] := List.isEmpty_iff.mp hTopo
+          dsimp only [cleaned]
+          rw [hTopo, hEmpty]
+          rfl
+      · rw [List.all_eq_true] at hAllCur ⊢
+        intro pv hMem
+        have hCurPV := hAllCur pv hMem
+        rcases pv with ⟨p, v⟩
+        cases hP : p with
+        | nil => rfl
+        | cons k rest =>
+          simp only [hP] at hCurPV ⊢
+          have hHasKey : hasDeviceRequestKey k u.spec.devices = true := by
+            unfold hasDeviceRequestKey
+            exact List.any_eq_true.mpr ⟨(k :: rest, v), by rw [← hP]; exact hMem, beq_self_eq_true k⟩
+          have hAssocEq : assocLast k cleaned.devices = assocLast k cur.devices := by
+            dsimp only [cleaned, keptDeviceAllocs]
+            rw [assocLast_filter_key k (fun x => hasDeviceRequestKey x.1 u.spec.devices)
+              (fun k' => hasDeviceRequestKey k' u.spec.devices) (fun _ _ => rfl)]
+            simp only [hHasKey, ite_true]
+            exact assocLast_dedupLast k cur.devices
+          unfold deviceAllocMatchesRequest at hCurPV ⊢
+          simp only [hAssocEq, cleaned]
+          exact hCurPV
+  unfold unitPlacementSpecBad
+  dsimp only
+  change (if shouldEvictPlacement cleaned.node ns = true then true
+    else if (!u.spec.devices.isEmpty && !deviceAllocationCurrent u.spec cleaned) = true then true
+    else hasOrphanDeviceAlloc u.spec cleaned || hasStalePlacementTopology u.spec cleaned) = false
+  have hEvC : shouldEvictPlacement cleaned.node ns = false := hEv
+  simp only [hEvC, hD2, hOrphan, hStale, Bool.false_eq_true, ite_false, Bool.or_self]
+
 theorem reconcilePlacement_action_cases {tenant : String} {u : UnitItem}
     {ns : List NodeCandidate} {acts : List Action} {act : Action}
     (hRec : reconcilePlacement { tenant := tenant, unit := u, nodes := ns } = .ok acts)
@@ -2373,8 +2509,23 @@ theorem reconcilePlacement_action_cases {tenant : String} {u : UnitItem}
     act.object = { group := groupWork, kind := kindUnit, name := u.name } ∧
     act.expectedRev = u.revision ∧
     ((act.kind = .apply ∧ unitPlacementSpecBad ns u = true ∧
-        ∃ target p, selectPlacementNode ns = some target ∧ act.placement = some p ∧ p.node = target) ∨
-     (act.kind = .prune ∧ unitPlacementSpecBad ns u = true ∧ selectPlacementNode ns = none) ∨
+        ∃ target p, selectPlacementNode ns = some target ∧ act.placement = some p ∧
+          p.node = target ∧ p.devices = [] ∧ p.forTopology = [] ∧
+          (!u.spec.devices.isEmpty) = false) ∨
+     (act.kind = .prune ∧ unitPlacementSpecBad ns u = true ∧
+        ((act.placement = none ∧
+            (selectPlacementNode ns = none ∨
+             (!u.spec.devices.isEmpty) = true ∨
+             unitPlacementEvictDevices ns u = true)) ∨
+         (∃ cur, u.spec.placement = some cur ∧
+            shouldEvictPlacement cur.node ns = false ∧
+            (!u.spec.devices.isEmpty && !deviceAllocationCurrent u.spec cur) = false ∧
+            act.placement = some {
+              node := cur.node
+              epoch := cur.epoch
+              devices := keptDeviceAllocs u.spec cur
+              forTopology := if u.spec.deviceTopology.isEmpty then [] else cur.forTopology
+            }))) ∨
      (act.kind = .patchStatus ∧
         act.statusOps = plStatusOps u (plPlan tenant u ns).2.1 (plPlan tenant u ns).2.2 ∧
         act.statusOps.isEmpty = false)) := by
@@ -2393,102 +2544,89 @@ theorem reconcilePlacement_action_cases {tenant : String} {u : UnitItem}
         cases hPl : u.spec.placement with
         | none =>
           simp only [hPl] at hSpec
-          cases hSel : selectPlacementNode ns with
-          | none => simp only [hSel] at hSpec; cases hSpec
-          | some target =>
-            simp only [hSel, List.mem_singleton] at hSpec
-            subst hSpec
-            refine ⟨rfl, rfl, rfl, Or.inl ⟨rfl, ?_, target, { node := target, epoch := 1 }, rfl, rfl, rfl⟩⟩
-            simp only [unitPlacementSpecBad, hPl, hSel, Option.isSome]
+          cases hDev : (!u.spec.devices.isEmpty) with
+          | true => simp only [hDev, ite_true] at hSpec; cases hSpec
+          | false =>
+            simp only [hDev, Bool.false_eq_true, ite_false] at hSpec
+            cases hSel : selectPlacementNode ns with
+            | none => simp only [hSel] at hSpec; cases hSpec
+            | some target =>
+              simp only [hSel, List.mem_singleton] at hSpec
+              subst hSpec
+              refine ⟨rfl, rfl, rfl, Or.inl ⟨rfl, ?_, target, { node := target, epoch := 1 },
+                rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+              simp only [unitPlacementSpecBad, hPl, hDev, Bool.false_eq_true, ite_false, hSel, Option.isSome]
         | some cur =>
           simp only [hPl] at hSpec
           cases hEv : shouldEvictPlacement cur.node ns with
-          | false => simp only [hEv, Bool.false_eq_true, ite_false] at hSpec; cases hSpec
+          | false =>
+            simp only [hEv, Bool.false_eq_true, ite_false] at hSpec
+            cases hD2 : (!u.spec.devices.isEmpty && !deviceAllocationCurrent u.spec cur) with
+            | true =>
+              simp only [hD2, ite_true, List.mem_singleton] at hSpec
+              subst hSpec
+              have hDev : (!u.spec.devices.isEmpty) = true := ((Bool.and_eq_true _ _).mp hD2).1
+              refine ⟨rfl, rfl, rfl, Or.inr (Or.inl ⟨rfl, ?_, Or.inl ⟨rfl, Or.inr (Or.inl hDev)⟩⟩)⟩
+              simp only [unitPlacementSpecBad, hPl, hEv, hD2, Bool.false_eq_true, ite_false, ite_true]
+            | false =>
+              simp only [hD2, Bool.false_eq_true, ite_false] at hSpec
+              cases hD3 : (hasOrphanDeviceAlloc u.spec cur || hasStalePlacementTopology u.spec cur) with
+              | true =>
+                simp only [hD3, ite_true, List.mem_singleton] at hSpec
+                subst hSpec
+                refine ⟨rfl, rfl, rfl, Or.inr (Or.inl ⟨rfl, ?_, Or.inr ⟨cur, rfl, hEv, hD2, rfl⟩⟩)⟩
+                simp only [unitPlacementSpecBad, hPl, hEv, hD2, hD3, Bool.false_eq_true, ite_false]
+              | false =>
+                simp only [hD3, Bool.false_eq_true, ite_false] at hSpec
+                cases hSpec
           | true =>
             simp only [hEv, ite_true] at hSpec
-            cases hSel : selectPlacementNode ns with
-            | none =>
-              simp only [hSel, List.mem_singleton] at hSpec
+            cases hDev : (!u.spec.devices.isEmpty) with
+            | true =>
+              simp only [hDev, ite_true, List.mem_singleton] at hSpec
               subst hSpec
-              refine ⟨rfl, rfl, rfl, Or.inr (Or.inl ⟨rfl, ?_, rfl⟩)⟩
-              simp only [unitPlacementSpecBad, hPl, hEv]
-            | some nextNode =>
-              simp only [hSel, List.mem_singleton] at hSpec
-              subst hSpec
-              refine ⟨rfl, rfl, rfl, Or.inl ⟨rfl, ?_, nextNode, { node := nextNode, epoch := cur.epoch + 1 }, rfl, rfl, rfl⟩⟩
-              simp only [unitPlacementSpecBad, hPl, hEv]
+              refine ⟨rfl, rfl, rfl, Or.inr (Or.inl ⟨rfl, ?_, Or.inl ⟨rfl, Or.inr (Or.inl rfl)⟩⟩)⟩
+              simp only [unitPlacementSpecBad, hPl, hEv, ite_true]
+            | false =>
+              simp only [hDev, Bool.false_eq_true, ite_false] at hSpec
+              cases hCurDev : (!cur.devices.isEmpty) with
+              | true =>
+                simp only [hCurDev, ite_true, List.mem_singleton] at hSpec
+                subst hSpec
+                have hEvDev : unitPlacementEvictDevices ns u = true := by
+                  simp only [unitPlacementEvictDevices, hPl, hEv, hCurDev, Bool.and_self]
+                refine ⟨rfl, rfl, rfl, Or.inr (Or.inl ⟨rfl, ?_, Or.inl ⟨rfl, Or.inr (Or.inr hEvDev)⟩⟩)⟩
+                simp only [unitPlacementSpecBad, hPl, hEv, ite_true]
+              | false =>
+                simp only [hCurDev, Bool.false_eq_true, ite_false] at hSpec
+                cases hSel : selectPlacementNode ns with
+                | none =>
+                  simp only [hSel, List.mem_singleton] at hSpec
+                  subst hSpec
+                  refine ⟨rfl, rfl, rfl, Or.inr (Or.inl ⟨rfl, ?_, Or.inl ⟨rfl, Or.inl rfl⟩⟩)⟩
+                  simp only [unitPlacementSpecBad, hPl, hEv, ite_true]
+                | some nextNode =>
+                  simp only [hSel, List.mem_singleton] at hSpec
+                  subst hSpec
+                  refine ⟨rfl, rfl, rfl, Or.inl ⟨rfl, ?_, nextNode, { node := nextNode, epoch := cur.epoch + 1 },
+                    rfl, rfl, rfl, rfl, rfl, rfl⟩⟩
+                  simp only [unitPlacementSpecBad, hPl, hEv, ite_true]
       · cases hEmpty : (plStatusOps u (plPlan tenant u ns).2.1 (plPlan tenant u ns).2.2).isEmpty
         · simp only [hEmpty, Bool.false_eq_true, ite_false, List.mem_singleton] at hStat
           subst hStat
           exact ⟨rfl, rfl, rfl, Or.inr (Or.inr ⟨rfl, rfl, hEmpty⟩)⟩
         · simp only [hEmpty, ite_true] at hStat; cases hStat
 
-theorem applyPlacementAction_specRank_le {cfg : ClusterConfig} {ns : List NodeCandidate}
+theorem applyPlacementAction_specMeasure_lt {cfg : ClusterConfig} {ns : List NodeCandidate}
     {s s' : ClusterState} {baseUnit : UnitItem} {act : Action}
-    (_hWf : StoreWellFormed cfg s)
-    (hNdNs : nodesNoDup ns)
-    (hAct : PlActionWellFormed cfg s baseUnit ns act)
-    (hApp : applyPlacementAction s act = some s') :
-    placementSpecRank ns s'.units ≤ placementSpecRank ns s.units := by
-  obtain ⟨_, acts, _, _, _, hRec, hMem⟩ := hAct
-  obtain ⟨_, _, _, hCases⟩ := reconcilePlacement_action_cases hRec hMem
-  unfold applyPlacementAction at hApp
-  cases hf : findUnit s.units act.object.name with
-  | none => simp only [hf] at hApp; cases hApp
-  | some cur =>
-    simp only [hf] at hApp
-    split at hApp
-    · cases hApp
-    · rcases hCases with ⟨hk, _, target, p, hSel, hPl, hNode⟩ | ⟨hk, _, hSel⟩ | ⟨hk, _, _⟩
-      · simp only [hk, hPl] at hApp; cases hApp
-        have hNotEv : shouldEvictPlacement p.node ns = false := by
-          rw [hNode]; exact selectPlacementNode_not_evict hNdNs hSel
-        unfold placementSpecRank
-        dsimp only [commitStore]
-        have hLe := updateUnitByName_filter_le act.object.name
-          (fun u => {
-            u with
-            revision := s.rev + 1
-            spec := { owner := u.spec.owner, template := u.spec.template, refs := u.spec.refs, placement := some p }
-          })
-          (unitPlacementSpecBad ns) s.units (fun u _ _ hBadF => by
-            exfalso; simp only [unitPlacementSpecBad, hNotEv] at hBadF; cases hBadF)
-        exact Nat.mul_le_mul_left 2 hLe
-      · simp only [hk] at hApp; cases hApp
-        unfold placementSpecRank
-        dsimp only [commitStore]
-        have hLe := updateUnitByName_filter_le act.object.name
-          (fun u => {
-            u with
-            revision := s.rev + 1
-            spec := { owner := u.spec.owner, template := u.spec.template, refs := u.spec.refs, placement := none }
-          })
-          (unitPlacementSpecBad ns) s.units (fun u _ _ hBadF => by
-            exfalso; simp only [unitPlacementSpecBad, hSel, Option.isSome] at hBadF; cases hBadF)
-        exact Nat.mul_le_mul_left 2 hLe
-      · simp only [hk] at hApp; cases hApp
-        unfold placementSpecRank
-        dsimp only [commitStore]
-        have hEq := updateUnitByName_filter_eq act.object.name
-          (fun u => {
-            u with
-            revision := s.rev + 1
-            status := { phase := u.status.phase, conditions := applyCondOps u.status.conditions act.statusOps }
-            hasStatus := true
-          })
-          (unitPlacementSpecBad ns) s.units (fun _ _ _ => rfl)
-        exact Nat.le_of_eq (congrArg (2 * ·) hEq)
-
-theorem applyPlacementAction_specRank_lt {cfg : ClusterConfig} {ns : List NodeCandidate}
-    {s s' : ClusterState} {baseUnit : UnitItem} {act : Action}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hHist : HistoryWellFormed cfg s)
     (hRSI : RevStableInterval s)
     (hNdNs : nodesNoDup ns)
     (hAct : PlActionWellFormed cfg s baseUnit ns act)
     (hSpecOp : act.kind ≠ .patchStatus)
     (hApp : applyPlacementAction s act = some s') :
-    placementSpecRank ns s'.units < placementSpecRank ns s.units := by
+    placementSpecMeasure ns s'.units < placementSpecMeasure ns s.units := by
   obtain ⟨rU, acts, hLo, hHi, hSnapFind, hRec, hMem⟩ := hAct
   obtain ⟨_, hObj, hExpRev, hCases⟩ := reconcilePlacement_action_cases hRec hMem
   have hNm : act.object.name = baseUnit.name := by rw [hObj]
@@ -2511,49 +2649,164 @@ theorem applyPlacementAction_specRank_lt {cfg : ClusterConfig} {ns : List NodeCa
         revStableInterval_unit_eq_live hHist hRSI hLo hHi hSnapFind hfBase hRevEq
       obtain ⟨hCurMem, hCurNm⟩ := findUnit_mem hf
       have hnd : unitsNoDup s.units := hWf.2.2.2.2.2.1
-      rcases hCases with ⟨hk, hBadBase, target, p, hSel, hPl, hNode⟩ | ⟨hk, hBadBase, hSel⟩ | ⟨hk, _, _⟩
+      rcases hCases with
+          ⟨hk, hBadBase, target, p, hSel, hPl, hNode, hPDev, hPTopo, hUDev⟩ |
+          ⟨hk, hBadBase, hPruneBody⟩ |
+          ⟨hk, _, _⟩
       · simp only [hk, hPl] at hApp; cases hApp
         have hBadCur : unitPlacementSpecBad ns cur = true := by rw [← hBaseEq]; exact hBadBase
+        have hUDevCur : (!cur.spec.devices.isEmpty) = false := by rw [← hBaseEq]; exact hUDev
         have hNotEv : shouldEvictPlacement p.node ns = false := by
           rw [hNode]; exact selectPlacementNode_not_evict hNdNs hSel
-        unfold placementSpecRank
+        let fUpd : UnitItem → UnitItem := fun u => {
+          u with
+          revision := s.rev + 1
+          spec := { u.spec with placement := some p }
+        }
+        have hSpecGood : unitPlacementSpecBad ns (fUpd cur) = false := by
+          unfold unitPlacementSpecBad
+          dsimp only [fUpd]
+          simp only [hNotEv, Bool.false_eq_true, ite_false, hUDevCur, Bool.false_and]
+          unfold hasOrphanDeviceAlloc hasStalePlacementTopology
+          simp only [hPDev, hPTopo, dedupLast, List.any_nil, List.isEmpty, Bool.not_true,
+            Bool.and_false, Bool.or_self]
+        have hLtSpec : ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementSpecBad ns)).length <
+            (s.units.filter (unitPlacementSpecBad ns)).length :=
+          updateUnitByName_filter_lt act.object.name fUpd (unitPlacementSpecBad ns) hnd hCurMem hCurNm hBadCur hSpecGood
+        have hLeEv : ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementEvictDevices ns)).length ≤
+            (s.units.filter (unitPlacementEvictDevices ns)).length :=
+          updateUnitByName_filter_le act.object.name fUpd (unitPlacementEvictDevices ns) s.units (fun u _ _ h => by
+            simp only [unitPlacementEvictDevices, fUpd, hNotEv, Bool.false_and] at h; cases h)
+        unfold placementSpecMeasure placementSpecRank
         dsimp only [commitStore]
-        have hLt := updateUnitByName_filter_lt act.object.name
-          (fun u => {
-            u with
-            revision := s.rev + 1
-            spec := { owner := u.spec.owner, template := u.spec.template, refs := u.spec.refs, placement := some p }
-          })
-          (unitPlacementSpecBad ns) hnd hCurMem hCurNm hBadCur
-          (by simp only [unitPlacementSpecBad, hNotEv])
-        exact Nat.mul_lt_mul_of_pos_left hLt (Nat.succ_pos 1)
+        change 2 * ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementSpecBad ns)).length +
+            ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementEvictDevices ns)).length <
+          2 * (s.units.filter (unitPlacementSpecBad ns)).length +
+            (s.units.filter (unitPlacementEvictDevices ns)).length
+        omega
       · simp only [hk] at hApp; cases hApp
         have hBadCur : unitPlacementSpecBad ns cur = true := by rw [← hBaseEq]; exact hBadBase
-        unfold placementSpecRank
-        dsimp only [commitStore]
-        have hLt := updateUnitByName_filter_lt act.object.name
-          (fun u => {
-            u with
-            revision := s.rev + 1
-            spec := { owner := u.spec.owner, template := u.spec.template, refs := u.spec.refs, placement := none }
-          })
-          (unitPlacementSpecBad ns) hnd hCurMem hCurNm hBadCur
-          (by simp only [unitPlacementSpecBad, hSel, Option.isSome])
-        exact Nat.mul_lt_mul_of_pos_left hLt (Nat.succ_pos 1)
+        let fUpd : UnitItem → UnitItem := fun u => {
+          u with
+          revision := s.rev + 1
+          spec := { u.spec with placement := act.placement }
+        }
+        rcases hPruneBody with ⟨hActPlNone, hReason⟩ | ⟨cur0, hPlCur0, hEv0, hNotD2, hActPlClean⟩
+        · have hLeEv : ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementEvictDevices ns)).length ≤
+              (s.units.filter (unitPlacementEvictDevices ns)).length :=
+            updateUnitByName_filter_le act.object.name fUpd (unitPlacementEvictDevices ns) s.units (fun u _ _ h => by
+              simp only [unitPlacementEvictDevices, fUpd, hActPlNone] at h; cases h)
+          rcases hReason with hSel | hDev | hEvDev
+          · have hPrunedGood : unitPlacementSpecBad ns (fUpd cur) = false := by
+              simp only [unitPlacementSpecBad, fUpd, hActPlNone, hSel, Option.isSome]
+              cases (!cur.spec.devices.isEmpty) <;> rfl
+            have hLtSpec := updateUnitByName_filter_lt act.object.name fUpd (unitPlacementSpecBad ns)
+              hnd hCurMem hCurNm hBadCur hPrunedGood
+            unfold placementSpecMeasure placementSpecRank
+            dsimp only [commitStore]
+            change 2 * ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementSpecBad ns)).length +
+                ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementEvictDevices ns)).length <
+              2 * (s.units.filter (unitPlacementSpecBad ns)).length +
+                (s.units.filter (unitPlacementEvictDevices ns)).length
+            omega
+          · rw [hBaseEq] at hDev
+            have hPrunedGood : unitPlacementSpecBad ns (fUpd cur) = false := by
+              simp only [unitPlacementSpecBad, fUpd, hActPlNone, hDev, ite_true]
+            have hLtSpec := updateUnitByName_filter_lt act.object.name fUpd (unitPlacementSpecBad ns)
+              hnd hCurMem hCurNm hBadCur hPrunedGood
+            unfold placementSpecMeasure placementSpecRank
+            dsimp only [commitStore]
+            change 2 * ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementSpecBad ns)).length +
+                ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementEvictDevices ns)).length <
+              2 * (s.units.filter (unitPlacementSpecBad ns)).length +
+                (s.units.filter (unitPlacementEvictDevices ns)).length
+            omega
+          · rw [hBaseEq] at hEvDev
+            have hLeSpec : ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementSpecBad ns)).length ≤
+                (s.units.filter (unitPlacementSpecBad ns)).length :=
+              updateUnitByName_filter_le act.object.name fUpd (unitPlacementSpecBad ns) s.units (fun u hu huNm _ => by
+                have hFu : findUnit s.units act.object.name = some u := by
+                  rw [← huNm]; exact findUnit_of_mem_nodup hnd hu
+                rw [hf] at hFu; cases hFu
+                exact hBadCur)
+            have hLtEv : ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementEvictDevices ns)).length <
+                (s.units.filter (unitPlacementEvictDevices ns)).length :=
+              updateUnitByName_filter_lt act.object.name fUpd (unitPlacementEvictDevices ns)
+                hnd hCurMem hCurNm hEvDev (by simp only [unitPlacementEvictDevices, fUpd, hActPlNone])
+            unfold placementSpecMeasure placementSpecRank
+            dsimp only [commitStore]
+            change 2 * ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementSpecBad ns)).length +
+                ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementEvictDevices ns)).length <
+              2 * (s.units.filter (unitPlacementSpecBad ns)).length +
+                (s.units.filter (unitPlacementEvictDevices ns)).length
+            omega
+        · rw [hBaseEq] at hPlCur0 hNotD2 hActPlClean
+          have hPrunedGood : unitPlacementSpecBad ns (fUpd cur) = false := by
+            dsimp only [fUpd]
+            rw [hActPlClean]
+            exact unitPlacementSpecBad_cleaned hEv0 hNotD2
+          have hLtSpec := updateUnitByName_filter_lt act.object.name fUpd (unitPlacementSpecBad ns)
+            hnd hCurMem hCurNm hBadCur hPrunedGood
+          have hLeEv : ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementEvictDevices ns)).length ≤
+              (s.units.filter (unitPlacementEvictDevices ns)).length :=
+            updateUnitByName_filter_le act.object.name fUpd (unitPlacementEvictDevices ns) s.units (fun u _ _ h => by
+              simp only [unitPlacementEvictDevices, fUpd, hActPlClean, hEv0, Bool.false_and] at h; cases h)
+          unfold placementSpecMeasure placementSpecRank
+          dsimp only [commitStore]
+          change 2 * ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementSpecBad ns)).length +
+              ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementEvictDevices ns)).length <
+            2 * (s.units.filter (unitPlacementSpecBad ns)).length +
+              (s.units.filter (unitPlacementEvictDevices ns)).length
+          omega
       · exact False.elim (hSpecOp hk)
     · simp only [hRevNe, ite_true] at hApp; cases hApp
+
+theorem applyPlacementAction_specMeasure_le {cfg : ClusterConfig} {ns : List NodeCandidate}
+    {s s' : ClusterState} {baseUnit : UnitItem} {act : Action}
+    (hWf : CoreStoreWF cfg s)
+    (hHist : HistoryWellFormed cfg s)
+    (hRSI : RevStableInterval s)
+    (hNdNs : nodesNoDup ns)
+    (hAct : PlActionWellFormed cfg s baseUnit ns act)
+    (hApp : applyPlacementAction s act = some s') :
+    placementSpecMeasure ns s'.units ≤ placementSpecMeasure ns s.units := by
+  by_cases hKind : act.kind = .patchStatus
+  · unfold applyPlacementAction at hApp
+    cases hf : findUnit s.units act.object.name with
+    | none => simp only [hf] at hApp; cases hApp
+    | some cur =>
+      simp only [hf] at hApp
+      split at hApp
+      · cases hApp
+      · simp only [hKind] at hApp; cases hApp
+        unfold placementSpecMeasure placementSpecRank
+        dsimp only [commitStore]
+        let fUpd : UnitItem → UnitItem := fun u => {
+          u with
+          revision := s.rev + 1
+          status := { phase := u.status.phase, conditions := applyCondOps u.status.conditions act.statusOps }
+          hasStatus := true
+        }
+        have hEq1 := updateUnitByName_filter_eq act.object.name fUpd (unitPlacementSpecBad ns) s.units (fun _ _ _ => rfl)
+        have hEq2 := updateUnitByName_filter_eq act.object.name fUpd (unitPlacementEvictDevices ns) s.units (fun _ _ _ => rfl)
+        change 2 * ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementSpecBad ns)).length +
+            ((updateUnitByName act.object.name fUpd s.units).filter (unitPlacementEvictDevices ns)).length ≤
+          2 * (s.units.filter (unitPlacementSpecBad ns)).length +
+            (s.units.filter (unitPlacementEvictDevices ns)).length
+        omega
+  · exact Nat.le_of_lt (applyPlacementAction_specMeasure_lt hWf hHist hRSI hNdNs hAct hKind hApp)
 
 theorem applyPlacementAction_statusRank_lt {cfg : ClusterConfig} {d : DesiredWorkload}
     {ns : List NodeCandidate}
     {s s' : ClusterState} {baseUnit : UnitItem} {act : Action}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hHist : HistoryWellFormed cfg s)
     (hRSI : RevStableInterval s)
     (hAct : PlActionWellFormed cfg s baseUnit ns act)
     (hKind : act.kind = .patchStatus)
     (hApp : applyPlacementAction s act = some s') :
     workloadSpecRank d s'.units = workloadSpecRank d s.units ∧
-    placementSpecRank ns s'.units = placementSpecRank ns s.units ∧
+    placementSpecMeasure ns s'.units = placementSpecMeasure ns s.units ∧
     placementStatusRank ns s'.units < placementStatusRank ns s.units := by
   have hWlEq : workloadSpecRank d s'.units = workloadSpecRank d s.units :=
     unitsWorkloadSame_workloadSpecRank d (applyPlacementAction_preserves_workload hApp).2.2
@@ -2589,12 +2842,14 @@ theorem applyPlacementAction_statusRank_lt {cfg : ClusterConfig} {d : DesiredWor
           status := { phase := u.status.phase, conditions := applyCondOps u.status.conditions act.statusOps }
           hasStatus := true
         }
-        have hSpecEq : placementSpecRank ns (updateUnitByName act.object.name fUpd s.units) =
-            placementSpecRank ns s.units := by
-          unfold placementSpecRank
-          have hE := updateUnitByName_filter_eq act.object.name fUpd (unitPlacementSpecBad ns) s.units
+        have hSpecEq : placementSpecMeasure ns (updateUnitByName act.object.name fUpd s.units) =
+            placementSpecMeasure ns s.units := by
+          unfold placementSpecMeasure placementSpecRank
+          have hE1 := updateUnitByName_filter_eq act.object.name fUpd (unitPlacementSpecBad ns) s.units
             (fun _ _ _ => rfl)
-          rw [hE]
+          have hE2 := updateUnitByName_filter_eq act.object.name fUpd (unitPlacementEvictDevices ns) s.units
+            (fun _ _ _ => rfl)
+          rw [hE1, hE2]
         have hTenEq := plPlan_statusOps_independent_tenant cfg.tenant "" cur ns
         have hPlan1 : (plPlan "" cur ns).2.1 = (plPlan cfg.tenant cur ns).2.1 :=
           congrArg Prod.fst hTenEq.symm
@@ -2614,12 +2869,21 @@ theorem applyPlacementAction_statusRank_lt {cfg : ClusterConfig} {d : DesiredWor
             unfold plPlan
             dsimp only [fUpd]
             cases cur.spec.placement with
-            | none => cases selectPlacementNode ns <;> rfl
+            | none =>
+              cases (!cur.spec.devices.isEmpty)
+              · cases selectPlacementNode ns <;> rfl
+              · rfl
             | some c =>
               dsimp only
               cases shouldEvictPlacement c.node ns
-              · rfl
-              · cases selectPlacementNode ns <;> rfl
+              · cases (!cur.spec.devices.isEmpty && !deviceAllocationCurrent cur.spec c)
+                · cases (hasOrphanDeviceAlloc cur.spec c || hasStalePlacementTopology cur.spec c) <;> rfl
+                · rfl
+              · cases (!cur.spec.devices.isEmpty)
+                · cases (!c.devices.isEmpty)
+                  · cases selectPlacementNode ns <;> rfl
+                  · rfl
+                · rfl
           rw [show (plPlan "" (fUpd cur) ns).2.1 = (plPlan "" cur ns).2.1 from congrArg Prod.fst hPlanSame,
               show (plPlan "" (fUpd cur) ns).2.2 = (plPlan "" cur ns).2.2 from congrArg Prod.snd hPlanSame]
           have hAfter := plStatusOps_after_applyCondOps cur.status.conditions
@@ -2627,7 +2891,7 @@ theorem applyPlacementAction_statusRank_lt {cfg : ClusterConfig} {d : DesiredWor
           have hOpsEqAux : plStatusOps cur (plPlan "" cur ns).2.1 (plPlan "" cur ns).2.2 =
               plStatusOps
                 { name := "", generation := 0, revision := 0,
-                  spec := { owner := [], template := defaultTemplate, refs := [], placement := none },
+                  spec := unitSpecFromTemplate [] defaultTemplate [] none,
                   status := { phase := .pending, conditions := cur.status.conditions }, hasStatus := true }
                 (plPlan "" cur ns).2.1 (plPlan "" cur ns).2.2 := rfl
           have hCondsEq : (fUpd cur).status.conditions =
@@ -2658,21 +2922,21 @@ theorem applyPlacementAction_statusRank_lt {cfg : ClusterConfig} {d : DesiredWor
 theorem applyPlacementAction_lex3_lt {cfg : ClusterConfig} {d : DesiredWorkload}
     {ns : List NodeCandidate}
     {s s' : ClusterState} {baseUnit : UnitItem} {act : Action}
-    (hWf : StoreWellFormed cfg s)
+    (hWf : CoreStoreWF cfg s)
     (hHist : HistoryWellFormed cfg s)
     (hRSI : RevStableInterval s)
     (hNdNs : nodesNoDup ns)
     (hAct : PlActionWellFormed cfg s baseUnit ns act)
     (hApp : applyPlacementAction s act = some s') :
     lex3Lt
-      (workloadSpecRank d s'.units) (placementSpecRank ns s'.units) (placementStatusRank ns s'.units)
-      (workloadSpecRank d s.units) (placementSpecRank ns s.units) (placementStatusRank ns s.units) := by
+      (workloadSpecRank d s'.units) (placementSpecMeasure ns s'.units) (placementStatusRank ns s'.units)
+      (workloadSpecRank d s.units) (placementSpecMeasure ns s.units) (placementStatusRank ns s.units) := by
   by_cases hPat : act.kind = .patchStatus
   · obtain ⟨hW, hPs, hPt⟩ := applyPlacementAction_statusRank_lt hWf hHist hRSI hAct hPat hApp
     exact Or.inr (Or.inr ⟨hW, hPs, hPt⟩)
   · have hW : workloadSpecRank d s'.units = workloadSpecRank d s.units :=
       unitsWorkloadSame_workloadSpecRank d (applyPlacementAction_preserves_workload hApp).2.2
-    have hPs := applyPlacementAction_specRank_lt hWf hHist hRSI hNdNs hAct hPat hApp
+    have hPs := applyPlacementAction_specMeasure_lt hWf hHist hRSI hNdNs hAct hPat hApp
     exact Or.inr (Or.inl ⟨hW, hPs⟩)
 
 /-! ### Section 7: Step Monotonicity, Cache Catch-Up, Restart, and Tail-Drain Lemmas -/

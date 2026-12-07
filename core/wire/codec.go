@@ -245,21 +245,11 @@ func DecodeWatchEvent(data []byte) (WatchEvent, error) {
 	if !ok {
 		return WatchEvent{}, errors.New("wire: missing watch event type")
 	}
-	revVal, hasRev := findIntField(top, "revision")
-	initEnd, hasInitEnd := findBoolField(top, "initialEventsEnd")
-	objRec, hasObj := findRecordField(top, "object")
-	targetRec, hasTarget := findRecordField(top, "target")
-	errRec, hasErr := findRecordField(top, "error")
-
 	evType := WatchEventType(typeVal)
 	switch evType {
 	case EventPut:
-		if !hasRev || revVal < 1 {
-			return WatchEvent{}, errors.New("wire: put event requires revision >= 1")
-		}
-		if !hasObj || hasTarget || hasErr || hasInitEnd {
-			return WatchEvent{}, errors.New("wire: put event must carry object and no target, error, or initialEventsEnd")
-		}
+		revVal, _ := findIntField(top, "revision")
+		objRec, _ := findRecordField(top, "object")
 		if err := envelope.CheckShape(objRec); err != nil {
 			return WatchEvent{}, fmt.Errorf("wire: put event object: %w", err)
 		}
@@ -275,12 +265,8 @@ func DecodeWatchEvent(data []byte) (WatchEvent, error) {
 		}, nil
 
 	case EventDelete:
-		if !hasRev || revVal < 1 {
-			return WatchEvent{}, errors.New("wire: delete event requires revision >= 1")
-		}
-		if !hasTarget || hasObj || hasErr || hasInitEnd {
-			return WatchEvent{}, errors.New("wire: delete event must carry target and no object, error, or initialEventsEnd")
-		}
+		revVal, _ := findIntField(top, "revision")
+		targetRec, _ := findRecordField(top, "target")
 		target, err := targetFromRecord(targetRec)
 		if err != nil {
 			return WatchEvent{}, err
@@ -292,12 +278,8 @@ func DecodeWatchEvent(data []byte) (WatchEvent, error) {
 		}, nil
 
 	case EventBookmark:
-		if !hasRev || revVal < 0 {
-			return WatchEvent{}, errors.New("wire: bookmark event requires revision >= 0")
-		}
-		if hasObj || hasTarget || hasErr {
-			return WatchEvent{}, errors.New("wire: bookmark event must not carry object, target, or error")
-		}
+		revVal, _ := findIntField(top, "revision")
+		initEnd, hasInitEnd := findBoolField(top, "initialEventsEnd")
 		return WatchEvent{
 			Type:             EventBookmark,
 			Revision:         store.Rev(revVal),
@@ -305,9 +287,7 @@ func DecodeWatchEvent(data []byte) (WatchEvent, error) {
 		}, nil
 
 	case EventError:
-		if !hasErr || hasRev || hasInitEnd || hasObj || hasTarget {
-			return WatchEvent{}, errors.New("wire: error event must carry only type and error")
-		}
+		errRec, _ := findRecordField(top, "error")
 		we, err := errorFromRecord(errRec)
 		if err != nil {
 			return WatchEvent{}, err
@@ -575,8 +555,6 @@ func DecodeExplain(data []byte) (ownership.Explanation, error) {
 		default:
 			return ownership.Explanation{}, fmt.Errorf("wire: explain leaf %q invalid state %q", fld.Key, stateStr)
 		}
-		ownerStr, hasOwner := findStringField(lrec, "owner")
-		originStr, hasOrigin := findEnumField(lrec, "origin")
 		expectStr, hasExpect := findStringField(lrec, "expect")
 		if !hasExpect || expectStr == "" {
 			return ownership.Explanation{}, fmt.Errorf("wire: explain leaf %q missing expect", fld.Key)
@@ -586,9 +564,8 @@ func DecodeExplain(data []byte) (ownership.Explanation, error) {
 			origin ownership.Origin
 		)
 		if st == ownership.StateOwned {
-			if !hasOwner || !hasOrigin {
-				return ownership.Explanation{}, fmt.Errorf("wire: owned explain leaf %q requires owner and origin", fld.Key)
-			}
+			ownerStr, _ := findStringField(lrec, "owner")
+			originStr, _ := findEnumField(lrec, "origin")
 			owner = ownership.ActorID(ownerStr)
 			if err := ownership.ValidateActorID(owner); err != nil {
 				return ownership.Explanation{}, fmt.Errorf("wire: explain leaf %q owner: %w", fld.Key, err)
@@ -601,8 +578,6 @@ func DecodeExplain(data []byte) (ownership.Explanation, error) {
 			default:
 				return ownership.Explanation{}, fmt.Errorf("wire: explain leaf %q invalid origin %q", fld.Key, originStr)
 			}
-		} else if hasOwner || hasOrigin {
-			return ownership.Explanation{}, fmt.Errorf("wire: %s explain leaf %q must not carry owner or origin", stateStr, fld.Key)
 		}
 		leaves = append(leaves, ownership.LeafExplanation{
 			Path:   p,

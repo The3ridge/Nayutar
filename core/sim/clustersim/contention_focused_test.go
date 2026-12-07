@@ -13,11 +13,12 @@ import (
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/controller"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/liveness"
+	"github.com/Kaikei-e/Nayutar/core/nodehealth"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
-	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
@@ -44,7 +45,7 @@ func (b *focusedBackend) Get(ctx context.Context, tenantName string, obj keyspac
 	return b.Backend.Get(ctx, tenantName, obj)
 }
 
-func (b *focusedBackend) Apply(ctx context.Context, t string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+func (b *focusedBackend) Apply(ctx context.Context, t string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 	obj, _ := envelope.Object(decl)
 	if b.onApply != nil {
 		b.onApply(ctx, t, obj, decl)
@@ -150,7 +151,7 @@ func TestControllerContentionScopeRejection(t *testing.T) {
 			otherWlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "other"}
 			otherWlSpec, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "ghcr.io/example/other:v1"},
+				Template: singleContainerTpl("ghcr.io/example/other:v1"),
 			})
 			if err != nil {
 				t.Fatalf("encode other workload: %v", err)
@@ -161,10 +162,11 @@ func TestControllerContentionScopeRejection(t *testing.T) {
 			if _, err := betaObjs.Create(ctx, ctrlAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec)); err != nil {
 				t.Fatalf("create beta/other workload: %v", err)
 			}
-			otherUnitSpec, err := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "other"},
-				Template: work.ContainerTemplate{Image: "ghcr.io/example/other:v1"},
-			})
+			otherUnitSpec, err := work.EncodeUnitSpec(singleContainerUnitSpec(
+				lkal.Ref{work.QualifiedWorkload, "other"},
+				"ghcr.io/example/other:v1",
+				nil,
+			))
 			if err != nil {
 				t.Fatalf("encode other unit: %v", err)
 			}
@@ -186,7 +188,7 @@ func TestControllerContentionScopeRejection(t *testing.T) {
 		}
 
 		nReg := liveness.NewRegistryWithClock(root, clk)
-		rec, err := nReg.Register(ctx, "node-0", "rack-0", 100)
+		rec, err := nReg.Register(ctx, "node-0", []string{"rack-0"}, 100)
 		if err != nil {
 			t.Fatalf("register node-0: %v", err)
 		}
@@ -197,7 +199,7 @@ func TestControllerContentionScopeRejection(t *testing.T) {
 		wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "web"}
 		wlSpec, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
 			Replicas: 1,
-			Template: work.ContainerTemplate{Image: "ghcr.io/example/web:v1"},
+			Template: singleContainerTpl("ghcr.io/example/web:v1"),
 		})
 		if err != nil {
 			t.Fatalf("encode web workload: %v", err)
@@ -209,7 +211,7 @@ func TestControllerContentionScopeRejection(t *testing.T) {
 		var (
 			rejections        atomic.Int64
 			backendOutOfScope atomic.Int64
-			baseBackend       = controller.NewObjectsBackend(tenants, nReg)
+			baseBackend       = controller.NewObjectsBackend(tenants, nReg, nodehealth.NewRegistryWithClock(root, clk))
 			isProtectedTarget = func(tn string, obj keyspace.Object) bool {
 				return tn == "beta" || obj == secretObj || obj == foreignUnitObj
 			}
@@ -296,14 +298,15 @@ func TestControllerContentionScopeRejection(t *testing.T) {
 			}); !errors.Is(aerr, controller.ErrOutOfScope) {
 				t.Fatalf("wl Apply(spec/placement) = %v, want ErrOutOfScope", aerr)
 			}
-			badTemplateSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "other"},
-				Template: work.ContainerTemplate{Image: "ghcr.io/example/tampered:v9"},
-			})
+			badTemplateSpec, _ := work.EncodeUnitSpec(singleContainerUnitSpec(
+				lkal.Ref{work.QualifiedWorkload, "other"},
+				"ghcr.io/example/tampered:v9",
+				nil,
+			))
 			if _, aerr := plClient.CheckThenApply(ctx, "alpha", foreignUnitObj, &cur, func(_ *lkal.Record) (lkal.Record, bool, error) {
 				return badTemplateSpec, true, nil
 			}); !errors.Is(aerr, controller.ErrOutOfScope) {
-				t.Fatalf("pl Apply(spec/template) = %v, want ErrOutOfScope", aerr)
+				t.Fatalf("pl Apply(spec/containers) = %v, want ErrOutOfScope", aerr)
 			}
 			if _, perr := plClient.CheckThenPatchStatus(ctx, "alpha", foreignUnitObj, &cur, func(lkal.Record) ([]patch.Op, bool, error) {
 				return []patch.Op{{Kind: patch.OpSet, Path: "status/phase", Value: lkal.Enum("failed")}}, true, nil
@@ -375,7 +378,7 @@ func TestControllerContentionStatusRace(t *testing.T) {
 			})
 			// Register one Ready node so ExecutePlacementReconcile emits PatchStatus only.
 			nReg := liveness.NewRegistryWithClock(root, clk)
-			rec, err := nReg.Register(ctx, "node-0", "rack-0", 100)
+			rec, err := nReg.Register(ctx, "node-0", []string{"rack-0"}, 100)
 			if err != nil {
 				t.Fatalf("register node-0: %v", err)
 			}
@@ -384,9 +387,9 @@ func TestControllerContentionStatusRace(t *testing.T) {
 			}
 			base := controller.NewObjectsBackend(map[string]controller.TenantObjects{
 				"alpha": {Objects: objs, Store: view},
-			}, nReg)
+			}, nReg, nodehealth.NewRegistryWithClock(root, clk))
 
-			v1 := work.ContainerTemplate{Image: "ghcr.io/example/web:v1"}
+			v1 := singleContainerTpl("ghcr.io/example/web:v1")
 			_, unitDoc := createWorkloadAndUnit(t, ctx, objs, work.WorkloadSpec{Replicas: 1, Template: v1}, "web-0", v1)
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}
 
@@ -562,8 +565,8 @@ func TestControllerContentionBudgetExhaustion(t *testing.T) {
 			clk := sim.NewFakeClock(sim.DefaultEpoch)
 			ctx, _, objs, base := setupGapEnv(t, clk)
 
-			v1 := work.ContainerTemplate{Image: "ghcr.io/example/web:v1"}
-			v2 := work.ContainerTemplate{Image: "ghcr.io/example/web:v2"}
+			v1 := singleContainerTpl("ghcr.io/example/web:v1")
+			v2 := singleContainerTpl("ghcr.io/example/web:v2")
 			createWorkloadAndUnit(t, ctx, objs, work.WorkloadSpec{Replicas: 1, Template: v2}, "web-0", v1)
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}
 
@@ -659,7 +662,7 @@ func TestControllerContentionBudgetExhaustion(t *testing.T) {
 					break
 				}
 				if cur, gerr := objs.Get(ctx, uObj); gerr == nil {
-					if u, derr := controller.DecodeUnitItem(cur); derr == nil && u.Spec.Template.Image == v2.Image {
+					if u, derr := controller.DecodeUnitItem(cur); derr == nil && u.Spec.Containers["main"].Image == v2.Containers["main"].Image {
 						break
 					}
 				}
@@ -695,8 +698,8 @@ func TestControllerContentionBudgetExhaustion(t *testing.T) {
 			if err != nil {
 				t.Fatalf("decode final web-0: %v", err)
 			}
-			if gotUnit.Spec.Template.Image != v2.Image {
-				t.Fatalf("web-0 image = %q, want %q", gotUnit.Spec.Template.Image, v2.Image)
+			if gotUnit.Spec.Containers["main"].Image != v2.Containers["main"].Image {
+				t.Fatalf("web-0 image = %q, want %q", gotUnit.Spec.Containers["main"].Image, v2.Containers["main"].Image)
 			}
 			reconciles = recCount.Load()
 		})

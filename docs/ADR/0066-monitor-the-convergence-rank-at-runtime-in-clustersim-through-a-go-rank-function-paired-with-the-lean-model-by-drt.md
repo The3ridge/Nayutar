@@ -1,6 +1,6 @@
 ---
 title: clustersim の回復フェーズで、Lean モデルと DRT で対にした Go の spec rank 関数を使い、成功した spec 書き込みごとに収束の rank を実行時に監視する
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0003", "0017", "0053", "0054", "0055", "0062", "0064", "0069", "0073"]
 ---

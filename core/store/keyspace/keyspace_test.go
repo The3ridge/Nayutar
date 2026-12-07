@@ -388,6 +388,15 @@ func TestEncodeAndParseCanonical(t *testing.T) {
 			wantAbs: "/sys/liveness/evictions",
 			hasRel:  false,
 		},
+		{
+			name: "node health",
+			key: keyspace.Key{
+				Family: keyspace.FamilyNodeHealth,
+				Node:   "node-1.rack-a",
+			},
+			wantAbs: "/sys/node-health/node-1.rack-a",
+			hasRel:  false,
+		},
 	}
 
 	for _, tc := range cases {
@@ -622,6 +631,38 @@ func TestEncodeStrictUnusedFieldsAndInvalidTenantRel(t *testing.T) {
 			Family: keyspace.FamilyEvictionBudget,
 			Node:   "n1",
 		}},
+		{"node health with tenant", keyspace.Key{
+			Family: keyspace.FamilyNodeHealth,
+			Tenant: "acme",
+			Node:   "n1",
+		}},
+		{"node health with object", keyspace.Key{
+			Family: keyspace.FamilyNodeHealth,
+			Object: keyspace.Object{Name: "n"},
+			Node:   "n1",
+		}},
+		{"node health with source", keyspace.Key{
+			Family: keyspace.FamilyNodeHealth,
+			Source: keyspace.Object{Name: "n"},
+			Node:   "n1",
+		}},
+		{"node health with hash", keyspace.Key{
+			Family:       keyspace.FamilyNodeHealth,
+			IdentityHash: sampleHash,
+			Node:         "n1",
+		}},
+		{"node health with version", keyspace.Key{
+			Family:  keyspace.FamilyNodeHealth,
+			Version: "v1",
+			Node:    "n1",
+		}},
+		{"node health with empty node", keyspace.Key{
+			Family: keyspace.FamilyNodeHealth,
+		}},
+		{"node health with invalid node", keyspace.Key{
+			Family: keyspace.FamilyNodeHealth,
+			Node:   "NODE-1",
+		}},
 		{"object invalid tenant", keyspace.Key{
 			Family: keyspace.FamilyObject,
 			Tenant: "ACME",
@@ -676,6 +717,12 @@ func TestParseRejections(t *testing.T) {
 		"/sys/nodes/A",
 		"/sys/nodes/a/",
 		"/sys/nodes/-a",
+		"/sys/node-health",
+		"/sys/node-health/",
+		"/sys/node-health/a/b",
+		"/sys/node-health/A",
+		"/sys/node-health/a/",
+		"/sys/node-health/-a",
 		"/sys/liveness",
 		"/sys/liveness/",
 		"/sys/liveness/evictions/",
@@ -715,6 +762,7 @@ func TestParseRejections(t *testing.T) {
 		{"acme", "schema/v1"},
 		{"acme", "tenants/acme"},
 		{"acme", "nodes/n1"},
+		{"acme", "node-health/n1"},
 		{"acme", "liveness/evictions"},
 		{"acme", "o/core/workload"},
 		{"acme", "o/core/workload/web/extra"},
@@ -758,6 +806,9 @@ func TestPrefixes(t *testing.T) {
 
 	if keyspace.BackRefsPrefix != "ref/" {
 		t.Errorf("BackRefsPrefix = %q, want %q", keyspace.BackRefsPrefix, "ref/")
+	}
+	if keyspace.NodeHealthPrefix != "/sys/node-health/" {
+		t.Errorf("NodeHealthPrefix = %q, want %q", keyspace.NodeHealthPrefix, "/sys/node-health/")
 	}
 	if got, err := keyspace.BackRefPrefix(keyspace.Object{Group: "core", Kind: "secret", Name: "db"}); err != nil || got != "ref/secret/db/" {
 		t.Errorf("BackRefPrefix(core) = (%q, %v)", got, err)
@@ -910,6 +961,11 @@ func randValidKey(rng *rand.Rand, fam keyspace.Family, forceMax bool) keyspace.K
 		return keyspace.Key{
 			Family: keyspace.FamilyEvictionBudget,
 		}
+	case keyspace.FamilyNodeHealth:
+		return keyspace.Key{
+			Family: keyspace.FamilyNodeHealth,
+			Node:   randSubdomain(rng, 1, forceMax),
+		}
 	default:
 		panic("unexpected family")
 	}
@@ -926,6 +982,7 @@ func TestProperties(t *testing.T) {
 		keyspace.FamilyTenant,
 		keyspace.FamilyNode,
 		keyspace.FamilyEvictionBudget,
+		keyspace.FamilyNodeHealth,
 	}
 
 	for i := range 4000 {
@@ -1015,7 +1072,7 @@ func TestProperties(t *testing.T) {
 			if !strings.HasSuffix(keyspace.TenantsPrefix, "/") || !strings.HasPrefix(abs, keyspace.TenantsPrefix) {
 				t.Fatalf("iter %d: TenantsPrefix %q does not prefix %q", i, keyspace.TenantsPrefix, abs)
 			}
-			if strings.HasPrefix(abs, keyspace.NodesPrefix) || abs == keyspace.EvictionBudgetKey {
+			if strings.HasPrefix(abs, keyspace.NodesPrefix) || strings.HasPrefix(abs, keyspace.NodeHealthPrefix) || abs == keyspace.EvictionBudgetKey {
 				t.Fatalf("iter %d: tenant key %q overlaps other /sys/ shape", i, abs)
 			}
 		case keyspace.FamilyNode:
@@ -1028,7 +1085,7 @@ func TestProperties(t *testing.T) {
 			if !strings.HasSuffix(keyspace.NodesPrefix, "/") || !strings.HasPrefix(abs, keyspace.NodesPrefix) {
 				t.Fatalf("iter %d: NodesPrefix %q does not prefix %q", i, keyspace.NodesPrefix, abs)
 			}
-			if strings.HasPrefix(abs, keyspace.TenantsPrefix) || abs == keyspace.EvictionBudgetKey {
+			if strings.HasPrefix(abs, keyspace.TenantsPrefix) || strings.HasPrefix(abs, keyspace.NodeHealthPrefix) || abs == keyspace.EvictionBudgetKey {
 				t.Fatalf("iter %d: node key %q overlaps other /sys/ shape", i, abs)
 			}
 		case keyspace.FamilyEvictionBudget:
@@ -1041,8 +1098,21 @@ func TestProperties(t *testing.T) {
 			if abs != keyspace.EvictionBudgetKey {
 				t.Fatalf("iter %d: eviction budget key = %q, want %q", i, abs, keyspace.EvictionBudgetKey)
 			}
-			if strings.HasPrefix(abs, keyspace.TenantsPrefix) || strings.HasPrefix(abs, keyspace.NodesPrefix) {
+			if strings.HasPrefix(abs, keyspace.TenantsPrefix) || strings.HasPrefix(abs, keyspace.NodesPrefix) || strings.HasPrefix(abs, keyspace.NodeHealthPrefix) {
 				t.Fatalf("iter %d: eviction budget key %q overlaps other /sys/ shape", i, abs)
+			}
+		case keyspace.FamilyNodeHealth:
+			if !strings.HasPrefix(abs, "/sys/") || strings.HasPrefix(abs, "/t/") || strings.HasPrefix(abs, "/x/") {
+				t.Fatalf("iter %d: node health key %q has wrong top-level prefix", i, abs)
+			}
+			if _, err := k.Rel(); !errors.Is(err, keyspace.ErrInvalid) {
+				t.Fatalf("iter %d: node health Rel() error = %v, want ErrInvalid", i, err)
+			}
+			if !strings.HasSuffix(keyspace.NodeHealthPrefix, "/") || !strings.HasPrefix(abs, keyspace.NodeHealthPrefix) {
+				t.Fatalf("iter %d: NodeHealthPrefix %q does not prefix %q", i, keyspace.NodeHealthPrefix, abs)
+			}
+			if strings.HasPrefix(abs, keyspace.TenantsPrefix) || strings.HasPrefix(abs, keyspace.NodesPrefix) || abs == keyspace.EvictionBudgetKey {
+				t.Fatalf("iter %d: node health key %q overlaps other /sys/ shape", i, abs)
 			}
 		}
 	}
@@ -1051,6 +1121,7 @@ func TestProperties(t *testing.T) {
 		keyspace.FamilyTenant,
 		keyspace.FamilyNode,
 		keyspace.FamilyEvictionBudget,
+		keyspace.FamilyNodeHealth,
 	}
 	for range 200 {
 		keys := make([]string, len(sysFamilies))
@@ -1162,6 +1233,7 @@ func TestSingleByteMutations(t *testing.T) {
 		"/x/" + sampleHash2 + "/schema/v1alpha1",
 		"/sys/tenants/acme",
 		"/sys/nodes/node-1.rack-a",
+		"/sys/node-health/node-1.rack-a",
 		keyspace.EvictionBudgetKey,
 	}
 	hostile := []byte{'/', '.', '%', 0x00, 'A', '_', 0xff, '-', ' ', 'z', '0', 0x7f}

@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/LKAL/schema"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
@@ -835,4 +836,152 @@ func TestErrorCauseAndUnwrap(t *testing.T) {
 	if !errors.Is(unknownWithCause, context.DeadlineExceeded) {
 		t.Fatal("expected unknown code with cause to unwrap cause")
 	}
+}
+
+func TestOwnershipNodeContentAndMinEntriesSchemaRules(t *testing.T) {
+	rawSchema := ownership.SchemaBytes()
+	formatted, err := lkal.Format(rawSchema)
+	if err != nil {
+		t.Fatalf("lkal.Format(ownership.schema.lkal): %v", err)
+	}
+	if !bytes.Equal(rawSchema, formatted) {
+		t.Fatalf("ownership.schema.lkal is not canonical:\n--- got ---\n%s\n--- want ---\n%s", rawSchema, formatted)
+	}
+
+	doc := objDoc("web", nil, &lkal.Record{Fields: []lkal.Field{
+		fld("x", rec(fld("y", lkal.Int(1)))),
+	}})
+
+	invalidCases := []struct {
+		name     string
+		raw      string
+		wantCode string
+		wantPath string
+	}{
+		{
+			name:     "empty_node_top",
+			raw:      `{"$lkal":"0.1","actors":["User:alice"],"trie":{"spec":{}}}`,
+			wantCode: "L502",
+			wantPath: "trie/spec/s",
+		},
+		{
+			name:     "empty_node_nested",
+			raw:      `{"$lkal":"0.1","actors":["User:alice"],"trie":{"spec":{"c":{"x":{}}}}}`,
+			wantCode: "L502",
+			wantPath: "trie/spec/c/x/s",
+		},
+		{
+			name:     "empty_children_with_s",
+			raw:      `{"$lkal":"0.1","actors":["User:alice"],"trie":{"spec":{"s":{"$enum":"owned"},"a":0,"o":{"$enum":"modified"},"c":{}}}}`,
+			wantCode: "L504",
+			wantPath: "trie/spec/c",
+		},
+		{
+			name:     "empty_children_without_s",
+			raw:      `{"$lkal":"0.1","actors":["User:alice"],"trie":{"spec":{"c":{}}}}`,
+			wantCode: "L504",
+			wantPath: "trie/spec/c",
+		},
+	}
+
+	for _, tc := range invalidCases {
+		t.Run("invalid_"+tc.name, func(t *testing.T) {
+			f, err := lkal.FromJSON([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("FromJSON: %v", err)
+			}
+			err = ownership.Schema().Validate(f)
+			var el *lkal.ErrorList
+			if !errors.As(err, &el) || len(el.Errors) == 0 {
+				t.Fatalf("Schema().Validate(%s) = %v, want *lkal.ErrorList", tc.raw, err)
+			}
+			if el.Errors[0].Code != tc.wantCode || el.Errors[0].Path != tc.wantPath {
+				t.Fatalf("Schema().Validate(%s) = (%s, %q), want (%s, %q)", tc.raw, el.Errors[0].Code, el.Errors[0].Path, tc.wantCode, tc.wantPath)
+			}
+
+			_, err = ownership.Decode([]byte(tc.raw), doc)
+			if !errors.Is(err, ownership.ErrInvalidInput) || !strings.Contains(err.Error(), tc.wantCode) {
+				t.Fatalf("Decode(%s) = %v, want ErrInvalidInput containing %s", tc.raw, err, tc.wantCode)
+			}
+		})
+	}
+
+	validCases := []struct {
+		name string
+		raw  string
+	}{
+		{
+			name: "leaf_only",
+			raw:  `{"$lkal":"0.1","actors":["User:alice"],"trie":{"spec":{"c":{"x":{"c":{"y":{"s":{"$enum":"unowned"}}}}}}}}`,
+		},
+		{
+			name: "subtree_only",
+			raw:  `{"$lkal":"0.1","actors":["User:alice","User:bob"],"trie":{"spec":{"s":{"$enum":"owned"},"a":1,"o":{"$enum":"created"},"w":true}}}`,
+		},
+	}
+	for _, tc := range validCases {
+		t.Run("valid_"+tc.name, func(t *testing.T) {
+			f, err := lkal.FromJSON([]byte(tc.raw))
+			if err != nil {
+				t.Fatalf("FromJSON: %v", err)
+			}
+			if err := ownership.Schema().Validate(f); err != nil {
+				t.Fatalf("Schema().Validate: %v", err)
+			}
+			st, err := ownership.Decode([]byte(tc.raw), doc)
+			if err != nil {
+				t.Fatalf("Decode: %v", err)
+			}
+			enc, err := ownership.Encode(st, doc)
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			if _, err := ownership.Decode(enc, doc); err != nil {
+				t.Fatalf("Decode(Encode): %v", err)
+			}
+		})
+	}
+
+	t.Run("mutation_control_at_least_one", func(t *testing.T) {
+		const ruleLine = "  at-least-one \"content\" = [\"s\", \"c\"]\n"
+		src := string(rawSchema)
+		if !strings.Contains(src, ruleLine) {
+			t.Fatalf("embedded ownership.schema.lkal missing %q", ruleLine)
+		}
+		mutated, err := schema.Compile("mutated-ownership-alo.schema.lkal", []byte(strings.Replace(src, ruleLine, "", 1)))
+		if err != nil {
+			t.Fatalf("Compile mutated schema: %v", err)
+		}
+		f, err := lkal.FromJSON([]byte(`{"$lkal":"0.1","actors":["User:alice"],"trie":{"spec":{}}}`))
+		if err != nil {
+			t.Fatalf("FromJSON: %v", err)
+		}
+		if err := mutated.Validate(f); err != nil {
+			t.Fatalf("mutated schema without at-least-one still rejected empty node: %v", err)
+		}
+	})
+
+	t.Run("mutation_control_min_entries", func(t *testing.T) {
+		const ruleLine = "    min-entries = 1\n"
+		src := string(rawSchema)
+		if !strings.Contains(src, ruleLine) {
+			t.Fatalf("embedded ownership.schema.lkal missing %q", ruleLine)
+		}
+		mutated, err := schema.Compile("mutated-ownership-min.schema.lkal", []byte(strings.Replace(src, ruleLine, "", 1)))
+		if err != nil {
+			t.Fatalf("Compile mutated schema: %v", err)
+		}
+		for _, raw := range []string{
+			`{"$lkal":"0.1","actors":["User:alice"],"trie":{"spec":{"s":{"$enum":"owned"},"a":0,"o":{"$enum":"modified"},"c":{}}}}`,
+			`{"$lkal":"0.1","actors":["User:alice"],"trie":{"spec":{"c":{}}}}`,
+		} {
+			f, err := lkal.FromJSON([]byte(raw))
+			if err != nil {
+				t.Fatalf("FromJSON: %v", err)
+			}
+			if err := mutated.Validate(f); err != nil {
+				t.Fatalf("mutated schema without min-entries still rejected %s: %v", raw, err)
+			}
+		}
+	})
 }

@@ -1,12 +1,13 @@
 @lkal "0.1"
 
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 id = "nayutar:core/patch/0.1"
 version = "0.1.0"
 doc = "Ordered-set patch document schema."
 
 def "op" {
   type = .record
+  discriminator = "op"
   field "order" {
     type = .int
     required = true
@@ -22,7 +23,19 @@ def "op" {
     min-length = 1
     pattern = "[^$/][^/]*(/[^$/][^/]*)*"
   }
-  field "value" { type = .any }
+  variant "test" {
+    field "value" {
+      type = .any
+      required = true
+    }
+  }
+  variant "set" {
+    field "value" {
+      type = .any
+      required = true
+    }
+  }
+  variant "del" {}
 }
 
 root {

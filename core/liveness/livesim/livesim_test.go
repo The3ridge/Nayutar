@@ -454,7 +454,7 @@ func checkNoEvictionPermits(writes []livesim.Write, grants []int64, finalRecs ma
 	return nil
 }
 
-func distinctRackTopology(numAggs, numNodes int) ([]string, []livesim.NodeConfig) {
+func distinctDomainTopology(numAggs, numNodes int) ([]string, []livesim.NodeConfig) {
 	aggs := make([]string, numAggs)
 	for i := range numAggs {
 		aggs[i] = fmt.Sprintf("agg-%d", i)
@@ -462,8 +462,8 @@ func distinctRackTopology(numAggs, numNodes int) ([]string, []livesim.NodeConfig
 	nodes := make([]livesim.NodeConfig, numNodes)
 	for i := range numNodes {
 		nodes[i] = livesim.NodeConfig{
-			Name: fmt.Sprintf("node-%02d", i),
-			Rack: fmt.Sprintf("rack-%d", i),
+			Name:     fmt.Sprintf("node-%02d", i),
+			Topology: []string{fmt.Sprintf("rack-%d", i)},
 		}
 	}
 	return aggs, nodes
@@ -692,8 +692,8 @@ func TestEvictionPermitsAreRateLimited(t *testing.T) {
 			nodes := make([]livesim.NodeConfig, 200)
 			for i := range 200 {
 				nodes[i] = livesim.NodeConfig{
-					Name: fmt.Sprintf("node-%03d", i),
-					Rack: fmt.Sprintf("rack-%02d", i/10),
+					Name:     fmt.Sprintf("node-%03d", i),
+					Topology: []string{"zone-0", fmt.Sprintf("rack-%02d", i/10)},
 				}
 			}
 			cfg.Nodes = nodes
@@ -835,7 +835,7 @@ func TestMassFailureIsConfirmedByWitnesses(t *testing.T) {
 			stopAt := sim.Now()
 			stopTimes := make(map[string]int64, 10)
 			for _, n := range cfg.Nodes {
-				if n.Rack == "rack-0" {
+				if liveness.SameDomainAtDepth(n.Topology, []string{"zone-0", "rack-0"}, 2) {
 					sim.StopNode(n.Name)
 					stopTimes[n.Name] = stopAt
 				}
@@ -1045,7 +1045,7 @@ func TestOwnersSplitTwoToOne(t *testing.T) {
 			sim.Cut(a1, a2)
 			sim.Cut(a2, a1)
 			for _, n := range cfg.Nodes {
-				if n.Rack == "rack-0" {
+				if liveness.SameDomainAtDepth(n.Topology, []string{"zone-0", "rack-0"}, 2) {
 					nAddr := liveness.Addr{ID: n.Name, Node: true}
 					sim.Cut(a0, nAddr)
 					sim.Cut(nAddr, a0)
@@ -1067,7 +1067,7 @@ func TestOwnersSplitTwoToOne(t *testing.T) {
 			st := sim.Stats()
 			affectedRounds := 0
 			for _, n := range cfg.Nodes {
-				if n.Rack == "rack-0" {
+				if liveness.SameDomainAtDepth(n.Topology, []string{"zone-0", "rack-0"}, 2) {
 					affectedRounds += st.RoundsOpened[n.Name]
 				}
 			}
@@ -1212,8 +1212,8 @@ func TestRackFailureBelowSelfSuspicion(t *testing.T) {
 			nodes := make([]livesim.NodeConfig, 60)
 			for i := range 60 {
 				nodes[i] = livesim.NodeConfig{
-					Name: fmt.Sprintf("node-%02d", i),
-					Rack: fmt.Sprintf("rack-%d", i/10),
+					Name:     fmt.Sprintf("node-%02d", i),
+					Topology: []string{"zone-0", fmt.Sprintf("rack-%d", i/10)},
 				}
 			}
 			cfg.Nodes = nodes
@@ -1227,7 +1227,7 @@ func TestRackFailureBelowSelfSuspicion(t *testing.T) {
 			stopAt := sim.Now()
 			stopTimes := make(map[string]int64, 10)
 			for _, n := range cfg.Nodes {
-				if n.Rack == "rack-0" {
+				if liveness.SameDomainAtDepth(n.Topology, []string{"zone-0", "rack-0"}, 2) {
 					sim.StopNode(n.Name)
 					stopTimes[n.Name] = stopAt
 				}
@@ -1282,18 +1282,18 @@ func TestSmallClusterControlPlanePartition(t *testing.T) {
 			name: "a_3aggs_2nodes",
 			aggs: []string{"agg-0", "agg-1", "agg-2"},
 			nodes: []livesim.NodeConfig{
-				{Name: "node-00", Rack: "rack-0"},
-				{Name: "node-01", Rack: "rack-1"},
+				{Name: "node-00", Topology: []string{"rack-0"}},
+				{Name: "node-01", Topology: []string{"rack-1"}},
 			},
 		},
 		{
 			name: "b_5aggs_4nodes",
 			aggs: []string{"agg-0", "agg-1", "agg-2", "agg-3", "agg-4"},
 			nodes: []livesim.NodeConfig{
-				{Name: "node-00", Rack: "rack-0"},
-				{Name: "node-01", Rack: "rack-0"},
-				{Name: "node-02", Rack: "rack-1"},
-				{Name: "node-03", Rack: "rack-1"},
+				{Name: "node-00", Topology: []string{"rack-0"}},
+				{Name: "node-01", Topology: []string{"rack-0"}},
+				{Name: "node-02", Topology: []string{"rack-1"}},
+				{Name: "node-03", Topology: []string{"rack-1"}},
 			},
 		},
 	}
@@ -1380,7 +1380,7 @@ func TestLoneOwnedNodeControlPlanePartition(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			t.Parallel()
 			testName := "TestLoneOwnedNodeControlPlanePartition/" + tc.name
-			aggs, nodes := distinctRackTopology(tc.numAggs, tc.numNodes)
+			aggs, nodes := distinctDomainTopology(tc.numAggs, tc.numNodes)
 			var mu sync.Mutex
 			totalRounds := 0
 			totalUnownedReqs := 0
@@ -1445,7 +1445,7 @@ func TestLoneOwnedNodeControlPlanePartition(t *testing.T) {
 func TestLoneOwnedNodeCutFromAllAggregators(t *testing.T) {
 	t.Parallel()
 	seedList := seeds(t, "TestLoneOwnedNodeCutFromAllAggregators")
-	aggs, nodes := distinctRackTopology(5, 2)
+	aggs, nodes := distinctDomainTopology(5, 2)
 	var mu sync.Mutex
 	var allLatencies []int64
 	var totalSimTime int64
@@ -1528,7 +1528,7 @@ func TestLoneOwnedNodeCutFromAllAggregators(t *testing.T) {
 func TestLoneOwnedNodeLongPartitionGrantsNoEviction(t *testing.T) {
 	t.Parallel()
 	seedList := seeds(t, "TestLoneOwnedNodeLongPartitionGrantsNoEviction")
-	aggs, nodes := distinctRackTopology(5, 2)
+	aggs, nodes := distinctDomainTopology(5, 2)
 	var mu sync.Mutex
 	totalRounds := 0
 	totalUnownedReqs := 0
@@ -1587,7 +1587,7 @@ func TestLoneOwnedNodeLongPartitionGrantsNoEviction(t *testing.T) {
 func TestSingleRelayUnderLoss(t *testing.T) {
 	t.Parallel()
 	seedList := seeds(t, "TestSingleRelayUnderLoss")
-	aggs, nodes := distinctRackTopology(3, 2)
+	aggs, nodes := distinctDomainTopology(3, 2)
 	var mu sync.Mutex
 	totalRounds := 0
 	totalFailedProbeResults := 0
@@ -1715,8 +1715,8 @@ func TestEvictionsUnderChaos(t *testing.T) {
 			nodes := make([]livesim.NodeConfig, 200)
 			for i := range 200 {
 				nodes[i] = livesim.NodeConfig{
-					Name: fmt.Sprintf("node-%03d", i),
-					Rack: fmt.Sprintf("rack-%02d", i/10),
+					Name:     fmt.Sprintf("node-%03d", i),
+					Topology: []string{"zone-0", fmt.Sprintf("rack-%02d", i/10)},
 				}
 			}
 			cfg.Nodes = nodes
@@ -1810,7 +1810,7 @@ func TestSelfCutLinkDropsMessages(t *testing.T) {
 	cfg := livesim.Config{
 		Seed:         1,
 		Aggregators:  []string{"agg-0"},
-		Nodes:        []livesim.NodeConfig{{Name: "node-00", Rack: "rack-0"}},
+		Nodes:        []livesim.NodeConfig{{Name: "node-00", Topology: []string{"rack-0"}}},
 		Loss:         0,
 		DelayMin:     200,
 		DelayMax:     200,
@@ -1858,9 +1858,9 @@ func TestSelfStoppedNodeSendsNothing(t *testing.T) {
 	cfg := livesim.DefaultConfig(1)
 	cfg.Aggregators = []string{"agg-0", "agg-1", "agg-2"}
 	cfg.Nodes = []livesim.NodeConfig{
-		{Name: "node-00", Rack: "rack-0"},
-		{Name: "node-01", Rack: "rack-0"},
-		{Name: "node-02", Rack: "rack-1"},
+		{Name: "node-00", Topology: []string{"rack-0"}},
+		{Name: "node-01", Topology: []string{"rack-0"}},
+		{Name: "node-02", Topology: []string{"rack-1"}},
 	}
 	cfg.Loss = 0
 
@@ -1898,7 +1898,7 @@ func TestSelfStoppedNodeSendsNothing(t *testing.T) {
 	inFlightCfg := livesim.Config{
 		Seed:         1,
 		Aggregators:  []string{"agg-0"},
-		Nodes:        []livesim.NodeConfig{{Name: "node-00", Rack: "rack-0"}},
+		Nodes:        []livesim.NodeConfig{{Name: "node-00", Topology: []string{"rack-0"}}},
 		Loss:         0,
 		DelayMin:     200,
 		DelayMax:     200,
@@ -2150,7 +2150,7 @@ func TestSelfScenarioCheckersRejectPlantedViolations(t *testing.T) {
 
 	t.Run("no_lone_aggregator_ownership", func(t *testing.T) {
 		aggs := []string{"agg-0", "agg-1", "agg-2"}
-		nodes := []livesim.NodeConfig{{Name: "n0", Rack: "r0"}, {Name: "n1", Rack: "r1"}}
+		nodes := []livesim.NodeConfig{{Name: "n0", Topology: []string{"r0"}}, {Name: "n1", Topology: []string{"r1"}}}
 		ownersFn := func(string) []string { return aggs }
 		if _, err := checkLoneAggregatorOwnership(aggs, nodes, ownersFn); err == nil {
 			t.Fatal("expected checkLoneAggregatorOwnership to fail when no aggregator owns 1 node")
@@ -2182,5 +2182,143 @@ func TestSelfScenarioCheckersRejectPlantedViolations(t *testing.T) {
 		if err := checkNoEvictionPermits(nil, nil, recs); err == nil {
 			t.Fatal("expected checkNoEvictionPermits to fail when a node record is Evictable")
 		}
+	})
+}
+
+func TestMultiLevelFailureDomainDepthRackOutage(t *testing.T) {
+	t.Parallel()
+	seedList := seeds(t, "TestMultiLevelFailureDomainDepthRackOutage")
+	var mu sync.Mutex
+	var allLatencies []int64
+	var totalSimTime int64
+	confirmations := 0
+
+	for _, seed := range seedList {
+		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+			t.Parallel()
+			cfg := livesim.DefaultConfig(seed)
+			nodes := make([]livesim.NodeConfig, 60)
+			for i := range 60 {
+				nodes[i] = livesim.NodeConfig{
+					Name: fmt.Sprintf("node-%02d", i),
+					Topology: []string{
+						"zone-0",
+						fmt.Sprintf("rack-%d", i/10),
+						fmt.Sprintf("nvlink-%d", (i%10)/5),
+					},
+				}
+			}
+			cfg.Nodes = nodes
+			det := detector.DefaultConfig("agg-0", nil)
+			det.FailureDomainDepth = 2
+			cfg.Detector = &det
+
+			sim, err := livesim.New(cfg)
+			if err != nil {
+				failSeed(t, "TestMultiLevelFailureDomainDepthRackOutage", seed, err.Error())
+			}
+			mustReadyBy(t, sim, cfg, 20_000, "TestMultiLevelFailureDomainDepthRackOutage")
+
+			stopAt := sim.Now()
+			stopTimes := make(map[string]int64, 10)
+			for _, n := range cfg.Nodes {
+				if liveness.SameDomainAtDepth(n.Topology, []string{"zone-0", "rack-0"}, 2) {
+					sim.StopNode(n.Name)
+					stopTimes[n.Name] = stopAt
+				}
+			}
+
+			endAt := stopAt + 60_000
+			sim.RunUntil(endAt)
+
+			st := sim.Stats()
+			if err := checkNoSuspendedAggregators(st, cfg.Aggregators); err != nil {
+				failSeed(t, "TestMultiLevelFailureDomainDepthRackOutage", seed, err.Error())
+			}
+			if err := checkNodeProbeFailures(st, stopTimes, 1); err != nil {
+				failSeed(t, "TestMultiLevelFailureDomainDepthRackOutage", seed, err.Error())
+			}
+
+			writes := sim.Writes()
+			lats, err := checkStoppedDetection(writes, stopTimes, 45_000)
+			if err != nil {
+				failSeed(t, "TestMultiLevelFailureDomainDepthRackOutage", seed, err.Error())
+			}
+			seedConfirmations := 0
+			for _, w := range writes {
+				if w.Kind == liveness.ProposeNotReady && w.Outcome == liveness.Committed {
+					seedConfirmations++
+				}
+			}
+			mu.Lock()
+			if endAt > totalSimTime {
+				totalSimTime = endAt
+			}
+			confirmations += seedConfirmations
+			allLatencies = append(allLatencies, lats...)
+			mu.Unlock()
+		})
+	}
+	t.Cleanup(func() {
+		maxLat, p99Lat := latencyStats(allLatencies)
+		t.Logf("TestMultiLevelFailureDomainDepthRackOutage: seeds=%d notready_confirmations=%d max_latency_ms=%d p99_latency_ms=%d sim_time_ms=%d",
+			len(seedList), confirmations, maxLat, p99Lat, totalSimTime)
+	})
+}
+
+func TestHeterogeneousTopologyDepthNoFalsePositives(t *testing.T) {
+	t.Parallel()
+	seedList := seeds(t, "TestHeterogeneousTopologyDepthNoFalsePositives")
+	var mu sync.Mutex
+	var totalSimTime int64
+	totalWrites := 0
+
+	for _, seed := range seedList {
+		t.Run(fmt.Sprintf("seed_%d", seed), func(t *testing.T) {
+			t.Parallel()
+			cfg := livesim.DefaultConfig(seed)
+			nodes := make([]livesim.NodeConfig, 30)
+			for i := range 30 {
+				rack := fmt.Sprintf("rack-%d", i/10)
+				topo := []string{"zone-0", rack}
+				if i%2 == 1 {
+					topo = append(topo, fmt.Sprintf("nvlink-%d", (i%10)/5))
+				}
+				nodes[i] = livesim.NodeConfig{
+					Name:     fmt.Sprintf("node-%02d", i),
+					Topology: topo,
+				}
+			}
+			cfg.Nodes = nodes
+			det := detector.DefaultConfig("agg-0", nil)
+			det.FailureDomainDepth = 2
+			cfg.Detector = &det
+
+			sim, err := livesim.New(cfg)
+			if err != nil {
+				failSeed(t, "TestHeterogeneousTopologyDepthNoFalsePositives", seed, err.Error())
+			}
+
+			sim.RunUntil(30_000)
+			readyAt30 := snapshotStates(sim, cfg.Nodes)
+			endAt := int64(120_000)
+			sim.RunUntil(endAt)
+			finalStates := snapshotStates(sim, cfg.Nodes)
+
+			writes := sim.Writes()
+			if err := checkNoFalseNotReady(writes, readyAt30, finalStates); err != nil {
+				failSeed(t, "TestHeterogeneousTopologyDepthNoFalsePositives", seed, err.Error())
+			}
+			mu.Lock()
+			if endAt > totalSimTime {
+				totalSimTime = endAt
+			}
+			totalWrites += len(writes)
+			mu.Unlock()
+		})
+	}
+	t.Cleanup(func() {
+		t.Logf("TestHeterogeneousTopologyDepthNoFalsePositives: seeds=%d writes=%d sim_time_ms=%d",
+			len(seedList), totalWrites, totalSimTime)
 	})
 }

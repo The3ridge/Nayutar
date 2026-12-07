@@ -7,11 +7,11 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
-	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
@@ -21,11 +21,11 @@ import (
 func checkObjectsOwnership(t *testing.T, newStore func(*testing.T) tenant.Store) {
 	t.Helper()
 
-	alice := refs.Principal{Type: "User", ID: "alice"}
-	bob := refs.Principal{Type: "User", ID: "bob"}
-	hpa := refs.Principal{Type: "ServiceAccount", ID: "hpa"}
+	alice := identity.Principal{Type: "User", ID: "alice"}
+	bob := identity.Principal{Type: "User", ID: "bob"}
+	hpa := identity.Principal{Type: "ServiceAccount", ID: "hpa"}
 
-	resolver := func(p refs.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+	resolver := func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 		switch p {
 		case alice:
 			return "User:alice", ownership.RootScope(ownership.PermAll), nil
@@ -53,7 +53,7 @@ func checkObjectsOwnership(t *testing.T, newStore func(*testing.T) tenant.Store)
 		obj := keyspace.Object{Group: "core", Kind: "workload", Name: "api"}
 
 		// Unknown principal fails closed with K401.
-		if _, err := objs.Apply(ctx, refs.Principal{}, workloadCand("api", 2), resource.ApplyOptions{}); !errors.Is(err, ownership.ErrPolicyDenied) {
+		if _, err := objs.Apply(ctx, identity.Principal{}, workloadCand("api", 2), resource.ApplyOptions{}); !errors.Is(err, ownership.ErrPolicyDenied) {
 			t.Fatalf("Apply(unknown principal) = %v, want K401", err)
 		}
 
@@ -239,7 +239,7 @@ func checkObjectsOwnership(t *testing.T, newStore func(*testing.T) tenant.Store)
 			f("meta", rec(f("kind", lkal.String("workload")), f("name", lkal.String("api")))),
 			f("spec", rec()),
 		)
-		hpaPruneScope := func(p refs.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+		hpaPruneScope := func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 			if p == hpa {
 				r, _ := ownership.NewExactRule(ownership.Path{"spec", "replicas"}, ownership.PermAll)
 				return "ServiceAccount:hpa", ownership.MustNewScope(r), nil
@@ -291,8 +291,8 @@ func TestObjectsOwnershipDefaultModeAndConflictErrors(t *testing.T) {
 	obj := keyspace.Object{Group: "core", Kind: "workload", Name: "def"}
 
 	// Default library mode (ScopeResolver == nil): complete principal maps to Type:ID with PermRegular (no PermResolve).
-	alice := refs.Principal{Type: "User", ID: "alice"}
-	bob := refs.Principal{Type: "User", ID: "bob"}
+	alice := identity.Principal{Type: "User", ID: "alice"}
+	bob := identity.Principal{Type: "User", ID: "bob"}
 	if _, err := objs.Create(ctx, alice, workloadCand("def", 4)); err != nil {
 		t.Fatalf("Create: %v", err)
 	}
@@ -319,5 +319,472 @@ func TestObjectsOwnershipDefaultModeAndConflictErrors(t *testing.T) {
 	casObjs := resource.NewObjects(&conflictOnceStore{Store: st}, cfg)
 	if _, err := casObjs.Apply(ctx, alice, workloadCand("def", 7), resource.ApplyOptions{}); !errors.Is(err, envelope.ErrConflict) {
 		t.Fatalf("Apply CAS conflict = %v, want envelope.ErrConflict", err)
+	}
+}
+
+func TestObjectsUnitPrincipalBoundary(t *testing.T) {
+	ctx := context.Background()
+	td, err := identity.ParseTrustDomain("cluster.local")
+	if err != nil {
+		t.Fatalf("ParseTrustDomain: %v", err)
+	}
+	foreignTD, err := identity.ParseTrustDomain("other.local")
+	if err != nil {
+		t.Fatalf("ParseTrustDomain foreign: %v", err)
+	}
+	unitAlpha, err := identity.NewUnit(td, "alpha", "web")
+	if err != nil {
+		t.Fatalf("NewUnit alpha: %v", err)
+	}
+	unitBeta, err := identity.NewUnit(td, "beta", "api")
+	if err != nil {
+		t.Fatalf("NewUnit beta: %v", err)
+	}
+	unitForeign, err := identity.NewUnit(foreignTD, "beta", "api")
+	if err != nil {
+		t.Fatalf("NewUnit foreign: %v", err)
+	}
+
+	obj := keyspace.Object{Group: "core", Kind: "workload", Name: "svc"}
+
+	// Seed an existing object in tenant "beta" so Update, Patch, Prune, Adopt, Release have a real target.
+	seedTenantBeta := func(t *testing.T, withTrustDomain bool, scopeResolver resource.ScopeResolver) (*resource.Objects, ownership.Explanation, int64) {
+		t.Helper()
+		st := memstore.New()
+		cfg, _ := patchObjectsConfig()
+		cfg.Tenant = "beta"
+		if withTrustDomain {
+			cfg.TrustDomain = td
+		}
+		admin := identity.Principal{Type: "User", ID: "admin"}
+		seedObjs := resource.NewObjects(st, cfg)
+		if _, err := seedObjs.Create(ctx, admin, workloadCand("svc", 2)); err != nil {
+			t.Fatalf("seed Create: %v", err)
+		}
+		exp, err := seedObjs.Explain(ctx, obj, 0)
+		if err != nil {
+			t.Fatalf("seed Explain: %v", err)
+		}
+		cfg.ScopeResolver = scopeResolver
+		return resource.NewObjects(st, cfg), exp, exp.Revision
+	}
+
+	badPrincipals := []struct {
+		name            string
+		withTrustDomain bool
+		principal       identity.Principal
+	}{
+		{"cross-tenant unit", true, unitAlpha.Principal()},
+		{"foreign trust domain unit", true, unitForeign.Principal()},
+		{"uppercase scheme unit", true, identity.Principal{Type: identity.PrincipalTypeUnit, ID: "SPIFFE://cluster.local/tenant/beta/unit/api"}},
+		{"percent-encoded unit", true, identity.Principal{Type: identity.PrincipalTypeUnit, ID: "spiffe://cluster.local/tenant/beta/unit/a%70i"}},
+		{"unset TrustDomain fail-closed", false, unitBeta.Principal()},
+	}
+
+	for _, tc := range badPrincipals {
+		t.Run(tc.name, func(t *testing.T) {
+			resolverCalls := 0
+			spyResolver := func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+				resolverCalls++
+				return "User:admin", ownership.RootScope(ownership.PermAll), nil
+			}
+			objs, exp, rev := seedTenantBeta(t, tc.withTrustDomain, spyResolver)
+			var leafExpect string
+			for _, lf := range exp.Leaves {
+				if lf.Path.String() == "spec/replicas" {
+					leafExpect = lf.Expect
+					break
+				}
+			}
+
+			entrances := []struct {
+				name string
+				run  func() error
+			}{
+				{"Create", func() error {
+					_, err := objs.Create(ctx, tc.principal, workloadCand("fresh", 1))
+					return err
+				}},
+				{"Update", func() error {
+					cand := workloadCand("svc", 5)
+					cand = withMetaRev(cand, rev)
+					_, err := objs.Update(ctx, tc.principal, cand)
+					return err
+				}},
+				{"Patch", func() error {
+					_, err := objs.Patch(ctx, tc.principal, obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(5)}})
+					return err
+				}},
+				{"Apply", func() error {
+					_, err := objs.Apply(ctx, tc.principal, workloadCand("fresh-apply", 1), resource.ApplyOptions{})
+					return err
+				}},
+				{"Prune", func() error {
+					_, err := objs.Prune(ctx, tc.principal, workloadCand("svc", 2), resource.ApplyOptions{})
+					return err
+				}},
+				{"Adopt", func() error {
+					_, err := objs.Adopt(ctx, tc.principal, obj, resource.ResolveOptions{
+						Path:             "spec/replicas",
+						Expect:           leafExpect,
+						ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+					})
+					return err
+				}},
+				{"Release", func() error {
+					_, err := objs.Release(ctx, tc.principal, obj, resource.ResolveOptions{
+						Path:             "spec/replicas",
+						Expect:           leafExpect,
+						ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+					})
+					return err
+				}},
+			}
+
+			for _, ent := range entrances {
+				err := ent.run()
+				var oe *ownership.Error
+				if !errors.Is(err, ownership.ErrPolicyDenied) || !errors.As(err, &oe) || oe.Code != ownership.CodePolicyDenied {
+					t.Errorf("%s: err = %v, want K401 (ownership.ErrPolicyDenied)", ent.name, err)
+				}
+			}
+			if resolverCalls != 0 {
+				t.Fatalf("ScopeResolver called %d times for rejected unit principal, want 0", resolverCalls)
+			}
+		})
+	}
+
+	t.Run("same-tenant unit succeeds and stores canonical SPIFFE URI as ActorID", func(t *testing.T) {
+		st := memstore.New()
+		cfg, _ := patchObjectsConfig()
+		cfg.Tenant = "beta"
+		cfg.TrustDomain = td
+		objs := resource.NewObjects(st, cfg)
+
+		created, err := objs.Create(ctx, unitBeta.Principal(), workloadCand("svc", 2))
+		if err != nil {
+			t.Fatalf("Create: %v", err)
+		}
+		exp, err := objs.Explain(ctx, obj, 0)
+		if err != nil {
+			t.Fatalf("Explain: %v", err)
+		}
+		wantActor := ownership.ActorID(unitBeta.ActorID())
+		if exp.DefaultOwner != wantActor {
+			t.Fatalf("DefaultOwner = %q, want %q", exp.DefaultOwner, wantActor)
+		}
+		if lf := findLeafEntry(t, exp, "spec/replicas"); lf.Owner != wantActor {
+			t.Fatalf("spec/replicas owner = %q, want %q", lf.Owner, wantActor)
+		}
+
+		updCand := withMetaRev(workloadCand("svc", 4), exp.Revision)
+		_ = created
+		if _, err := objs.Update(ctx, unitBeta.Principal(), updCand); err != nil {
+			t.Fatalf("Update: %v", err)
+		}
+		if _, err := objs.Patch(ctx, unitBeta.Principal(), obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(5)}}); err != nil {
+			t.Fatalf("Patch: %v", err)
+		}
+		if _, err := objs.Apply(ctx, unitBeta.Principal(), workloadCand("svc", 6), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("Apply: %v", err)
+		}
+		if _, err := objs.Prune(ctx, unitBeta.Principal(), workloadCand("svc", 6), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("Prune: %v", err)
+		}
+
+		// With PermResolve scope, Adopt and Release also succeed for the same-tenant unit.
+		cfg.ScopeResolver = func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+			id, err := identity.FromPrincipal(p, td)
+			if err != nil {
+				return "", ownership.Scope{}, err
+			}
+			return ownership.ActorID(id.ActorID()), ownership.RootScope(ownership.PermAll), nil
+		}
+		resolveObjs := resource.NewObjects(st, cfg)
+		exp2, err := resolveObjs.Explain(ctx, obj, 0)
+		if err != nil {
+			t.Fatalf("Explain before Release: %v", err)
+		}
+		lf := findLeafEntry(t, exp2, "spec/replicas")
+		relRes, err := resolveObjs.Release(ctx, unitBeta.Principal(), obj, resource.ResolveOptions{
+			Path:             "spec/replicas",
+			Expect:           lf.Expect,
+			ExpectedOwnerRev: store.Rev(exp2.OwnerRevision),
+		})
+		if err != nil {
+			t.Fatalf("Release: %v", err)
+		}
+		lfAfterRel := findLeafEntry(t, relRes.Explanation, "spec/replicas")
+		if _, err := resolveObjs.Adopt(ctx, unitBeta.Principal(), obj, resource.ResolveOptions{
+			Path:             "spec/replicas",
+			Expect:           lfAfterRel.Expect,
+			ExpectedOwnerRev: store.Rev(relRes.Explanation.OwnerRevision),
+		}); err != nil {
+			t.Fatalf("Adopt: %v", err)
+		}
+	})
+}
+
+func findLeafEntry(t *testing.T, exp ownership.Explanation, path string) ownership.LeafExplanation {
+	t.Helper()
+	for _, lf := range exp.Leaves {
+		if lf.Path.String() == path {
+			return lf
+		}
+	}
+	t.Fatalf("leaf %q not found in explanation", path)
+	return ownership.LeafExplanation{}
+}
+
+func withMetaRev(doc lkal.Record, rev int64) lkal.Record {
+	out := lkal.Record{Fields: make([]lkal.Field, len(doc.Fields))}
+	for i, fl := range doc.Fields {
+		if fl.Key == "meta" {
+			m := fl.Value.(lkal.Record)
+			mf := make([]lkal.Field, len(m.Fields), len(m.Fields)+1)
+			copy(mf, m.Fields)
+			mf = append(mf, lkal.Field{Key: "revision", Value: lkal.Int(rev)})
+			out.Fields[i] = lkal.Field{Key: "meta", Value: lkal.Record{Fields: mf}}
+		} else {
+			out.Fields[i] = fl
+		}
+	}
+	return out
+}
+
+func TestObjectsSpiffeActorIDReservation(t *testing.T) {
+	ctx := context.Background()
+	td, err := identity.ParseTrustDomain("cluster.local")
+	if err != nil {
+		t.Fatalf("ParseTrustDomain: %v", err)
+	}
+	unitBeta, err := identity.NewUnit(td, "beta", "api")
+	if err != nil {
+		t.Fatalf("NewUnit beta: %v", err)
+	}
+	unitOtherBeta, err := identity.NewUnit(td, "beta", "other")
+	if err != nil {
+		t.Fatalf("NewUnit other beta: %v", err)
+	}
+	unitAlpha, err := identity.NewUnit(td, "alpha", "api")
+	if err != nil {
+		t.Fatalf("NewUnit alpha: %v", err)
+	}
+	obj := keyspace.Object{Group: "core", Kind: "workload", Name: "svc"}
+
+	seedUnitOwned := func(t *testing.T, resolver resource.ScopeResolver) (*resource.Objects, ownership.Explanation, int64) {
+		t.Helper()
+		st := memstore.New()
+		cfg, _ := patchObjectsConfig()
+		cfg.Tenant = "beta"
+		cfg.TrustDomain = td
+		seedObjs := resource.NewObjects(st, cfg)
+		if _, err := seedObjs.Create(ctx, unitBeta.Principal(), workloadCand("svc", 2)); err != nil {
+			t.Fatalf("seed Create: %v", err)
+		}
+		exp, err := seedObjs.Explain(ctx, obj, 0)
+		if err != nil {
+			t.Fatalf("seed Explain: %v", err)
+		}
+		cfg.ScopeResolver = resolver
+		return resource.NewObjects(st, cfg), exp, exp.Revision
+	}
+
+	assertAllEntrancesK401 := func(t *testing.T, objs *resource.Objects, exp ownership.Explanation, rev int64, p identity.Principal) {
+		t.Helper()
+		leafExpect := findLeafEntry(t, exp, "spec/replicas").Expect
+		entrances := []struct {
+			name string
+			run  func() error
+		}{
+			{"Create", func() error {
+				_, err := objs.Create(ctx, p, workloadCand("fresh", 1))
+				return err
+			}},
+			{"Update", func() error {
+				_, err := objs.Update(ctx, p, withMetaRev(workloadCand("svc", 9), rev))
+				return err
+			}},
+			{"Patch", func() error {
+				_, err := objs.Patch(ctx, p, obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(9)}})
+				return err
+			}},
+			{"Apply", func() error {
+				_, err := objs.Apply(ctx, p, workloadCand("svc", 9), resource.ApplyOptions{})
+				return err
+			}},
+			{"Prune", func() error {
+				_, err := objs.Prune(ctx, p, workloadCand("svc", 2), resource.ApplyOptions{})
+				return err
+			}},
+			{"Adopt", func() error {
+				_, err := objs.Adopt(ctx, p, obj, resource.ResolveOptions{
+					Path:             "spec/replicas",
+					Expect:           leafExpect,
+					ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+				})
+				return err
+			}},
+			{"Release", func() error {
+				_, err := objs.Release(ctx, p, obj, resource.ResolveOptions{
+					Path:             "spec/replicas",
+					Expect:           leafExpect,
+					ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+				})
+				return err
+			}},
+		}
+		for _, ent := range entrances {
+			err := ent.run()
+			var oe *ownership.Error
+			if !errors.Is(err, ownership.ErrPolicyDenied) || !errors.As(err, &oe) || oe.Code != ownership.CodePolicyDenied {
+				t.Errorf("%s(%+v): err = %v, want K401 (ownership.ErrPolicyDenied)", ent.name, p, err)
+			}
+		}
+	}
+
+	spoofedPrincipals := []struct {
+		name string
+		p    identity.Principal
+	}{
+		{"spiffe type with double-slash ID", identity.Principal{Type: "spiffe", ID: "//cluster.local/tenant/beta/unit/api"}},
+		{"spiffe type forging cross-tenant URI", identity.Principal{Type: "spiffe", ID: "//cluster.local/tenant/alpha/unit/api"}},
+		{"spiffe prefix inside type", identity.Principal{Type: "spiffe://cluster.local/tenant/beta", ID: "unit/api"}},
+	}
+
+	for _, tc := range spoofedPrincipals {
+		t.Run("without resolver/"+tc.name, func(t *testing.T) {
+			objs, exp, rev := seedUnitOwned(t, nil)
+			assertAllEntrancesK401(t, objs, exp, rev, tc.p)
+		})
+
+		t.Run("with resolver zero side effects/"+tc.name, func(t *testing.T) {
+			resolverCalls := 0
+			spy := func(identity.Principal, keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+				resolverCalls++
+				return "User:fallback", ownership.RootScope(ownership.PermAll), nil
+			}
+			objs, exp, rev := seedUnitOwned(t, spy)
+			assertAllEntrancesK401(t, objs, exp, rev, tc.p)
+			if resolverCalls != 0 {
+				t.Fatalf("ScopeResolver called %d times for spoofed spiffe principal, want 0", resolverCalls)
+			}
+		})
+	}
+
+	t.Run("resolver returning spiffe actor for non-unit principal", func(t *testing.T) {
+		spoofResolver := func(identity.Principal, keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+			return ownership.ActorID(unitBeta.ActorID()), ownership.RootScope(ownership.PermAll), nil
+		}
+		objs, exp, rev := seedUnitOwned(t, spoofResolver)
+		assertAllEntrancesK401(t, objs, exp, rev, identity.Principal{Type: "User", ID: "mallory"})
+	})
+
+	t.Run("resolver returning mismatched spiffe actor for valid unit principal", func(t *testing.T) {
+		for _, badActor := range []ownership.ActorID{
+			ownership.ActorID(unitOtherBeta.ActorID()),
+			ownership.ActorID(unitAlpha.ActorID()),
+			ownership.ActorID("spiffe://cluster.local/node/n1"),
+		} {
+			mismatchResolver := func(identity.Principal, keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+				return badActor, ownership.RootScope(ownership.PermAll), nil
+			}
+			objs, exp, rev := seedUnitOwned(t, mismatchResolver)
+			assertAllEntrancesK401(t, objs, exp, rev, unitBeta.Principal())
+		}
+	})
+}
+
+func TestObjectsRejectsReservedNayutarPrincipals(t *testing.T) {
+	ctx := context.Background()
+	td, err := identity.ParseTrustDomain("cluster.local")
+	if err != nil {
+		t.Fatalf("ParseTrustDomain: %v", err)
+	}
+	obj := keyspace.Object{Group: "core", Kind: "workload", Name: "svc"}
+
+	reserved := []identity.Principal{
+		{Type: "Nayutar::Tenant", ID: "beta"},
+		{Type: "Nayutar::Object", ID: "beta/workload/svc"},
+		{Type: "Nayutar::Action", ID: "Reference"},
+		{Type: "Nayutar::Group", ID: "ops"},
+		{Type: "Nayutar::Controller", ID: "workload"},
+	}
+
+	for _, p := range reserved {
+		t.Run(p.Type, func(t *testing.T) {
+			st := memstore.New()
+			cfg, _ := patchObjectsConfig()
+			cfg.Tenant = "beta"
+			cfg.TrustDomain = td
+			seedObjs := resource.NewObjects(st, cfg)
+			if _, err := seedObjs.Create(ctx, identity.Principal{Type: "User", ID: "admin"}, workloadCand("svc", 2)); err != nil {
+				t.Fatalf("seed Create: %v", err)
+			}
+			exp, err := seedObjs.Explain(ctx, obj, 0)
+			if err != nil {
+				t.Fatalf("seed Explain: %v", err)
+			}
+			leafExpect := findLeafEntry(t, exp, "spec/replicas").Expect
+
+			resolverCalls := 0
+			cfg.ScopeResolver = func(identity.Principal, keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+				resolverCalls++
+				return "User:admin", ownership.RootScope(ownership.PermAll), nil
+			}
+			objs := resource.NewObjects(st, cfg)
+
+			entrances := []struct {
+				name string
+				run  func() error
+			}{
+				{"Create", func() error {
+					_, err := objs.Create(ctx, p, workloadCand("fresh", 1))
+					return err
+				}},
+				{"Update", func() error {
+					_, err := objs.Update(ctx, p, withMetaRev(workloadCand("svc", 5), exp.Revision))
+					return err
+				}},
+				{"Patch", func() error {
+					_, err := objs.Patch(ctx, p, obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(5)}})
+					return err
+				}},
+				{"Apply", func() error {
+					_, err := objs.Apply(ctx, p, workloadCand("fresh-apply", 1), resource.ApplyOptions{})
+					return err
+				}},
+				{"Prune", func() error {
+					_, err := objs.Prune(ctx, p, workloadCand("svc", 2), resource.ApplyOptions{})
+					return err
+				}},
+				{"Adopt", func() error {
+					_, err := objs.Adopt(ctx, p, obj, resource.ResolveOptions{
+						Path:             "spec/replicas",
+						Expect:           leafExpect,
+						ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+					})
+					return err
+				}},
+				{"Release", func() error {
+					_, err := objs.Release(ctx, p, obj, resource.ResolveOptions{
+						Path:             "spec/replicas",
+						Expect:           leafExpect,
+						ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+					})
+					return err
+				}},
+			}
+			for _, ent := range entrances {
+				err := ent.run()
+				var oe *ownership.Error
+				if !errors.Is(err, ownership.ErrPolicyDenied) || !errors.As(err, &oe) || oe.Code != ownership.CodePolicyDenied {
+					t.Errorf("%s(%+v): err = %v, want K401 (ownership.ErrPolicyDenied)", ent.name, p, err)
+				}
+			}
+			if resolverCalls != 0 {
+				t.Fatalf("ScopeResolver called %d times for reserved principal %+v, want 0", resolverCalls, p)
+			}
+		})
 	}
 }

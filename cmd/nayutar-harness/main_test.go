@@ -101,7 +101,7 @@ func TestSessionStartReportsTheWiring(t *testing.T) {
 		t.Fatal(err)
 	}
 	repoRoot := cwd[:strings.LastIndex(cwd, "/cmd/nayutar-harness")]
-	wantOK := "agent_harness_selfcheck: OK (claude_hooks=4, codex_hooks=4, rules=1, codex_skills=3, nested_instructions=16, agy_hooks=4)"
+	wantOK := "agent_harness_selfcheck: OK (claude_hooks=4, codex_hooks=4, rules=1, codex_skills=3, nested_instructions=18, agy_hooks=4)"
 	if reply, _ := hook("session-start", repoRoot, "", sys); !strings.Contains(reply, wantOK) {
 		t.Errorf("real repo agy session-start: reply = %s, want %q", reply, wantOK)
 	}
@@ -340,7 +340,7 @@ func TestClaudeAndCodexHooksFailClosed(t *testing.T) {
 				t.Fatal(err)
 			}
 			repoRoot := cwd[:strings.LastIndex(cwd, "/cmd/nayutar-harness")]
-			wantOK := "agent_harness_selfcheck: OK (claude_hooks=4, codex_hooks=4, rules=1, codex_skills=3, nested_instructions=16, agy_hooks=4)\n"
+			wantOK := "agent_harness_selfcheck: OK (claude_hooks=4, codex_hooks=4, rules=1, codex_skills=3, nested_instructions=18, agy_hooks=4)\n"
 			code, stdout, stderr = runHookMode(tc.mode, "session-start", repoRoot, "", sys)
 			if code != 0 || stderr != "" || stdout != wantOK {
 				t.Errorf("real repo session-start: code=%d stdout=%q stderr=%q", code, stdout, stderr)

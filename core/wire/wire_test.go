@@ -24,6 +24,7 @@ import (
 	"github.com/Kaikei-e/LKAL"
 	"github.com/cedar-policy/cedar-go"
 
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
@@ -239,9 +240,10 @@ type testEnv struct {
 type envOpts struct {
 	root          store.Store
 	schemas       resource.Schemas
+	trustDomain   identity.TrustDomain
 	useTLS        bool
 	cacheCfg      watchcache.Config
-	authFn        func(*http.Request) (refs.Principal, error)
+	authFn        func(*http.Request) (identity.Principal, error)
 	authorizer    refs.Authorizer
 	scopeResolver resource.ScopeResolver
 	maxBodyBytes  int64
@@ -285,6 +287,7 @@ func startTestEnv(t *testing.T, opts envOpts) *testEnv {
 	h, err := wire.New(wire.Config{
 		Registry:      reg,
 		Caches:        caches,
+		TrustDomain:   opts.trustDomain,
 		Schemas:       schemas,
 		Authorizer:    opts.authorizer,
 		ScopeResolver: opts.scopeResolver,
@@ -1218,19 +1221,23 @@ func TestAuthAndCedarRefAuthorization(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse cedar policy: %v", err)
 		}
-		authz, err := refcedar.New(ps, nil)
+		td, err := identity.ParseTrustDomain("cluster.local")
+		if err != nil {
+			t.Fatalf("ParseTrustDomain: %v", err)
+		}
+		authz, err := refcedar.New(ps, nil, td)
 		if err != nil {
 			t.Fatalf("refcedar.New: %v", err)
 		}
 
-		authFn := func(r *http.Request) (refs.Principal, error) {
+		authFn := func(r *http.Request) (identity.Principal, error) {
 			switch r.Header.Get("X-Test-User") {
 			case "alice":
-				return refs.Principal{Type: "Nayutar::User", ID: "alice"}, nil
+				return identity.Principal{Type: "Nayutar::User", ID: "alice"}, nil
 			case "bob":
-				return refs.Principal{Type: "Nayutar::User", ID: "bob"}, nil
+				return identity.Principal{Type: "Nayutar::User", ID: "bob"}, nil
 			default:
-				return refs.Principal{}, errors.New("missing or invalid token")
+				return identity.Principal{}, errors.New("missing or invalid token")
 			}
 		}
 
@@ -1307,14 +1314,18 @@ func TestRefNotFoundErrorMapping(t *testing.T) {
 		if err != nil {
 			t.Fatalf("parse policy: %v", err)
 		}
-		authz, err := refcedar.New(ps, nil)
+		td, err := identity.ParseTrustDomain("cluster.local")
+		if err != nil {
+			t.Fatalf("ParseTrustDomain: %v", err)
+		}
+		authz, err := refcedar.New(ps, nil, td)
 		if err != nil {
 			t.Fatalf("refcedar.New: %v", err)
 		}
 		env := startTestEnv(t, envOpts{
 			authorizer: authz,
-			authFn: func(*http.Request) (refs.Principal, error) {
-				return refs.Principal{Type: "Nayutar::User", ID: "alice"}, nil
+			authFn: func(*http.Request) (identity.Principal, error) {
+				return identity.Principal{Type: "Nayutar::User", ID: "alice"}, nil
 			},
 		})
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -1800,4 +1811,336 @@ func TestConcurrentH2CRequestsOverDelayedMemNet(t *testing.T) {
 			t.Fatalf("elapsed = %v, want about one round trip, not %d serialised ones", elapsed, n)
 		}
 	})
+}
+
+func TestWireUnitPrincipalTenantIsolation(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		td, err := identity.ParseTrustDomain("cluster.local")
+		if err != nil {
+			t.Fatalf("ParseTrustDomain: %v", err)
+		}
+		foreignTD, err := identity.ParseTrustDomain("other.local")
+		if err != nil {
+			t.Fatalf("ParseTrustDomain foreign: %v", err)
+		}
+		unitAlpha, err := identity.NewUnit(td, "alpha", "web")
+		if err != nil {
+			t.Fatalf("NewUnit alpha: %v", err)
+		}
+		unitForeign, err := identity.NewUnit(foreignTD, "alpha", "web")
+		if err != nil {
+			t.Fatalf("NewUnit foreign: %v", err)
+		}
+
+		var mu sync.Mutex
+		currentPrincipal := identity.Principal{Type: "Nayutar::User", ID: "admin"}
+		setPrincipal := func(p identity.Principal) {
+			mu.Lock()
+			currentPrincipal = p
+			mu.Unlock()
+		}
+
+		env := startTestEnv(t, envOpts{
+			trustDomain: td,
+			authFn: func(*http.Request) (identity.Principal, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return currentPrincipal, nil
+			},
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		for _, tn := range []string{"alpha", "beta"} {
+			if err := env.reg.Register(ctx, tn); err != nil {
+				t.Fatalf("register %s: %v", tn, err)
+			}
+		}
+
+		// Seed an object in tenant beta as admin so every route has a real object.
+		betaObj := keyspace.Object{Group: keyspace.CoreGroup, Kind: "workload", Name: "svc"}
+		createdBeta, err := env.client.Create(ctx, "beta", keyspace.CoreGroup, "workload", workloadDoc("svc", 2))
+		if err != nil {
+			t.Fatalf("seed beta Create: %v", err)
+		}
+		betaExp, err := env.client.Explain(ctx, "beta", betaObj, 0)
+		if err != nil {
+			t.Fatalf("seed beta Explain: %v", err)
+		}
+		betaRev := docRev(t, createdBeta)
+
+		assertForbidden := func(label string, err error) {
+			t.Helper()
+			var we *wire.Error
+			if !errors.As(err, &we) || we.Status != http.StatusForbidden || we.Kind != wire.KindForbidden || !errors.Is(err, wire.ErrForbidden) {
+				t.Fatalf("%s err = %v, want 403 *wire.Error(KindForbidden)", label, err)
+			}
+		}
+
+		// Cross-tenant unit (alpha -> beta) must receive 403 Forbidden on EVERY route kind.
+		setPrincipal(unitAlpha.Principal())
+
+		_, err = env.client.Get(ctx, "beta", betaObj, 0)
+		assertForbidden("Get(beta)", err)
+
+		_, err = env.client.List(ctx, "beta", keyspace.CoreGroup, "workload", resource.ListOptions{})
+		assertForbidden("List(beta)", err)
+
+		_, err = env.client.Watch(ctx, "beta", keyspace.CoreGroup, "workload", wire.WatchOptions{})
+		assertForbidden("Watch(beta)", err)
+
+		_, err = env.client.Explain(ctx, "beta", betaObj, 0)
+		assertForbidden("Explain(beta)", err)
+
+		_, err = env.client.Create(ctx, "beta", keyspace.CoreGroup, "workload", workloadDoc("other", 1))
+		assertForbidden("Create(beta)", err)
+
+		updDoc := rec(
+			fld("meta", rec(fld("kind", lkal.String("workload")), fld("name", lkal.String("svc")), fld("revision", lkal.Int(betaRev)))),
+			fld("spec", rec(fld("replicas", lkal.Int(3)))),
+		)
+		_, err = env.client.Update(ctx, "beta", betaObj, updDoc)
+		assertForbidden("Update(beta)", err)
+
+		_, err = env.client.Patch(ctx, "beta", betaObj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(3)}})
+		assertForbidden("Patch(beta)", err)
+
+		err = env.client.Delete(ctx, "beta", betaObj, 0)
+		assertForbidden("Delete(beta)", err)
+
+		statusDoc := rec(
+			fld("meta", rec(fld("kind", lkal.String("workload")), fld("name", lkal.String("svc")), fld("revision", lkal.Int(betaRev)))),
+			fld("status", rec(fld("observedGeneration", lkal.Int(1)))),
+		)
+		_, err = env.client.UpdateStatus(ctx, "beta", betaObj, statusDoc)
+		assertForbidden("UpdateStatus(beta)", err)
+
+		_, err = env.client.PatchStatus(ctx, "beta", betaObj, []patch.Op{{Kind: patch.OpSet, Path: "status/observedGeneration", Value: lkal.Int(1)}})
+		assertForbidden("PatchStatus(beta)", err)
+
+		_, err = env.client.Apply(ctx, "beta", betaObj, workloadDoc("svc", 3), resource.ApplyOptions{})
+		assertForbidden("Apply(beta)", err)
+
+		_, err = env.client.Prune(ctx, "beta", betaObj, workloadDoc("svc", 2), resource.ApplyOptions{})
+		assertForbidden("Prune(beta)", err)
+
+		resolveOpts := resource.ResolveOptions{
+			Path:             "spec/replicas",
+			Expect:           betaExp.Leaves[0].Expect,
+			ExpectedOwnerRev: store.Rev(betaExp.OwnerRevision),
+		}
+		_, err = env.client.Adopt(ctx, "beta", betaObj, resolveOpts)
+		assertForbidden("Adopt(beta)", err)
+
+		_, err = env.client.Release(ctx, "beta", betaObj, resolveOpts)
+		assertForbidden("Release(beta)", err)
+
+		// Invalid / foreign / non-canonical unit principals on tenant alpha also get 403.
+		for _, bad := range []struct {
+			name string
+			p    identity.Principal
+		}{
+			{"foreign trust domain", unitForeign.Principal()},
+			{"uppercase scheme", identity.Principal{Type: identity.PrincipalTypeUnit, ID: "SPIFFE://cluster.local/tenant/alpha/unit/web"}},
+			{"percent-encoded", identity.Principal{Type: identity.PrincipalTypeUnit, ID: "spiffe://cluster.local/tenant/alpha/unit/w%65b"}},
+			{"empty ID", identity.Principal{Type: identity.PrincipalTypeUnit, ID: ""}},
+		} {
+			setPrincipal(bad.p)
+			_, err = env.client.List(ctx, "alpha", keyspace.CoreGroup, "workload", resource.ListOptions{})
+			assertForbidden("List(alpha,"+bad.name+")", err)
+		}
+
+		// Same-tenant unit (alpha -> alpha) passes on reads and writes and stores SPIFFE URI as owner.
+		setPrincipal(unitAlpha.Principal())
+		alphaObj := keyspace.Object{Group: keyspace.CoreGroup, Kind: "workload", Name: "mine"}
+		createdAlpha, err := env.client.Create(ctx, "alpha", keyspace.CoreGroup, "workload", workloadDoc("mine", 2))
+		if err != nil {
+			t.Fatalf("same-tenant Create(alpha): %v", err)
+		}
+		if _, err := env.client.Get(ctx, "alpha", alphaObj, 0); err != nil {
+			t.Fatalf("same-tenant Get(alpha): %v", err)
+		}
+		if _, err := env.client.List(ctx, "alpha", keyspace.CoreGroup, "workload", resource.ListOptions{}); err != nil {
+			t.Fatalf("same-tenant List(alpha): %v", err)
+		}
+		wCtx, wCancel := context.WithCancel(ctx)
+		ws, err := env.client.Watch(wCtx, "alpha", keyspace.CoreGroup, "workload", wire.WatchOptions{SendInitialEvents: true})
+		if err != nil {
+			t.Fatalf("same-tenant Watch(alpha): %v", err)
+		}
+		wCancel()
+		_ = ws.Close()
+
+		alphaExp, err := env.client.Explain(ctx, "alpha", alphaObj, 0)
+		if err != nil {
+			t.Fatalf("same-tenant Explain(alpha): %v", err)
+		}
+		if string(alphaExp.DefaultOwner) != unitAlpha.ActorID() {
+			t.Fatalf("alpha DefaultOwner = %q, want %q", alphaExp.DefaultOwner, unitAlpha.ActorID())
+		}
+		alphaRev := docRev(t, createdAlpha)
+		alphaUpd := rec(
+			fld("meta", rec(fld("kind", lkal.String("workload")), fld("name", lkal.String("mine")), fld("revision", lkal.Int(alphaRev)))),
+			fld("spec", rec(fld("replicas", lkal.Int(3)))),
+		)
+		if _, err := env.client.Update(ctx, "alpha", alphaObj, alphaUpd); err != nil {
+			t.Fatalf("same-tenant Update(alpha): %v", err)
+		}
+		if _, err := env.client.Patch(ctx, "alpha", alphaObj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(4)}}); err != nil {
+			t.Fatalf("same-tenant Patch(alpha): %v", err)
+		}
+		if _, err := env.client.Apply(ctx, "alpha", alphaObj, workloadDoc("mine", 5), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("same-tenant Apply(alpha): %v", err)
+		}
+		if _, err := env.client.Prune(ctx, "alpha", alphaObj, workloadDoc("mine", 5), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("same-tenant Prune(alpha): %v", err)
+		}
+		if err := env.client.Delete(ctx, "alpha", alphaObj, 0); err != nil {
+			t.Fatalf("same-tenant Delete(alpha): %v", err)
+		}
+
+		// Unset wire.Config.TrustDomain is fail-closed for Nayutar::Unit principals.
+		unsetEnv := startTestEnv(t, envOpts{
+			authFn: func(*http.Request) (identity.Principal, error) {
+				return unitAlpha.Principal(), nil
+			},
+		})
+		if err := unsetEnv.reg.Register(ctx, "alpha"); err != nil {
+			t.Fatalf("register alpha on unsetEnv: %v", err)
+		}
+		_, err = unsetEnv.client.List(ctx, "alpha", keyspace.CoreGroup, "workload", resource.ListOptions{})
+		assertForbidden("List(alpha, unset TrustDomain)", err)
+	})
+}
+
+func TestWireRejectsReservedNayutarPrincipals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		td, err := identity.ParseTrustDomain("cluster.local")
+		if err != nil {
+			t.Fatalf("ParseTrustDomain: %v", err)
+		}
+
+		var mu sync.Mutex
+		currentPrincipal := identity.Principal{Type: "Nayutar::User", ID: "admin"}
+		setPrincipal := func(p identity.Principal) {
+			mu.Lock()
+			currentPrincipal = p
+			mu.Unlock()
+		}
+
+		env := startTestEnv(t, envOpts{
+			trustDomain: td,
+			authFn: func(*http.Request) (identity.Principal, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return currentPrincipal, nil
+			},
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		if err := env.reg.Register(ctx, "alpha"); err != nil {
+			t.Fatalf("register alpha: %v", err)
+		}
+		obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: "workload", Name: "svc"}
+		created, err := env.client.Create(ctx, "alpha", keyspace.CoreGroup, "workload", workloadDoc("svc", 2))
+		if err != nil {
+			t.Fatalf("seed Create: %v", err)
+		}
+		exp, err := env.client.Explain(ctx, "alpha", obj, 0)
+		if err != nil {
+			t.Fatalf("seed Explain: %v", err)
+		}
+		rev := docRev(t, created)
+
+		assertForbidden := func(label string, err error) {
+			t.Helper()
+			var we *wire.Error
+			if !errors.As(err, &we) || we.Status != http.StatusForbidden || we.Kind != wire.KindForbidden || !errors.Is(err, wire.ErrForbidden) {
+				t.Fatalf("%s err = %v, want 403 *wire.Error(KindForbidden)", label, err)
+			}
+		}
+
+		reserved := []identity.Principal{
+			{Type: "Nayutar::Tenant", ID: "alpha"},
+			{Type: "Nayutar::Object", ID: "alpha/workload/svc"},
+			{Type: "Nayutar::Action", ID: "Reference"},
+			{Type: "Nayutar::Group", ID: "ops"},
+			{Type: "Nayutar::Controller", ID: "workload"},
+		}
+		for _, p := range reserved {
+			setPrincipal(p)
+			_, err = env.client.Get(ctx, "alpha", obj, 0)
+			assertForbidden("Get("+p.Type+")", err)
+
+			_, err = env.client.List(ctx, "alpha", keyspace.CoreGroup, "workload", resource.ListOptions{})
+			assertForbidden("List("+p.Type+")", err)
+
+			_, err = env.client.Watch(ctx, "alpha", keyspace.CoreGroup, "workload", wire.WatchOptions{})
+			assertForbidden("Watch("+p.Type+")", err)
+
+			_, err = env.client.Explain(ctx, "alpha", obj, 0)
+			assertForbidden("Explain("+p.Type+")", err)
+
+			_, err = env.client.Create(ctx, "alpha", keyspace.CoreGroup, "workload", workloadDoc("other", 1))
+			assertForbidden("Create("+p.Type+")", err)
+
+			updDoc := rec(
+				fld("meta", rec(fld("kind", lkal.String("workload")), fld("name", lkal.String("svc")), fld("revision", lkal.Int(rev)))),
+				fld("spec", rec(fld("replicas", lkal.Int(3)))),
+			)
+			_, err = env.client.Update(ctx, "alpha", obj, updDoc)
+			assertForbidden("Update("+p.Type+")", err)
+
+			_, err = env.client.Patch(ctx, "alpha", obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(3)}})
+			assertForbidden("Patch("+p.Type+")", err)
+
+			err = env.client.Delete(ctx, "alpha", obj, 0)
+			assertForbidden("Delete("+p.Type+")", err)
+
+			statusDoc := rec(
+				fld("meta", rec(fld("kind", lkal.String("workload")), fld("name", lkal.String("svc")), fld("revision", lkal.Int(rev)))),
+				fld("status", rec(fld("observedGeneration", lkal.Int(1)))),
+			)
+			_, err = env.client.UpdateStatus(ctx, "alpha", obj, statusDoc)
+			assertForbidden("UpdateStatus("+p.Type+")", err)
+
+			_, err = env.client.PatchStatus(ctx, "alpha", obj, []patch.Op{{Kind: patch.OpSet, Path: "status/observedGeneration", Value: lkal.Int(1)}})
+			assertForbidden("PatchStatus("+p.Type+")", err)
+
+			_, err = env.client.Apply(ctx, "alpha", obj, workloadDoc("svc", 3), resource.ApplyOptions{})
+			assertForbidden("Apply("+p.Type+")", err)
+
+			_, err = env.client.Prune(ctx, "alpha", obj, workloadDoc("svc", 2), resource.ApplyOptions{})
+			assertForbidden("Prune("+p.Type+")", err)
+
+			resolveOpts := resource.ResolveOptions{
+				Path:             "spec/replicas",
+				Expect:           exp.Leaves[0].Expect,
+				ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+			}
+			_, err = env.client.Adopt(ctx, "alpha", obj, resolveOpts)
+			assertForbidden("Adopt("+p.Type+")", err)
+
+			_, err = env.client.Release(ctx, "alpha", obj, resolveOpts)
+			assertForbidden("Release("+p.Type+")", err)
+		}
+	})
+}
+
+func docRev(t *testing.T, doc lkal.Record) int64 {
+	t.Helper()
+	for _, fl := range doc.Fields {
+		if fl.Key != "meta" {
+			continue
+		}
+		m := fl.Value.(lkal.Record)
+		for _, mf := range m.Fields {
+			if mf.Key == "revision" {
+				return int64(mf.Value.(lkal.Int))
+			}
+		}
+	}
+	t.Fatalf("missing meta/revision in %+v", doc)
+	return 0
 }

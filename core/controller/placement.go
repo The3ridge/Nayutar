@@ -36,35 +36,17 @@ func ReconcilePlacement(snap PlacementSnapshot) ([]Action, error) {
 		hasEvicted    bool
 	)
 
+	hasDevices := len(u.Spec.Devices.Fields) > 0
+
 	if u.Spec.Placement == nil {
-		target, ok := work.SelectPlacementNode(u.Name, snap.Nodes)
-		if ok {
-			pRec, err := work.EncodePlacement(work.Placement{Node: target, Epoch: 1})
-			if err != nil {
-				return nil, fmt.Errorf("controller: encode placement for %q: %w", u.Name, err)
-			}
-			specRec := lkal.Record{Fields: []lkal.Field{{Key: "placement", Value: pRec}}}
-			actions = append(actions, Action{
-				Kind:        ActionApply,
-				Tenant:      snap.Tenant,
-				Object:      uObj,
-				ExpectedRev: u.Revision,
-				Spec:        &specRec,
-			})
-			wantScheduled = work.Condition{State: "true", Reason: "Placed"}
-			wantEvicted = work.Condition{State: "false", Reason: "Healthy"}
-			hasEvicted = true
+		if hasDevices {
+			wantScheduled = work.Condition{State: "false", Reason: "DeviceSchedulingUnsupported"}
 		} else {
-			wantScheduled = work.Condition{State: "false", Reason: "Unschedulable"}
-		}
-	} else {
-		cur := *u.Spec.Placement
-		if work.ShouldEvictPlacement(cur.Node, snap.Nodes) {
-			nextNode, ok := work.SelectPlacementNode(u.Name, snap.Nodes)
+			target, ok := work.SelectPlacementNode(u.Name, snap.Nodes)
 			if ok {
-				pRec, err := work.EncodePlacement(work.Placement{Node: nextNode, Epoch: cur.Epoch + 1})
+				pRec, err := work.EncodePlacement(work.Placement{Node: target, Epoch: 1})
 				if err != nil {
-					return nil, fmt.Errorf("controller: encode replacement for %q: %w", u.Name, err)
+					return nil, fmt.Errorf("controller: encode placement for %q: %w", u.Name, err)
 				}
 				specRec := lkal.Record{Fields: []lkal.Field{{Key: "placement", Value: pRec}}}
 				actions = append(actions, Action{
@@ -75,9 +57,28 @@ func ReconcilePlacement(snap PlacementSnapshot) ([]Action, error) {
 					Spec:        &specRec,
 				})
 				wantScheduled = work.Condition{State: "true", Reason: "Placed"}
-				wantEvicted = work.Condition{State: "true", Reason: "ReassignedAfterEviction"}
+				wantEvicted = work.Condition{State: "false", Reason: "Healthy"}
 				hasEvicted = true
 			} else {
+				wantScheduled = work.Condition{State: "false", Reason: "Unschedulable"}
+			}
+		}
+	} else {
+		cur := *u.Spec.Placement
+		if work.ShouldEvictPlacement(cur.Node, snap.Nodes) {
+			if hasDevices {
+				emptySpec := lkal.Record{}
+				actions = append(actions, Action{
+					Kind:        ActionPrune,
+					Tenant:      snap.Tenant,
+					Object:      uObj,
+					ExpectedRev: u.Revision,
+					Spec:        &emptySpec,
+				})
+				wantScheduled = work.Condition{State: "false", Reason: "DeviceSchedulingUnsupported"}
+				wantEvicted = work.Condition{State: "true", Reason: "NodeEvicted"}
+				hasEvicted = true
+			} else if len(cur.Devices) > 0 {
 				emptySpec := lkal.Record{}
 				actions = append(actions, Action{
 					Kind:        ActionPrune,
@@ -89,11 +90,94 @@ func ReconcilePlacement(snap PlacementSnapshot) ([]Action, error) {
 				wantScheduled = work.Condition{State: "false", Reason: "Unschedulable"}
 				wantEvicted = work.Condition{State: "true", Reason: "NodeEvicted"}
 				hasEvicted = true
+			} else {
+				nextNode, ok := work.SelectPlacementNode(u.Name, snap.Nodes)
+				if ok {
+					pRec, err := work.EncodePlacement(work.Placement{Node: nextNode, Epoch: cur.Epoch + 1})
+					if err != nil {
+						return nil, fmt.Errorf("controller: encode replacement for %q: %w", u.Name, err)
+					}
+					specRec := lkal.Record{Fields: []lkal.Field{{Key: "placement", Value: pRec}}}
+					actions = append(actions, Action{
+						Kind:        ActionApply,
+						Tenant:      snap.Tenant,
+						Object:      uObj,
+						ExpectedRev: u.Revision,
+						Spec:        &specRec,
+					})
+					wantScheduled = work.Condition{State: "true", Reason: "Placed"}
+					wantEvicted = work.Condition{State: "true", Reason: "ReassignedAfterEviction"}
+					hasEvicted = true
+				} else {
+					emptySpec := lkal.Record{}
+					actions = append(actions, Action{
+						Kind:        ActionPrune,
+						Tenant:      snap.Tenant,
+						Object:      uObj,
+						ExpectedRev: u.Revision,
+						Spec:        &emptySpec,
+					})
+					wantScheduled = work.Condition{State: "false", Reason: "Unschedulable"}
+					wantEvicted = work.Condition{State: "true", Reason: "NodeEvicted"}
+					hasEvicted = true
+				}
 			}
 		} else {
-			wantScheduled = work.Condition{State: "true", Reason: "Placed"}
-			wantEvicted = work.Condition{State: "false", Reason: "Healthy"}
-			hasEvicted = true
+			current, orphans := work.DeviceAllocationState(u.Spec)
+			hasStaleTopology := len(u.Spec.DeviceTopology.Fields) == 0 && len(cur.ForTopology.Fields) > 0
+			if hasDevices && !current {
+				emptySpec := lkal.Record{}
+				actions = append(actions, Action{
+					Kind:        ActionPrune,
+					Tenant:      snap.Tenant,
+					Object:      uObj,
+					ExpectedRev: u.Revision,
+					Spec:        &emptySpec,
+				})
+				wantScheduled = work.Condition{State: "false", Reason: "DeviceSchedulingUnsupported"}
+			} else if len(orphans) > 0 || hasStaleTopology {
+				cleaned := work.Placement{
+					Node:  cur.Node,
+					Epoch: cur.Epoch,
+				}
+				if len(cur.Devices) > len(orphans) {
+					orphanSet := make(map[string]struct{}, len(orphans))
+					for _, k := range orphans {
+						orphanSet[k] = struct{}{}
+					}
+					kept := make(map[string]work.DeviceAllocation, len(cur.Devices)-len(orphans))
+					for k, v := range cur.Devices {
+						if _, drop := orphanSet[k]; !drop {
+							kept[k] = v
+						}
+					}
+					if len(kept) > 0 {
+						cleaned.Devices = kept
+					}
+				}
+				if len(u.Spec.DeviceTopology.Fields) > 0 {
+					cleaned.ForTopology = cur.ForTopology
+				}
+				pRec, err := work.EncodePlacement(cleaned)
+				if err != nil {
+					return nil, fmt.Errorf("controller: encode pruned placement for %q: %w", u.Name, err)
+				}
+				specRec := lkal.Record{Fields: []lkal.Field{{Key: "placement", Value: pRec}}}
+				actions = append(actions, Action{
+					Kind:        ActionPrune,
+					Tenant:      snap.Tenant,
+					Object:      uObj,
+					ExpectedRev: u.Revision,
+					Spec:        &specRec,
+				})
+				wantScheduled = work.Condition{State: "true", Reason: "Placed"}
+				wantEvicted = work.Condition{State: "false", Reason: "Healthy"}
+				hasEvicted = true
+			} else {
+				wantScheduled = work.Condition{State: "true", Reason: "Placed"}
+				wantEvicted = work.Condition{State: "false", Reason: "Healthy"}
+				hasEvicted = true
+			}
 		}
 	}
 

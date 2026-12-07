@@ -14,8 +14,10 @@ import (
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/controller"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/liveness"
 	"github.com/Kaikei-e/Nayutar/core/liveness/detector"
+	"github.com/Kaikei-e/Nayutar/core/nodehealth"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
@@ -36,13 +38,13 @@ type allowAllRefs struct{}
 func (allowAllRefs) Authorize(refs.Request) bool { return true }
 
 var (
-	pAdmin     = refs.Principal{Type: "User", ID: "admin"}
-	pWorkload  = refs.Principal{Type: "ServiceAccount", ID: "workload"}
-	pPlacement = refs.Principal{Type: "ServiceAccount", ID: "unit-placement"}
-	pRogue     = refs.Principal{Type: "User", ID: "rogue"}
+	pAdmin     = identity.Principal{Type: "User", ID: "admin"}
+	pWorkload  = identity.Principal{Type: "ServiceAccount", ID: "workload"}
+	pPlacement = identity.Principal{Type: "ServiceAccount", ID: "unit-placement"}
+	pRogue     = identity.Principal{Type: "User", ID: "rogue"}
 )
 
-func testScopeResolver(p refs.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+func testScopeResolver(p identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 	switch p {
 	case pAdmin:
 		return "User:admin", ownership.RootScope(ownership.PermAll), nil
@@ -67,6 +69,7 @@ type testCluster struct {
 	root    *memstore.Store
 	tenants *tenant.Registry
 	nodes   *liveness.Registry
+	health  *nodehealth.Registry
 	view    tenant.Store
 	objects *resource.Objects
 	backend *controller.ObjectsBackend
@@ -97,13 +100,15 @@ func newTestCluster(t *testing.T, tenantName string, seed uint64) *testCluster {
 		ScopeResolver: testScopeResolver,
 	})
 	nReg := liveness.NewRegistryWithClock(root, clk)
+	hReg := nodehealth.NewRegistryWithClock(root, clk)
 	backend := controller.NewObjectsBackend(map[string]controller.TenantObjects{
 		tenantName: {Objects: objs, Store: view},
-	}, nReg)
+	}, nReg, hReg)
 	return &testCluster{
 		root:    root,
 		tenants: tReg,
 		nodes:   nReg,
+		health:  hReg,
 		view:    view,
 		objects: objs,
 		backend: backend,
@@ -115,7 +120,7 @@ func newTestCluster(t *testing.T, tenantName string, seed uint64) *testCluster {
 func (tc *testCluster) addReadyNode(t *testing.T, name string) liveness.Record {
 	t.Helper()
 	ctx := context.Background()
-	rec, err := tc.nodes.Register(ctx, name, "rack-1", 1000)
+	rec, err := tc.nodes.Register(ctx, name, []string{"rack-1"}, 1000)
 	if err != nil {
 		t.Fatalf("register node %q: %v", name, err)
 	}
@@ -156,7 +161,7 @@ func (tc *testCluster) markNodeEvictable(t *testing.T, name string, totalNodes i
 func makeWorkloadEnv(name string, replicas int64, image string, refMap map[string]lkal.Ref) lkal.Record {
 	spec, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
 		Replicas: replicas,
-		Template: work.ContainerTemplate{Image: image},
+		Template: singleContainerTemplate(image),
 		Refs:     refMap,
 	})
 	if err != nil {
@@ -254,7 +259,7 @@ func TestInScopeEnforcementAndDisjointness(t *testing.T) {
 	if controller.ScopesDisjoint(wlScope, wlScope) {
 		t.Fatal("expected identical workload scopes not to be disjoint")
 	}
-	// If placement also claimed Delete or spec/template, scopes must NOT be disjoint.
+	// If placement also claimed Delete or spec/containers, scopes must NOT be disjoint.
 	badPl := plScope
 	badPl.Writes = append(slices.Clone(plScope.Writes), controller.WritePerm{
 		Group: work.GroupWork, Kind: work.KindUnit, Entrance: controller.EntranceSpec, Verb: controller.VerbDelete,
@@ -263,14 +268,62 @@ func TestInScopeEnforcementAndDisjointness(t *testing.T) {
 		t.Fatal("expected duplicate Delete on same kind to fail ScopesDisjoint")
 	}
 
+	// Verify all 9 rules of WorkloadControllerScope allow writes and forbid spec/placement and retired spec/template.
+	unitObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
+	allowedWorkloadPaths := []ownership.Path{
+		{"spec", "owner"},
+		{"spec", "containers", "main", "order"},
+		{"spec", "containers", "main", "image"},
+		{"spec", "containers", "main", "env", "K"},
+		{"spec", "containers", "main", "mounts", "cfg", "destination"},
+		{"spec", "runtimeClass"},
+		{"spec", "restart"},
+		{"spec", "stopGraceMs"},
+		{"spec", "backoffBaseMs"},
+		{"spec", "backoffMaxMs"},
+		{"spec", "backoffResetMs"},
+		{"spec", "refs", "cfg"},
+	}
+	for _, p := range allowedWorkloadPaths {
+		req := controller.Request{
+			Tenant:    "acme",
+			Object:    unitObj,
+			Entrance:  controller.EntranceSpec,
+			Verb:      controller.VerbApply,
+			LeafPaths: []ownership.Path{p},
+		}
+		if err := controller.InScope(wlScope, req); err != nil {
+			t.Errorf("workload apply on %s: InScope = %v, want nil", p.String(), err)
+		}
+	}
+	forbiddenWorkloadPaths := []ownership.Path{
+		{"spec", "placement", "node"},
+		{"spec", "placement", "epoch"},
+		{"spec", "template", "image"},
+		{"spec", "runtimeClass", "extra"},
+		{"spec", "restart", "extra"},
+	}
+	for _, p := range forbiddenWorkloadPaths {
+		req := controller.Request{
+			Tenant:    "acme",
+			Object:    unitObj,
+			Entrance:  controller.EntranceSpec,
+			Verb:      controller.VerbApply,
+			LeafPaths: []ownership.Path{p},
+		}
+		if err := controller.InScope(wlScope, req); !errors.Is(err, controller.ErrOutOfScope) {
+			t.Errorf("workload apply on %s: InScope = %v, want ErrOutOfScope", p.String(), err)
+		}
+	}
+
 	// Negative tests for InScope.
 	placementSpec := lkal.Record{Fields: []lkal.Field{{Key: "placement", Value: lkal.Record{Fields: []lkal.Field{
 		{Key: "node", Value: lkal.String("n1")},
 		{Key: "epoch", Value: lkal.Int(1)},
 	}}}}}
-	placementDecl := controller.BuildSpecEnvelope(keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}, 1, placementSpec)
-	templateSpec := lkal.Record{Fields: []lkal.Field{{Key: "template", Value: lkal.Record{Fields: []lkal.Field{{Key: "image", Value: lkal.String("alpine")}}}}}}
-	templateDecl := controller.BuildSpecEnvelope(keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}, 1, templateSpec)
+	placementDecl := controller.BuildSpecEnvelope(unitObj, 1, placementSpec)
+	containersSpec, _ := work.EncodeUnitSpec(work.UnitSpec{Containers: singleContainer("alpine")})
+	containersDecl := controller.BuildSpecEnvelope(unitObj, 1, containersSpec)
 
 	badReqs := []struct {
 		name  string
@@ -295,12 +348,12 @@ func TestInScopeEnforcementAndDisjointness(t *testing.T) {
 		{
 			name:  "workload writes unit spec/placement",
 			scope: wlScope,
-			req:   controller.Request{Tenant: "acme", Object: keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}, Entrance: controller.EntranceSpec, Verb: controller.VerbApply, Declaration: &placementDecl},
+			req:   controller.Request{Tenant: "acme", Object: unitObj, Entrance: controller.EntranceSpec, Verb: controller.VerbApply, Declaration: &placementDecl},
 		},
 		{
-			name:  "placement writes unit spec/template",
+			name:  "placement writes unit spec/containers",
 			scope: plScope,
-			req:   controller.Request{Tenant: "acme", Object: keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}, Entrance: controller.EntranceSpec, Verb: controller.VerbApply, Declaration: &templateDecl},
+			req:   controller.Request{Tenant: "acme", Object: unitObj, Entrance: controller.EntranceSpec, Verb: controller.VerbApply, Declaration: &containersDecl},
 		},
 		{
 			name:  "placement deletes unit",
@@ -424,8 +477,8 @@ type faultBackend struct {
 	statusCalls  int
 	patchCalls   int
 	onGet        func(call int, ctx context.Context, tenantName string, obj keyspace.Object) (lkal.Record, bool, error)
-	onApply      func(call int, ctx context.Context, tenantName string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
-	onPrune      func(call int, ctx context.Context, tenantName string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
+	onApply      func(call int, ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
+	onPrune      func(call int, ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
 	onDelete     func(call int, ctx context.Context, tenantName string, obj keyspace.Object, rev int64) error
 	onPatch      func(call int, ctx context.Context, tenantName string, obj keyspace.Object, ops []patch.Op) (lkal.Record, error)
 	onStatusCall func(call int, ctx context.Context, tenantName string, cand lkal.Record) (lkal.Record, error)
@@ -443,7 +496,7 @@ func (f *faultBackend) Get(ctx context.Context, tenantName string, obj keyspace.
 	return f.Backend.Get(ctx, tenantName, obj)
 }
 
-func (f *faultBackend) Apply(ctx context.Context, tenantName string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+func (f *faultBackend) Apply(ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 	f.mu.Lock()
 	f.applyCalls++
 	n := f.applyCalls
@@ -455,7 +508,7 @@ func (f *faultBackend) Apply(ctx context.Context, tenantName string, p refs.Prin
 	return f.Backend.Apply(ctx, tenantName, p, decl, opts)
 }
 
-func (f *faultBackend) Prune(ctx context.Context, tenantName string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+func (f *faultBackend) Prune(ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 	f.mu.Lock()
 	f.pruneCalls++
 	n := f.pruneCalls
@@ -513,8 +566,8 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 			}
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			unitSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "v1"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("v1"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, unitSpecV1), resource.ApplyOptions{}); err != nil {
 				t.Fatalf("seed unit: %v", err)
@@ -522,7 +575,7 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 
 			// Fail first 3 Apply calls with transient CAS conflict, then succeed on 4th.
 			fb := &faultBackend{Backend: tc.backend}
-			fb.onApply = func(call int, ctx context.Context, tn string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+			fb.onApply = func(call int, ctx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 				if call <= 3 {
 					return resource.ApplyResult{}, &envelope.Error{Kind: envelope.ErrConflict, Path: "meta/revision", Detail: "injected CAS conflict"}
 				}
@@ -541,8 +594,8 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 			}
 
 			unitSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "v2"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("v2"),
 			})
 			out, err := client.CheckThenApply(ctx, "acme", uObj, nil, func(_ *lkal.Record) (lkal.Record, bool, error) {
 				return unitSpecV2, true, nil
@@ -553,7 +606,7 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 
 			// Exhaust retry budget (>5 consecutive CAS conflicts) -> ErrConflictBudgetExhausted with 6 total attempts (1 + 5 retries).
 			fb.applyCalls = 0
-			fb.onApply = func(_ int, _ context.Context, _ string, _ refs.Principal, _ lkal.Record, _ resource.ApplyOptions) (resource.ApplyResult, error) {
+			fb.onApply = func(_ int, _ context.Context, _ string, _ identity.Principal, _ lkal.Record, _ resource.ApplyOptions) (resource.ApplyResult, error) {
 				return resource.ApplyResult{}, &wire.Error{Kind: wire.KindCasConflict, Status: 409, Path: "meta/revision", Message: "always stale"}
 			}
 			out, err = client.CheckThenApply(ctx, "acme", uObj, nil, func(_ *lkal.Record) (lkal.Record, bool, error) {
@@ -577,8 +630,8 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		unitSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "v1"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v1"),
 		})
 		if _, err := tc.objects.Apply(ctx, pRogue, controller.BuildSpecEnvelope(uObj, 0, unitSpecV1), resource.ApplyOptions{}); err != nil {
 			t.Fatalf("rogue seed unit: %v", err)
@@ -594,8 +647,8 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 			Rand:      tc.rand,
 		})
 		unitSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "v2"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v2"),
 		})
 		out, err := wlClientReal.CheckThenApply(ctx, "acme", uObj, nil, func(_ *lkal.Record) (lkal.Record, bool, error) {
 			return unitSpecV2, true, nil
@@ -620,7 +673,7 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 			{"tenant.ErrTerminating", tenant.ErrTerminating},
 			{"tenant.ErrFenced", tenant.ErrFenced},
 			{"resource.ErrExists", resource.ErrExists},
-			{"non-revision patch.Conflict", &patch.Error{Kind: patch.Conflict, Path: "spec/template/image"}},
+			{"non-revision patch.Conflict", &patch.Error{Kind: patch.Conflict, Path: "spec/containers/main/image"}},
 			{"wire KindForbidden", &wire.Error{Kind: wire.KindForbidden, Status: 403, Message: "denied"}},
 			{"wire KindUnprocessable", &wire.Error{Kind: wire.KindUnprocessable, Status: 422, Message: "bad"}},
 			{"wire KindRefKind", &wire.Error{Kind: wire.KindRefKind, Status: 422, Message: "bad ref kind"}},
@@ -629,7 +682,7 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 		for _, nr := range nonRetryable {
 			fb := &faultBackend{
 				Backend: tc.backend,
-				onApply: func(_ int, _ context.Context, _ string, _ refs.Principal, _ lkal.Record, _ resource.ApplyOptions) (resource.ApplyResult, error) {
+				onApply: func(_ int, _ context.Context, _ string, _ identity.Principal, _ lkal.Record, _ resource.ApplyOptions) (resource.ApplyResult, error) {
 					return resource.ApplyResult{}, nr.err
 				},
 			}
@@ -657,8 +710,8 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		unitSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "v1"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v1"),
 		})
 		if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, unitSpecV1), resource.ApplyOptions{}); err != nil {
 			t.Fatalf("seed unit: %v", err)
@@ -667,7 +720,7 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 		// Commit actually succeeds on call 1, but transport returns K502 (indeterminate outcome).
 		// RoC must re-read latest, see image == "v2", compute returns NoOp, and NEVER send a 2nd write!
 		fb := &faultBackend{Backend: tc.backend}
-		fb.onApply = func(call int, ctx context.Context, tn string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+		fb.onApply = func(call int, ctx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 			if call == 1 {
 				if _, err := tc.backend.Apply(ctx, tn, p, decl, opts); err != nil {
 					return resource.ApplyResult{}, err
@@ -684,8 +737,8 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 			Rand:      tc.rand,
 		})
 		unitSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "v2"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v2"),
 		})
 		out, err := client.CheckThenApply(ctx, "acme", uObj, nil, func(latest *lkal.Record) (lkal.Record, bool, error) {
 			if latest != nil {
@@ -693,7 +746,7 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 				if err != nil {
 					return lkal.Record{}, false, err
 				}
-				if u.Spec.Template.Image == "v2" {
+				if u.Spec.Containers["main"].Image == "v2" {
 					return lkal.Record{}, false, nil
 				}
 			}
@@ -713,13 +766,13 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 			}
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			unitSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "v1"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("v1"),
 			})
 
 			// Simulate a concurrent creator winning ModRev == 0 right before our first Apply commits.
 			fb := &faultBackend{Backend: tc.backend}
-			fb.onApply = func(call int, ctx context.Context, tn string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+			fb.onApply = func(call int, ctx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 				if call == 1 {
 					// Verify absent-create declaration omitted meta/revision!
 					if controller.EnvelopeRevision(decl) != 0 {
@@ -762,9 +815,9 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 			}
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			uSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:     lkal.Ref{work.QualifiedWorkload, "w"},
-				Template:  work.ContainerTemplate{Image: "v1"},
-				Placement: &work.Placement{Node: "node-a", Epoch: 1},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("v1"),
+				Placement:  &work.Placement{Node: "node-a", Epoch: 1},
 			})
 			created, err := tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(uObj, 0, uSpec))
 			if err != nil {
@@ -982,7 +1035,7 @@ func TestRunnerWatchCacheConvergenceAnd410GoneRelist(t *testing.T) {
 			}
 			spec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{
 				Replicas: int64(1 + (i % 3)),
-				Template: work.ContainerTemplate{Image: fmt.Sprintf("nginx:1.27.%d", i)},
+				Template: singleContainerTemplate(fmt.Sprintf("nginx:1.27.%d", i)),
 			})
 			cand := controller.BuildSpecEnvelope(
 				keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "web"},
@@ -1004,7 +1057,7 @@ func TestRunnerWatchCacheConvergenceAnd410GoneRelist(t *testing.T) {
 				allOK := true
 				for _, doc := range list.Items {
 					u, _ := controller.DecodeUnitItem(doc)
-					if u.Spec.Template.Image != "nginx:1.27.7" || u.Spec.Placement == nil {
+					if u.Spec.Containers["main"].Image != "nginx:1.27.7" || u.Spec.Placement == nil {
 						allOK = false
 					}
 				}
@@ -1020,7 +1073,7 @@ func TestRunnerWatchCacheConvergenceAnd410GoneRelist(t *testing.T) {
 		}
 		for _, doc := range list.Items {
 			u, _ := controller.DecodeUnitItem(doc)
-			if u.Spec.Template.Image != "nginx:1.27.7" || u.Spec.Placement == nil {
+			if u.Spec.Containers["main"].Image != "nginx:1.27.7" || u.Spec.Placement == nil {
 				t.Fatalf("unit %s did not converge after burst: %+v", u.Name, u)
 			}
 		}
@@ -1093,7 +1146,7 @@ func TestRunnerWatchCacheConvergenceAnd410GoneRelist(t *testing.T) {
 				Reconcile: func(ctx context.Context, key string) error {
 					doc, exists, err := wlClient.Get(ctx, "acme", keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: key})
 					if err == nil && exists {
-						if item, derr := controller.DecodeWorkloadItem(doc); derr == nil && item.Spec.Template.Image == "img:5" {
+						if item, derr := controller.DecodeWorkloadItem(doc); derr == nil && item.Spec.Template.Containers["main"].Image == "img:5" {
 							sawFinal.Store(true)
 						}
 					}
@@ -1122,7 +1175,7 @@ func TestRunnerWatchCacheConvergenceAnd410GoneRelist(t *testing.T) {
 				}
 				spec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{
 					Replicas: 1,
-					Template: work.ContainerTemplate{Image: fmt.Sprintf("img:%d", i)},
+					Template: singleContainerTemplate(fmt.Sprintf("img:%d", i)),
 				})
 				if _, err := tc.objects.Update(ctx, pAdmin, controller.BuildSpecEnvelope(
 					keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "w"},
@@ -1173,7 +1226,7 @@ func TestTwoLayerDeterministicSimulation100RunsSameTraceHash(t *testing.T) {
 		// Track CAS conflicts injected and K201 zero-retry verification.
 		var injectedCAS int
 		fb := &faultBackend{Backend: tc.backend}
-		fb.onApply = func(call int, ctx context.Context, tn string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+		fb.onApply = func(call int, ctx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 			// Deterministically inject a transient CAS conflict on every 3rd Apply (up to 4 times).
 			if call%3 == 1 && injectedCAS < 4 {
 				injectedCAS++
@@ -1265,7 +1318,7 @@ func TestTwoLayerDeterministicSimulation100RunsSameTraceHash(t *testing.T) {
 			}
 			spec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{
 				Replicas: 2,
-				Template: work.ContainerTemplate{Image: "app:v2"},
+				Template: singleContainerTemplate("app:v2"),
 			})
 			if _, err := tc.objects.Update(ctx, pAdmin, controller.BuildSpecEnvelope(
 				keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "api"},
@@ -1316,16 +1369,16 @@ func TestTwoLayerDeterministicSimulation100RunsSameTraceHash(t *testing.T) {
 		q.ScheduleAt(70, func() {
 			rogueObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "rogue-0"}
 			rSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "api"},
-				Template: work.ContainerTemplate{Image: "rogue:v1"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "api"},
+				Containers: singleContainer("rogue:v1"),
 			})
 			if _, err := tc.objects.Apply(ctx, pRogue, controller.BuildSpecEnvelope(rogueObj, 0, rSpec), resource.ApplyOptions{}); err != nil {
 				t.Fatalf("create rogue-0: %v", err)
 			}
 			beforeCalls := fb.applyCalls
 			rSpec2, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "api"},
-				Template: work.ContainerTemplate{Image: "app:v2"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "api"},
+				Containers: singleContainer("app:v2"),
 			})
 			_, err := wlClient.CheckThenApply(ctx, "acme", rogueObj, nil, func(_ *lkal.Record) (lkal.Record, bool, error) {
 				return rSpec2, true, nil
@@ -1369,10 +1422,10 @@ func TestTwoLayerDeterministicSimulation100RunsSameTraceHash(t *testing.T) {
 			if err != nil {
 				return "", err
 			}
-			if u.Spec.Template.Image != "app:v2" || u.Spec.Placement == nil || u.Spec.Placement.Node != "node-b" || u.Spec.Placement.Epoch != 2 {
+			if u.Spec.Containers["main"].Image != "app:v2" || u.Spec.Placement == nil || u.Spec.Placement.Node != "node-b" || u.Spec.Placement.Epoch != 2 {
 				return "", fmt.Errorf("unit %s not converged: %+v", uName, u)
 			}
-			record("final-unit", u.Name, u.Spec.Template.Image, u.Spec.Placement.Node, fmt.Sprintf("%d", u.Spec.Placement.Epoch), string(u.Status.Phase))
+			record("final-unit", u.Name, u.Spec.Containers["main"].Image, u.Spec.Placement.Node, fmt.Sprintf("%d", u.Spec.Placement.Epoch), string(u.Status.Phase))
 		}
 		if _, err := tc.objects.Get(ctx, keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "api-2"}); !errors.Is(err, resource.ErrNotFound) {
 			return "", fmt.Errorf("expected surplus api-2 deleted, got err=%v", err)
@@ -1425,7 +1478,7 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 		Unit: controller.UnitItem{
 			Name:     "u-0",
 			Revision: 1,
-			Spec:     work.UnitSpec{Template: work.ContainerTemplate{Image: "alpine"}},
+			Spec:     work.UnitSpec{Containers: singleContainer("alpine")},
 		},
 		Nodes: []work.NodeCandidate{
 			{Name: "n1", State: detector.StateNotReady, Evictable: false},
@@ -1445,8 +1498,8 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 			Name:     "u-0",
 			Revision: 3,
 			Spec: work.UnitSpec{
-				Template:  work.ContainerTemplate{Image: "alpine"},
-				Placement: &work.Placement{Node: "n1", Epoch: 1},
+				Containers: singleContainer("alpine"),
+				Placement:  &work.Placement{Node: "n1", Epoch: 1},
 			},
 		},
 		Nodes: []work.NodeCandidate{
@@ -1469,8 +1522,8 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 			Name:     "u-0",
 			Revision: 4,
 			Spec: work.UnitSpec{
-				Template:  work.ContainerTemplate{Image: "alpine"},
-				Placement: &work.Placement{Node: "n1", Epoch: 1},
+				Containers: singleContainer("alpine"),
+				Placement:  &work.Placement{Node: "n1", Epoch: 1},
 			},
 			Status: work.UnitStatus{
 				Conditions: map[string]work.Condition{
@@ -1500,7 +1553,7 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 			Revision:   5,
 			Spec: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "alpine"},
+				Template: singleContainerTemplate("alpine"),
 			},
 			Status: work.WorkloadStatus{
 				ObservedGeneration: 1,
@@ -1519,16 +1572,15 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 				Name:     "w-0",
 				Revision: 6,
 				Spec: work.UnitSpec{
-					Owner: lkal.Ref{work.QualifiedWorkload, "w"},
-					Template: work.ContainerTemplate{
-						Image:          "alpine",
-						Restart:        "onFailure",
-						StopGraceMs:    &sg,
-						BackoffBaseMs:  &bb,
-						BackoffMaxMs:   &bm,
-						BackoffResetMs: &br,
-					},
-					Placement: &work.Placement{Node: "n1", Epoch: 1},
+					Owner:          lkal.Ref{work.QualifiedWorkload, "w"},
+					Containers:     singleContainer("alpine"),
+					RuntimeClass:   work.DefaultRuntimeClass,
+					Restart:        "onFailure",
+					StopGraceMs:    &sg,
+					BackoffBaseMs:  &bb,
+					BackoffMaxMs:   &bm,
+					BackoffResetMs: &br,
+					Placement:      &work.Placement{Node: "n1", Epoch: 1},
 				},
 				Status: work.UnitStatus{Phase: work.PhaseRunning},
 			},
@@ -1547,7 +1599,7 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 			Revision:   7,
 			Spec: work.WorkloadSpec{
 				Replicas: 1,
-				Template: work.ContainerTemplate{Image: "alpine"},
+				Template: singleContainerTemplate("alpine"),
 			},
 		},
 		Units: []controller.UnitItem{
@@ -1555,8 +1607,10 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 				Name:     "w-0",
 				Revision: 8,
 				Spec: work.UnitSpec{
-					Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-					Template: work.ContainerTemplate{Image: "alpine", Env: map[string]string{"OLD": "1"}},
+					Owner: lkal.Ref{work.QualifiedWorkload, "w"},
+					Containers: map[string]work.ContainerSpec{
+						"main": {Order: 10, Image: "alpine", Env: map[string]string{"OLD": "1"}},
+					},
 				},
 			},
 		},
@@ -1592,8 +1646,8 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpec, err := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "alpine:3.20"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("alpine:3.20"),
 		})
 		if err != nil {
 			t.Fatalf("EncodeUnitSpec: %v", err)
@@ -1707,8 +1761,8 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "alpine:3.20"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("alpine:3.20"),
 		})
 		if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
 			t.Fatalf("seed unit: %v", err)
@@ -1792,8 +1846,8 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "alpine:3.20"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("alpine:3.20"),
 		})
 		if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
 			t.Fatalf("seed unit: %v", err)
@@ -1876,8 +1930,8 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 				t.Fatalf("create workload: %v", err)
 			}
 			uSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "alpine:3.20"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("alpine:3.20"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
 				t.Fatalf("seed unit: %v", err)
@@ -1900,7 +1954,7 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 			tc.markNodeEvictable(t, "node-a", 1)
 			fb.pruneCalls = 0
 			fb.patchCalls = 0
-			fb.onPrune = func(call int, callCtx context.Context, tn string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+			fb.onPrune = func(call int, callCtx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 				if call == 1 {
 					if _, err := tc.backend.Prune(callCtx, tn, p, decl, opts); err != nil {
 						return resource.ApplyResult{}, err
@@ -1947,8 +2001,8 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 				t.Fatalf("create workload: %v", err)
 			}
 			uSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "alpine:3.20"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("alpine:3.20"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
 				t.Fatalf("seed unit: %v", err)
@@ -1971,7 +2025,7 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 			tc.markNodeEvictable(t, "node-a", 2)
 			fb.applyCalls = 0
 			fb.patchCalls = 0
-			fb.onApply = func(call int, callCtx context.Context, tn string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+			fb.onApply = func(call int, callCtx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 				if call == 1 {
 					if _, err := tc.backend.Apply(callCtx, tn, p, decl, opts); err != nil {
 						return resource.ApplyResult{}, err
@@ -2118,7 +2172,7 @@ func TestRunnerSecondaryWatch410GoneRecoversDeletedChildUnit(t *testing.T) {
 			// Create standalone churn-0 to stall unitCache's watch consumer without modifying workload "web".
 			churnObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "churn-0"}
 			churnSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Template: work.ContainerTemplate{Image: "churn:0"},
+				Containers: singleContainer("churn:0"),
 			})
 			if _, err := tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(churnObj, 0, churnSpec)); err != nil {
 				t.Fatalf("create churn-0: %v", err)
@@ -2137,7 +2191,7 @@ func TestRunnerSecondaryWatch410GoneRecoversDeletedChildUnit(t *testing.T) {
 					t.Fatalf("get churn-0 %d: %v", i, err)
 				}
 				spec, _ := work.EncodeUnitSpec(work.UnitSpec{
-					Template: work.ContainerTemplate{Image: fmt.Sprintf("churn:%d", i)},
+					Containers: singleContainer(fmt.Sprintf("churn:%d", i)),
 				})
 				if _, err := tc.objects.Update(ctx, pAdmin, controller.BuildSpecEnvelope(churnObj, controller.EnvelopeRevision(cur), spec)); err != nil {
 					t.Fatalf("update churn-0 %d: %v", i, err)
@@ -2248,7 +2302,7 @@ func TestRunnerSecondaryWatch410GoneRecoversDeletedChildUnit(t *testing.T) {
 			}()
 
 			churnObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "u-0"}
-			spec0, _ := work.EncodeUnitSpec(work.UnitSpec{Template: work.ContainerTemplate{Image: "img:0"}})
+			spec0, _ := work.EncodeUnitSpec(work.UnitSpec{Containers: singleContainer("img:0")})
 			if _, err := tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(churnObj, 0, spec0)); err != nil {
 				t.Fatalf("create u-0: %v", err)
 			}
@@ -2260,7 +2314,7 @@ func TestRunnerSecondaryWatch410GoneRecoversDeletedChildUnit(t *testing.T) {
 				if err != nil {
 					t.Fatalf("get u-0 %d: %v", i, err)
 				}
-				spec, _ := work.EncodeUnitSpec(work.UnitSpec{Template: work.ContainerTemplate{Image: fmt.Sprintf("img:%d", i)}})
+				spec, _ := work.EncodeUnitSpec(work.UnitSpec{Containers: singleContainer(fmt.Sprintf("img:%d", i))})
 				if _, err := tc.objects.Update(ctx, pAdmin, controller.BuildSpecEnvelope(churnObj, controller.EnvelopeRevision(cur), spec)); err != nil {
 					t.Fatalf("update u-0 %d: %v", i, err)
 				}
@@ -2403,7 +2457,7 @@ func TestRunnerSecondaryWatch410GoneRecoversDeletedChildUnit(t *testing.T) {
 			synctest.Wait()
 
 			churnObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "churn-0"}
-			churnSpec, _ := work.EncodeUnitSpec(work.UnitSpec{Template: work.ContainerTemplate{Image: "churn:0"}})
+			churnSpec, _ := work.EncodeUnitSpec(work.UnitSpec{Containers: singleContainer("churn:0")})
 			if _, err := tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(churnObj, 0, churnSpec)); err != nil {
 				t.Fatalf("create churn-0: %v", err)
 			}
@@ -2418,7 +2472,7 @@ func TestRunnerSecondaryWatch410GoneRecoversDeletedChildUnit(t *testing.T) {
 				if err != nil {
 					t.Fatalf("get churn-0 %d: %v", i, err)
 				}
-				spec, _ := work.EncodeUnitSpec(work.UnitSpec{Template: work.ContainerTemplate{Image: fmt.Sprintf("churn:%d", i)}})
+				spec, _ := work.EncodeUnitSpec(work.UnitSpec{Containers: singleContainer(fmt.Sprintf("churn:%d", i))})
 				if _, err := tc.objects.Update(ctx, pAdmin, controller.BuildSpecEnvelope(churnObj, controller.EnvelopeRevision(cur), spec)); err != nil {
 					t.Fatalf("update churn-0 %d: %v", i, err)
 				}
@@ -2534,7 +2588,7 @@ func TestRunnerSecondaryWatch410GoneRecoversDeletedChildUnit(t *testing.T) {
 			}()
 
 			churnObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "u-0"}
-			spec0, _ := work.EncodeUnitSpec(work.UnitSpec{Template: work.ContainerTemplate{Image: "img:0"}})
+			spec0, _ := work.EncodeUnitSpec(work.UnitSpec{Containers: singleContainer("img:0")})
 			if _, err := tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(churnObj, 0, spec0)); err != nil {
 				t.Fatalf("create u-0: %v", err)
 			}
@@ -2546,7 +2600,7 @@ func TestRunnerSecondaryWatch410GoneRecoversDeletedChildUnit(t *testing.T) {
 				if err != nil {
 					t.Fatalf("get u-0 %d: %v", i, err)
 				}
-				spec, _ := work.EncodeUnitSpec(work.UnitSpec{Template: work.ContainerTemplate{Image: fmt.Sprintf("img:%d", i)}})
+				spec, _ := work.EncodeUnitSpec(work.UnitSpec{Containers: singleContainer(fmt.Sprintf("img:%d", i))})
 				if _, err := tc.objects.Update(ctx, pAdmin, controller.BuildSpecEnvelope(churnObj, controller.EnvelopeRevision(cur), spec)); err != nil {
 					t.Fatalf("update u-0 %d: %v", i, err)
 				}
@@ -2582,8 +2636,8 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			}
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			uSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "v1"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("v1"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpecV1), resource.ApplyOptions{}); err != nil {
 				t.Fatalf("seed unit: %v", err)
@@ -2610,7 +2664,7 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			})
 			backend := controller.NewObjectsBackend(map[string]controller.TenantObjects{
 				"acme": {Objects: objs, Store: wrappedStore},
-			}, tc.nodes)
+			}, tc.nodes, tc.health)
 			client, err := controller.NewScopedClient(controller.ClientConfig{
 				Scope:     controller.WorkloadControllerScope("acme"),
 				Principal: pWorkload,
@@ -2625,8 +2679,8 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			defer cancel()
 
 			uSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "v2"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("v2"),
 			})
 			out, err := client.CheckThenApply(callCtx, "acme", uObj, nil, func(_ *lkal.Record) (lkal.Record, bool, error) {
 				return uSpecV2, true, nil
@@ -2664,8 +2718,8 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			}
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			uSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "v1"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("v1"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpecV1), resource.ApplyOptions{}); err != nil {
 				t.Fatalf("seed unit: %v", err)
@@ -2673,7 +2727,7 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 
 			var attempts atomic.Int64
 			fb := &faultBackend{Backend: tc.backend}
-			fb.onApply = func(call int, callCtx context.Context, tn string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+			fb.onApply = func(call int, callCtx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 				if call == 1 {
 					// Expire the per-attempt context and return K502 (matching real Objects Txn deadline).
 					time.Sleep(20 * time.Millisecond)
@@ -2692,8 +2746,8 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			}
 
 			uSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "v2"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("v2"),
 			})
 			var k201Attempts atomic.Int64
 			ctrl, err := controller.NewController(controller.RunnerConfig{
@@ -2748,8 +2802,8 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			if err != nil {
 				t.Fatalf("decode recovered unit: %v", err)
 			}
-			if item.Spec.Template.Image != "v2" {
-				t.Fatalf("recovered unit image = %q, want v2", item.Spec.Template.Image)
+			if item.Spec.Containers["main"].Image != "v2" {
+				t.Fatalf("recovered unit image = %q, want v2", item.Spec.Containers["main"].Image)
 			}
 
 			cancel()
@@ -2766,15 +2820,15 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "v1"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v1"),
 		})
 		if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpecV1), resource.ApplyOptions{}); err != nil {
 			t.Fatalf("seed unit: %v", err)
 		}
 		uSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-			Template: work.ContainerTemplate{Image: "v2"},
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v2"),
 		})
 		wlStatusRec, _ := work.EncodeWorkloadStatus(work.WorkloadStatus{
 			ObservedGeneration: 1,
@@ -2817,7 +2871,7 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 				}
 				return tc.backend.Get(callCtx, tn, obj)
 			}
-			fb.onApply = func(_ int, _ context.Context, _ string, _ refs.Principal, _ lkal.Record, _ resource.ApplyOptions) (resource.ApplyResult, error) {
+			fb.onApply = func(_ int, _ context.Context, _ string, _ identity.Principal, _ lkal.Record, _ resource.ApplyOptions) (resource.ApplyResult, error) {
 				return resource.ApplyResult{}, k502Err
 			}
 			cl, _ := controller.NewScopedClient(controller.ClientConfig{
@@ -2838,7 +2892,7 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 				}
 				return tc.backend.Get(callCtx, tn, obj)
 			}
-			fb.onPrune = func(_ int, _ context.Context, _ string, _ refs.Principal, _ lkal.Record, _ resource.ApplyOptions) (resource.ApplyResult, error) {
+			fb.onPrune = func(_ int, _ context.Context, _ string, _ identity.Principal, _ lkal.Record, _ resource.ApplyOptions) (resource.ApplyResult, error) {
 				return resource.ApplyResult{}, k502Err
 			}
 			cl, _ := controller.NewScopedClient(controller.ClientConfig{
@@ -2932,22 +2986,22 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			}
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			uSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "v1"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("v1"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpecV1), resource.ApplyOptions{}); err != nil {
 				t.Fatalf("seed unit: %v", err)
 			}
 			uSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
-				Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
-				Template: work.ContainerTemplate{Image: "v2"},
+				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				Containers: singleContainer("v2"),
 			})
 
 			// Reconcile 1: Apply returns K502 while attemptCtx is still live, then step-1 re-read Get fails with context.DeadlineExceeded.
 			// Reconcile 2 (triggered by Runner requeue): Get + Apply succeed and converge to v2.
 			var reconcileCalls atomic.Int64
 			fb := &faultBackend{Backend: tc.backend}
-			fb.onApply = func(call int, callCtx context.Context, tn string, p refs.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+			fb.onApply = func(call int, callCtx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 				if call == 1 {
 					return resource.ApplyResult{}, &ownership.Error{Code: ownership.CodeIndeterminateOutcome, Detail: "live K502"}
 				}
@@ -3010,12 +3064,239 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			if err != nil {
 				t.Fatalf("decode unit: %v", err)
 			}
-			if item.Spec.Template.Image != "v2" {
-				t.Fatalf("stored image = %q, want v2", item.Spec.Template.Image)
+			if item.Spec.Containers["main"].Image != "v2" {
+				t.Fatalf("stored image = %q, want v2", item.Spec.Containers["main"].Image)
 			}
 
 			cancel()
 			wg.Wait()
 		})
+	})
+}
+
+func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
+	cloneTemplate := func(in work.UnitTemplate) work.UnitTemplate {
+		out := in
+		out.Containers = cloneContainerMap(in.Containers)
+		out.StopGraceMs = cloneInt64Ptr(in.StopGraceMs)
+		out.BackoffBaseMs = cloneInt64Ptr(in.BackoffBaseMs)
+		out.BackoffMaxMs = cloneInt64Ptr(in.BackoffMaxMs)
+		out.BackoffResetMs = cloneInt64Ptr(in.BackoffResetMs)
+		return out
+	}
+
+	base := work.UnitTemplate{
+		Containers: map[string]work.ContainerSpec{
+			"app": {
+				Order:      10,
+				Image:      "app:v1",
+				Command:    []string{"/app"},
+				Args:       []string{"--serve"},
+				Env:        map[string]string{"K": "V"},
+				Mounts:     map[string]work.Mount{"cfg": {Source: "/src", Destination: "/dst", Type: "bind", Options: []string{"ro"}}},
+				WorkingDir: "/work",
+			},
+		},
+		RuntimeClass:   work.DefaultRuntimeClass,
+		Restart:        "onFailure",
+		StopGraceMs:    int64Ptr(10000),
+		BackoffBaseMs:  int64Ptr(1000),
+		BackoffMaxMs:   int64Ptr(300000),
+		BackoffResetMs: int64Ptr(60000),
+	}
+
+	// Defaulted fields omitted must be equivalent to schema defaults.
+	omittedDefaults := cloneTemplate(base)
+	omittedDefaults.RuntimeClass = ""
+	omittedDefaults.Restart = ""
+	omittedDefaults.StopGraceMs = nil
+	omittedDefaults.BackoffBaseMs = nil
+	omittedDefaults.BackoffMaxMs = nil
+	omittedDefaults.BackoffResetMs = nil
+	c := omittedDefaults.Containers["app"]
+	c.Mounts = map[string]work.Mount{"cfg": {Source: "/src", Destination: "/dst", Type: "", Options: []string{"ro"}}}
+	omittedDefaults.Containers["app"] = c
+	if !controller.TemplateEquivalent(base, omittedDefaults) {
+		t.Fatal("expected omitted defaults to be equivalent to explicit schema defaults")
+	}
+
+	// Detect a change in each of the 7 UnitTemplate fields and each of the 7 ContainerSpec fields.
+	diffCases := []struct {
+		name   string
+		mutate func(*work.UnitTemplate)
+	}{
+		{"template/containers_added", func(u *work.UnitTemplate) {
+			u.Containers["proxy"] = work.ContainerSpec{Order: 20, Image: "proxy:v1"}
+		}},
+		{"template/containers_removed", func(u *work.UnitTemplate) {
+			delete(u.Containers, "app")
+			u.Containers["other"] = work.ContainerSpec{Order: 10, Image: "app:v1"}
+		}},
+		{"template/runtimeClass", func(u *work.UnitTemplate) { u.RuntimeClass = "kata" }},
+		{"template/restart", func(u *work.UnitTemplate) { u.Restart = "always" }},
+		{"template/stopGraceMs", func(u *work.UnitTemplate) { u.StopGraceMs = int64Ptr(5000) }},
+		{"template/backoffBaseMs", func(u *work.UnitTemplate) { u.BackoffBaseMs = int64Ptr(2000) }},
+		{"template/backoffMaxMs", func(u *work.UnitTemplate) { u.BackoffMaxMs = int64Ptr(120000) }},
+		{"template/backoffResetMs", func(u *work.UnitTemplate) { u.BackoffResetMs = int64Ptr(30000) }},
+		{"container/order", func(u *work.UnitTemplate) {
+			cs := u.Containers["app"]
+			cs.Order = 20
+			u.Containers["app"] = cs
+		}},
+		{"container/image", func(u *work.UnitTemplate) {
+			cs := u.Containers["app"]
+			cs.Image = "app:v2"
+			u.Containers["app"] = cs
+		}},
+		{"container/command", func(u *work.UnitTemplate) {
+			cs := u.Containers["app"]
+			cs.Command = []string{"/other"}
+			u.Containers["app"] = cs
+		}},
+		{"container/args", func(u *work.UnitTemplate) {
+			cs := u.Containers["app"]
+			cs.Args = []string{"--debug"}
+			u.Containers["app"] = cs
+		}},
+		{"container/env", func(u *work.UnitTemplate) {
+			cs := u.Containers["app"]
+			cs.Env["K"] = "V2"
+			u.Containers["app"] = cs
+		}},
+		{"container/mounts", func(u *work.UnitTemplate) {
+			cs := u.Containers["app"]
+			cs.Mounts["cfg"] = work.Mount{Source: "/src", Destination: "/dst", Type: "tmpfs", Options: []string{"ro"}}
+			u.Containers["app"] = cs
+		}},
+		{"container/workingDir", func(u *work.UnitTemplate) {
+			cs := u.Containers["app"]
+			cs.WorkingDir = "/other"
+			u.Containers["app"] = cs
+		}},
+	}
+	for _, tc := range diffCases {
+		t.Run(tc.name, func(t *testing.T) {
+			mut := cloneTemplate(base)
+			tc.mutate(&mut)
+			if controller.TemplateEquivalent(base, mut) {
+				t.Fatalf("TemplateEquivalent failed to detect change in %s", tc.name)
+			}
+		})
+	}
+
+	ownerRef := lkal.Ref{work.QualifiedWorkload, "web"}
+
+	t.Run("RemoveContainerTriggersActionPrune", func(t *testing.T) {
+		acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
+			Tenant: "acme",
+			Workload: controller.WorkloadItem{
+				Name:       "web",
+				Generation: 2,
+				Revision:   2,
+				Spec: work.WorkloadSpec{
+					Replicas: 1,
+					Template: work.UnitTemplate{
+						Containers: map[string]work.ContainerSpec{
+							"app": {Order: 10, Image: "app:v1"},
+						},
+					},
+				},
+			},
+			Units: []controller.UnitItem{{
+				Name:     "web-0",
+				Revision: 3,
+				Spec: work.UnitSpec{
+					Owner: ownerRef,
+					Containers: map[string]work.ContainerSpec{
+						"app":   {Order: 10, Image: "app:v1"},
+						"proxy": {Order: 20, Image: "proxy:v1"},
+					},
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("ReconcileWorkload: %v", err)
+		}
+		if len(acts) == 0 || acts[0].Kind != controller.ActionPrune || acts[0].Object.Name != "web-0" {
+			t.Fatalf("actions = %+v, want ActionPrune on web-0 first", acts)
+		}
+		if err := controller.InScope(controller.WorkloadControllerScope("acme"), acts[0].ToRequest()); err != nil {
+			t.Fatalf("ActionPrune out of scope: %v", err)
+		}
+	})
+
+	t.Run("AddContainerTriggersActionApply", func(t *testing.T) {
+		acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
+			Tenant: "acme",
+			Workload: controller.WorkloadItem{
+				Name:       "web",
+				Generation: 2,
+				Revision:   2,
+				Spec: work.WorkloadSpec{
+					Replicas: 1,
+					Template: work.UnitTemplate{
+						Containers: map[string]work.ContainerSpec{
+							"app":   {Order: 10, Image: "app:v1"},
+							"proxy": {Order: 20, Image: "proxy:v1"},
+						},
+					},
+				},
+			},
+			Units: []controller.UnitItem{{
+				Name:     "web-0",
+				Revision: 3,
+				Spec: work.UnitSpec{
+					Owner: ownerRef,
+					Containers: map[string]work.ContainerSpec{
+						"app": {Order: 10, Image: "app:v1"},
+					},
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("ReconcileWorkload: %v", err)
+		}
+		if len(acts) == 0 || acts[0].Kind != controller.ActionApply || acts[0].Object.Name != "web-0" {
+			t.Fatalf("actions = %+v, want ActionApply on web-0 first", acts)
+		}
+		if err := controller.InScope(controller.WorkloadControllerScope("acme"), acts[0].ToRequest()); err != nil {
+			t.Fatalf("ActionApply out of scope: %v", err)
+		}
+	})
+
+	t.Run("ChangeOnlyRuntimeClassTriggersActionApply", func(t *testing.T) {
+		acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
+			Tenant: "acme",
+			Workload: controller.WorkloadItem{
+				Name:       "web",
+				Generation: 2,
+				Revision:   2,
+				Spec: work.WorkloadSpec{
+					Replicas: 1,
+					Template: work.UnitTemplate{
+						Containers:   map[string]work.ContainerSpec{"app": {Order: 10, Image: "app:v1"}},
+						RuntimeClass: "kata",
+					},
+				},
+			},
+			Units: []controller.UnitItem{{
+				Name:     "web-0",
+				Revision: 3,
+				Spec: work.UnitSpec{
+					Owner:        ownerRef,
+					Containers:   map[string]work.ContainerSpec{"app": {Order: 10, Image: "app:v1"}},
+					RuntimeClass: work.DefaultRuntimeClass,
+				},
+			}},
+		})
+		if err != nil {
+			t.Fatalf("ReconcileWorkload: %v", err)
+		}
+		if len(acts) == 0 || acts[0].Kind != controller.ActionApply || acts[0].Object.Name != "web-0" {
+			t.Fatalf("actions = %+v, want ActionApply on web-0 first", acts)
+		}
+		if err := controller.InScope(controller.WorkloadControllerScope("acme"), acts[0].ToRequest()); err != nil {
+			t.Fatalf("ActionApply out of scope: %v", err)
+		}
 	})
 }

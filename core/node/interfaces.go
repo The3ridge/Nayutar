@@ -1,13 +1,97 @@
-// Package node implements the direct containerd node unit runner, LKAL v0.2
+// Package node implements the direct containerd node unit runner, LKAL v0.3
 // configuration schema, and simulation interfaces isolating external effects.
 package node
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
 	"syscall"
 
+	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 )
+
+const (
+	// DefaultRuntimeClass is the default unit runtimeClass name.
+	DefaultRuntimeClass = "runc"
+	// DefaultRuntimeShim is the default containerd Shim v2 runtime mapped to DefaultRuntimeClass.
+	DefaultRuntimeShim = "io.containerd.runc.v2"
+	// MaxContainers is the maximum number of peer containers in one unit.
+	MaxContainers = lifecycle.MaxContainers
+)
+
+var (
+	// ErrUnknownRuntimeClass reports that a unit's runtimeClass is not in the node allowlist.
+	ErrUnknownRuntimeClass = errors.New("node: unknown runtimeClass")
+	// ErrCDIDeviceUnresolved reports that a requested CDI device could not be resolved.
+	ErrCDIDeviceUnresolved = errors.New("node: cdi device unresolved")
+)
+
+// ResolveRuntime looks up runtimeClass in allowlist without any implicit fallback.
+func ResolveRuntime(allowlist map[string]string, runtimeClass string) (string, error) {
+	if runtimeClass == "" {
+		return "", fmt.Errorf("%w: %q", ErrUnknownRuntimeClass, runtimeClass)
+	}
+	shim, ok := allowlist[runtimeClass]
+	if !ok || shim == "" {
+		return "", fmt.Errorf("%w: %q", ErrUnknownRuntimeClass, runtimeClass)
+	}
+	return shim, nil
+}
+
+// ContainerID derives a deterministic, collision-resistant containerd identifier
+// (at most 54 bytes, valid containerd grammar) from unitID and containerName.
+func ContainerID(unitID, containerName string) string {
+	sum := sha256.Sum256([]byte(unitID + "\x00" + containerName))
+	suffix := hex.EncodeToString(sum[:8])
+	uSlug := containerIDSlug(unitID, 20)
+	cSlug := containerIDSlug(containerName, 16)
+	switch {
+	case uSlug != "" && cSlug != "":
+		return uSlug + "-" + cSlug + "-" + suffix
+	case uSlug != "":
+		return uSlug + "-" + suffix
+	case cSlug != "":
+		return cSlug + "-" + suffix
+	default:
+		return "c-" + suffix
+	}
+}
+
+func containerIDSlug(s string, maxLen int) string {
+	buf := make([]byte, 0, min(len(s), maxLen))
+	pendingDash := false
+	for i := range len(s) {
+		b := s[i]
+		if isASCIIAlphaNum(b) {
+			if pendingDash && len(buf) > 0 {
+				buf = append(buf, '-')
+			}
+			pendingDash = false
+			buf = append(buf, b)
+		} else {
+			pendingDash = true
+		}
+	}
+	if len(buf) > maxLen {
+		buf = buf[:maxLen]
+	}
+	for len(buf) > 0 && buf[len(buf)-1] == '-' {
+		buf = buf[:len(buf)-1]
+	}
+	return string(buf)
+}
+
+func isASCIILetter(b byte) bool {
+	return ('a' <= b && b <= 'z') || ('A' <= b && b <= 'Z')
+}
+
+func isASCIIAlphaNum(b byte) bool {
+	return isASCIILetter(b) || ('0' <= b && b <= '9')
+}
 
 // Clock is the time source used by Runner.
 type Clock = sim.Clock
@@ -27,14 +111,18 @@ type Mount struct {
 
 // ContainerSpec describes a single OCI container to create in Runtime.
 type ContainerSpec struct {
-	ID         string
-	Image      string
-	Command    []string
-	Args       []string
-	Env        []string
-	Mounts     []Mount
-	NetnsPath  string
-	WorkingDir string
+	ID           string
+	UnitID       string
+	Name         string
+	RuntimeClass string
+	Image        string
+	Command      []string
+	Args         []string
+	Env          []string
+	Mounts       []Mount
+	NetnsPath    string
+	WorkingDir   string
+	CDIDevices   []string
 }
 
 // ExitResult reports a container task's exit code and any wait transport error.

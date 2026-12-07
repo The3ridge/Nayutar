@@ -1,6 +1,6 @@
 @lkal "0.1"
 
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 id = "nayutar:core/wire-error/0.1"
 version = "0.2.0"
 doc = "Structured wire error response schema."

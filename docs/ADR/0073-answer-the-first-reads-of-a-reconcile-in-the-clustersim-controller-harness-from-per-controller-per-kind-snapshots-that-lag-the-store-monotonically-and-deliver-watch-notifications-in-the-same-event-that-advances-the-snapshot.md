@@ -1,6 +1,6 @@
 ---
 title: clustersim のコントローラハーネスで、reconcile の最初の読み取りを、ストアに単調に遅れるコントローラ別・種別別のスナップショットから答え、watch 通知をスナップショットを進めるのと同じイベントで配る
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0023", "0032", "0051", "0062", "0069"]
 ---

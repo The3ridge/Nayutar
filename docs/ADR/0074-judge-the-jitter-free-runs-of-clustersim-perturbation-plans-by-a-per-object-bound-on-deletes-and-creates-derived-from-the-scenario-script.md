@@ -1,6 +1,6 @@
 ---
 title: clustersim の摂動計画と参照実行の揺らぎのない実行を、シナリオの予定から導いたオブジェクトごとの削除と作成の上限で判定する
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0032", "0062", "0063", "0069", "0073"]
 ---

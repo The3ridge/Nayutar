@@ -34,6 +34,9 @@ func FuzzParse(f *testing.F) {
 		"/sys/nodes/node-1.rack-a",
 		"/sys/nodes/",
 		"/sys/nodes/a/b",
+		"/sys/node-health/node-1.rack-a",
+		"/sys/node-health/",
+		"/sys/node-health/a/b",
 		"/sys/liveness/evictions",
 		"/sys/liveness/evictions/",
 		"/sys/liveness/other",
@@ -80,7 +83,7 @@ func FuzzParse(f *testing.F) {
 			if err != nil || parsedRel != k {
 				t.Fatalf("ParseRel(%q, %q) = (%+v, %v), want %+v", k.Tenant, rel, parsedRel, err, k)
 			}
-		case keyspace.FamilySchema, keyspace.FamilyTenant, keyspace.FamilyNode, keyspace.FamilyEvictionBudget:
+		case keyspace.FamilySchema, keyspace.FamilyTenant, keyspace.FamilyNode, keyspace.FamilyEvictionBudget, keyspace.FamilyNodeHealth:
 			if _, err := k.Rel(); !errors.Is(err, keyspace.ErrInvalid) {
 				t.Fatalf("Rel(%+v) error = %v, want ErrInvalid", k, err)
 			}
@@ -105,6 +108,7 @@ func FuzzRelParse(f *testing.F) {
 		{"acme", "schema/v1"},
 		{"acme", "tenants/acme"},
 		{"acme", "nodes/n1"},
+		{"acme", "node-health/n1"},
 		{"acme", "liveness/evictions"},
 		{"acme", "o/core/workload/web\xff"},
 	}

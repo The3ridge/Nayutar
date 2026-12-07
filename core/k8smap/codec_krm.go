@@ -10,6 +10,7 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/refs"
+	"github.com/Kaikei-e/Nayutar/core/work"
 )
 
 // ToKRM converts a Nayutar LKAL envelope under tenant into its Kubernetes v1.37 KRM
@@ -522,135 +523,205 @@ func decodeKrmReplicaSetSpec(mode Mode, tenant, metaName string, specObj KrmObje
 	}, nil
 }
 
-func decodeKrmPodSpec(mode Mode, prefix string, allowNodeName, requireAlwaysRestart bool, specObj KrmObject, dropped *[]string) (templateIR, []refIR, *placementIR, error) {
+func decodeKrmPodSpec(mode Mode, prefix string, allowNodeName, requireAlwaysRestart bool, specObj KrmObject, dropped *[]string) (unitTemplateIR, []refIR, *placementIR, error) {
 	// Validate terminationGracePeriodSeconds range before unsupported-feature checks so
 	// out-of-range numbers are never misclassified as ErrUnsupportedFeature.
 	stopGraceMs := krmDefaultStopGraceMs
 	if tgVal, ok := specObj.Get("terminationGracePeriodSeconds"); ok {
 		tgn, isInt := tgVal.(KrmInt)
 		if !isInt || int64(tgn) < 0 || int64(tgn) > krmMaxTerminationGraceSeconds {
-			return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".terminationGracePeriodSeconds", Detail: "terminationGracePeriodSeconds must be an integer in 0..3600"}
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".terminationGracePeriodSeconds", Detail: "terminationGracePeriodSeconds must be an integer in 0..3600"}
 		}
 		stopGraceMs = int64(tgn) * 1000
+	}
+
+	var (
+		rcStr           string
+		hasRuntimeClass bool
+	)
+	if rcVal, ok := specObj.Get("runtimeClassName"); ok {
+		rcs, isStr := rcVal.(KrmString)
+		if !isStr || (!isValidTenantName(string(rcs)) && !isValidNodeSubdomain(string(rcs))) {
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".runtimeClassName", Detail: "runtimeClassName must be a valid DNS subdomain"}
+		}
+		rcStr = string(rcs)
+		hasRuntimeClass = true
+	}
+
+	// Materialize Kubernetes v1.37 krmDefaults explicitly so Nayutar schema completion cannot alter them.
+	restart := krmDefaultRestartEnum
+	if rpVal, ok := specObj.Get("restartPolicy"); ok {
+		rps, isStr := rpVal.(KrmString)
+		if !isStr {
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".restartPolicy", Detail: "restartPolicy must be a string"}
+		}
+		switch string(rps) {
+		case "Always":
+			restart = "always"
+		case "Never":
+			if requireAlwaysRestart {
+				return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".restartPolicy", Detail: "ReplicaSet template restartPolicy must be Always"}
+			}
+			restart = "never"
+		case "OnFailure":
+			if requireAlwaysRestart {
+				return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".restartPolicy", Detail: "ReplicaSet template restartPolicy must be Always"}
+			}
+			restart = "onFailure"
+		default:
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".restartPolicy", Detail: "invalid restartPolicy"}
+		}
 	}
 
 	if icVal, hasIC := specObj.Get("initContainers"); hasIC {
 		icArr, isArr := icVal.(KrmArray)
 		if !isArr {
-			return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".initContainers", Detail: "initContainers must be an array"}
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".initContainers", Detail: "initContainers must be an array"}
 		}
 		if len(icArr) > 0 || mode == ModeStrict {
-			return templateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".initContainers", Detail: "initContainers are not supported in single-container model"}
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".initContainers", Detail: "initContainers are not supported"}
 		}
 		*dropped = append(*dropped, prefix+".initContainers")
 	}
 	if ecVal, hasEC := specObj.Get("ephemeralContainers"); hasEC {
 		ecArr, isArr := ecVal.(KrmArray)
 		if !isArr {
-			return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".ephemeralContainers", Detail: "ephemeralContainers must be an array"}
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".ephemeralContainers", Detail: "ephemeralContainers must be an array"}
 		}
 		if len(ecArr) > 0 || mode == ModeStrict {
-			return templateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".ephemeralContainers", Detail: "ephemeralContainers are not supported in single-container model"}
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".ephemeralContainers", Detail: "ephemeralContainers are not supported"}
 		}
 		*dropped = append(*dropped, prefix+".ephemeralContainers")
 	}
 
-	allowed := []string{"containers", "ephemeralContainers", "initContainers", "restartPolicy", "terminationGracePeriodSeconds", "volumes"}
+	allowed := []string{"containers", "ephemeralContainers", "initContainers", "restartPolicy", "runtimeClassName", "terminationGracePeriodSeconds", "volumes"}
 	if allowNodeName {
 		allowed = append(allowed, "nodeName")
 	}
 	if err := checkExtraKrmFields(mode, specObj, prefix, allowed, dropped); err != nil {
-		return templateIR{}, nil, nil, err
+		return unitTemplateIR{}, nil, nil, err
 	}
 
 	cVal, hasC := specObj.Get("containers")
 	if !hasC {
-		return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".containers", Detail: "missing required containers"}
+		return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".containers", Detail: "missing required containers"}
 	}
 	cArr, isArr := cVal.(KrmArray)
 	if !isArr {
-		return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".containers", Detail: "containers must be an array"}
+		return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".containers", Detail: "containers must be an array"}
 	}
-	if len(cArr) != 1 {
-		return templateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".containers", Detail: "containers must have exactly 1 container"}
+	if len(cArr) == 0 {
+		return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".containers", Detail: "containers must not be empty"}
 	}
-	cObj, isObj := cArr[0].(KrmObject)
-	if !isObj {
-		return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".containers[0]", Detail: "container must be an object"}
+
+	cObjs := make([]KrmObject, len(cArr))
+	cNames := make([]string, len(cArr))
+	seenNames := make(map[string]struct{}, len(cArr))
+	for i, elem := range cArr {
+		cObj, isObj := elem.(KrmObject)
+		if !isObj {
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".containers[" + strconv.Itoa(i) + "]", Detail: "container must be an object"}
+		}
+		nv, hasName := cObj.Get("name")
+		if !hasName {
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".containers", Detail: "missing container name"}
+		}
+		ns, isStr := nv.(KrmString)
+		if !isStr || !isValidTenantName(string(ns)) {
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".containers", Detail: "invalid container name"}
+		}
+		cName := string(ns)
+		if _, dup := seenNames[cName]; dup {
+			return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".containers", Detail: "duplicate container name"}
+		}
+		seenNames[cName] = struct{}{}
+		cObjs[i] = cObj
+		cNames[i] = cName
+	}
+	if len(cArr) > work.MaxContainers {
+		return unitTemplateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".containers", Detail: "containers exceeds maximum of 32"}
 	}
 
 	volumes, droppedVols, err := decodeKrmVolumes(mode, prefix, specObj, dropped)
 	if err != nil {
-		return templateIR{}, nil, nil, err
+		return unitTemplateIR{}, nil, nil, err
 	}
 
-	tmpl, refList, usedVols, err := decodeKrmContainer(mode, prefix+".containers[0]", cObj, volumes, droppedVols, dropped)
-	if err != nil {
-		return templateIR{}, nil, nil, err
+	allowRefs := len(cArr) == 1
+	containers := make([]containerSpecIR, len(cArr))
+	var refList []refIR
+	usedVols := map[string]struct{}{}
+	for i, cObj := range cObjs {
+		cPath := prefix + ".containers[" + strconv.Itoa(i) + "]"
+		cs, cRefs, err := decodeKrmContainer(mode, cPath, cNames[i], cObj, allowRefs, volumes, droppedVols, usedVols, dropped)
+		if err != nil {
+			return unitTemplateIR{}, nil, nil, err
+		}
+		containers[i] = cs
+		if allowRefs {
+			refList = cRefs
+		}
 	}
 	for _, vName := range sortedVolKeys(volumes) {
 		if _, used := usedVols[vName]; !used {
 			if mode == ModeStrict {
-				return templateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".volumes." + vName, Detail: "unmounted volume"}
+				return unitTemplateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".volumes." + vName, Detail: "unmounted volume"}
 			}
 			*dropped = append(*dropped, prefix+".volumes."+vName)
 		}
 	}
 
-	// Materialize Kubernetes v1.37 krmDefaults explicitly so Nayutar schema completion cannot alter them.
-	tmpl.restart = krmDefaultRestartEnum
-	if rpVal, ok := specObj.Get("restartPolicy"); ok {
-		rps, isStr := rpVal.(KrmString)
-		if !isStr {
-			return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".restartPolicy", Detail: "restartPolicy must be a string"}
-		}
-		switch string(rps) {
-		case "Always":
-			tmpl.restart = "always"
-		case "Never":
-			if requireAlwaysRestart {
-				return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".restartPolicy", Detail: "ReplicaSet template restartPolicy must be Always"}
+	runtimeClass := krmDefaultRuntimeClass
+	if hasRuntimeClass {
+		switch {
+		case rcStr == defaultRuntimeClass:
+			if mode == ModeStrict {
+				return unitTemplateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".runtimeClassName", Detail: "explicit runtimeClassName \"runc\" cannot be distinguished from omitted default on round-trip"}
 			}
-			tmpl.restart = "never"
-		case "OnFailure":
-			if requireAlwaysRestart {
-				return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".restartPolicy", Detail: "ReplicaSet template restartPolicy must be Always"}
+			*dropped = append(*dropped, prefix+".runtimeClassName")
+		case !isValidTenantName(rcStr):
+			if mode == ModeStrict {
+				return unitTemplateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".runtimeClassName", Detail: "runtimeClassName is not a single RFC 1123 label"}
 			}
-			tmpl.restart = "onFailure"
+			*dropped = append(*dropped, prefix+".runtimeClassName")
 		default:
-			return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".restartPolicy", Detail: "invalid restartPolicy"}
+			runtimeClass = rcStr
 		}
 	}
-
-	tmpl.stopGraceMs = stopGraceMs
 
 	var placement *placementIR
 	if allowNodeName {
 		if nnVal, ok := specObj.Get("nodeName"); ok {
 			nns, isStr := nnVal.(KrmString)
 			if !isStr {
-				return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".nodeName", Detail: "nodeName must be a string"}
+				return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".nodeName", Detail: "nodeName must be a string"}
 			}
 			nodeStr := string(nns)
 			switch {
 			case nodeStr == "":
 				if mode == ModeStrict {
-					return templateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".nodeName", Detail: "empty nodeName has no Nayutar placement equivalent"}
+					return unitTemplateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".nodeName", Detail: "empty nodeName has no Nayutar placement equivalent"}
 				}
 				*dropped = append(*dropped, prefix+".nodeName")
 			case isValidTenantName(nodeStr):
 				placement = &placementIR{node: nodeStr, epoch: 1}
 			case isValidNodeSubdomain(nodeStr):
 				if mode == ModeStrict {
-					return templateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".nodeName", Detail: "nodeName is not a single RFC 1123 label"}
+					return unitTemplateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".nodeName", Detail: "nodeName is not a single RFC 1123 label"}
 				}
 				*dropped = append(*dropped, prefix+".nodeName")
 			default:
-				return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".nodeName", Detail: "invalid nodeName"}
+				return unitTemplateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".nodeName", Detail: "invalid nodeName"}
 			}
 		}
 	}
 
+	tmpl := unitTemplateIR{
+		containers:   containers,
+		runtimeClass: runtimeClass,
+		restart:      restart,
+		stopGraceMs:  stopGraceMs,
+	}
 	return tmpl, refList, placement, nil
 }
 
@@ -729,57 +800,46 @@ func decodeKrmVolumes(mode Mode, prefix string, specObj KrmObject, dropped *[]st
 func decodeKrmContainer(
 	mode Mode,
 	prefix string,
+	name string,
 	cObj KrmObject,
+	allowRefs bool,
 	volumes map[string]string,
 	droppedVols map[string]struct{},
+	usedVols map[string]struct{},
 	dropped *[]string,
-) (templateIR, []refIR, map[string]struct{}, error) {
+) (containerSpecIR, []refIR, error) {
 	if err := checkExtraKrmFields(mode, cObj, prefix, []string{"args", "command", "env", "envFrom", "image", "name", "volumeMounts", "workingDir"}, dropped); err != nil {
-		return templateIR{}, nil, nil, err
-	}
-	nv, hasName := cObj.Get("name")
-	if !hasName {
-		return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".name", Detail: "missing container name"}
-	}
-	ns, isStr := nv.(KrmString)
-	if !isStr || !isValidTenantName(string(ns)) {
-		return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".name", Detail: "invalid container name"}
-	}
-	if string(ns) != defaultContainerName {
-		if mode == ModeStrict {
-			return templateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".name", Detail: "container name must be \"main\""}
-		}
-		*dropped = append(*dropped, prefix+".name")
+		return containerSpecIR{}, nil, err
 	}
 
 	iv, hasImg := cObj.Get("image")
 	if !hasImg {
-		return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".image", Detail: "missing container image"}
+		return containerSpecIR{}, nil, &Error{Kind: ErrMalformed, Path: prefix + ".image", Detail: "missing container image"}
 	}
 	img, isStr := iv.(KrmString)
 	if !isStr || string(img) == "" {
-		return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".image", Detail: "container image must be a non-empty string"}
+		return containerSpecIR{}, nil, &Error{Kind: ErrMalformed, Path: prefix + ".image", Detail: "container image must be a non-empty string"}
 	}
-	out := templateIR{image: string(img)}
+	out := containerSpecIR{name: name, image: string(img)}
 
 	if cv, ok := cObj.Get("command"); ok {
 		sl, err := decodeKrmStringArray(prefix+".command", cv)
 		if err != nil {
-			return templateIR{}, nil, nil, err
+			return containerSpecIR{}, nil, err
 		}
 		out.command = sl
 	}
 	if av, ok := cObj.Get("args"); ok {
 		sl, err := decodeKrmStringArray(prefix+".args", av)
 		if err != nil {
-			return templateIR{}, nil, nil, err
+			return containerSpecIR{}, nil, err
 		}
 		out.args = sl
 	}
 	if wv, ok := cObj.Get("workingDir"); ok {
 		ws, isStr := wv.(KrmString)
 		if !isStr || string(ws) == "" {
-			return templateIR{}, nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".workingDir", Detail: "workingDir must be a non-empty string"}
+			return containerSpecIR{}, nil, &Error{Kind: ErrMalformed, Path: prefix + ".workingDir", Detail: "workingDir must be a non-empty string"}
 		}
 		out.workingDir = string(ws)
 		out.hasWorkingDir = true
@@ -788,9 +848,9 @@ func decodeKrmContainer(
 	var refList []refIR
 	seenRefKeys := map[string]struct{}{}
 	if ev, ok := cObj.Get("env"); ok {
-		envPairs, envRefs, err := decodeKrmEnv(mode, prefix+".env", ev, dropped)
+		envPairs, envRefs, err := decodeKrmEnv(mode, prefix+".env", ev, allowRefs, dropped)
 		if err != nil {
-			return templateIR{}, nil, nil, err
+			return containerSpecIR{}, nil, err
 		}
 		out.env = envPairs
 		for _, r := range envRefs {
@@ -799,29 +859,41 @@ func decodeKrmContainer(
 		}
 	}
 	if efv, ok := cObj.Get("envFrom"); ok {
-		fromRefs, err := decodeKrmEnvFrom(mode, prefix+".envFrom", efv, seenRefKeys, dropped)
-		if err != nil {
-			return templateIR{}, nil, nil, err
+		if allowRefs {
+			fromRefs, err := decodeKrmEnvFrom(mode, prefix+".envFrom", efv, seenRefKeys, dropped)
+			if err != nil {
+				return containerSpecIR{}, nil, err
+			}
+			refList = append(refList, fromRefs...)
+		} else {
+			count, err := validateKrmMultiContainerEnvFrom(mode, prefix+".envFrom", efv)
+			if err != nil {
+				return containerSpecIR{}, nil, err
+			}
+			if count > 0 {
+				if mode == ModeStrict {
+					return containerSpecIR{}, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".envFrom", Detail: "envFrom is not supported with multiple containers"}
+				}
+				*dropped = append(*dropped, prefix+".envFrom")
+			}
 		}
-		refList = append(refList, fromRefs...)
 	}
 	slices.SortFunc(refList, func(a, b refIR) int {
 		return strings.Compare(a.key, b.key)
 	})
 
-	usedVols := map[string]struct{}{}
 	if vmv, ok := cObj.Get("volumeMounts"); ok {
 		mounts, err := decodeKrmVolumeMounts(mode, prefix+".volumeMounts", vmv, volumes, droppedVols, usedVols, dropped)
 		if err != nil {
-			return templateIR{}, nil, nil, err
+			return containerSpecIR{}, nil, err
 		}
 		out.mounts = mounts
 	}
 
-	return out, refList, usedVols, nil
+	return out, refList, nil
 }
 
-func decodeKrmEnv(mode Mode, prefix string, v KrmValue, dropped *[]string) ([]kvPair, []refIR, error) {
+func decodeKrmEnv(mode Mode, prefix string, v KrmValue, allowRefs bool, dropped *[]string) ([]kvPair, []refIR, error) {
 	arr, isArr := v.(KrmArray)
 	if !isArr {
 		return nil, nil, &Error{Kind: ErrMalformed, Path: prefix, Detail: "env must be an array"}
@@ -886,8 +958,23 @@ func decodeKrmEnv(mode Mode, prefix string, v KrmValue, dropped *[]string) ([]kv
 			if !isObj {
 				return nil, nil, &Error{Kind: ErrMalformed, Path: prefix + "." + name + ".valueFrom", Detail: "valueFrom must be an object"}
 			}
-			if err := checkExtraKrmFields(mode, eObj, prefix+"."+name, []string{"name", "value", "valueFrom"}, dropped); err != nil {
+			targetDropped := dropped
+			var subDropped []string
+			if !allowRefs {
+				targetDropped = &subDropped
+			}
+			if err := checkExtraKrmFields(mode, eObj, prefix+"."+name, []string{"name", "value", "valueFrom"}, targetDropped); err != nil {
 				return nil, nil, err
+			}
+			if !allowRefs {
+				if err := validateKrmMultiContainerValueFrom(mode, prefix+"."+name+".valueFrom", vfObj); err != nil {
+					return nil, nil, err
+				}
+				if mode == ModeStrict {
+					return nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + "." + name + ".valueFrom", Detail: "env[].valueFrom is not supported with multiple containers"}
+				}
+				*dropped = append(*dropped, prefix+"."+name)
+				continue
 			}
 			r, err := decodeKrmValueFrom(mode, prefix+"."+name+".valueFrom", name, vfObj, dropped)
 			if err != nil {
@@ -963,6 +1050,200 @@ func decodeKrmValueFrom(mode Mode, prefix, envName string, vfObj KrmObject, drop
 		dataKey:    string(ks),
 		hasDataKey: true,
 	}, nil
+}
+
+func validateKrmMultiContainerValueFrom(mode Mode, prefix string, vfObj KrmObject) error {
+	for _, f := range vfObj.Fields {
+		switch f.Key {
+		case "secretKeyRef", "configMapKeyRef", "fieldRef", "resourceFieldRef":
+		default:
+			return &Error{Kind: ErrUnsupportedFeature, Path: prefix + "." + f.Key, Detail: "unsupported valueFrom source"}
+		}
+	}
+	skVal, hasSK := vfObj.Get("secretKeyRef")
+	cmVal, hasCM := vfObj.Get("configMapKeyRef")
+	frVal, hasFR := vfObj.Get("fieldRef")
+	rfrVal, hasRFR := vfObj.Get("resourceFieldRef")
+	sources := 0
+	if hasSK {
+		sources++
+	}
+	if hasCM {
+		sources++
+	}
+	if hasFR {
+		sources++
+	}
+	if hasRFR {
+		sources++
+	}
+	if sources != 1 {
+		return &Error{Kind: ErrMalformed, Path: prefix, Detail: "valueFrom must specify exactly one source"}
+	}
+	var subDropped []string
+	switch {
+	case hasSK || hasCM:
+		tk := refTargetConfigMap
+		rawObj := cmVal
+		subKey := "configMapKeyRef"
+		if hasSK {
+			tk = refTargetSecret
+			rawObj = skVal
+			subKey = "secretKeyRef"
+		}
+		refObj, isObj := rawObj.(KrmObject)
+		if !isObj {
+			return &Error{Kind: ErrMalformed, Path: prefix + "." + subKey, Detail: subKey + " must be an object"}
+		}
+		if _, hasNS := refObj.Get("namespace"); hasNS {
+			return &Error{Kind: ErrTenantBoundary, Path: prefix + "." + subKey + ".namespace", Detail: "cross-tenant reference is forbidden"}
+		}
+		if optVal, hasOpt := refObj.Get("optional"); hasOpt {
+			if _, isBool := optVal.(KrmBool); !isBool {
+				return &Error{Kind: ErrMalformed, Path: prefix + "." + subKey + ".optional", Detail: "optional must be a boolean"}
+			}
+		}
+		nv, hasName := refObj.Get("name")
+		kv, hasKey := refObj.Get("key")
+		if !hasName || !hasKey {
+			return &Error{Kind: ErrMalformed, Path: prefix + "." + subKey, Detail: subKey + " requires name and key"}
+		}
+		ns, ok1 := nv.(KrmString)
+		ks, ok2 := kv.(KrmString)
+		if !ok1 || !ok2 {
+			return &Error{Kind: ErrMalformed, Path: prefix + "." + subKey, Detail: "name and key must be strings"}
+		}
+		if strings.Contains(string(ns), "/") {
+			return &Error{Kind: ErrTenantBoundary, Path: prefix + "." + subKey + ".name", Detail: "reference name must not cross tenant boundary"}
+		}
+		if !isDataKey(string(ks)) {
+			return &Error{Kind: ErrMalformed, Path: prefix + "." + subKey + ".key", Detail: "invalid referenced data key"}
+		}
+		if _, err := refs.Parse(lkal.Ref{tk.qkind(), string(ns), "spec", "data", string(ks)}); err != nil {
+			return &Error{Kind: ErrMalformed, Path: prefix + "." + subKey + ".name", Detail: "invalid target name"}
+		}
+		return checkExtraKrmFields(mode, refObj, prefix+"."+subKey, []string{"key", "name", "optional"}, &subDropped)
+	case hasFR:
+		refObj, isObj := frVal.(KrmObject)
+		if !isObj {
+			return &Error{Kind: ErrMalformed, Path: prefix + ".fieldRef", Detail: "fieldRef must be an object"}
+		}
+		fpVal, hasFP := refObj.Get("fieldPath")
+		if !hasFP {
+			return &Error{Kind: ErrMalformed, Path: prefix + ".fieldRef.fieldPath", Detail: "fieldRef requires fieldPath"}
+		}
+		fps, isStr := fpVal.(KrmString)
+		if !isStr || string(fps) == "" {
+			return &Error{Kind: ErrMalformed, Path: prefix + ".fieldRef.fieldPath", Detail: "fieldPath must be a non-empty string"}
+		}
+		if avVal, hasAV := refObj.Get("apiVersion"); hasAV {
+			if _, isStr := avVal.(KrmString); !isStr {
+				return &Error{Kind: ErrMalformed, Path: prefix + ".fieldRef.apiVersion", Detail: "apiVersion must be a string"}
+			}
+		}
+		return checkExtraKrmFields(mode, refObj, prefix+".fieldRef", []string{"apiVersion", "fieldPath"}, &subDropped)
+	default:
+		refObj, isObj := rfrVal.(KrmObject)
+		if !isObj {
+			return &Error{Kind: ErrMalformed, Path: prefix + ".resourceFieldRef", Detail: "resourceFieldRef must be an object"}
+		}
+		resVal, hasRes := refObj.Get("resource")
+		if !hasRes {
+			return &Error{Kind: ErrMalformed, Path: prefix + ".resourceFieldRef.resource", Detail: "resourceFieldRef requires resource"}
+		}
+		ress, isStr := resVal.(KrmString)
+		if !isStr || string(ress) == "" {
+			return &Error{Kind: ErrMalformed, Path: prefix + ".resourceFieldRef.resource", Detail: "resource must be a non-empty string"}
+		}
+		if cnVal, hasCN := refObj.Get("containerName"); hasCN {
+			if _, isStr := cnVal.(KrmString); !isStr {
+				return &Error{Kind: ErrMalformed, Path: prefix + ".resourceFieldRef.containerName", Detail: "containerName must be a string"}
+			}
+		}
+		if divVal, hasDiv := refObj.Get("divisor"); hasDiv {
+			switch dv := divVal.(type) {
+			case KrmString:
+				if string(dv) == "" {
+					return &Error{Kind: ErrMalformed, Path: prefix + ".resourceFieldRef.divisor", Detail: "divisor must be a non-empty string or non-negative integer"}
+				}
+			case KrmInt:
+				if int64(dv) < 0 {
+					return &Error{Kind: ErrMalformed, Path: prefix + ".resourceFieldRef.divisor", Detail: "divisor must be a non-empty string or non-negative integer"}
+				}
+			default:
+				return &Error{Kind: ErrMalformed, Path: prefix + ".resourceFieldRef.divisor", Detail: "divisor must be a non-empty string or non-negative integer"}
+			}
+		}
+		return checkExtraKrmFields(mode, refObj, prefix+".resourceFieldRef", []string{"containerName", "divisor", "resource"}, &subDropped)
+	}
+}
+
+func validateKrmMultiContainerEnvFrom(mode Mode, prefix string, v KrmValue) (int, error) {
+	arr, isArr := v.(KrmArray)
+	if !isArr {
+		return 0, &Error{Kind: ErrMalformed, Path: prefix, Detail: "envFrom must be an array"}
+	}
+	var subDropped []string
+	for _, elem := range arr {
+		eObj, isObj := elem.(KrmObject)
+		if !isObj {
+			return 0, &Error{Kind: ErrMalformed, Path: prefix, Detail: "envFrom entry must be an object"}
+		}
+		for _, f := range eObj.Fields {
+			if f.Key != "prefix" && f.Key != "secretRef" && f.Key != "configMapRef" {
+				return 0, &Error{Kind: ErrUnsupportedFeature, Path: prefix + "." + f.Key, Detail: "unsupported envFrom field"}
+			}
+		}
+		if pv, hasPfx := eObj.Get("prefix"); hasPfx {
+			ps, isStr := pv.(KrmString)
+			if !isStr || (string(ps) != "" && !isDataKey(string(ps))) {
+				return 0, &Error{Kind: ErrMalformed, Path: prefix + ".prefix", Detail: "invalid envFrom prefix"}
+			}
+		}
+		srVal, hasSR := eObj.Get("secretRef")
+		cmVal, hasCM := eObj.Get("configMapRef")
+		if hasSR == hasCM {
+			return 0, &Error{Kind: ErrMalformed, Path: prefix, Detail: "envFrom entry must specify exactly one of secretRef or configMapRef"}
+		}
+		tk := refTargetConfigMap
+		rawObj := cmVal
+		subKey := "configMapRef"
+		if hasSR {
+			tk = refTargetSecret
+			rawObj = srVal
+			subKey = "secretRef"
+		}
+		refObj, isObj := rawObj.(KrmObject)
+		if !isObj {
+			return 0, &Error{Kind: ErrMalformed, Path: prefix + "." + subKey, Detail: subKey + " must be an object"}
+		}
+		if _, hasNS := refObj.Get("namespace"); hasNS {
+			return 0, &Error{Kind: ErrTenantBoundary, Path: prefix + "." + subKey + ".namespace", Detail: "cross-tenant reference is forbidden"}
+		}
+		if optVal, hasOpt := refObj.Get("optional"); hasOpt {
+			if _, isBool := optVal.(KrmBool); !isBool {
+				return 0, &Error{Kind: ErrMalformed, Path: prefix + "." + subKey + ".optional", Detail: "optional must be a boolean"}
+			}
+		}
+		nv, hasName := refObj.Get("name")
+		if !hasName {
+			return 0, &Error{Kind: ErrMalformed, Path: prefix + "." + subKey + ".name", Detail: "missing target name"}
+		}
+		ns, isStr := nv.(KrmString)
+		if !isStr {
+			return 0, &Error{Kind: ErrMalformed, Path: prefix + "." + subKey + ".name", Detail: "target name must be a string"}
+		}
+		if strings.Contains(string(ns), "/") {
+			return 0, &Error{Kind: ErrTenantBoundary, Path: prefix + "." + subKey + ".name", Detail: "reference name must not cross tenant boundary"}
+		}
+		if _, err := refs.Parse(lkal.Ref{tk.qkind(), string(ns)}); err != nil {
+			return 0, &Error{Kind: ErrMalformed, Path: prefix + "." + subKey + ".name", Detail: "invalid target name"}
+		}
+		if err := checkExtraKrmFields(mode, refObj, prefix+"."+subKey, []string{"name", "optional"}, &subDropped); err != nil {
+			return 0, err
+		}
+	}
+	return len(arr), nil
 }
 
 func decodeKrmEnvFrom(mode Mode, prefix string, v KrmValue, seenRefKeys map[string]struct{}, dropped *[]string) ([]refIR, error) {
@@ -1617,81 +1898,261 @@ func decodeKrmPodStatus(mode Mode, stObj KrmObject, dropped *[]string) (unitStat
 				return unitStatusIR{}, &Error{Kind: ErrUnsupportedFeature, Path: "status.containerStatuses", Detail: "empty containerStatuses array"}
 			}
 			*dropped = append(*dropped, "status.containerStatuses")
-		} else if len(csArr) > 1 {
-			return unitStatusIR{}, &Error{Kind: ErrUnsupportedFeature, Path: "status.containerStatuses", Detail: "multiple containerStatuses are not supported"}
 		} else {
-			csObj, isObj := csArr[0].(KrmObject)
-			if !isObj {
-				return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: "status.containerStatuses[0]", Detail: "containerStatus must be an object"}
+			type parsedCS struct {
+				obj          KrmObject
+				name         string
+				hasRestart   bool
+				restartCount int64
+				hasState     bool
+				stateObj     KrmObject
+				stateKind    string // "", "running", "terminated", "waiting"
+				subStateObj  KrmObject
+				termExit     int64
+				hasLastState bool
+				lastStateObj KrmObject
+				hasLastTerm  bool
+				lastTermObj  KrmObject
+				lastTermExit int64
 			}
-			cnv, hasCN := csObj.Get("name")
-			if !hasCN {
-				return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: "status.containerStatuses[0].name", Detail: "missing containerStatus name"}
-			}
-			cns, isStr := cnv.(KrmString)
-			if !isStr || !isValidTenantName(string(cns)) {
-				return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: "status.containerStatuses[0].name", Detail: "invalid containerStatus name"}
-			}
-			if rcv, ok := csObj.Get("restartCount"); ok {
-				rcn, isInt := rcv.(KrmInt)
-				if !isInt || int64(rcn) < 0 {
-					return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: "status.containerStatuses[0].restartCount", Detail: "restartCount must be a non-negative integer"}
-				}
-				out.restartCount = int64(rcn)
-				out.hasRestart = true
-			}
-			activeStateKey := "lastState"
-			if out.hasPhase && (out.phase == "succeeded" || out.phase == "failed") {
-				activeStateKey = "state"
-			}
-			if err := checkExtraKrmFields(mode, csObj, "status.containerStatuses[0]", []string{activeStateKey, "name", "restartCount"}, dropped); err != nil {
-				return unitStatusIR{}, err
-			}
-			if string(cns) != defaultContainerName {
-				if mode == ModeStrict {
-					return unitStatusIR{}, &Error{Kind: ErrUnsupportedFeature, Path: "status.containerStatuses[0].name", Detail: "containerStatus name must be \"main\""}
-				}
-				*dropped = append(*dropped, "status.containerStatuses[0].name")
-			}
-			if asv, ok := csObj.Get(activeStateKey); ok {
-				activePath := "status.containerStatuses[0]." + activeStateKey
-				asObj, isObj := asv.(KrmObject)
+			parsed := make([]parsedCS, 0, len(csArr))
+			seenNames := make(map[string]struct{}, len(csArr))
+			// Pass 1: validate malformed shapes and ranges before unsupported-feature checks.
+			for i, elem := range csArr {
+				csObj, isObj := elem.(KrmObject)
 				if !isObj {
-					return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: activePath, Detail: activeStateKey + " must be an object"}
+					return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: "status.containerStatuses[" + strconv.Itoa(i) + "]", Detail: "containerStatus must be an object"}
 				}
-				if err := checkExtraKrmFields(mode, asObj, activePath, []string{"terminated"}, dropped); err != nil {
+				cnv, hasCN := csObj.Get("name")
+				if !hasCN {
+					return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: "status.containerStatuses[" + strconv.Itoa(i) + "].name", Detail: "missing containerStatus name"}
+				}
+				cns, isStr := cnv.(KrmString)
+				if !isStr || !isValidTenantName(string(cns)) {
+					return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: "status.containerStatuses[" + strconv.Itoa(i) + "].name", Detail: "invalid containerStatus name"}
+				}
+				cName := string(cns)
+				if _, dup := seenNames[cName]; dup {
+					return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: "status.containerStatuses", Detail: "duplicate containerStatus name"}
+				}
+				seenNames[cName] = struct{}{}
+
+				csPath := "status.containerStatuses." + cName
+				p := parsedCS{obj: csObj, name: cName}
+				if rcv, ok := csObj.Get("restartCount"); ok {
+					rcn, isInt := rcv.(KrmInt)
+					if !isInt || int64(rcn) < 0 {
+						return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".restartCount", Detail: "restartCount must be a non-negative integer"}
+					}
+					p.hasRestart = true
+					p.restartCount = int64(rcn)
+				}
+				if sv, ok := csObj.Get("state"); ok {
+					sObj, isObj := sv.(KrmObject)
+					if !isObj {
+						return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".state", Detail: "state must be an object"}
+					}
+					p.hasState = true
+					p.stateObj = sObj
+					runV, hasRun := sObj.Get("running")
+					termV, hasTerm := sObj.Get("terminated")
+					waitV, hasWait := sObj.Get("waiting")
+					count := 0
+					if hasRun {
+						count++
+					}
+					if hasTerm {
+						count++
+					}
+					if hasWait {
+						count++
+					}
+					if count > 1 {
+						return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".state", Detail: "state must specify at most one of running, terminated, or waiting"}
+					}
+					switch {
+					case hasRun:
+						rObj, isObj := runV.(KrmObject)
+						if !isObj {
+							return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".state.running", Detail: "running must be an object"}
+						}
+						p.stateKind = "running"
+						p.subStateObj = rObj
+					case hasTerm:
+						tObj, isObj := termV.(KrmObject)
+						if !isObj {
+							return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".state.terminated", Detail: "terminated must be an object"}
+						}
+						ecv, hasEC := tObj.Get("exitCode")
+						if !hasEC {
+							return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".state.terminated.exitCode", Detail: "missing exitCode"}
+						}
+						ecn, isInt := ecv.(KrmInt)
+						if !isInt {
+							return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".state.terminated.exitCode", Detail: "exitCode must be an int"}
+						}
+						p.stateKind = "terminated"
+						p.subStateObj = tObj
+						p.termExit = int64(ecn)
+					case hasWait:
+						wObj, isObj := waitV.(KrmObject)
+						if !isObj {
+							return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".state.waiting", Detail: "waiting must be an object"}
+						}
+						p.stateKind = "waiting"
+						p.subStateObj = wObj
+					}
+				}
+				if p.stateKind != "terminated" {
+					if lsv, ok := csObj.Get("lastState"); ok {
+						lsObj, isObj := lsv.(KrmObject)
+						if !isObj {
+							return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".lastState", Detail: "lastState must be an object"}
+						}
+						p.hasLastState = true
+						p.lastStateObj = lsObj
+						if tv, ok := lsObj.Get("terminated"); ok {
+							tObj, isObj := tv.(KrmObject)
+							if !isObj {
+								return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".lastState.terminated", Detail: "terminated must be an object"}
+							}
+							ecv, hasEC := tObj.Get("exitCode")
+							if !hasEC {
+								return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".lastState.terminated.exitCode", Detail: "missing exitCode"}
+							}
+							ecn, isInt := ecv.(KrmInt)
+							if !isInt {
+								return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: csPath + ".lastState.terminated.exitCode", Detail: "exitCode must be an int"}
+							}
+							p.hasLastTerm = true
+							p.lastTermObj = tObj
+							p.lastTermExit = int64(ecn)
+						}
+					}
+				}
+				parsed = append(parsed, p)
+			}
+
+			if len(parsed) > work.MaxContainers {
+				return unitStatusIR{}, &Error{Kind: ErrUnsupportedFeature, Path: "status.containerStatuses", Detail: "containerStatuses exceeds maximum of 32"}
+			}
+
+			// Pass 2: check unsupported fields and construct containerStatusIR entries.
+			containers := make([]containerStatusIR, len(parsed))
+			for i, p := range parsed {
+				csPath := "status.containerStatuses." + p.name
+				allowedCS := []string{"lastState", "name", "restartCount", "state"}
+				if p.stateKind == "terminated" {
+					allowedCS = []string{"name", "restartCount", "state"}
+				}
+				if err := checkExtraKrmFields(mode, p.obj, csPath, allowedCS, dropped); err != nil {
 					return unitStatusIR{}, err
 				}
-				if tv, ok := asObj.Get("terminated"); ok {
-					tObj, isObj := tv.(KrmObject)
-					if !isObj {
-						return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: activePath + ".terminated", Detail: "terminated must be an object"}
-					}
-					if err := checkExtraKrmFields(mode, tObj, activePath+".terminated", []string{"exitCode"}, dropped); err != nil {
+
+				cs := containerStatusIR{name: p.name, state: "pending"}
+				if p.hasState {
+					if err := checkExtraKrmFields(mode, p.stateObj, csPath+".state", []string{"running", "terminated", "waiting"}, dropped); err != nil {
 						return unitStatusIR{}, err
 					}
-					ecv, hasEC := tObj.Get("exitCode")
-					if !hasEC {
-						return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: activePath + ".terminated.exitCode", Detail: "missing exitCode"}
+					switch p.stateKind {
+					case "running":
+						if err := checkExtraKrmFields(mode, p.subStateObj, csPath+".state.running", nil, dropped); err != nil {
+							return unitStatusIR{}, err
+						}
+						cs.state = "running"
+					case "terminated":
+						if err := checkExtraKrmFields(mode, p.subStateObj, csPath+".state.terminated", []string{"exitCode"}, dropped); err != nil {
+							return unitStatusIR{}, err
+						}
+						cs.state = "exited"
+						cs.lastExitCode = p.termExit
+						cs.hasLastExit = true
+					case "waiting":
+						if err := checkExtraKrmFields(mode, p.subStateObj, csPath+".state.waiting", nil, dropped); err != nil {
+							return unitStatusIR{}, err
+						}
+						cs.state = "pending"
 					}
-					ecn, isInt := ecv.(KrmInt)
-					if !isInt {
-						return unitStatusIR{}, &Error{Kind: ErrMalformed, Path: activePath + ".terminated.exitCode", Detail: "exitCode must be an int"}
+				}
+				if p.stateKind != "terminated" && p.hasLastState {
+					if err := checkExtraKrmFields(mode, p.lastStateObj, csPath+".lastState", []string{"terminated"}, dropped); err != nil {
+						return unitStatusIR{}, err
 					}
-					out.lastExitCode = int64(ecn)
-					out.hasLastExit = true
-				} else if len(asObj.Fields) == 0 {
-					if mode == ModeStrict {
-						return unitStatusIR{}, &Error{Kind: ErrUnsupportedFeature, Path: activePath, Detail: "empty " + activeStateKey + " without terminated exitCode"}
+					if p.hasLastTerm {
+						if err := checkExtraKrmFields(mode, p.lastTermObj, csPath+".lastState.terminated", []string{"exitCode"}, dropped); err != nil {
+							return unitStatusIR{}, err
+						}
+						cs.lastExitCode = p.lastTermExit
+						cs.hasLastExit = true
+					} else if len(p.lastStateObj.Fields) == 0 {
+						if mode == ModeStrict {
+							return unitStatusIR{}, &Error{Kind: ErrUnsupportedFeature, Path: csPath + ".lastState", Detail: "empty lastState without terminated exitCode"}
+						}
+						*dropped = append(*dropped, csPath+".lastState")
 					}
-					*dropped = append(*dropped, activePath)
+				}
+				containers[i] = cs
+			}
+			slices.SortFunc(containers, func(a, b containerStatusIR) int {
+				return strings.Compare(a.name, b.name)
+			})
+			out.containers = containers
+
+			// Map unit-level restartCount when all containers agree; reject or drop when they differ.
+			anyRestart := false
+			allRestart := true
+			for _, p := range parsed {
+				if p.hasRestart {
+					anyRestart = true
+				} else {
+					allRestart = false
 				}
 			}
-			if !out.hasRestart && !out.hasLastExit {
-				if mode == ModeStrict {
-					return unitStatusIR{}, &Error{Kind: ErrUnsupportedFeature, Path: "status.containerStatuses", Detail: "containerStatuses without restartCount or terminated exitCode"}
+			if anyRestart {
+				uniform := allRestart
+				firstRC := parsed[0].restartCount
+				firstDiffName := ""
+				if uniform {
+					for _, p := range parsed[1:] {
+						if p.restartCount != firstRC {
+							uniform = false
+							firstDiffName = p.name
+							break
+						}
+					}
+				} else {
+					for _, p := range parsed {
+						if p.hasRestart {
+							firstDiffName = p.name
+							break
+						}
+					}
 				}
-				*dropped = append(*dropped, "status.containerStatuses[0].name")
+				if uniform {
+					out.restartCount = firstRC
+					out.hasRestart = true
+				} else {
+					if mode == ModeStrict {
+						return unitStatusIR{}, &Error{Kind: ErrUnsupportedFeature, Path: "status.containerStatuses." + firstDiffName + ".restartCount", Detail: "differing restartCount across containers cannot be represented in Nayutar"}
+					}
+					for _, p := range parsed {
+						if p.hasRestart {
+							*dropped = append(*dropped, "status.containerStatuses."+p.name+".restartCount")
+						}
+					}
+				}
+			}
+
+			// Map unit-level lastExitCode: single container mirrors its lastExitCode; multi-container
+			// sets 0 when phase is Succeeded and every container terminated with exitCode 0.
+			if len(containers) == 1 {
+				if containers[0].hasLastExit {
+					out.lastExitCode = containers[0].lastExitCode
+					out.hasLastExit = true
+				}
+			} else if out.hasPhase && out.phase == "succeeded" && allContainersZeroExited(containers) {
+				out.lastExitCode = 0
+				out.hasLastExit = true
 			}
 		}
 	}
@@ -1995,10 +2456,18 @@ func encodeKrmReplicaSetSpec(name string, s workloadSpecIR) KrmObject {
 	}
 }
 
-func encodeKrmPodSpec(t templateIR, refList []refIR, placement *placementIR) KrmObject {
-	// containers < nodeName < restartPolicy < terminationGracePeriodSeconds < volumes
-	fields := make([]KrmField, 0, 5)
-	fields = append(fields, KrmField{Key: "containers", Value: KrmArray{encodeKrmContainer(t, refList)}})
+func encodeKrmPodSpec(t unitTemplateIR, refList []refIR, placement *placementIR) KrmObject {
+	// containers < nodeName < restartPolicy < runtimeClassName < terminationGracePeriodSeconds < volumes
+	fields := make([]KrmField, 0, 6)
+	cArr := make(KrmArray, len(t.containers))
+	for i, c := range t.containers {
+		var cRefs []refIR
+		if len(t.containers) == 1 {
+			cRefs = refList
+		}
+		cArr[i] = encodeKrmContainer(c, cRefs)
+	}
+	fields = append(fields, KrmField{Key: "containers", Value: cArr})
 	if placement != nil {
 		fields = append(fields, KrmField{Key: "nodeName", Value: KrmString(placement.node)})
 	}
@@ -2011,22 +2480,29 @@ func encodeKrmPodSpec(t templateIR, refList []refIR, placement *placementIR) Krm
 	case "always":
 		rp = "Always"
 	}
-	fields = append(fields,
-		KrmField{Key: "restartPolicy", Value: KrmString(rp)},
-		KrmField{Key: "terminationGracePeriodSeconds", Value: KrmInt(t.stopGraceMs / 1000)},
-	)
-	if len(t.mounts) > 0 {
-		sorted := slices.Clone(t.mounts)
-		slices.SortFunc(sorted, func(a, b mountIR) int {
-			return strings.Compare(a.key, b.key)
-		})
-		vols := make(KrmArray, len(sorted))
-		for i, m := range sorted {
+	fields = append(fields, KrmField{Key: "restartPolicy", Value: KrmString(rp)})
+	if t.runtimeClass != "" && t.runtimeClass != defaultRuntimeClass {
+		fields = append(fields, KrmField{Key: "runtimeClassName", Value: KrmString(t.runtimeClass)})
+	}
+	fields = append(fields, KrmField{Key: "terminationGracePeriodSeconds", Value: KrmInt(t.stopGraceMs / 1000)})
+
+	volMap := make(map[string]string)
+	for _, c := range t.containers {
+		for _, m := range c.mounts {
+			if _, exists := volMap[m.key]; !exists {
+				volMap[m.key] = m.source
+			}
+		}
+	}
+	if len(volMap) > 0 {
+		volKeys := sortedVolKeys(volMap)
+		vols := make(KrmArray, len(volKeys))
+		for i, k := range volKeys {
 			// hostPath < name
 			vols[i] = KrmObject{
 				Fields: []KrmField{
-					{Key: "hostPath", Value: KrmObject{Fields: []KrmField{{Key: "path", Value: KrmString(m.source)}}}},
-					{Key: "name", Value: KrmString(m.key)},
+					{Key: "hostPath", Value: KrmObject{Fields: []KrmField{{Key: "path", Value: KrmString(volMap[k])}}}},
+					{Key: "name", Value: KrmString(k)},
 				},
 			}
 		}
@@ -2040,18 +2516,18 @@ type krmEnvEntry struct {
 	obj KrmObject
 }
 
-func encodeKrmContainer(t templateIR, refList []refIR) KrmObject {
+func encodeKrmContainer(c containerSpecIR, refList []refIR) KrmObject {
 	// args < command < env < envFrom < image < name < volumeMounts < workingDir
 	fields := make([]KrmField, 0, 8)
-	if len(t.args) > 0 {
-		fields = append(fields, KrmField{Key: "args", Value: encodeKrmStringArray(t.args)})
+	if len(c.args) > 0 {
+		fields = append(fields, KrmField{Key: "args", Value: encodeKrmStringArray(c.args)})
 	}
-	if len(t.command) > 0 {
-		fields = append(fields, KrmField{Key: "command", Value: encodeKrmStringArray(t.command)})
+	if len(c.command) > 0 {
+		fields = append(fields, KrmField{Key: "command", Value: encodeKrmStringArray(c.command)})
 	}
 
 	var envEntries []krmEnvEntry
-	for _, p := range t.env {
+	for _, p := range c.env {
 		envEntries = append(envEntries, krmEnvEntry{
 			key: p.key,
 			obj: KrmObject{Fields: []KrmField{
@@ -2123,12 +2599,12 @@ func encodeKrmContainer(t templateIR, refList []refIR) KrmObject {
 	}
 
 	fields = append(fields,
-		KrmField{Key: "image", Value: KrmString(t.image)},
-		KrmField{Key: "name", Value: KrmString(defaultContainerName)},
+		KrmField{Key: "image", Value: KrmString(c.image)},
+		KrmField{Key: "name", Value: KrmString(c.name)},
 	)
 
-	if len(t.mounts) > 0 {
-		sorted := slices.Clone(t.mounts)
+	if len(c.mounts) > 0 {
+		sorted := slices.Clone(c.mounts)
 		slices.SortFunc(sorted, func(a, b mountIR) int {
 			return strings.Compare(a.key, b.key)
 		})
@@ -2147,8 +2623,8 @@ func encodeKrmContainer(t templateIR, refList []refIR) KrmObject {
 		}
 		fields = append(fields, KrmField{Key: "volumeMounts", Value: vms})
 	}
-	if t.hasWorkingDir {
-		fields = append(fields, KrmField{Key: "workingDir", Value: KrmString(t.workingDir)})
+	if c.hasWorkingDir {
+		fields = append(fields, KrmField{Key: "workingDir", Value: KrmString(c.workingDir)})
 	}
 	return KrmObject{Fields: fields}
 }
@@ -2283,26 +2759,43 @@ func encodeKrmPodStatus(s unitStatusIR) KrmObject {
 	if len(s.conditions) > 0 {
 		fields = append(fields, KrmField{Key: "conditions", Value: encodeKrmConditions(s.conditions)})
 	}
-	if s.hasRestart || s.hasLastExit {
-		terminalPhase := s.hasPhase && (s.phase == "succeeded" || s.phase == "failed")
-		termState := KrmObject{Fields: []KrmField{
-			{Key: "terminated", Value: KrmObject{Fields: []KrmField{
-				{Key: "exitCode", Value: KrmInt(s.lastExitCode)},
-			}}},
-		}}
-		// lastState < name < restartCount < state
-		csf := make([]KrmField, 0, 3)
-		if s.hasLastExit && !terminalPhase {
-			csf = append(csf, KrmField{Key: "lastState", Value: termState})
+	if len(s.containers) > 0 {
+		sorted := slices.Clone(s.containers)
+		slices.SortFunc(sorted, func(a, b containerStatusIR) int {
+			return strings.Compare(a.name, b.name)
+		})
+		csArr := make(KrmArray, len(sorted))
+		for i, cs := range sorted {
+			var stateObj KrmObject
+			switch cs.state {
+			case "running":
+				stateObj = KrmObject{Fields: []KrmField{{Key: "running", Value: KrmObject{}}}}
+			case "exited":
+				stateObj = KrmObject{Fields: []KrmField{
+					{Key: "terminated", Value: KrmObject{Fields: []KrmField{
+						{Key: "exitCode", Value: KrmInt(cs.lastExitCode)},
+					}}},
+				}}
+			default:
+				stateObj = KrmObject{Fields: []KrmField{{Key: "waiting", Value: KrmObject{}}}}
+			}
+			// lastState < name < restartCount < state
+			csf := make([]KrmField, 0, 4)
+			if cs.state != "exited" && cs.hasLastExit {
+				csf = append(csf, KrmField{Key: "lastState", Value: KrmObject{Fields: []KrmField{
+					{Key: "terminated", Value: KrmObject{Fields: []KrmField{
+						{Key: "exitCode", Value: KrmInt(cs.lastExitCode)},
+					}}},
+				}}})
+			}
+			csf = append(csf, KrmField{Key: "name", Value: KrmString(cs.name)})
+			if s.hasRestart {
+				csf = append(csf, KrmField{Key: "restartCount", Value: KrmInt(s.restartCount)})
+			}
+			csf = append(csf, KrmField{Key: "state", Value: stateObj})
+			csArr[i] = KrmObject{Fields: csf}
 		}
-		csf = append(csf, KrmField{Key: "name", Value: KrmString(defaultContainerName)})
-		if s.hasRestart {
-			csf = append(csf, KrmField{Key: "restartCount", Value: KrmInt(s.restartCount)})
-		}
-		if s.hasLastExit && terminalPhase {
-			csf = append(csf, KrmField{Key: "state", Value: termState})
-		}
-		fields = append(fields, KrmField{Key: "containerStatuses", Value: KrmArray{KrmObject{Fields: csf}}})
+		fields = append(fields, KrmField{Key: "containerStatuses", Value: csArr})
 	}
 	if s.hasObsGen {
 		fields = append(fields, KrmField{Key: "observedGeneration", Value: KrmInt(s.observedGen)})

@@ -1,6 +1,6 @@
 @lkal "0.1"
 
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 id = "nayutar:net.nayutar/networkpolicy/0.1"
 version = "0.1.0"
 doc = "Resource kind schema for net.nayutar/networkpolicy."
@@ -19,6 +19,7 @@ def "port-range" {
     min = 1
     max = 65535
   }
+  non-decreasing "range" = ["min", "max"]
 }
 
 def "rule" {
@@ -48,6 +49,8 @@ def "rule" {
     values = [.any, .tcp, .udp, .icmp]
   }
   field "ports" { use = &def/port-range }
+  at-least-one "peer" = ["peerTenant", "peerCIDR"]
+  at-most-one "peer" = ["peerTenant", "peerCIDR"]
 }
 
 root {

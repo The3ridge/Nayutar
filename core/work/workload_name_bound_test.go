@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
@@ -47,6 +48,14 @@ func mustNestedField(t *testing.T, rec lkal.Record, path ...string) lkal.Value {
 		cur = next
 	}
 	return nil
+}
+
+func singleContainerTemplate(image string) UnitTemplate {
+	return UnitTemplate{
+		Containers: map[string]ContainerSpec{
+			"app": {Order: 10, Image: image},
+		},
+	}
 }
 
 func TestWorkloadMetaNameBoundMatchesDerivedUnitFormula(t *testing.T) {
@@ -93,10 +102,12 @@ func TestWorkloadMetaNameBoundMatchesDerivedUnitFormula(t *testing.T) {
 	}
 
 	name59 := strings.Repeat("a", wantMaxNameLen)
-	unitSpec, err := EncodeUnitSpec(UnitSpec{
-		Owner:    lkal.Ref{QualifiedWorkload, name59},
-		Template: ContainerTemplate{Image: "ghcr.io/example/app:1.0"},
-	})
+	unitSpec, err := EncodeUnitSpec(UnitSpecFromTemplate(
+		lkal.Ref{QualifiedWorkload, name59},
+		singleContainerTemplate("ghcr.io/example/app:1.0"),
+		nil,
+		nil,
+	))
 	if err != nil {
 		t.Fatalf("EncodeUnitSpec: %v", err)
 	}
@@ -130,7 +141,7 @@ func TestWorkloadMetaNameBoundMatchesDerivedUnitFormula(t *testing.T) {
 	// Spec-only validation/completion (as used by core/k8smap) must keep working when meta is omitted.
 	wlSpec, err := EncodeWorkloadSpec(WorkloadSpec{
 		Replicas: 1,
-		Template: ContainerTemplate{Image: "ghcr.io/example/app:1.0"},
+		Template: singleContainerTemplate("ghcr.io/example/app:1.0"),
 	})
 	if err != nil {
 		t.Fatalf("EncodeWorkloadSpec: %v", err)
@@ -190,15 +201,15 @@ func TestWorkloadNameLengthEnforcedOnlyOnCreate(t *testing.T) {
 		Tenant:     "acme",
 		Schemas:    Schemas(),
 		Authorizer: permitAllAuth{},
-		ScopeResolver: func(p refs.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+		ScopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 			return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
 		},
 	})
-	principal := refs.Principal{Type: "User", ID: "admin"}
+	principal := identity.Principal{Type: "User", ID: "admin"}
 
 	wlSpec, err := EncodeWorkloadSpec(WorkloadSpec{
 		Replicas: 2,
-		Template: ContainerTemplate{Image: "ghcr.io/example/api:1.0"},
+		Template: singleContainerTemplate("ghcr.io/example/api:1.0"),
 	})
 	if err != nil {
 		t.Fatalf("EncodeWorkloadSpec: %v", err)
@@ -311,7 +322,7 @@ func TestWorkloadNameLengthEnforcedOnlyOnCreate(t *testing.T) {
 	// Update, Patch, Apply (existing), UpdateStatus, PatchStatus, and Delete all succeed on pre-existing 60B workload.
 	wlSpec3, err := EncodeWorkloadSpec(WorkloadSpec{
 		Replicas: 3,
-		Template: ContainerTemplate{Image: "ghcr.io/example/api:1.0"},
+		Template: singleContainerTemplate("ghcr.io/example/api:1.0"),
 	})
 	if err != nil {
 		t.Fatalf("EncodeWorkloadSpec(3): %v", err)
@@ -326,7 +337,7 @@ func TestWorkloadNameLengthEnforcedOnlyOnCreate(t *testing.T) {
 	}
 	wlSpec5, err := EncodeWorkloadSpec(WorkloadSpec{
 		Replicas: 5,
-		Template: ContainerTemplate{Image: "ghcr.io/example/api:1.0"},
+		Template: singleContainerTemplate("ghcr.io/example/api:1.0"),
 	})
 	if err != nil {
 		t.Fatalf("EncodeWorkloadSpec(5): %v", err)
@@ -392,5 +403,92 @@ func TestWorkloadNameLengthEnforcedOnlyOnCreate(t *testing.T) {
 	}
 	if err := objs.Delete(ctx, legacyObj, 0); err != nil {
 		t.Fatalf("Delete(existing 60B): %v", err)
+	}
+}
+
+func TestEmbeddedSchemasCanonicalFormatAndMetadata(t *testing.T) {
+	cases := []struct {
+		name    string
+		src     []byte
+		wantID  string
+		wantVer string
+	}{
+		{"unit.schema.lkal", unitSchemaBytes, "nayutar:work.nayutar/unit/0.3", "0.3.0"},
+		{"workload.schema.lkal", workloadSchemaBytes, "nayutar:work.nayutar/workload/0.3", "0.3.0"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f, err := lkal.Parse(tc.name, tc.src)
+			if err != nil {
+				t.Fatalf("lkal.Parse(%s): %v", tc.name, err)
+			}
+			formatted := f.Format()
+			if string(formatted) != string(tc.src) {
+				t.Fatalf("%s is not canonically formatted by lkal.File.Format():\n--- got ---\n%s\n--- want ---\n%s", tc.name, string(tc.src), string(formatted))
+			}
+			idVal, ok := mustNestedField(t, f.Data(), "id").(lkal.String)
+			if !ok || string(idVal) != tc.wantID {
+				t.Fatalf("%s id = %#v, want %q", tc.name, idVal, tc.wantID)
+			}
+			verVal, ok := mustNestedField(t, f.Data(), "version").(lkal.String)
+			if !ok || string(verVal) != tc.wantVer {
+				t.Fatalf("%s version = %#v, want %q", tc.name, verVal, tc.wantVer)
+			}
+			if strings.Contains(string(tc.src), "container-template") {
+				t.Fatalf("%s still references retired container-template", tc.name)
+			}
+		})
+	}
+
+	// Verify unit.schema.lkal does not declare spec/template and stays aligned with workload def/unit-template.
+	unitFile, err := lkal.Parse("unit.schema.lkal", unitSchemaBytes)
+	if err != nil {
+		t.Fatalf("parse unit.schema.lkal: %v", err)
+	}
+	wlFile, err := lkal.Parse("workload.schema.lkal", workloadSchemaBytes)
+	if err != nil {
+		t.Fatalf("parse workload.schema.lkal: %v", err)
+	}
+	unitSpecFields := mustNestedField(t, unitFile.Data(), "root", "field", "spec", "field").(lkal.Record)
+	for _, fld := range unitSpecFields.Fields {
+		if fld.Key == "template" {
+			t.Fatal("unit.schema.lkal must not declare retired spec/template")
+		}
+	}
+	for _, sharedDef := range []string{
+		"mount",
+		"container-spec",
+		"container-name-list",
+		"bytes-quantity",
+		"bandwidth-quantity",
+		"attr-constraint",
+		"device-slice",
+		"device-time-sliced",
+		"device-fractional",
+		"device-request",
+		"device-topology-constraint",
+	} {
+		uDef := mustNestedField(t, unitFile.Data(), "def", sharedDef)
+		wDef := mustNestedField(t, wlFile.Data(), "def", sharedDef)
+		if !lkal.Equal(uDef, wDef) {
+			t.Fatalf("def %q diverged between unit.schema.lkal and workload.schema.lkal", sharedDef)
+		}
+	}
+	for _, sharedField := range []string{
+		"containers",
+		"runtimeClass",
+		"restart",
+		"stopGraceMs",
+		"backoffBaseMs",
+		"backoffMaxMs",
+		"backoffResetMs",
+		"devices",
+		"deviceTopology",
+	} {
+		uField := mustNestedField(t, unitFile.Data(), "root", "field", "spec", "field", sharedField)
+		wField := mustNestedField(t, wlFile.Data(), "def", "unit-template", "field", sharedField)
+		if !lkal.Equal(uField, wField) {
+			t.Fatalf("field %q diverged between unit spec and workload def/unit-template", sharedField)
+		}
 	}
 }

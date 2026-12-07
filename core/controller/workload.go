@@ -12,6 +12,7 @@ import (
 )
 
 const (
+	defaultRuntimeClass   = work.DefaultRuntimeClass
 	defaultRestart        = "onFailure"
 	defaultStopGraceMs    = int64(10000)
 	defaultBackoffBaseMs  = int64(1000)
@@ -27,8 +28,10 @@ func UnitName(workloadName string, index int) string {
 
 // ReconcileWorkload computes the deterministic declarative actions needed to converge
 // child work.nayutar/unit objects and work.nayutar/workload status toward snap.Workload.
-// It touches only parent-owned unit spec subtrees (spec/owner, spec/template/**, spec/refs/**),
-// never emitting spec/placement or unit status writes.
+// It touches only parent-owned unit spec paths (spec/owner, spec/containers/**,
+// spec/runtimeClass, spec/restart, spec/stopGraceMs, spec/backoffBaseMs,
+// spec/backoffMaxMs, spec/backoffResetMs, spec/refs/**), never emitting spec/placement
+// or unit status writes.
 func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 	wl := snap.Workload
 	if err := keyspace.ValidateTenant(snap.Tenant); err != nil {
@@ -42,11 +45,7 @@ func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 	}
 
 	ownerRef := lkal.Ref{work.QualifiedWorkload, wl.Name}
-	desiredUnitSpec := work.UnitSpec{
-		Owner:    ownerRef,
-		Template: wl.Spec.Template,
-		Refs:     wl.Spec.Refs,
-	}
+	desiredUnitSpec := work.UnitSpecFromTemplate(ownerRef, wl.Spec.Template, wl.Spec.Refs, nil)
 	desiredUnitSpecRec, err := work.EncodeUnitSpec(desiredUnitSpec)
 	if err != nil {
 		return nil, fmt.Errorf("controller: encode desired unit spec for workload %q: %w", wl.Name, err)
@@ -174,8 +173,8 @@ func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 	return actions, nil
 }
 
-// unitOwnedSpecMatches reports whether current's parent-owned fields (owner, template, refs)
-// equal desired, ignoring spec/placement and normalizing container-template defaults.
+// unitOwnedSpecMatches reports whether current's parent-owned fields (owner, unit template, refs)
+// equal desired, ignoring spec/placement and normalizing unit-template and mount defaults.
 func unitOwnedSpecMatches(desired, current work.UnitSpec) bool {
 	if !slices.Equal(desired.Owner, current.Owner) {
 		return false
@@ -183,22 +182,16 @@ func unitOwnedSpecMatches(desired, current work.UnitSpec) bool {
 	if !refMapEqual(desired.Refs, current.Refs) {
 		return false
 	}
-	return TemplateEquivalent(desired.Template, current.Template)
+	return TemplateEquivalent(desired.UnitTemplate(), current.UnitTemplate())
 }
 
-// TemplateEquivalent reports whether a and b describe the same container template
-// after applying the schema defaults of def "container-template".
-func TemplateEquivalent(a, b work.ContainerTemplate) bool {
-	if a.Image != b.Image || a.WorkingDir != b.WorkingDir {
+// TemplateEquivalent reports whether a and b describe the same unit template
+// after applying the schema defaults of def "unit-template" and def "mount".
+func TemplateEquivalent(a, b work.UnitTemplate) bool {
+	if !containerMapEquivalent(a.Containers, b.Containers) {
 		return false
 	}
-	if !slices.Equal(a.Command, b.Command) || !slices.Equal(a.Args, b.Args) {
-		return false
-	}
-	if !stringMapEqual(a.Env, b.Env) {
-		return false
-	}
-	if !mountMapEqual(a.Mounts, b.Mounts) {
+	if effRuntimeClass(a.RuntimeClass) != effRuntimeClass(b.RuntimeClass) {
 		return false
 	}
 	if effRestart(a.Restart) != effRestart(b.Restart) {
@@ -216,7 +209,39 @@ func TemplateEquivalent(a, b work.ContainerTemplate) bool {
 	if effInt64(a.BackoffResetMs, defaultBackoffResetMs) != effInt64(b.BackoffResetMs, defaultBackoffResetMs) {
 		return false
 	}
+	if !lkal.Equal(a.Devices, b.Devices) {
+		return false
+	}
+	if !lkal.Equal(a.DeviceTopology, b.DeviceTopology) {
+		return false
+	}
 	return true
+}
+
+func containerMapEquivalent(a, b map[string]work.ContainerSpec) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for name, ac := range a {
+		bc, ok := b[name]
+		if !ok || !containerSpecEquivalent(ac, bc) {
+			return false
+		}
+	}
+	return true
+}
+
+func containerSpecEquivalent(a, b work.ContainerSpec) bool {
+	if a.Order != b.Order || a.Image != b.Image || a.WorkingDir != b.WorkingDir {
+		return false
+	}
+	if !slices.Equal(a.Command, b.Command) || !slices.Equal(a.Args, b.Args) {
+		return false
+	}
+	if !stringMapEqual(a.Env, b.Env) {
+		return false
+	}
+	return mountMapEqual(a.Mounts, b.Mounts)
 }
 
 func hasRetiredUnitOwnedFields(desired, current work.UnitSpec) bool {
@@ -225,13 +250,94 @@ func hasRetiredUnitOwnedFields(desired, current work.UnitSpec) bool {
 			return true
 		}
 	}
-	for k := range current.Template.Env {
-		if _, ok := desired.Template.Env[k]; !ok {
+	for name, cc := range current.Containers {
+		dc, ok := desired.Containers[name]
+		if !ok {
+			return true
+		}
+		if hasRetiredContainerFields(dc, cc) {
 			return true
 		}
 	}
-	for k, cm := range current.Template.Mounts {
-		dm, ok := desired.Template.Mounts[k]
+	if hasRetiredRecordLeaves(desired.Devices, current.Devices) {
+		return true
+	}
+	if hasRetiredRecordLeaves(desired.DeviceTopology, current.DeviceTopology) {
+		return true
+	}
+	return false
+}
+
+func hasRetiredRecordLeaves(desired, current lkal.Record) bool {
+	for _, cf := range current.Fields {
+		dv, found := findRecordField(desired, cf.Key)
+		if curSub, isRec := cf.Value.(lkal.Record); isRec {
+			if len(curSub.Fields) == 0 {
+				continue
+			}
+			if !found {
+				if recordHasAnyLeaf(curSub) {
+					return true
+				}
+				continue
+			}
+			desSub, desIsRec := dv.(lkal.Record)
+			if !desIsRec {
+				if recordHasAnyLeaf(curSub) {
+					return true
+				}
+				continue
+			}
+			if hasRetiredRecordLeaves(desSub, curSub) {
+				return true
+			}
+			continue
+		}
+		if !found {
+			return true
+		}
+		if _, desIsRec := dv.(lkal.Record); desIsRec {
+			return true
+		}
+	}
+	return false
+}
+
+func recordHasAnyLeaf(rec lkal.Record) bool {
+	for _, f := range rec.Fields {
+		if sub, isRec := f.Value.(lkal.Record); isRec {
+			if recordHasAnyLeaf(sub) {
+				return true
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+func findRecordField(rec lkal.Record, key string) (lkal.Value, bool) {
+	var (
+		val   lkal.Value
+		found bool
+	)
+	for _, f := range rec.Fields {
+		if f.Key == key {
+			val = f.Value
+			found = true
+		}
+	}
+	return val, found
+}
+
+func hasRetiredContainerFields(desired, current work.ContainerSpec) bool {
+	for k := range current.Env {
+		if _, ok := desired.Env[k]; !ok {
+			return true
+		}
+	}
+	for k, cm := range current.Mounts {
+		dm, ok := desired.Mounts[k]
 		if !ok {
 			return true
 		}
@@ -239,13 +345,13 @@ func hasRetiredUnitOwnedFields(desired, current work.UnitSpec) bool {
 			return true
 		}
 	}
-	if len(current.Template.Command) > 0 && len(desired.Template.Command) == 0 {
+	if len(current.Command) > 0 && len(desired.Command) == 0 {
 		return true
 	}
-	if len(current.Template.Args) > 0 && len(desired.Template.Args) == 0 {
+	if len(current.Args) > 0 && len(desired.Args) == 0 {
 		return true
 	}
-	if current.Template.WorkingDir != "" && desired.Template.WorkingDir == "" {
+	if current.WorkingDir != "" && desired.WorkingDir == "" {
 		return true
 	}
 	return false
@@ -268,6 +374,13 @@ func workloadStatusMatches(desired, current work.WorkloadStatus) bool {
 		}
 	}
 	return true
+}
+
+func effRuntimeClass(s string) string {
+	if s == "" {
+		return defaultRuntimeClass
+	}
+	return s
 }
 
 func effRestart(s string) string {

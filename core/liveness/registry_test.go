@@ -5,6 +5,7 @@ import (
 	"encoding/json/v2"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -13,10 +14,20 @@ import (
 
 	"github.com/Kaikei-e/Nayutar/core/liveness"
 	"github.com/Kaikei-e/Nayutar/core/liveness/detector"
+	"github.com/Kaikei-e/Nayutar/core/nodehealth"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
 )
+
+func recordsEqual(a, b liveness.Record) bool {
+	return a.Node == b.Node &&
+		a.State == b.State &&
+		a.Since == b.Since &&
+		slices.Equal(a.Topology, b.Topology) &&
+		a.Evictable == b.Evictable &&
+		a.ModRev == b.ModRev
+}
 
 func TestRegistry(t *testing.T) {
 	checkRegistryCore(t, func(*testing.T) store.Store {
@@ -33,16 +44,18 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		root := newRoot(t)
 		reg := liveness.NewRegistry(root)
 
-		rec, err := reg.Register(ctx, "node-1", "rack-a", 1700000000000)
+		inTopo := []string{"zone-a", "rack-a"}
+		rec, err := reg.Register(ctx, "node-1", inTopo, 1700000000000)
 		if err != nil {
 			t.Fatalf("Register: %v", err)
 		}
+		inTopo[0] = "mutated"
 		cur, err := root.CurrentRev(ctx)
 		if err != nil {
 			t.Fatal(err)
 		}
 		if rec.Node != "node-1" || rec.State != detector.StatePending || rec.Since != 1700000000000 ||
-			rec.Rack != "rack-a" || rec.Evictable || rec.ModRev != cur {
+			!slices.Equal(rec.Topology, []string{"zone-a", "rack-a"}) || rec.Evictable || rec.ModRev != cur {
 			t.Fatalf("Register returned %+v, want Pending at ModRev %d", rec, cur)
 		}
 
@@ -50,11 +63,11 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		if err != nil {
 			t.Fatalf("Get: %v", err)
 		}
-		if got != rec {
+		if !recordsEqual(got, rec) {
 			t.Fatalf("Get = %+v, want %+v", got, rec)
 		}
 
-		if _, err := reg.Register(ctx, "node-1", "rack-a", 1700000001000); !errors.Is(err, liveness.ErrExists) {
+		if _, err := reg.Register(ctx, "node-1", []string{"zone-a", "rack-a"}, 1700000001000); !errors.Is(err, liveness.ErrExists) {
 			t.Fatalf("duplicate Register = %v, want ErrExists", err)
 		}
 	})
@@ -74,7 +87,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 			t.Fatalf("List(0) = (%+v, %d, %v), want ([], %d, nil)", recs, rev, err, base)
 		}
 
-		if _, err := reg.Register(ctx, "n-000", "r1", 1000); err != nil {
+		if _, err := reg.Register(ctx, "n-000", []string{"r1"}, 1000); err != nil {
 			t.Fatalf("Register(n-000): %v", err)
 		}
 		cur, err := root.CurrentRev(ctx)
@@ -89,7 +102,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		const total = 150
 		for i := total - 1; i >= 1; i-- {
 			name := fmt.Sprintf("n-%03d", i)
-			if _, err := reg.Register(ctx, name, "r1", int64(1000+i)); err != nil {
+			if _, err := reg.Register(ctx, name, []string{"r1"}, int64(1000+i)); err != nil {
 				t.Fatalf("Register(%s): %v", name, err)
 			}
 		}
@@ -115,7 +128,8 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		root := newRoot(t)
 		reg := liveness.NewRegistry(root)
 
-		rec, err := reg.Register(ctx, "n1", "rack-1", 1000)
+		wantTopo := []string{"zone-0", "rack-1", "sw-0", "nvlink-0"}
+		rec, err := reg.Register(ctx, "n1", wantTopo, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -137,7 +151,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if readyRec.State != detector.StateReady || readyRec.Since != 2000 || readyRec.Rack != "rack-1" || readyRec.Evictable || readyRec.ModRev <= rec.ModRev {
+		if readyRec.State != detector.StateReady || readyRec.Since != 2000 || !slices.Equal(readyRec.Topology, wantTopo) || readyRec.Evictable || readyRec.ModRev <= rec.ModRev {
 			t.Fatalf("after SetReady = %+v", readyRec)
 		}
 
@@ -171,7 +185,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if nrRec.State != detector.StateNotReady || nrRec.Since != 4000 || nrRec.Rack != "rack-1" || nrRec.Evictable || nrRec.ModRev <= readyRec.ModRev {
+		if nrRec.State != detector.StateNotReady || nrRec.Since != 4000 || !slices.Equal(nrRec.Topology, wantTopo) || nrRec.Evictable || nrRec.ModRev <= readyRec.ModRev {
 			t.Fatalf("after SetNotReady = %+v", nrRec)
 		}
 
@@ -196,8 +210,8 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !evRec.Evictable {
-			t.Fatalf("expected Evictable=true, got %+v", evRec)
+		if !evRec.Evictable || !slices.Equal(evRec.Topology, wantTopo) {
+			t.Fatalf("expected Evictable=true with preserved topology %q, got %+v", wantTopo, evRec)
 		}
 		if out, err := reg.SetReady(ctx, evRec, 6000); err != nil || out != liveness.Committed {
 			t.Fatalf("SetReady(NotReady+Evictable) = (%v, %v), want (Committed, nil)", out, err)
@@ -206,8 +220,141 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if recovered.State != detector.StateReady || recovered.Since != 6000 || recovered.Evictable || recovered.Rack != "rack-1" {
+		if recovered.State != detector.StateReady || recovered.Since != 6000 || recovered.Evictable || !slices.Equal(recovered.Topology, wantTopo) {
 			t.Fatalf("recovered = %+v, want Ready Evictable=false Since=6000", recovered)
+		}
+	})
+
+	t.Run("TopologyImmutableAcrossTransitions", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		root := newRoot(t)
+		reg := liveness.NewRegistry(root)
+
+		origTopo := []string{"zone-a", "rack-1"}
+		mutations := []struct {
+			name string
+			topo []string
+		}{
+			{"different", []string{"zone-b", "rack-9"}},
+			{"appended", []string{"zone-a", "rack-1", "nvlink-0"}},
+			{"nil", nil},
+		}
+
+		assertRejected := func(t *testing.T, label string, cur liveness.Record, call func(liveness.Record) (liveness.Outcome, error)) {
+			t.Helper()
+			for _, m := range mutations {
+				revBefore, err := root.CurrentRev(ctx)
+				if err != nil {
+					t.Fatal(err)
+				}
+				mut := cur
+				mut.Topology = slices.Clone(m.topo)
+				out, err := call(mut)
+				if !errors.Is(err, liveness.ErrInvalidTopology) || out != 0 {
+					t.Fatalf("%s(%s) = (%v, %v), want (0, ErrInvalidTopology)", label, m.name, out, err)
+				}
+				if revAfter, err := root.CurrentRev(ctx); err != nil || revAfter != revBefore {
+					t.Fatalf("%s(%s) advanced rev: %d -> %d", label, m.name, revBefore, revAfter)
+				}
+				got, err := reg.Get(ctx, cur.Node)
+				if err != nil {
+					t.Fatalf("%s(%s) Get: %v", label, m.name, err)
+				}
+				if !recordsEqual(got, cur) {
+					t.Fatalf("%s(%s) mutated store record: got %+v, want %+v", label, m.name, got, cur)
+				}
+			}
+		}
+
+		pendRec, err := reg.Register(ctx, "n-immut", origTopo, 1000)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		assertRejected(t, "SetReady(Pending)", pendRec, func(r liveness.Record) (liveness.Outcome, error) {
+			return reg.SetReady(ctx, r, 2000)
+		})
+		if out, err := reg.SetReady(ctx, pendRec, 2000); err != nil || out != liveness.Committed {
+			t.Fatalf("SetReady(Pending) legitimate = (%v, %v), want (Committed, nil)", out, err)
+		}
+		readyRec, err := reg.Get(ctx, "n-immut")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if readyRec.State != detector.StateReady || !slices.Equal(readyRec.Topology, origTopo) {
+			t.Fatalf("after SetReady = %+v", readyRec)
+		}
+
+		assertRejected(t, "SetNotReady(Ready)", readyRec, func(r liveness.Record) (liveness.Outcome, error) {
+			return reg.SetNotReady(ctx, r, 3000)
+		})
+		if out, err := reg.SetNotReady(ctx, readyRec, 3000); err != nil || out != liveness.Committed {
+			t.Fatalf("SetNotReady(Ready) legitimate = (%v, %v), want (Committed, nil)", out, err)
+		}
+		nrRec, err := reg.Get(ctx, "n-immut")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if nrRec.State != detector.StateNotReady || !slices.Equal(nrRec.Topology, origTopo) {
+			t.Fatalf("after SetNotReady = %+v", nrRec)
+		}
+
+		assertRejected(t, "GrantEviction", nrRec, func(r liveness.Record) (liveness.Outcome, error) {
+			return reg.GrantEviction(ctx, r, 4000, 10)
+		})
+		if _, _, err := root.Get(ctx, keyspace.EvictionBudgetKey, 0); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("budget key after rejected GrantEviction = %v, want ErrNotFound", err)
+		}
+		if out, err := reg.GrantEviction(ctx, nrRec, 4000, 10); err != nil || out != liveness.Committed {
+			t.Fatalf("GrantEviction legitimate = (%v, %v), want (Committed, nil)", out, err)
+		}
+		evRec, err := reg.Get(ctx, "n-immut")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !evRec.Evictable || !slices.Equal(evRec.Topology, origTopo) {
+			t.Fatalf("after GrantEviction = %+v", evRec)
+		}
+
+		assertRejected(t, "SetReady(NotReady+Evictable)", evRec, func(r liveness.Record) (liveness.Outcome, error) {
+			return reg.SetReady(ctx, r, 5000)
+		})
+		if out, err := reg.SetReady(ctx, evRec, 5000); err != nil || out != liveness.Committed {
+			t.Fatalf("SetReady(NotReady+Evictable) legitimate = (%v, %v), want (Committed, nil)", out, err)
+		}
+		recovRec, err := reg.Get(ctx, "n-immut")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if recovRec.State != detector.StateReady || recovRec.Evictable || !slices.Equal(recovRec.Topology, origTopo) {
+			t.Fatalf("after recovery SetReady = %+v", recovRec)
+		}
+
+		// Delete + Register establishes a new topology; a stale pre-delete record still returns Conflict.
+		if err := reg.Delete(ctx, "n-immut"); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		newTopo := []string{"zone-b", "rack-9", "nvlink-1"}
+		reReg, err := reg.Register(ctx, "n-immut", newTopo, 6000)
+		if err != nil {
+			t.Fatalf("Register(newTopo): %v", err)
+		}
+		if !slices.Equal(reReg.Topology, newTopo) {
+			t.Fatalf("re-registered Topology = %q, want %q", reReg.Topology, newTopo)
+		}
+		if out, err := reg.SetReady(ctx, evRec, 6500); err != nil || out != liveness.Conflict {
+			t.Fatalf("SetReady(stale pre-delete record) = (%v, %v), want (Conflict, nil)", out, err)
+		}
+		if out, err := reg.SetReady(ctx, reReg, 7000); err != nil || out != liveness.Committed {
+			t.Fatalf("SetReady(re-registered) = (%v, %v), want (Committed, nil)", out, err)
+		}
+		got, err := reg.Get(ctx, "n-immut")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got.State != detector.StateReady || !slices.Equal(got.Topology, newTopo) {
+			t.Fatalf("after re-register SetReady = %+v, want Ready with %q", got, newTopo)
 		}
 	})
 
@@ -217,7 +364,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		root := newRoot(t)
 		reg := liveness.NewRegistry(root)
 
-		pRec, err := reg.Register(ctx, "n-pending", "r1", 1000)
+		pRec, err := reg.Register(ctx, "n-pending", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -225,7 +372,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 			t.Fatalf("GrantEviction(Pending) = (%v, %v), want (Stale, nil)", out, err)
 		}
 
-		rRec, err := reg.Register(ctx, "n-ready", "r1", 1000)
+		rRec, err := reg.Register(ctx, "n-ready", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -241,7 +388,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		}
 
 		// Two NotReady nodes; totalNodes=10 gives limit=1.
-		n1, err := reg.Register(ctx, "n1", "r1", 1000)
+		n1, err := reg.Register(ctx, "n1", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -254,7 +401,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		}
 		n1, _ = reg.Get(ctx, "n1")
 
-		n2, err := reg.Register(ctx, "n2", "r1", 1000)
+		n2, err := reg.Register(ctx, "n2", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -275,7 +422,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !n1After.Evictable || n1After.State != detector.StateNotReady || n1After.Since != 2000 || n1After.Rack != "r1" {
+		if !n1After.Evictable || n1After.State != detector.StateNotReady || n1After.Since != 2000 || !slices.Equal(n1After.Topology, []string{"r1"}) {
 			t.Fatalf("n1 after grant = %+v", n1After)
 		}
 		bKV, _, err := root.Get(ctx, keyspace.EvictionBudgetKey, 0)
@@ -325,7 +472,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		}
 
 		// Slow wall clock when budget has room (totalNodes=200 -> limit=2) clamps recorded stamp to 70000.
-		n3, err := reg.Register(ctx, "n3", "r1", 1000)
+		n3, err := reg.Register(ctx, "n3", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -349,7 +496,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		}
 
 		// Wall clock ahead of last stamp records the ahead wall timestamp and keeps list non-decreasing.
-		n4, err := reg.Register(ctx, "n4", "r1", 1000)
+		n4, err := reg.Register(ctx, "n4", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -383,7 +530,7 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 		recs := make([]liveness.Record, n)
 		for i := range n {
 			name := fmt.Sprintf("node-%02d", i)
-			r, err := reg.Register(ctx, name, "r1", 1000)
+			r, err := reg.Register(ctx, name, []string{"r1"}, 1000)
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -511,6 +658,150 @@ func checkRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Store) {
 			t.Fatalf("final evictableCount = %d, want 2", evictableCount)
 		}
 	})
+
+	t.Run("DeleteAtomicallyRemovesNodeHealth", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+		defer cancel()
+		root := newRoot(t)
+		reg := liveness.NewRegistry(root)
+		hReg := nodehealth.NewRegistry(root)
+
+		if _, err := reg.Register(ctx, "n-del", []string{"r1"}, 1000); err != nil {
+			t.Fatalf("Register: %v", err)
+		}
+		if _, out, err := hReg.SetCordon(ctx, nodehealth.Record{Node: "n-del"}, "maintenance", 2000); err != nil || out != nodehealth.Committed {
+			t.Fatalf("SetCordon = (%v, %v), want (Committed, nil)", out, err)
+		}
+
+		nKey, err := (keyspace.Key{Family: keyspace.FamilyNode, Node: "n-del"}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+		hKey, err := (keyspace.Key{Family: keyspace.FamilyNodeHealth, Node: "n-del"}).Encode()
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		revBefore, err := root.CurrentRev(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Delete(ctx, "n-del"); err != nil {
+			t.Fatalf("Delete: %v", err)
+		}
+		revAfter, err := root.CurrentRev(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if revAfter != revBefore+1 {
+			t.Fatalf("Delete advanced revision from %d to %d, want single revision %d", revBefore, revAfter, revBefore+1)
+		}
+		if _, _, err := root.Get(ctx, nKey, revBefore); err != nil {
+			t.Fatalf("node key absent before delete rev %d: %v", revBefore, err)
+		}
+		if _, _, err := root.Get(ctx, hKey, revBefore); err != nil {
+			t.Fatalf("health key absent before delete rev %d: %v", revBefore, err)
+		}
+		if _, _, err := root.Get(ctx, nKey, revAfter); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("node key after delete = %v, want ErrNotFound", err)
+		}
+		if _, _, err := root.Get(ctx, hKey, revAfter); !errors.Is(err, store.ErrNotFound) {
+			t.Fatalf("health key after delete = %v, want ErrNotFound", err)
+		}
+		if _, ok, err := hReg.Get(ctx, "n-del"); err != nil || ok {
+			t.Fatalf("nodehealth.Get after Delete = (ok=%v, err=%v), want (false, nil)", ok, err)
+		}
+
+		// Delete succeeds cleanly when no health record exists.
+		if _, err := reg.Register(ctx, "n-nohealth", []string{"r1"}, 1000); err != nil {
+			t.Fatalf("Register(n-nohealth): %v", err)
+		}
+		if err := reg.Delete(ctx, "n-nohealth"); err != nil {
+			t.Fatalf("Delete(n-nohealth): %v", err)
+		}
+		if _, ok, err := hReg.Get(ctx, "n-nohealth"); err != nil || ok {
+			t.Fatalf("nodehealth.Get(n-nohealth) = (ok=%v, err=%v), want (false, nil)", ok, err)
+		}
+	})
+
+	t.Run("DeleteAndConcurrentHealthWriteLeaveNoOrphan", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		root := newRoot(t)
+		reg := liveness.NewRegistry(root)
+		hReg := nodehealth.NewRegistry(root)
+
+		// Deterministic both-orders check:
+		// Order 1: health write commits before Delete -> Delete removes both.
+		if _, err := reg.Register(ctx, "n-order-1", []string{"r1"}, 1000); err != nil {
+			t.Fatal(err)
+		}
+		if _, out, err := hReg.SetDeviceHealth(ctx, nodehealth.Record{Node: "n-order-1"}, "nvidia.com/gpu=0", nodehealth.StateFailed, "ecc", 2000); err != nil || out != nodehealth.Committed {
+			t.Fatalf("order-1 SetDeviceHealth = (%v, %v)", out, err)
+		}
+		if err := reg.Delete(ctx, "n-order-1"); err != nil {
+			t.Fatalf("order-1 Delete: %v", err)
+		}
+		if _, ok, err := hReg.Get(ctx, "n-order-1"); err != nil || ok {
+			t.Fatalf("order-1 orphan health record: ok=%v err=%v", ok, err)
+		}
+
+		// Order 2: Delete commits before health write -> health write fails with ErrNodeNotRegistered, no orphan.
+		if _, err := reg.Register(ctx, "n-order-2", []string{"r1"}, 1000); err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Delete(ctx, "n-order-2"); err != nil {
+			t.Fatalf("order-2 Delete: %v", err)
+		}
+		if _, _, err := hReg.SetCordon(ctx, nodehealth.Record{Node: "n-order-2"}, "late", 2000); !errors.Is(err, nodehealth.ErrNodeNotRegistered) {
+			t.Fatalf("order-2 SetCordon = %v, want ErrNodeNotRegistered", err)
+		}
+		if _, ok, err := hReg.Get(ctx, "n-order-2"); err != nil || ok {
+			t.Fatalf("order-2 orphan health record: ok=%v err=%v", ok, err)
+		}
+
+		// Concurrent races across multiple nodes on the same store (memstore and etcd).
+		const trials = 12
+		for i := range trials {
+			node := fmt.Sprintf("n-race-%02d", i)
+			if _, err := reg.Register(ctx, node, []string{"r1"}, 1000); err != nil {
+				t.Fatalf("Register(%s): %v", node, err)
+			}
+			start := make(chan struct{})
+			var wg sync.WaitGroup
+			var delErr, healthErr error
+			var healthOut nodehealth.Outcome
+			wg.Add(2)
+			go func() {
+				defer wg.Done()
+				<-start
+				delErr = reg.Delete(ctx, node)
+			}()
+			go func() {
+				defer wg.Done()
+				<-start
+				_, healthOut, healthErr = hReg.SetCordon(ctx, nodehealth.Record{Node: node}, "race", 2000)
+			}()
+			close(start)
+			wg.Wait()
+
+			if delErr != nil {
+				t.Fatalf("trial %d Delete(%s): %v", i, node, delErr)
+			}
+			if healthErr != nil && !errors.Is(healthErr, nodehealth.ErrNodeNotRegistered) {
+				t.Fatalf("trial %d SetCordon(%s) unexpected err = %v", i, node, healthErr)
+			}
+			if healthErr == nil && healthOut != nodehealth.Committed {
+				t.Fatalf("trial %d SetCordon(%s) unexpected outcome = %v", i, node, healthOut)
+			}
+			if _, err := reg.Get(ctx, node); !errors.Is(err, liveness.ErrNotRegistered) {
+				t.Fatalf("trial %d liveness.Get(%s) = %v, want ErrNotRegistered", i, node, err)
+			}
+			if _, ok, err := hReg.Get(ctx, node); err != nil || ok {
+				t.Fatalf("trial %d orphan health record for %s: ok=%v err=%v", i, node, ok, err)
+			}
+		}
+	})
 }
 
 func decodeTestBudget(t *testing.T, raw []byte) []int64 {
@@ -588,7 +879,7 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 
 		badNodes := []string{"", "BAD", "a/b", "-a", "a-", strings.Repeat("a", 254)}
 		for _, node := range badNodes {
-			if _, err := reg.Register(ctx, node, "r1", 1000); !errors.Is(err, keyspace.ErrInvalid) {
+			if _, err := reg.Register(ctx, node, []string{"r1"}, 1000); !errors.Is(err, keyspace.ErrInvalid) {
 				t.Errorf("Register(%q) = %v, want keyspace.ErrInvalid", node, err)
 			}
 			if _, err := reg.Get(ctx, node); !errors.Is(err, keyspace.ErrInvalid) {
@@ -599,11 +890,38 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 			}
 		}
 
-		badRacks := []string{"", "R1", "-r", "r-", "r.1", "r_1", strings.Repeat("a", 64)}
-		for _, rack := range badRacks {
-			if _, err := reg.Register(ctx, "n1", rack, 1000); !errors.Is(err, liveness.ErrInvalidRack) {
-				t.Errorf("Register(rack=%q) = %v, want ErrInvalidRack", rack, err)
+		depth17 := make([]string, 17)
+		for i := range depth17 {
+			depth17[i] = "r0"
+		}
+		badTopologies := [][]string{
+			nil,
+			{},
+			{""},
+			{"R1"},
+			{"-r"},
+			{"r-"},
+			{"r.1"},
+			{"r/1"},
+			{"r_1"},
+			{strings.Repeat("a", 64)},
+			depth17,
+		}
+		for _, topo := range badTopologies {
+			if _, err := reg.Register(ctx, "n1", topo, 1000); !errors.Is(err, liveness.ErrInvalidTopology) {
+				t.Errorf("Register(topology=%q) = %v, want ErrInvalidTopology", topo, err)
 			}
+		}
+
+		// Validation order: wall -> node -> topology (never touching the store).
+		if _, err := reg.Register(ctx, "BAD", nil, -1); !errors.Is(err, liveness.ErrInvalidTime) {
+			t.Errorf("Register(bad wall, bad node, bad topo) = %v, want ErrInvalidTime", err)
+		}
+		if _, err := reg.Register(ctx, "BAD", nil, 1000); !errors.Is(err, keyspace.ErrInvalid) {
+			t.Errorf("Register(good wall, bad node, bad topo) = %v, want keyspace.ErrInvalid", err)
+		}
+		if _, err := reg.Register(ctx, "n1", nil, 1000); !errors.Is(err, liveness.ErrInvalidTopology) {
+			t.Errorf("Register(good wall, good node, bad topo) = %v, want ErrInvalidTopology", err)
 		}
 
 		if cur, err := root.CurrentRev(ctx); err != nil || cur != base {
@@ -616,12 +934,12 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 		root := memstore.New()
 		reg := liveness.NewRegistry(root)
 
-		validPending, err := reg.Register(ctx, "n-pend", "r1", 0)
+		validPending, err := reg.Register(ctx, "n-pend", []string{"r1"}, 0)
 		if err != nil {
 			t.Fatalf("Register(0): %v", err)
 		}
 		const maxWall = (int64(1) << 53) - 1
-		if _, err := reg.Register(ctx, "n-max", "r1", maxWall); err != nil {
+		if _, err := reg.Register(ctx, "n-max", []string{"r1"}, maxWall); err != nil {
 			t.Fatalf("Register(maxWall): %v", err)
 		}
 		if out, err := reg.SetReady(ctx, validPending, maxWall); err != nil || out != liveness.Committed {
@@ -642,7 +960,7 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 		// Wrap root with a store that fails on any call so we prove ErrInvalidTime never touches the store.
 		untouched := liveness.NewRegistry(&failTxnStore{Store: &noStoreCall{t: t}, err: errors.New("should not touch store")})
 		for _, badWall := range []int64{-1, -1000, int64(1) << 53, (int64(1) << 53) + 1} {
-			if _, err := untouched.Register(ctx, "n-bad", "r1", badWall); !errors.Is(err, liveness.ErrInvalidTime) {
+			if _, err := untouched.Register(ctx, "n-bad", []string{"r1"}, badWall); !errors.Is(err, liveness.ErrInvalidTime) {
 				t.Errorf("Register(wall=%d) = %v, want ErrInvalidTime", badWall, err)
 			}
 			if _, err := untouched.SetReady(ctx, validPending, badWall); !errors.Is(err, liveness.ErrInvalidTime) {
@@ -674,6 +992,27 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 		if _, _, err := reg.List(ctx); !errors.Is(err, liveness.ErrCorruptRecord) {
 			t.Fatalf("List with corrupt value = %v, want ErrCorruptRecord", err)
 		}
+
+		// Old-shape rack record and mixed record are rejected fail-closed with ErrCorruptRecord.
+		for _, tc := range []struct {
+			name string
+			raw  string
+		}{
+			{"old-rack", `{"$lkal":"0.1","evictable":false,"rack":"r1","since":0,"state":{"$enum":"ready"}}`},
+			{"mixed-rack-topology", `{"$lkal":"0.1","evictable":false,"rack":"r1","since":0,"state":{"$enum":"ready"},"topology":["r1"]}`},
+		} {
+			st := memstore.New()
+			r := liveness.NewRegistry(st)
+			if ok, _, err := st.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: "/sys/nodes/legacy", Value: []byte(tc.raw)}}); err != nil || !ok {
+				t.Fatalf("%s put = (%v, %v)", tc.name, ok, err)
+			}
+			if _, err := r.Get(ctx, "legacy"); !errors.Is(err, liveness.ErrCorruptRecord) {
+				t.Fatalf("Get(%s) = %v, want ErrCorruptRecord", tc.name, err)
+			}
+			if _, _, err := r.List(ctx); !errors.Is(err, liveness.ErrCorruptRecord) {
+				t.Fatalf("List(%s) = %v, want ErrCorruptRecord", tc.name, err)
+			}
+		}
 	})
 
 	t.Run("ListForeignKeyUnderNodesPrefix", func(t *testing.T) {
@@ -681,7 +1020,7 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 			ctx := context.Background()
 			root := memstore.New()
 			reg := liveness.NewRegistry(root)
-			val := []byte(`{"$lkal":"0.1","evictable":false,"rack":"r1","since":0,"state":{"$enum":"pending"}}`)
+			val := []byte(`{"$lkal":"0.1","evictable":false,"since":0,"state":{"$enum":"pending"},"topology":["r1"]}`)
 			if ok, _, err := root.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: badKey, Value: val}}); err != nil || !ok {
 				t.Fatal(ok, err)
 			}
@@ -697,7 +1036,7 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 		reg := liveness.NewRegistry(root)
 		const total = 70
 		for i := range total {
-			if _, err := reg.Register(ctx, fmt.Sprintf("n-%03d", i), "r1", 1000); err != nil {
+			if _, err := reg.Register(ctx, fmt.Sprintf("n-%03d", i), []string{"r1"}, 1000); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -715,7 +1054,7 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 				if err := reg.Delete(ctx, "n-000"); err != nil {
 					t.Errorf("concurrent Delete: %v", err)
 				}
-				if _, err := reg.Register(ctx, "zz-new", "r1", 2000); err != nil {
+				if _, err := reg.Register(ctx, "zz-new", []string{"r1"}, 2000); err != nil {
 					t.Errorf("concurrent Register: %v", err)
 				}
 			},
@@ -742,7 +1081,7 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 			t.Fatalf("Delete(missing) = %v, want ErrNotRegistered", err)
 		}
 
-		rec, err := reg.Register(ctx, "n1", "r1", 1000)
+		rec, err := reg.Register(ctx, "n1", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -750,7 +1089,7 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 		hooked := &hookTxnStore{
 			Store: root,
 			onTxn: func(_ []store.Cmp, ops []store.Op) {
-				if len(ops) == 1 && ops[0].Type == store.OpDelete && attempts.Add(1) == 1 {
+				if len(ops) == 2 && ops[0].Type == store.OpDelete && ops[1].Type == store.OpDelete && attempts.Add(1) == 1 {
 					if out, err := reg.SetReady(ctx, rec, 2000); err != nil || out != liveness.Committed {
 						t.Errorf("concurrent SetReady = (%v, %v)", out, err)
 					}
@@ -768,12 +1107,75 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 		}
 	})
 
+	t.Run("DeleteAndHealthWriteDeterministicRaceOrders", func(t *testing.T) {
+		ctx := context.Background()
+
+		// Order A: health write commits between Delete's Get and Delete's Txn.
+		// Because SetCordon does not bump /sys/nodes/<node> ModRev, Delete commits on attempt 1 and removes both keys.
+		rootA := memstore.New()
+		regA := liveness.NewRegistry(rootA)
+		hRegA := nodehealth.NewRegistry(rootA)
+		if _, err := regA.Register(ctx, "n-race-a", []string{"r1"}, 1000); err != nil {
+			t.Fatal(err)
+		}
+		var injectedA bool
+		hookA := &hookTxnStore{
+			Store: rootA,
+			onTxn: func(_ []store.Cmp, ops []store.Op) {
+				if !injectedA && len(ops) == 2 && ops[0].Type == store.OpDelete {
+					injectedA = true
+					if _, out, err := hRegA.SetCordon(ctx, nodehealth.Record{Node: "n-race-a"}, "mid-delete", 2000); err != nil || out != nodehealth.Committed {
+						t.Errorf("mid-delete SetCordon = (%v, %v), want (Committed, nil)", out, err)
+					}
+				}
+			},
+		}
+		if err := liveness.NewRegistry(hookA).Delete(ctx, "n-race-a"); err != nil {
+			t.Fatalf("Order A Delete: %v", err)
+		}
+		if !injectedA {
+			t.Fatal("Order A hook did not fire")
+		}
+		if _, ok, err := hRegA.Get(ctx, "n-race-a"); err != nil || ok {
+			t.Fatalf("Order A orphan health record: ok=%v err=%v", ok, err)
+		}
+
+		// Order B: Delete commits right before SetCordon's Txn.
+		// SetCordon must fail with ErrNodeNotRegistered and leave no orphan health record.
+		rootB := memstore.New()
+		regB := liveness.NewRegistry(rootB)
+		if _, err := regB.Register(ctx, "n-race-b", []string{"r1"}, 1000); err != nil {
+			t.Fatal(err)
+		}
+		var injectedB bool
+		hookB := &hookTxnStore{
+			Store: rootB,
+			onTxn: func(_ []store.Cmp, ops []store.Op) {
+				if !injectedB && len(ops) == 1 && ops[0].Type == store.OpPut {
+					injectedB = true
+					if err := regB.Delete(ctx, "n-race-b"); err != nil {
+						t.Errorf("mid-health-write Delete: %v", err)
+					}
+				}
+			},
+		}
+		if _, _, err := nodehealth.NewRegistry(hookB).SetCordon(ctx, nodehealth.Record{Node: "n-race-b"}, "after-delete", 2000); !errors.Is(err, nodehealth.ErrNodeNotRegistered) {
+			t.Fatalf("Order B SetCordon = %v, want ErrNodeNotRegistered", err)
+		}
+		if !injectedB {
+			t.Fatal("Order B hook did not fire")
+		}
+		if _, ok, err := nodehealth.NewRegistry(rootB).Get(ctx, "n-race-b"); err != nil || ok {
+			t.Fatalf("Order B orphan health record: ok=%v err=%v", ok, err)
+		}
+	})
+
 	t.Run("GrantEvictionBudgetConflict", func(t *testing.T) {
 		ctx := context.Background()
 		root := memstore.New()
 		reg := liveness.NewRegistry(root)
 
-		rec, err := reg.Register(ctx, "n1", "r1", 1000)
+		rec, err := reg.Register(ctx, "n1", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -828,11 +1230,11 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 		root := memstore.New()
 		reg := liveness.NewRegistry(root)
 
-		nPend, err := reg.Register(ctx, "n-pend", "r1", 1000)
+		nPend, err := reg.Register(ctx, "n-pend", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
-		nReady, err := reg.Register(ctx, "n-ready", "r1", 1000)
+		nReady, err := reg.Register(ctx, "n-ready", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -841,7 +1243,7 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 		}
 		nReady, _ = reg.Get(ctx, "n-ready")
 
-		nNotReady, err := reg.Register(ctx, "n-nr", "r1", 1000)
+		nNotReady, err := reg.Register(ctx, "n-nr", []string{"r1"}, 1000)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -857,7 +1259,7 @@ func TestRegistryValidationAndEdgeCases(t *testing.T) {
 		wantErr := errors.New("injected store error")
 		failing := liveness.NewRegistry(&failTxnStore{Store: root, err: wantErr})
 
-		if _, err := failing.Register(ctx, "n-new", "r1", 1000); !errors.Is(err, wantErr) {
+		if _, err := failing.Register(ctx, "n-new", []string{"r1"}, 1000); !errors.Is(err, wantErr) {
 			t.Errorf("Register err = %v, want %v", err, wantErr)
 		}
 		if err := failing.Delete(ctx, "n-pend"); !errors.Is(err, wantErr) {

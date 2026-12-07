@@ -1,6 +1,6 @@
 @lkal "0.1"
 
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 id = "nayutar:core/envelope/0.1"
 version = "0.1.0"
 doc = "Common resource envelope schema (meta, spec, status)."

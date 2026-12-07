@@ -1,6 +1,9 @@
 package netpol
 
-import "io/fs"
+import (
+	"io/fs"
+	"slices"
+)
 
 type DirFact struct {
 	Path string
@@ -26,3 +29,11 @@ const (
 	GuardForwardChain = guardForwardChain
 	GuardInputChain   = guardInputChain
 )
+
+func BundleSchemaSource() []byte {
+	return slices.Clone(bundleSchemaBytes)
+}
+
+func KindSchemaSource() []byte {
+	return slices.Clone(kindSchemaBytes)
+}

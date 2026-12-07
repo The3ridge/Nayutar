@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -11,12 +12,20 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
 	"github.com/Kaikei-e/Nayutar/core/node/nodesim"
+	"github.com/Kaikei-e/Nayutar/core/work"
 )
 
 func testUnit(policy lifecycle.RestartPolicy) node.UnitSpec {
 	return node.UnitSpec{
-		ID:    "test-unit",
-		Image: "oci.local/app:v1",
+		ID:           "test-unit",
+		RuntimeClass: node.DefaultRuntimeClass,
+		Containers: []node.UnitContainerSpec{
+			{
+				Name:  "app",
+				Order: 10,
+				Image: "oci.local/app:v1",
+			},
+		},
 		Lifecycle: lifecycle.Spec{
 			RestartPolicy:  policy,
 			StopGraceMs:    2000,
@@ -24,6 +33,32 @@ func testUnit(policy lifecycle.RestartPolicy) node.UnitSpec {
 			BackoffMaxMs:   8000,
 			BackoffResetMs: 10000,
 			CNICount:       2,
+			ContainerCount: 1,
+		},
+	}
+}
+
+func multiContainerUnit(unitID string, policy lifecycle.RestartPolicy, names ...string) node.UnitSpec {
+	containers := make([]node.UnitContainerSpec, len(names))
+	for i, name := range names {
+		containers[i] = node.UnitContainerSpec{
+			Name:  name,
+			Order: int64(10 * (i + 1)),
+			Image: "oci.local/" + name + ":v1",
+		}
+	}
+	return node.UnitSpec{
+		ID:           unitID,
+		RuntimeClass: node.DefaultRuntimeClass,
+		Containers:   containers,
+		Lifecycle: lifecycle.Spec{
+			RestartPolicy:  policy,
+			StopGraceMs:    2000,
+			BackoffBaseMs:  1000,
+			BackoffMaxMs:   8000,
+			BackoffResetMs: 10000,
+			CNICount:       2,
+			ContainerCount: len(names),
 		},
 	}
 }
@@ -48,7 +83,81 @@ func (r *waitErrRuntime) StartTask(_ context.Context, _ string) (<-chan node.Exi
 	return ch, nil
 }
 
+func TestNewRunnerValidation(t *testing.T) {
+	world := nodesim.NewWorld(node.RealClock(), 2, nodesim.DefaultFaults())
+
+	cases := []struct {
+		name    string
+		unit    node.UnitSpec
+		wantErr string
+	}{
+		{
+			name:    "empty_unit_id",
+			unit:    node.UnitSpec{},
+			wantErr: "unit id",
+		},
+		{
+			name: "zero_containers",
+			unit: node.UnitSpec{
+				ID: "u1",
+			},
+			wantErr: "container count",
+		},
+		{
+			name: "duplicate_container_names",
+			unit: node.UnitSpec{
+				ID: "u1",
+				Containers: []node.UnitContainerSpec{
+					{Name: "app", Order: 10, Image: "img:1"},
+					{Name: "app", Order: 20, Image: "img:2"},
+				},
+				Lifecycle: lifecycle.Spec{
+					RestartPolicy:  lifecycle.RestartNever,
+					BackoffBaseMs:  1000,
+					BackoffMaxMs:   2000,
+					CNICount:       2,
+					ContainerCount: 2,
+				},
+			},
+			wantErr: "duplicate",
+		},
+		{
+			name: "mismatched_lifecycle_container_count",
+			unit: node.UnitSpec{
+				ID: "u1",
+				Containers: []node.UnitContainerSpec{
+					{Name: "app", Order: 10, Image: "img:1"},
+				},
+				Lifecycle: lifecycle.Spec{
+					RestartPolicy:  lifecycle.RestartNever,
+					BackoffBaseMs:  1000,
+					BackoffMaxMs:   2000,
+					CNICount:       2,
+					ContainerCount: 2,
+				},
+			},
+			wantErr: "lifecycle container count",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := node.NewRunner(node.RunnerConfig{
+				Unit:    tc.unit,
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("NewRunner err = %v, want containing %q", err, tc.wantErr)
+			}
+		})
+	}
+}
+
 func TestRunnerPartialFailureRollbacks(t *testing.T) {
+	appID := node.ContainerID("test-unit", "app")
+
 	cases := []struct {
 		name     string
 		faults   func() nodesim.Faults
@@ -97,7 +206,7 @@ func TestRunnerPartialFailureRollbacks(t *testing.T) {
 				"add_cni:test-unit:0",
 				"add_cni:test-unit:1",
 				"ensure_image:oci.local/app:v1",
-				"create_container:test-unit",
+				"create_container:" + appID,
 				"del_cni:test-unit:1",
 				"del_cni:test-unit:0",
 				"remove_netns:test-unit",
@@ -115,9 +224,9 @@ func TestRunnerPartialFailureRollbacks(t *testing.T) {
 				"add_cni:test-unit:0",
 				"add_cni:test-unit:1",
 				"ensure_image:oci.local/app:v1",
-				"create_container:test-unit",
-				"start_task:test-unit",
-				"delete_container:test-unit",
+				"create_container:" + appID,
+				"start_task:" + appID,
+				"delete_container:" + appID,
 				"del_cni:test-unit:1",
 				"del_cni:test-unit:0",
 				"remove_netns:test-unit",
@@ -139,7 +248,7 @@ func TestRunnerPartialFailureRollbacks(t *testing.T) {
 					t.Fatalf("NewRunner: %v", err)
 				}
 				st, runErr := r.Run(context.Background())
-				if runErr == nil || !st.Failed || st.Phase != lifecycle.PhaseStopped || !st.Resources.Empty() {
+				if runErr == nil || !st.Failed || st.Phase != lifecycle.PhaseStopped || !st.ResourcesEmpty() {
 					t.Fatalf("unexpected result: st=%+v err=%v", st, runErr)
 				}
 				if err := world.AssertClean(); err != nil {
@@ -271,12 +380,13 @@ func TestRunnerSIGTERMTimeoutEscalatesToSIGKILL(t *testing.T) {
 			t.Fatalf("got exit code %d, want 137 after SIGKILL escalation", st.LastExitCode)
 		}
 
+		appID := node.ContainerID("test-unit", "app")
 		var termMs, killMs int64 = -1, -1
 		for _, op := range world.Ops() {
-			if op.Op == "signal_task" && op.Detail == "test-unit:15" {
+			if op.Op == "signal_task" && op.Detail == appID+":15" {
 				termMs = op.TimeMs
 			}
-			if op.Op == "signal_task" && op.Detail == "test-unit:9" {
+			if op.Op == "signal_task" && op.Detail == appID+":9" {
 				killMs = op.TimeMs
 			}
 		}
@@ -292,7 +402,6 @@ func TestRunnerSIGTERMTimeoutEscalatesToSIGKILL(t *testing.T) {
 func TestRunnerBackoffResetAfterHealthyRunAndVanishedNetnsCleanup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		f := nodesim.DefaultFaults()
-		f.VanishNetnsAfterStart = true
 		f.TaskBehavior = func(attempt int, _ node.ContainerSpec) nodesim.TaskScript {
 			switch attempt {
 			case 0:
@@ -308,8 +417,6 @@ func TestRunnerBackoffResetAfterHealthyRunAndVanishedNetnsCleanup(t *testing.T) 
 				return nodesim.TaskScript{RunDuration: 0}
 			}
 		}
-		// Keep netns intact during restarts; only test vanished netns on final shutdown in separate subtest.
-		f.VanishNetnsAfterStart = false
 		world := nodesim.NewWorld(node.RealClock(), 2, f)
 		r, err := node.NewRunner(node.RunnerConfig{
 			Unit:    testUnit(lifecycle.RestartOnFailure),
@@ -331,7 +438,6 @@ func TestRunnerBackoffResetAfterHealthyRunAndVanishedNetnsCleanup(t *testing.T) 
 			t.Fatalf("unexpected state: %+v", st)
 		}
 
-		// Verify start timestamps reflect 1s -> 2s -> healthy reset -> 1s backoff intervals.
 		var starts []int64
 		for _, op := range world.Ops() {
 			if op.Op == "start_task" {
@@ -391,7 +497,7 @@ func TestRunnerBackoffResetAfterHealthyRunAndVanishedNetnsCleanup(t *testing.T) 
 			if !errors.Is(runErr, waitErr) {
 				t.Fatalf("Run err = %v, want wrapped %v", runErr, waitErr)
 			}
-			if st.Phase != lifecycle.PhaseStopped || !st.Resources.Empty() || st.LastExitCode != 255 {
+			if st.Phase != lifecycle.PhaseStopped || !st.ResourcesEmpty() || st.LastExitCode != 255 {
 				t.Fatalf("unexpected state after wait error: %+v", st)
 			}
 			if err := world.AssertClean(); err != nil {
@@ -421,6 +527,449 @@ func TestRunnerBackoffResetAfterHealthyRunAndVanishedNetnsCleanup(t *testing.T) 
 			}
 			if _, err := r.Run(context.Background()); !errors.Is(err, node.ErrAlreadyRun) {
 				t.Fatalf("second Run err = %v, want ErrAlreadyRun", err)
+			}
+		})
+	})
+}
+
+func TestRunnerMultiContainerCoordination(t *testing.T) {
+	t.Run("peer_clean_exit_keeps_running_then_all_clean_completes_in_reverse_order", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, spec node.ContainerSpec) nodesim.TaskScript {
+				if spec.Name == "first" {
+					return nodesim.TaskScript{RunDuration: 50 * time.Millisecond, ExitCode: 0}
+				}
+				return nodesim.TaskScript{RunDuration: 150 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			unit := multiContainerUnit("peer-ok", lifecycle.RestartNever, "first", "second")
+
+			sawRunningWithFirstExited := false
+			r, err := node.NewRunner(node.RunnerConfig{
+				Unit:    unit,
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+				OnTransition: func(st lifecycle.State) {
+					if st.Phase == lifecycle.PhaseRunning &&
+						st.Containers[0].HasExited && !st.Containers[0].TaskRunning &&
+						st.Containers[1].TaskRunning && !st.HasExited {
+						sawRunningWithFirstExited = true
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			st, runErr := r.Run(context.Background())
+			if runErr != nil {
+				t.Fatalf("Run failed: %v", runErr)
+			}
+			if !sawRunningWithFirstExited {
+				t.Fatal("expected unit to remain PhaseRunning with HasExited=false after first peer exited 0")
+			}
+			if !st.HasExited || st.LastExitCode != 0 || st.Failed || !st.AllCleanExited() {
+				t.Fatalf("unexpected final state: %+v", st)
+			}
+			if !st.Containers[0].HasExited || st.Containers[0].LastExitCode != 0 ||
+				!st.Containers[1].HasExited || st.Containers[1].LastExitCode != 0 {
+				t.Fatalf("unexpected per-container exit states: %+v", st.Containers)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+
+			c0 := node.ContainerID("peer-ok", "first")
+			c1 := node.ContainerID("peer-ok", "second")
+			var firstExitMs, secondExitMs int64 = -1, -1
+			for _, op := range world.Ops() {
+				if op.Op == "task_exited" && op.Detail == c0+":0" {
+					firstExitMs = op.TimeMs
+				}
+				if op.Op == "task_exited" && op.Detail == c1+":0" {
+					secondExitMs = op.TimeMs
+				}
+			}
+			if firstExitMs != 50 || secondExitMs != 150 {
+				t.Fatalf("unexpected exit times: first=%dms second=%dms, want 50ms and 150ms", firstExitMs, secondExitMs)
+			}
+			wantOps := []string{
+				"create_netns:/sim/netns/peer-ok",
+				"add_cni:peer-ok:0",
+				"add_cni:peer-ok:1",
+				"ensure_image:oci.local/first:v1",
+				"ensure_image:oci.local/second:v1",
+				"create_container:" + c0,
+				"create_container:" + c1,
+				"start_task:" + c0 + "#0",
+				"start_task:" + c1 + "#0",
+				"task_exited:" + c0 + ":0",
+				"task_exited:" + c1 + ":0",
+				"delete_task:" + c1,
+				"delete_task:" + c0,
+				"delete_container:" + c1,
+				"delete_container:" + c0,
+				"del_cni:peer-ok:1",
+				"del_cni:peer-ok:0",
+				"remove_netns:peer-ok",
+			}
+			if got := opSequence(world.Ops()); !reflect.DeepEqual(got, wantOps) {
+				t.Fatalf("ops =\n%v\nwant\n%v", got, wantOps)
+			}
+		})
+	})
+
+	t.Run("peer_failure_after_clean_exit_under_onFailure_restarts_all_peers", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(attempt int, spec node.ContainerSpec) nodesim.TaskScript {
+				if attempt == 0 {
+					if spec.Name == "first" {
+						return nodesim.TaskScript{RunDuration: 40 * time.Millisecond, ExitCode: 0}
+					}
+					return nodesim.TaskScript{RunDuration: 90 * time.Millisecond, ExitCode: 2}
+				}
+				if spec.Name == "first" {
+					return nodesim.TaskScript{RunDuration: 40 * time.Millisecond, ExitCode: 0}
+				}
+				return nodesim.TaskScript{RunDuration: 80 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			unit := multiContainerUnit("peer-restart", lifecycle.RestartOnFailure, "first", "second")
+			r, err := node.NewRunner(node.RunnerConfig{
+				Unit:    unit,
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			st, runErr := r.Run(context.Background())
+			if runErr != nil {
+				t.Fatalf("Run failed: %v", runErr)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+			if st.RestartCount != 1 || !st.HasExited || st.LastExitCode != 0 || !st.AllCleanExited() {
+				t.Fatalf("unexpected final state: %+v", st)
+			}
+			c0 := node.ContainerID("peer-restart", "first")
+			c1 := node.ContainerID("peer-restart", "second")
+			wantRestartSubseq := []string{
+				"delete_task:" + c1,
+				"delete_task:" + c0,
+				"delete_container:" + c1,
+				"delete_container:" + c0,
+				"create_container:" + c0,
+				"create_container:" + c1,
+				"start_task:" + c0 + "#1",
+				"start_task:" + c1 + "#1",
+			}
+			got := opSequence(world.Ops())
+			idx := 0
+			for _, op := range got {
+				if idx < len(wantRestartSubseq) && op == wantRestartSubseq[idx] {
+					idx++
+				}
+			}
+			if idx != len(wantRestartSubseq) {
+				t.Fatalf("ops did not contain reverse teardown and forward restart of both peers:\ngot=%v\nwant subseq=%v", got, wantRestartSubseq)
+			}
+		})
+	})
+
+	t.Run("peer_failure_while_other_running_under_onFailure_restarts_both", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(attempt int, spec node.ContainerSpec) nodesim.TaskScript {
+				if attempt == 0 {
+					if spec.Name == "first" {
+						return nodesim.TaskScript{RunDuration: 0}
+					}
+					return nodesim.TaskScript{RunDuration: 50 * time.Millisecond, ExitCode: 3}
+				}
+				if spec.Name == "first" {
+					return nodesim.TaskScript{RunDuration: 30 * time.Millisecond, ExitCode: 0}
+				}
+				return nodesim.TaskScript{RunDuration: 60 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			unit := multiContainerUnit("peer-live-fail", lifecycle.RestartOnFailure, "first", "second")
+			r, err := node.NewRunner(node.RunnerConfig{
+				Unit:    unit,
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			st, runErr := r.Run(context.Background())
+			if runErr != nil {
+				t.Fatalf("Run failed: %v", runErr)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+			if st.RestartCount != 1 || !st.HasExited || st.LastExitCode != 0 || !st.AllCleanExited() {
+				t.Fatalf("unexpected final state: %+v", st)
+			}
+			c0 := node.ContainerID("peer-live-fail", "first")
+			c1 := node.ContainerID("peer-live-fail", "second")
+			wantSubseq := []string{
+				"task_exited:" + c1 + ":3",
+				"signal_task:" + c0 + ":15",
+				"task_exited:" + c0 + ":143",
+				"delete_task:" + c1,
+				"delete_task:" + c0,
+				"delete_container:" + c1,
+				"delete_container:" + c0,
+				"create_container:" + c0,
+				"create_container:" + c1,
+				"start_task:" + c0 + "#1",
+				"start_task:" + c1 + "#1",
+			}
+			got := opSequence(world.Ops())
+			idx := 0
+			for _, op := range got {
+				if idx < len(wantSubseq) && op == wantSubseq[idx] {
+					idx++
+				}
+			}
+			if idx != len(wantSubseq) {
+				t.Fatalf("ops missing expected live-peer stop and restart sequence:\ngot=%v\nwant subseq=%v", got, wantSubseq)
+			}
+		})
+	})
+
+	t.Run("per_container_exit_codes_and_unit_summary_observable", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, spec node.ContainerSpec) nodesim.TaskScript {
+				switch spec.Name {
+				case "first":
+					return nodesim.TaskScript{RunDuration: 20 * time.Millisecond, ExitCode: 0}
+				case "second":
+					return nodesim.TaskScript{RunDuration: 60 * time.Millisecond, ExitCode: 7}
+				default:
+					return nodesim.TaskScript{RunDuration: 0}
+				}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			unit := multiContainerUnit("obs-codes", lifecycle.RestartNever, "first", "second", "third")
+			r, err := node.NewRunner(node.RunnerConfig{
+				Unit:    unit,
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			st, runErr := r.Run(context.Background())
+			if runErr != nil {
+				t.Fatalf("Run failed: %v", runErr)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+			if st.Phase != lifecycle.PhaseStopped || !st.HasExited || st.LastExitCode != 7 || st.RestartCount != 0 {
+				t.Fatalf("unexpected unit summary: %+v", st)
+			}
+			wantCodes := []uint32{0, 7, 143}
+			if len(st.Containers) != len(wantCodes) {
+				t.Fatalf("containers len = %d, want %d", len(st.Containers), len(wantCodes))
+			}
+			for i, wantCode := range wantCodes {
+				if !st.Containers[i].HasExited || st.Containers[i].LastExitCode != wantCode {
+					t.Fatalf("container[%d] = {HasExited:%v LastExitCode:%d}, want {true %d}",
+						i, st.Containers[i].HasExited, st.Containers[i].LastExitCode, wantCode)
+				}
+			}
+		})
+	})
+
+	t.Run("simultaneous_exits_at_same_instant_both_consumed", func(t *testing.T) {
+		t.Run("both_clean_zero", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := nodesim.DefaultFaults()
+				f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+					return nodesim.TaskScript{RunDuration: 50 * time.Millisecond, ExitCode: 0}
+				}
+				world := nodesim.NewWorld(node.RealClock(), 2, f)
+				unit := multiContainerUnit("sim-ok", lifecycle.RestartNever, "first", "second")
+				r, err := node.NewRunner(node.RunnerConfig{
+					Unit:    unit,
+					Runtime: world,
+					Netns:   world,
+					CNI:     world,
+				})
+				if err != nil {
+					t.Fatalf("NewRunner: %v", err)
+				}
+				st, runErr := r.Run(context.Background())
+				if runErr != nil {
+					t.Fatalf("Run failed: %v", runErr)
+				}
+				if err := world.AssertClean(); err != nil {
+					t.Fatal(err)
+				}
+				if st.Phase != lifecycle.PhaseStopped || !st.AllCleanExited() || !st.HasExited || st.LastExitCode != 0 {
+					t.Fatalf("unexpected final state: %+v", st)
+				}
+			})
+		})
+
+		t.Run("clean_and_nonzero_same_instant", func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				f := nodesim.DefaultFaults()
+				f.TaskBehavior = func(_ int, spec node.ContainerSpec) nodesim.TaskScript {
+					if spec.Name == "first" {
+						return nodesim.TaskScript{RunDuration: 50 * time.Millisecond, ExitCode: 0}
+					}
+					return nodesim.TaskScript{RunDuration: 50 * time.Millisecond, ExitCode: 5}
+				}
+				world := nodesim.NewWorld(node.RealClock(), 2, f)
+				unit := multiContainerUnit("sim-fail", lifecycle.RestartNever, "first", "second")
+				r, err := node.NewRunner(node.RunnerConfig{
+					Unit:    unit,
+					Runtime: world,
+					Netns:   world,
+					CNI:     world,
+				})
+				if err != nil {
+					t.Fatalf("NewRunner: %v", err)
+				}
+				st, runErr := r.Run(context.Background())
+				if runErr != nil {
+					t.Fatalf("Run failed: %v", runErr)
+				}
+				if err := world.AssertClean(); err != nil {
+					t.Fatal(err)
+				}
+				if st.Phase != lifecycle.PhaseStopped || !st.HasExited || st.LastExitCode != 5 {
+					t.Fatalf("unexpected final state: %+v", st)
+				}
+				if !st.Containers[0].HasExited || st.Containers[0].LastExitCode != 0 ||
+					!st.Containers[1].HasExited || st.Containers[1].LastExitCode != 5 {
+					t.Fatalf("unexpected per-container exits: %+v", st.Containers)
+				}
+			})
+		})
+	})
+
+	t.Run("start_task_failure_at_second_peer_rolls_back_first_peer_in_reverse", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := nodesim.DefaultFaults()
+			f.FailStartTaskIndex = 1
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			unit := multiContainerUnit("rb-start", lifecycle.RestartAlways, "first", "second")
+			r, err := node.NewRunner(node.RunnerConfig{
+				Unit:    unit,
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			st, runErr := r.Run(context.Background())
+			if runErr == nil || !st.Failed || st.Phase != lifecycle.PhaseStopped || !st.ResourcesEmpty() {
+				t.Fatalf("unexpected result: st=%+v err=%v", st, runErr)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+			c0 := node.ContainerID("rb-start", "first")
+			c1 := node.ContainerID("rb-start", "second")
+			wantOps := []string{
+				"create_netns:/sim/netns/rb-start",
+				"add_cni:rb-start:0",
+				"add_cni:rb-start:1",
+				"ensure_image:oci.local/first:v1",
+				"ensure_image:oci.local/second:v1",
+				"create_container:" + c0,
+				"create_container:" + c1,
+				"start_task:" + c0 + "#0",
+				"start_task:" + c1,
+				"signal_task:" + c0 + ":15",
+				"task_exited:" + c0 + ":143",
+				"delete_task:" + c0,
+				"delete_container:" + c1,
+				"delete_container:" + c0,
+				"del_cni:rb-start:1",
+				"del_cni:rb-start:0",
+				"remove_netns:rb-start",
+			}
+			if got := opSequence(world.Ops()); !reflect.DeepEqual(got, wantOps) {
+				t.Fatalf("ops =\n%v\nwant\n%v", got, wantOps)
+			}
+		})
+	})
+
+	t.Run("stop_during_restart_starting_projects_stopped_not_previous_cycle_exit_code", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(attempt int, spec node.ContainerSpec) nodesim.TaskScript {
+				if attempt == 0 && spec.Name == "b" {
+					return nodesim.TaskScript{RunDuration: 50 * time.Millisecond, ExitCode: 7}
+				}
+				return nodesim.TaskScript{RunDuration: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			unit := multiContainerUnit("restart-stop", lifecycle.RestartOnFailure, "a", "b")
+
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			canceledInRestartStarting := false
+
+			r, err := node.NewRunner(node.RunnerConfig{
+				Unit:    unit,
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+				OnTransition: func(st lifecycle.State) {
+					if !canceledInRestartStarting &&
+						st.RestartCount == 1 &&
+						st.Phase == lifecycle.PhaseStarting &&
+						st.Containers[0].ContainerCreated &&
+						!st.Containers[0].TaskCreated {
+						canceledInRestartStarting = true
+						cancel()
+					}
+				},
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			st, runErr := r.Run(ctx)
+			if runErr != nil {
+				t.Fatalf("Run failed: %v", runErr)
+			}
+			if !canceledInRestartStarting {
+				t.Fatal("test did not trigger cancel during restart starting phase")
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+			if st.Phase != lifecycle.PhaseStopped || st.Failed || st.HasExited || st.LastExitCode != 0 || st.RestartCount != 1 {
+				t.Fatalf("unexpected final state: %+v", st)
+			}
+			if got := work.ProjectLifecyclePhase(st); got != work.PhaseStopped {
+				t.Fatalf("ProjectLifecyclePhase = %q, want %q", got, work.PhaseStopped)
+			}
+			statuses := work.ProjectContainerStatuses(st, []string{"a", "b"})
+			for _, name := range []string{"a", "b"} {
+				cs, ok := statuses[name]
+				if !ok || cs.State != work.ContainerStatePending || cs.LastExitCode != nil {
+					t.Fatalf("container %s status = %+v, want pending with nil LastExitCode", name, cs)
+				}
 			}
 		})
 	})

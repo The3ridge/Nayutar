@@ -1,21 +1,14 @@
 @lkal "0.1"
 
-lkal-schema = "0.2"
-id = "nayutar:sys/node/0.1"
-version = "0.1.0"
+lkal-schema = "0.3"
+id = "nayutar:sys/node/0.2"
+version = "0.2.0"
 doc = "Schema for node liveness records under /sys/nodes/<node>."
 
 root {
   field "evictable" {
     type = .bool
     required = true
-  }
-  field "rack" {
-    type = .string
-    required = true
-    min-length = 1
-    max-length = 63
-    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
   }
   field "since" {
     type = .int
@@ -27,5 +20,17 @@ root {
     type = .enum
     required = true
     values = [.pending, .ready, .notready]
+  }
+  field "topology" {
+    type = .list
+    required = true
+    min-items = 1
+    max-items = 16
+    items {
+      type = .string
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
   }
 }

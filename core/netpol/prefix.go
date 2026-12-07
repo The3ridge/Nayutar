@@ -1,5 +1,5 @@
 // Package netpol implements default-deny network policy validation, evaluation,
-// nftables AST compilation and rendering, LKAL v0.2 schemas, and atomic nft enforcement.
+// nftables AST compilation and rendering, LKAL v0.3 schemas, and atomic nft enforcement.
 package netpol
 
 import (
