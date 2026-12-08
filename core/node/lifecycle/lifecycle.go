@@ -11,6 +11,15 @@ import (
 // MaxContainers is the maximum number of peer containers in one unit.
 const MaxContainers = 32
 
+const (
+	// DefaultDeleteTaskMaxRetries is the default retry cap after an initial DeleteTask failure (5 total attempts).
+	DefaultDeleteTaskMaxRetries = 4
+	// DefaultDeleteTaskBackoffBaseMs is the default initial backoff delay in milliseconds before retrying DeleteTask.
+	DefaultDeleteTaskBackoffBaseMs = 100
+	// DefaultDeleteTaskBackoffMaxMs is the default maximum backoff delay in milliseconds between DeleteTask retries.
+	DefaultDeleteTaskBackoffMaxMs = 1600
+)
+
 // RestartPolicy controls whether a unit restarts after a task exits.
 type RestartPolicy uint8
 
@@ -46,14 +55,40 @@ func ShouldRestart(policy RestartPolicy, exitCode uint32) bool {
 }
 
 // Spec holds immutable lifecycle parameters for one container unit in integer milliseconds.
+// Zero values for DeleteTaskMaxRetries, DeleteTaskBackoffBaseMs, and DeleteTaskBackoffMaxMs
+// use DefaultDeleteTaskMaxRetries, DefaultDeleteTaskBackoffBaseMs, and DefaultDeleteTaskBackoffMaxMs.
 type Spec struct {
-	RestartPolicy  RestartPolicy
-	StopGraceMs    int64
-	BackoffBaseMs  int64
-	BackoffMaxMs   int64
-	BackoffResetMs int64
-	CNICount       int
-	ContainerCount int
+	RestartPolicy           RestartPolicy
+	StopGraceMs             int64
+	BackoffBaseMs           int64
+	BackoffMaxMs            int64
+	BackoffResetMs          int64
+	CNICount                int
+	ContainerCount          int
+	DeleteTaskMaxRetries    int
+	DeleteTaskBackoffBaseMs int64
+	DeleteTaskBackoffMaxMs  int64
+}
+
+func (s Spec) effectiveDeleteTaskMaxRetries() int {
+	if s.DeleteTaskMaxRetries == 0 {
+		return DefaultDeleteTaskMaxRetries
+	}
+	return s.DeleteTaskMaxRetries
+}
+
+func (s Spec) effectiveDeleteTaskBackoffBaseMs() int64 {
+	if s.DeleteTaskBackoffBaseMs == 0 {
+		return DefaultDeleteTaskBackoffBaseMs
+	}
+	return s.DeleteTaskBackoffBaseMs
+}
+
+func (s Spec) effectiveDeleteTaskBackoffMaxMs() int64 {
+	if s.DeleteTaskBackoffMaxMs == 0 {
+		return DefaultDeleteTaskBackoffMaxMs
+	}
+	return s.DeleteTaskBackoffMaxMs
 }
 
 // Validate checks that s has valid non-negative integer millisecond bounds, container count, and restart policy.
@@ -80,6 +115,18 @@ func (s Spec) Validate() error {
 	}
 	if s.ContainerCount < 1 || s.ContainerCount > MaxContainers {
 		return fmt.Errorf("lifecycle: container count must be in 1..%d", MaxContainers)
+	}
+	if s.DeleteTaskMaxRetries < 0 {
+		return errors.New("lifecycle: delete task max retries must be >= 0")
+	}
+	if s.DeleteTaskBackoffBaseMs < 0 {
+		return errors.New("lifecycle: delete task backoff base ms must be >= 0")
+	}
+	if s.DeleteTaskBackoffMaxMs < 0 {
+		return errors.New("lifecycle: delete task backoff max ms must be >= 0")
+	}
+	if s.effectiveDeleteTaskBackoffMaxMs() < s.effectiveDeleteTaskBackoffBaseMs() {
+		return errors.New("lifecycle: delete task backoff max ms must be >= delete task backoff base ms")
 	}
 	return nil
 }
@@ -113,6 +160,7 @@ const (
 	PhaseRollingBack
 	PhaseStopping
 	PhaseStopped
+	PhaseTeardownFailed
 )
 
 func (p Phase) String() string {
@@ -131,6 +179,8 @@ func (p Phase) String() string {
 		return "stopping"
 	case PhaseStopped:
 		return "stopped"
+	case PhaseTeardownFailed:
+		return "teardown_failed"
 	default:
 		return fmt.Sprintf("Phase(%d)", p)
 	}
@@ -138,15 +188,17 @@ func (p Phase) String() string {
 
 // ContainerSlot tracks the per-container resources and exit status for one peer container.
 type ContainerSlot struct {
-	ImageReady       bool
-	ContainerCreated bool
-	TaskCreated      bool
-	TaskRunning      bool
-	StopSent         bool
-	KillSent         bool
-	HasExited        bool
-	LastExitCode     uint32
-	StopSentAtMs     int64
+	ImageReady          bool
+	ContainerCreated    bool
+	TaskCreated         bool
+	TaskRunning         bool
+	StopSent            bool
+	KillSent            bool
+	HasExited           bool
+	LastExitCode        uint32
+	StopSentAtMs        int64
+	TaskDeleteAttempts  int
+	TaskDeleteRetryAtMs int64
 }
 
 // ResourcesEmpty reports whether no external resources are currently held by this slot.
@@ -273,6 +325,9 @@ func WellFormed(spec Spec, st State) bool {
 		return st.DesiredRunning && allImagesReady(st)
 	case PhaseStopping, PhaseRollingBack:
 		return !st.DesiredRunning && st.NetnsCreated
+	case PhaseTeardownFailed:
+		return !st.DesiredRunning && st.Failed && st.NetnsCreated &&
+			!anyTaskRunning(st) && anyTaskCreated(st)
 	default:
 		return false
 	}
@@ -341,7 +396,7 @@ type Action struct {
 // NextStep returns the next external action required for st at monotonic timestamp nowMs.
 func NextStep(spec Spec, st State, nowMs int64) Action {
 	switch st.Phase {
-	case PhaseInit, PhaseStopped:
+	case PhaseInit, PhaseStopped, PhaseTeardownFailed:
 		return Action{Kind: ActionNone}
 	case PhaseRunning:
 		return Action{Kind: ActionWait}
@@ -373,7 +428,7 @@ func NextStep(spec Spec, st State, nowMs int64) Action {
 			return stopTaskAction(spec, st.Containers[idx], idx, nowMs)
 		}
 		if idx, ok := highestCreatedTask(st); ok {
-			return Action{Kind: ActionDeleteTask, ContainerIndex: idx}
+			return deleteTaskAction(st.Containers[idx], idx, nowMs)
 		}
 		if idx, ok := highestCreatedContainer(st); ok {
 			return Action{Kind: ActionDeleteContainer, ContainerIndex: idx}
@@ -390,7 +445,7 @@ func NextStep(spec Spec, st State, nowMs int64) Action {
 			return stopTaskAction(spec, st.Containers[idx], idx, nowMs)
 		}
 		if idx, ok := highestCreatedTask(st); ok {
-			return Action{Kind: ActionDeleteTask, ContainerIndex: idx}
+			return deleteTaskAction(st.Containers[idx], idx, nowMs)
 		}
 		if idx, ok := highestCreatedContainer(st); ok {
 			return Action{Kind: ActionDeleteContainer, ContainerIndex: idx}
@@ -418,6 +473,13 @@ func stopTaskAction(spec Spec, slot ContainerSlot, idx int, nowMs int64) Action 
 		return Action{Kind: ActionWait, WaitUntilMs: slot.StopSentAtMs + spec.StopGraceMs}
 	}
 	return Action{Kind: ActionWait}
+}
+
+func deleteTaskAction(slot ContainerSlot, idx int, nowMs int64) Action {
+	if slot.TaskDeleteAttempts > 0 && nowMs < slot.TaskDeleteRetryAtMs {
+		return Action{Kind: ActionWait, WaitUntilMs: slot.TaskDeleteRetryAtMs}
+	}
+	return Action{Kind: ActionDeleteTask, ContainerIndex: idx}
 }
 
 func graceElapsed(nowMs, sentAtMs, graceMs int64) bool {
@@ -502,11 +564,12 @@ type Event struct {
 	ContainerIndex int
 	ExitCode       uint32
 	OK             bool
+	TaskCreated    bool
 }
 
 // ApplyEvent advances st deterministically for ev under spec. Invalid or stale events are no-ops.
 func ApplyEvent(spec Spec, st State, ev Event) State {
-	if st.Phase == PhaseStopped {
+	if isTerminalPhase(st.Phase) {
 		return st
 	}
 	switch ev.Kind {
@@ -664,6 +727,11 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 		if !canStartTask(st, ev.ContainerIndex) {
 			return st
 		}
+		if ev.TaskCreated {
+			slots := slices.Clone(st.Containers)
+			slots[ev.ContainerIndex].TaskCreated = true
+			st.Containers = slots
+		}
 		st.Failed = true
 		st.DesiredRunning = false
 		st.Phase = PhaseRollingBack
@@ -784,13 +852,29 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 			return st
 		}
 		slots := slices.Clone(st.Containers)
-		slots[idx].TaskCreated = false
-		slots[idx].StopSent = false
-		slots[idx].KillSent = false
-		st.Containers = slots
-		if !ev.OK {
-			st.CleanupErrors++
+		if ev.OK {
+			slots[idx].TaskCreated = false
+			slots[idx].StopSent = false
+			slots[idx].KillSent = false
+			slots[idx].TaskDeleteAttempts = 0
+			slots[idx].TaskDeleteRetryAtMs = 0
+			st.Containers = slots
+			return st
 		}
+		attempts := slots[idx].TaskDeleteAttempts + 1
+		slots[idx].TaskDeleteAttempts = attempts
+		st.CleanupErrors++
+		if attempts <= spec.effectiveDeleteTaskMaxRetries() {
+			delay := BackoffMs(spec.effectiveDeleteTaskBackoffBaseMs(), spec.effectiveDeleteTaskBackoffMaxMs(), attempts-1)
+			slots[idx].TaskDeleteRetryAtMs = ev.NowMs + delay
+			st.Containers = slots
+			return st
+		}
+		slots[idx].TaskDeleteRetryAtMs = 0
+		st.Containers = slots
+		st.Failed = true
+		st.DesiredRunning = false
+		st.Phase = PhaseTeardownFailed
 		return st
 
 	case EvContainerDeleted:
@@ -842,6 +926,10 @@ func ApplyEvent(spec Spec, st State, ev Event) State {
 	default:
 		return st
 	}
+}
+
+func isTerminalPhase(p Phase) bool {
+	return p == PhaseStopped || p == PhaseTeardownFailed
 }
 
 func isTeardownPhase(p Phase) bool {

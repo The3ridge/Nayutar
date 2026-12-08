@@ -22,13 +22,14 @@ var (
 
 // KindSchema is a compiled LKAL schema for one resource kind, holding its
 // optional creation-time meta validation schema, spec completion/validation schema,
-// status validation schema, and derived reference rules.
+// status validation schema, derived reference rules, and optional semantic spec validator.
 type KindSchema struct {
-	raw          *schema.Schema
-	metaSchema   *schema.Schema
-	specSchema   *schema.Schema
-	statusSchema *schema.Schema
-	refRules     []refs.Rule
+	raw           *schema.Schema
+	metaSchema    *schema.Schema
+	specSchema    *schema.Schema
+	statusSchema  *schema.Schema
+	refRules      []refs.Rule
+	specValidator SpecValidator
 }
 
 // Schemas maps qualified kinds ("<kind>" for core, "<kind>.<group>" otherwise) to their KindSchema.
@@ -55,6 +56,38 @@ func (k *KindSchema) RefRules() []refs.Rule {
 		}
 	}
 	return out
+}
+
+// WithSpecValidator returns a copy of k with fn bound as its semantic spec validator
+// without mutating k. It fails if k or k.specSchema is nil, fn is nil, or k already
+// has a bound validator.
+func (k *KindSchema) WithSpecValidator(fn SpecValidator) (*KindSchema, error) {
+	if k == nil {
+		return nil, errors.New("resource: nil KindSchema")
+	}
+	if k.specSchema == nil {
+		return nil, errors.New("resource: KindSchema has nil spec schema")
+	}
+	if fn == nil {
+		return nil, errors.New("resource: nil SpecValidator")
+	}
+	if k.specValidator != nil {
+		return nil, errors.New("resource: KindSchema already has a SpecValidator")
+	}
+	out := *k
+	out.specValidator = fn
+	return &out, nil
+}
+
+// UnsafeWithoutSpecValidatorForTest returns a copy of k with its semantic spec validator
+// cleared without mutating k. Non-test references are forbidden by boundary tests.
+func (k *KindSchema) UnsafeWithoutSpecValidatorForTest() *KindSchema {
+	if k == nil {
+		return nil
+	}
+	out := *k
+	out.specValidator = nil
+	return &out
 }
 
 // CompileKindSchema parses and compiles an LKAL resource kind schema document.
@@ -266,6 +299,22 @@ func (k *KindSchema) validateSpec(doc lkal.Record) error {
 	}
 	if err := k.specSchema.ValidateValue(wrapper); err != nil {
 		return toMalformedEnvelopeErr(err)
+	}
+	return nil
+}
+
+func (k *KindSchema) validateSpecSemantics(doc lkal.Record) error {
+	if k == nil || k.specValidator == nil {
+		return nil
+	}
+	var specRec lkal.Record
+	if specVal, ok := findValue(doc, "spec"); ok {
+		if rec, ok := specVal.(lkal.Record); ok {
+			specRec = rec
+		}
+	}
+	if err := k.specValidator(specRec); err != nil {
+		return mapSpecValidatorErr(err)
 	}
 	return nil
 }

@@ -329,7 +329,7 @@ func TestWorkloadRanksAndProjection(t *testing.T) {
 		t.Fatalf("WorkloadSpecRank(colliding foreign) = %d, want 2", r)
 	}
 
-	// Owned unit with retired field (+4) + missing web-1 (+2) + surplus web-2 (+2) = 8.
+	// Owned unit with 1 retired leaf (+2) + missing web-1 (+2) + surplus web-2 (+2) = 6.
 	mixed := []controller.UnitItem{
 		{
 			Name:     "web-0",
@@ -347,11 +347,11 @@ func TestWorkloadRanksAndProjection(t *testing.T) {
 			Spec:     work.UnitSpec{Owner: ownerWeb, Containers: singleContainer("app:v1")},
 		},
 	}
-	if r := controller.WorkloadSpecRank(desired, mixed); r != 8 {
-		t.Fatalf("WorkloadSpecRank(mixed) = %d, want 8", r)
+	if r := controller.WorkloadSpecRank(desired, mixed); r != 6 {
+		t.Fatalf("WorkloadSpecRank(mixed) = %d, want 6", r)
 	}
 
-	// Retired container key also contributes +4 (bad + retired).
+	// Retired container key contributes 2 extra leaves (order, image) -> 2 * 2 = 4.
 	retiredContainer := []controller.UnitItem{
 		{
 			Name:     "web-0",

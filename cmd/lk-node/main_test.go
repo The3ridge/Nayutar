@@ -4,16 +4,23 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"net/http"
 	"path"
+	"reflect"
 	"strings"
 	"testing"
 	"testing/synctest"
 	"time"
 
+	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/node/nodesim"
+	"github.com/Kaikei-e/Nayutar/core/resource/patch"
 	"github.com/Kaikei-e/Nayutar/core/sim"
+	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
+	"github.com/Kaikei-e/Nayutar/core/wire"
+	"github.com/Kaikei-e/Nayutar/core/work"
 )
 
 func writeMemFile(t *testing.T, disk *sim.MemDisk, filePath, body string) {
@@ -923,4 +930,797 @@ func (r *cancelOnSecondCreateRuntime) CreateContainer(ctx context.Context, spec 
 		}
 	}
 	return nil
+}
+
+type fakeReconcilingRuntime struct {
+	node.Runtime
+	reconcileErr  error
+	called        bool
+	gotUnitID     string
+	gotIDs        []string
+	opsBeforeCall int
+	world         *nodesim.World
+}
+
+func (f *fakeReconcilingRuntime) ReconcileUnit(_ context.Context, unitID string, containerIDs []string) error {
+	f.called = true
+	f.gotUnitID = unitID
+	f.gotIDs = append([]string(nil), containerIDs...)
+	f.opsBeforeCall = len(f.world.Ops())
+	return f.reconcileErr
+}
+
+func TestRunMainReconcileUnitAndTeardownFailed(t *testing.T) {
+	const unitCfg = `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
+unit {
+  id = "rec-unit"
+  restart = .never
+  containers "second" {
+    order = 20
+    image = "oci.local/second:v1"
+  }
+  containers "first" {
+    order = 10
+    image = "oci.local/first:v1"
+  }
+}
+`
+
+	t.Run("reconcile_unit_runs_before_runner_with_ordered_container_ids", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/rec.lkal", unitCfg)
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 10 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			recRT := &fakeReconcilingRuntime{Runtime: world, world: world}
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return recRT, world, world, nil, nil
+				},
+				clock: node.RealClock(),
+				disk:  disk,
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := runMain(context.Background(), []string{"-config", "/sim/rec.lkal"}, &stdout, &stderr, deps)
+			if code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr=%s)", code, stderr.String())
+			}
+			if !recRT.called || recRT.opsBeforeCall != 0 {
+				t.Fatalf("ReconcileUnit called=%v opsBeforeCall=%d, want true and 0", recRT.called, recRT.opsBeforeCall)
+			}
+			wantIDs := []string{
+				node.ContainerID("rec-unit", "first"),
+				node.ContainerID("rec-unit", "second"),
+			}
+			if recRT.gotUnitID != "rec-unit" || !reflect.DeepEqual(recRT.gotIDs, wantIDs) {
+				t.Fatalf("ReconcileUnit(%q, %v), want (%q, %v)", recRT.gotUnitID, recRT.gotIDs, "rec-unit", wantIDs)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("reconcile_unit_failure_exits_1_closes_adapter_and_skips_runner", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/rec-fail.lkal", unitCfg)
+			world := nodesim.NewWorld(node.RealClock(), 2, nodesim.DefaultFaults())
+			recRT := &fakeReconcilingRuntime{
+				Runtime:      world,
+				world:        world,
+				reconcileErr: errors.New("stale shim wedged"),
+			}
+			closed := false
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return recRT, world, world, func() error { closed = true; return nil }, nil
+				},
+				clock: node.RealClock(),
+				disk:  disk,
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := runMain(context.Background(), []string{"-config", "/sim/rec-fail.lkal"}, &stdout, &stderr, deps)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1", code)
+			}
+			if !closed {
+				t.Fatal("expected adapter closeFn to run when ReconcileUnit fails")
+			}
+			if len(world.Ops()) != 0 {
+				t.Fatalf("Runner must not execute any operations on ReconcileUnit error, got %+v", world.Ops())
+			}
+			if !strings.Contains(stderr.String(), "stale shim wedged") {
+				t.Fatalf("stderr missing reconcile error: %s", stderr.String())
+			}
+		})
+	})
+
+	t.Run("permanent_delete_task_failure_exits_1_with_teardown_failed_phase", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/td-fail.lkal", `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
+unit {
+  id = "td-fail"
+  restart = .never
+  containers "main" {
+    order = 10
+    image = "oci.local/main:v1"
+  }
+}
+`)
+			f := nodesim.DefaultFaults()
+			f.FailDeleteTask = true
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 10 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return world, world, world, nil, nil
+				},
+				clock: node.RealClock(),
+				disk:  disk,
+			}
+
+			var stdout, stderr bytes.Buffer
+			code := runMain(context.Background(), []string{"-config", "/sim/td-fail.lkal"}, &stdout, &stderr, deps)
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stdout.String(), "unit=td-fail phase=teardown_failed ") {
+				t.Fatalf("stdout missing phase=teardown_failed: %q", stdout.String())
+			}
+			if err := world.AssertNoViolations(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+}
+
+func TestRunMainStatusWriter(t *testing.T) {
+	const testUID = "11111111-2222-4333-8444-555555555555"
+	const policyBody = `@lkal "0.1"
+tenants "alpha" {
+  cidrs = ["10.40.0.0/24"]
+}
+`
+	const tenantedCfg = `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.40.0.0/24", gateway = "10.40.0.1" } }
+unit {
+  id = "web-0"
+  tenant = "alpha"
+  restart = .never
+  containers "second" {
+    order = 20
+    image = "oci.local/second:v1"
+  }
+  containers "first" {
+    order = 10
+    image = "oci.local/first:v1"
+  }
+}
+netpol {
+  policyFile = "/sim/netpol.lkal"
+}
+`
+
+	t.Run("standalone_mode_never_builds_status_client", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/plain.lkal", `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
+unit {
+  id = "plain-0"
+  restart = .never
+  containers "app" { order = 10, image = "oci.local/app:v1" }
+}
+`)
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 5 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			statusClientBuilt := false
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return world, world, world, nil, nil
+				},
+				buildStatusClient: func(_ string) (unitStatusAPI, func(), error) {
+					statusClientBuilt = true
+					return nil, nil, errors.New("unexpected")
+				},
+				clock: node.RealClock(),
+				disk:  disk,
+			}
+			var stdout, stderr bytes.Buffer
+			if code := runMain(context.Background(), []string{"-config", "/sim/plain.lkal"}, &stdout, &stderr, deps); code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr=%s)", code, stderr.String())
+			}
+			if statusClientBuilt {
+				t.Fatal("standalone mode must not build a status client")
+			}
+		})
+	})
+
+	t.Run("partial_and_invalid_flags_fail_closed_with_code_2", func(t *testing.T) {
+		cases := []struct {
+			name    string
+			args    []string
+			wantErr string
+		}{
+			{
+				name:    "only_control_plane",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http://127.0.0.1:8080"},
+				wantErr: "incomplete status writer flags",
+			},
+			{
+				name:    "missing_unit_generation",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http://127.0.0.1:8080", "-node-name", "node-a", "-unit-uid", testUID, "-placement-epoch", "1"},
+				wantErr: "-unit-generation",
+			},
+			{
+				name:    "explicit_zero_epoch_counts_as_partial",
+				args:    []string{"-config", "/sim/u.lkal", "-placement-epoch", "0"},
+				wantErr: "incomplete status writer flags",
+			},
+			{
+				name:    "bad_scheme",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "ftp://127.0.0.1:8080", "-node-name", "node-a", "-unit-uid", testUID, "-placement-epoch", "1", "-unit-generation", "1"},
+				wantErr: "must be http or https",
+			},
+			{
+				name:    "empty_host",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http:///t/alpha", "-node-name", "node-a", "-unit-uid", testUID, "-placement-epoch", "1", "-unit-generation", "1"},
+				wantErr: "host is required",
+			},
+			{
+				name:    "embedded_userinfo",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http://user:pass@127.0.0.1:8080", "-node-name", "node-a", "-unit-uid", testUID, "-placement-epoch", "1", "-unit-generation", "1"},
+				wantErr: "userinfo",
+			},
+			{
+				name:    "query_rejected",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http://127.0.0.1:8080?x=1", "-node-name", "node-a", "-unit-uid", testUID, "-placement-epoch", "1", "-unit-generation", "1"},
+				wantErr: "query and fragment",
+			},
+			{
+				name:    "bare_trailing_query_rejected",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http://127.0.0.1:8080?", "-node-name", "node-a", "-unit-uid", testUID, "-placement-epoch", "1", "-unit-generation", "1"},
+				wantErr: "query and fragment",
+			},
+			{
+				name:    "bare_trailing_fragment_rejected",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http://127.0.0.1:8080#", "-node-name", "node-a", "-unit-uid", testUID, "-placement-epoch", "1", "-unit-generation", "1"},
+				wantErr: "query and fragment",
+			},
+			{
+				name:    "invalid_node_name",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http://127.0.0.1:8080", "-node-name", "Bad_Node", "-unit-uid", testUID, "-placement-epoch", "1", "-unit-generation", "1"},
+				wantErr: "invalid node name",
+			},
+			{
+				name:    "invalid_uid",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http://127.0.0.1:8080", "-node-name", "node-a", "-unit-uid", "bad", "-placement-epoch", "1", "-unit-generation", "1"},
+				wantErr: "invalid meta/uid",
+			},
+			{
+				name:    "zero_epoch",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http://127.0.0.1:8080", "-node-name", "node-a", "-unit-uid", testUID, "-placement-epoch", "0", "-unit-generation", "1"},
+				wantErr: "placement epoch",
+			},
+			{
+				name:    "zero_generation",
+				args:    []string{"-config", "/sim/u.lkal", "-control-plane", "http://127.0.0.1:8080", "-node-name", "node-a", "-unit-uid", testUID, "-placement-epoch", "1", "-unit-generation", "0"},
+				wantErr: "run spec generation",
+			},
+		}
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				cgroupChecked := false
+				deps := runtimeDeps{
+					checkCgroupV2: func() error { cgroupChecked = true; return nil },
+				}
+				var stdout, stderr bytes.Buffer
+				if code := runMain(context.Background(), tc.args, &stdout, &stderr, deps); code != 2 {
+					t.Fatalf("exit code = %d, want 2 (stderr=%q)", code, stderr.String())
+				}
+				if cgroupChecked {
+					t.Fatal("invalid flags must fail before checkCgroupV2")
+				}
+				if !strings.Contains(stderr.String(), tc.wantErr) {
+					t.Fatalf("stderr = %q, want substring %q", stderr.String(), tc.wantErr)
+				}
+			})
+		}
+	})
+
+	t.Run("untenanted_config_rejected_when_status_writer_enabled", func(t *testing.T) {
+		disk := sim.NewMemDisk()
+		writeMemFile(t, disk, "/sim/untenanted.lkal", `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
+unit {
+  id = "plain-0"
+  containers "app" { order = 10, image = "oci.local/app:v1" }
+}
+`)
+		adaptersCalled := false
+		deps := runtimeDeps{
+			checkCgroupV2: func() error { return nil },
+			signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+				return context.WithCancel(p)
+			},
+			buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+				adaptersCalled = true
+				return nil, nil, nil, nil, nil
+			},
+			clock: node.RealClock(),
+			rand:  sim.NewDetRand(1),
+			disk:  disk,
+		}
+		var stdout, stderr bytes.Buffer
+		args := []string{
+			"-config", "/sim/untenanted.lkal",
+			"-control-plane", "http://127.0.0.1:8080",
+			"-node-name", "node-a",
+			"-unit-uid", testUID,
+			"-placement-epoch", "1",
+			"-unit-generation", "1",
+		}
+		if code := runMain(context.Background(), args, &stdout, &stderr, deps); code != 1 {
+			t.Fatalf("exit code = %d, want 1", code)
+		}
+		if adaptersCalled || !strings.Contains(stderr.String(), "unit.tenant") {
+			t.Fatalf("adaptersCalled=%v stderr=%q", adaptersCalled, stderr.String())
+		}
+	})
+
+	t.Run("initial_fence_mismatch_fails_before_netpol_and_adapters", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := startWireTestEnv(t, "alpha")
+			_, fence := env.createPlacedUnit(t, "alpha", "web-0", "node-other", 1, map[string]work.ContainerSpec{
+				"first":  {Order: 10, Image: "oci.local/first:v1"},
+				"second": {Order: 20, Image: "oci.local/second:v1"},
+			}, true)
+
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/netpol.lkal", policyBody)
+			writeMemFile(t, disk, "/sim/web.lkal", tenantedCfg)
+			fakeNft := &netpol.FakeNftRunner{}
+			adaptersCalled := false
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildNetpol: func(_ node.NetpolConfig) (netpol.NftRunner, error) { return fakeNft, nil },
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					adaptersCalled = true
+					return nil, nil, nil, nil, nil
+				},
+				clock:  node.RealClock(),
+				rand:   sim.NewDetRand(2),
+				net:    env.net,
+				disk:   disk,
+				sysctl: sim.NewMemDisk(),
+			}
+			var stdout, stderr bytes.Buffer
+			args := []string{
+				"-config", "/sim/web.lkal",
+				"-control-plane", env.baseURL,
+				"-node-name", "node-a",
+				"-unit-uid", fence.UnitUID,
+				"-placement-epoch", "1",
+				"-unit-generation", "1",
+			}
+			if code := runMain(context.Background(), args, &stdout, &stderr, deps); code != 1 {
+				t.Fatalf("exit code = %d, want 1", code)
+			}
+			if fakeNft.CallCount() != 0 || adaptersCalled {
+				t.Fatalf("nftCalls=%d adaptersCalled=%v, want fail-closed before netpol/adapters", fakeNft.CallCount(), adaptersCalled)
+			}
+			if !strings.Contains(stderr.String(), "placement fence lost") {
+				t.Fatalf("stderr = %q, want placement fence lost", stderr.String())
+			}
+		})
+	})
+
+	t.Run("e2e_h2c_preserves_reconcile_unit_and_flushes_terminal_status", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := startWireTestEnv(t, "alpha")
+			created, fence := env.createPlacedUnit(t, "alpha", "web-0", "node-a", 1, map[string]work.ContainerSpec{
+				"first":  {Order: 10, Image: "oci.local/first:v1"},
+				"second": {Order: 20, Image: "oci.local/second:v1"},
+			}, true)
+			origScheduled := mustUnitStatus(t, created).Conditions[work.ConditionScheduled]
+
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/netpol.lkal", policyBody)
+			writeMemFile(t, disk, "/sim/web.lkal", tenantedCfg)
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 15 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			recRT := &fakeReconcilingRuntime{Runtime: world, world: world}
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildNetpol: func(_ node.NetpolConfig) (netpol.NftRunner, error) { return &netpol.FakeNftRunner{}, nil },
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return recRT, world, world, nil, nil
+				},
+				clock:  node.RealClock(),
+				rand:   sim.NewDetRand(3),
+				net:    env.net,
+				disk:   disk,
+				sysctl: sim.NewMemDisk(),
+			}
+			var stdout, stderr bytes.Buffer
+			args := []string{
+				"-config", "/sim/web.lkal",
+				"-control-plane", env.baseURL,
+				"-node-name", "node-a",
+				"-unit-uid", fence.UnitUID,
+				"-placement-epoch", "1",
+				"-unit-generation", "1",
+			}
+			if code := runMain(context.Background(), args, &stdout, &stderr, deps); code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr=%s)", code, stderr.String())
+			}
+			if !recRT.called || recRT.opsBeforeCall != 0 {
+				t.Fatalf("ReconcileUnit must still run before Runner: called=%v opsBefore=%d", recRT.called, recRT.opsBeforeCall)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+			doc, err := env.client.Get(context.Background(), "alpha", keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}, 0)
+			if err != nil {
+				t.Fatalf("Get final unit: %v", err)
+			}
+			st := mustUnitStatus(t, doc)
+			if st.Phase != work.PhaseSucceeded || st.AssignedNode != "node-a" || st.ObservedGeneration != 1 {
+				t.Fatalf("unexpected final status: %+v", st)
+			}
+			if st.Containers["first"].State != work.ContainerStateExited || st.Containers["second"].State != work.ContainerStateExited {
+				t.Fatalf("unexpected final containers: %+v", st.Containers)
+			}
+			if st.Conditions[work.ConditionScheduled] != origScheduled {
+				t.Fatalf("Scheduled condition modified: got %+v, want %+v", st.Conditions[work.ConditionScheduled], origScheduled)
+			}
+			if st.Conditions[work.ConditionReady].State != "false" || st.Conditions[work.ConditionReady].Reason != work.ReadyReasonSucceeded {
+				t.Fatalf("Ready condition = %+v", st.Conditions[work.ConditionReady])
+			}
+		})
+	})
+
+	t.Run("e2e_teardown_failed_reports_failed_phase_and_reason", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := startWireTestEnv(t, "alpha")
+			_, fence := env.createPlacedUnit(t, "alpha", "web-0", "node-a", 1, map[string]work.ContainerSpec{
+				"first":  {Order: 10, Image: "oci.local/first:v1"},
+				"second": {Order: 20, Image: "oci.local/second:v1"},
+			}, true)
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/netpol.lkal", policyBody)
+			writeMemFile(t, disk, "/sim/web.lkal", tenantedCfg)
+			f := nodesim.DefaultFaults()
+			f.FailDeleteTask = true
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 10 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildNetpol: func(_ node.NetpolConfig) (netpol.NftRunner, error) { return &netpol.FakeNftRunner{}, nil },
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return world, world, world, nil, nil
+				},
+				clock:  node.RealClock(),
+				rand:   sim.NewDetRand(4),
+				net:    env.net,
+				disk:   disk,
+				sysctl: sim.NewMemDisk(),
+			}
+			var stdout, stderr bytes.Buffer
+			args := []string{
+				"-config", "/sim/web.lkal",
+				"-control-plane", env.baseURL,
+				"-node-name", "node-a",
+				"-unit-uid", fence.UnitUID,
+				"-placement-epoch", "1",
+				"-unit-generation", "1",
+			}
+			if code := runMain(context.Background(), args, &stdout, &stderr, deps); code != 1 {
+				t.Fatalf("exit code = %d, want 1 (stderr=%s)", code, stderr.String())
+			}
+			doc, err := env.client.Get(context.Background(), "alpha", keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}, 0)
+			if err != nil {
+				t.Fatalf("Get final unit: %v", err)
+			}
+			st := mustUnitStatus(t, doc)
+			if st.Phase != work.PhaseFailed || st.Conditions[work.ConditionReady].Reason != work.ReadyReasonTeardownFailed {
+				t.Fatalf("got phase=%q ready=%+v, want failed / TeardownFailed", st.Phase, st.Conditions[work.ConditionReady])
+			}
+		})
+	})
+
+	t.Run("e2e_mid_run_hijack_triggers_teardown_and_exits_1", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := startWireTestEnv(t, "alpha")
+			created, fence := env.createPlacedUnit(t, "alpha", "srv-0", "node-a", 1, nil, true)
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/netpol.lkal", policyBody)
+			writeMemFile(t, disk, "/sim/srv.lkal", `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.40.0.0/24", gateway = "10.40.0.1" } }
+unit {
+  id = "srv-0"
+  tenant = "alpha"
+  restart = .always
+  stopGraceMs = 1000
+  containers "app" { order = 10, image = "oci.local/app:v1" }
+}
+netpol { policyFile = "/sim/netpol.lkal" }
+`)
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 0, TermDelay: 10 * time.Millisecond}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "srv-0"}
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildNetpol: func(_ node.NetpolConfig) (netpol.NftRunner, error) { return &netpol.FakeNftRunner{}, nil },
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					// Hijack placement right after VerifyInitialFence succeeded and before Runner starts.
+					if _, err := env.client.Patch(context.Background(), "alpha", obj, []patch.Op{
+						{Kind: patch.OpTest, Path: "meta/revision", Value: lkal.Int(mustMetaInt(t, created, "revision"))},
+						{Kind: patch.OpSet, Path: "spec/placement/node", Value: lkal.String("node-b")},
+						{Kind: patch.OpSet, Path: "spec/placement/epoch", Value: lkal.Int(2)},
+					}); err != nil {
+						return nil, nil, nil, nil, err
+					}
+					return world, world, world, nil, nil
+				},
+				clock:  node.RealClock(),
+				rand:   sim.NewDetRand(5),
+				net:    env.net,
+				disk:   disk,
+				sysctl: sim.NewMemDisk(),
+			}
+			var stdout, stderr bytes.Buffer
+			args := []string{
+				"-config", "/sim/srv.lkal",
+				"-control-plane", env.baseURL,
+				"-node-name", "node-a",
+				"-unit-uid", fence.UnitUID,
+				"-placement-epoch", "1",
+				"-unit-generation", "1",
+			}
+			if code := runMain(context.Background(), args, &stdout, &stderr, deps); code != 1 {
+				t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+			if !strings.Contains(stderr.String(), "placement fence lost") {
+				t.Fatalf("stderr = %q, want placement fence lost", stderr.String())
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	failClosedCases := []struct {
+		name    string
+		werr    *wire.Error
+		wantSub string
+	}{
+		{
+			name:    "e2e_403_forbidden_no_mid_run_teardown_but_exits_1",
+			werr:    &wire.Error{Kind: wire.KindForbidden, Status: http.StatusForbidden, Message: "forbidden"},
+			wantSub: "forbidden",
+		},
+		{
+			name:    "e2e_422_unprocessable_no_mid_run_teardown_but_exits_1",
+			werr:    &wire.Error{Kind: wire.KindUnprocessable, Status: http.StatusUnprocessableEntity, Message: "invalid status"},
+			wantSub: "invalid status",
+		},
+	}
+	for _, tc := range failClosedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := startWireTestEnv(t, "alpha")
+				_, fence := env.createPlacedUnit(t, "alpha", "web-0", "node-a", 1, map[string]work.ContainerSpec{
+					"first":  {Order: 10, Image: "oci.local/first:v1"},
+					"second": {Order: 20, Image: "oci.local/second:v1"},
+				}, true)
+				disk := sim.NewMemDisk()
+				writeMemFile(t, disk, "/sim/netpol.lkal", policyBody)
+				writeMemFile(t, disk, "/sim/web.lkal", tenantedCfg)
+
+				const runDur = 500 * time.Millisecond
+				f := nodesim.DefaultFaults()
+				f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+					return nodesim.TaskScript{RunDuration: runDur, ExitCode: 0}
+				}
+				world := nodesim.NewWorld(node.RealClock(), 2, f)
+				spy := &interceptStatusClient{inner: env.client}
+				spy.onPatch = func(_ context.Context, _ int, _ string, _ keyspace.Object, _ []patch.Op) (lkal.Record, error, bool) {
+					return lkal.Record{}, tc.werr, true
+				}
+				deps := runtimeDeps{
+					checkCgroupV2: func() error { return nil },
+					signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+						return context.WithCancel(p)
+					},
+					buildNetpol: func(_ node.NetpolConfig) (netpol.NftRunner, error) { return &netpol.FakeNftRunner{}, nil },
+					buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+						return world, world, world, nil, nil
+					},
+					buildStatusClient: func(_ string) (unitStatusAPI, func(), error) {
+						return spy, nil, nil
+					},
+					clock:  node.RealClock(),
+					rand:   sim.NewDetRand(6),
+					disk:   disk,
+					sysctl: sim.NewMemDisk(),
+				}
+				var stdout, stderr bytes.Buffer
+				args := []string{
+					"-config", "/sim/web.lkal",
+					"-control-plane", env.baseURL,
+					"-node-name", "node-a",
+					"-unit-uid", fence.UnitUID,
+					"-placement-epoch", "1",
+					"-unit-generation", "1",
+				}
+				start := node.RealClock().Now()
+				code := runMain(context.Background(), args, &stdout, &stderr, deps)
+				elapsed := node.RealClock().Now().Sub(start)
+
+				if code != 1 {
+					t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+				}
+				if elapsed < runDur {
+					t.Fatalf("elapsed = %v, want >= %v (must not tear down healthy running container mid-run)", elapsed, runDur)
+				}
+				wantStdout := strings.Join([]string{
+					"unit=web-0 phase=stopped restarts=0 exited=true exitCode=0",
+					"container=first exited=true exitCode=0",
+					"container=second exited=true exitCode=0",
+					"",
+				}, "\n")
+				if stdout.String() != wantStdout {
+					t.Fatalf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
+				}
+				if !strings.Contains(stderr.String(), "status writer:") || !strings.Contains(stderr.String(), tc.wantSub) {
+					t.Fatalf("stderr = %q, want status writer error containing %q", stderr.String(), tc.wantSub)
+				}
+				if strings.Contains(stderr.String(), "placement fence lost") {
+					t.Fatalf("stderr = %q, must not report placement fence lost", stderr.String())
+				}
+				if gets, patches := spy.counts(); gets != 1 || patches != 1 {
+					t.Fatalf("gets=%d patches=%d, want 1 and 1 (0 retries)", gets, patches)
+				}
+				if err := world.AssertClean(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+
+	t.Run("e2e_terminal_flush_timeout_exits_1_after_clean_container_exit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := startWireTestEnv(t, "alpha")
+			_, fence := env.createPlacedUnit(t, "alpha", "web-0", "node-a", 1, map[string]work.ContainerSpec{
+				"first":  {Order: 10, Image: "oci.local/first:v1"},
+				"second": {Order: 20, Image: "oci.local/second:v1"},
+			}, true)
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/netpol.lkal", policyBody)
+			writeMemFile(t, disk, "/sim/web.lkal", tenantedCfg)
+
+			const runDur = 50 * time.Millisecond
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: runDur, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			spy := &interceptStatusClient{inner: env.client}
+			spy.onPatch = func(_ context.Context, _ int, _ string, _ keyspace.Object, _ []patch.Op) (lkal.Record, error, bool) {
+				return lkal.Record{}, &wire.Error{
+					Kind:    wire.KindUnavailable,
+					Status:  http.StatusServiceUnavailable,
+					Message: "backend unavailable",
+				}, true
+			}
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildNetpol: func(_ node.NetpolConfig) (netpol.NftRunner, error) { return &netpol.FakeNftRunner{}, nil },
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return world, world, world, nil, nil
+				},
+				buildStatusClient: func(_ string) (unitStatusAPI, func(), error) {
+					return spy, nil, nil
+				},
+				clock:  node.RealClock(),
+				rand:   sim.NewDetRand(7),
+				disk:   disk,
+				sysctl: sim.NewMemDisk(),
+			}
+			var stdout, stderr bytes.Buffer
+			args := []string{
+				"-config", "/sim/web.lkal",
+				"-control-plane", env.baseURL,
+				"-node-name", "node-a",
+				"-unit-uid", fence.UnitUID,
+				"-placement-epoch", "1",
+				"-unit-generation", "1",
+			}
+			start := node.RealClock().Now()
+			code := runMain(context.Background(), args, &stdout, &stderr, deps)
+			elapsed := node.RealClock().Now().Sub(start)
+
+			if code != 1 {
+				t.Fatalf("exit code = %d, want 1 (stdout=%q stderr=%q)", code, stdout.String(), stderr.String())
+			}
+			if elapsed < runDur+defaultStatusFlushTimeout {
+				t.Fatalf("elapsed = %v, want >= %v", elapsed, runDur+defaultStatusFlushTimeout)
+			}
+			wantStdout := strings.Join([]string{
+				"unit=web-0 phase=stopped restarts=0 exited=true exitCode=0",
+				"container=first exited=true exitCode=0",
+				"container=second exited=true exitCode=0",
+				"",
+			}, "\n")
+			if stdout.String() != wantStdout {
+				t.Fatalf("stdout =\n%s\nwant\n%s", stdout.String(), wantStdout)
+			}
+			if !strings.Contains(stderr.String(), "status writer:") || !strings.Contains(stderr.String(), context.DeadlineExceeded.Error()) {
+				t.Fatalf("stderr = %q, want status writer deadline exceeded error", stderr.String())
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
 }

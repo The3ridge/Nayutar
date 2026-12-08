@@ -8,7 +8,7 @@ namespace Nayutar.Ownership
 
 open Nayutar.Envelope (Value Values Fields optEqv)
 open Nayutar.Store (Store Rev Cmp Write)
-open Kisage (Origin PermSet Mode SelectionKind ActionKind DecisionKind
+open Kisage (Origin PermSet SelectionKind ActionKind DecisionKind
   permNone permOwn permSetOwn permDeleteOwn permOwnResolve permRegular permAll
   requiredPermissions authorizeSelection)
 
@@ -514,6 +514,12 @@ inductive SelfOverlap where
   | retiredModified
   deriving DecidableEq, Repr, Inhabited
 
+inductive PlanMode where
+  | apply
+  | prune
+  | applyExact
+  deriving DecidableEq, Repr, Inhabited
+
 def obsDiags (obs : Obs) (anc : AncObs) : List DiagCode :=
   let ancDs := match anc with
     | .clear => []
@@ -619,26 +625,33 @@ def classifyLeaf
             | _ => (.retiredCreatedAnomaly, baseDs)
     | _ => (.outsideDomain, [])
 
-def selectModeKind (sc : StateClass) (mode : Mode) : SelectionKind :=
+def selectModeKind (sc : StateClass) (mode : PlanMode) : SelectionKind :=
   match sc, mode with
   | .outsideDomain, _ => .noOp
   | .converged, _ => .noOp
   | .declaredSet, .apply => .candidate
+  | .declaredSet, .applyExact => .candidate
   | .declaredSet, .prune => .deferred
   | .declaredAdoptModified, .apply => .candidate
+  | .declaredAdoptModified, .applyExact => .candidate
   | .declaredAdoptModified, .prune => .deferred
   | .declaredConflict, .apply => .blocker
+  | .declaredConflict, .applyExact => .blocker
   | .declaredConflict, .prune => .deferred
   | .deferredUntilRelease, _ => .deferred
   | .retiredModifiedKnown, .apply => .candidate
+  | .retiredModifiedKnown, .applyExact => .candidate
   | .retiredModifiedKnown, .prune => .deferred
   | .retiredModifiedUnknown, .apply => .blocker
+  | .retiredModifiedUnknown, .applyExact => .blocker
   | .retiredModifiedUnknown, .prune => .deferred
   | .retiredCreatedAbsent, _ => .candidate
   | .retiredCreatedPrunable, .apply => .deferred
   | .retiredCreatedPrunable, .prune => .candidate
+  | .retiredCreatedPrunable, .applyExact => .candidate
   | .retiredCreatedAnomaly, .apply => .deferred
   | .retiredCreatedAnomaly, .prune => .blocker
+  | .retiredCreatedAnomaly, .applyExact => .blocker
   | .migrationRequired, _ => .blocker
 
 def selectModeAction (sc : StateClass) : ActionKind :=
@@ -650,7 +663,7 @@ def selectModeAction (sc : StateClass) : ActionKind :=
   | .retiredCreatedPrunable => .deleteLeaf
   | _ => .none
 
-def selectModePerms (sc : StateClass) (mode : Mode) : PermSet :=
+def selectModePerms (sc : StateClass) (mode : PlanMode) : PermSet :=
   match selectModeKind sc mode with
   | .candidate => requiredPermissions (selectModeAction sc)
   | _ => permNone
@@ -735,7 +748,7 @@ structure LeafPlan where
   diagnostics : List Diagnostic
   primaryCode : Option DiagCode
 
-def planLeaf (inp : LeafInput) (mode : Mode) : LeafPlan :=
+def planLeaf (inp : LeafInput) (mode : PlanMode) : LeafPlan :=
   let inMA := inActiveDomain inp.actor inp.declared inp.status
   let (sc, rawCodes) := classifyLeaf inp.actor inp.declared inp.obs inp.anc
     inp.status inp.lastApplied inp.hasForeignOverlap inp.selfOverlap
@@ -827,6 +840,10 @@ def applyDocOwnerStep (state : Value × OwnerState) : DocOp → Value × OwnerSt
   | .set p v => (setDocLeaf state.1 p v, state.2)
   | .delete p => deletePruneDoc state.1 p state.2
 
+def isSetDocOp : DocOp → Bool
+  | .set _ _ => true
+  | .delete _ => false
+
 def applyOwnerOp (ow : OwnerState) : OwnerOp → OwnerState
   | .createOwned p a => ow.set p (.owned a .created)
   | .keepOwned p a orig => ow.set p (.owned a orig)
@@ -840,7 +857,7 @@ def applyOwnerOps (ow : OwnerState) (ops : List OwnerOp) : OwnerState :=
 def applyPlanChanges (doc : Value) (ow : OwnerState)
     (docOps : List DocOp) (ownerOps : List OwnerOp) : Value × OwnerState :=
   let ow1 := applyOwnerOps ow ownerOps
-  docOps.foldl applyDocOwnerStep (doc, ow1)
+  (docOps.filter isSetDocOp ++ docOps.filter (fun op => !isSetDocOp op)).foldl applyDocOwnerStep (doc, ow1)
 
 structure PlanOutput where
   blocked : Bool
@@ -852,7 +869,7 @@ structure PlanOutput where
   primaryCode : Option DiagCode
 
 def planMulti (doc : Value) (ow : OwnerState) (declDoc : Value)
-    (actor : ActorID) (scope : Scope) (mode : Mode)
+    (actor : ActorID) (scope : Scope) (mode : PlanMode)
     (expectMatch ownerRevMatch : Bool) : Except DiagCode PlanOutput := do
   if !validActor actor || !scope.valid || !ow.valid || !doc.unique then
     .error .K101
@@ -901,6 +918,11 @@ def planMulti (doc : Value) (ow : OwnerState) (declDoc : Value)
         diagnostics := gate.diagnostics
         primaryCode := gate.primaryCode
       }
+
+def planApplyExact (doc : Value) (ow : OwnerState) (declDoc : Value)
+    (actor : ActorID) (scope : Scope)
+    (expectMatch ownerRevMatch : Bool) : Except DiagCode PlanOutput :=
+  planMulti doc ow declDoc actor scope .applyExact expectMatch ownerRevMatch
 
 /-! ### Explicit Resolution (`Adopt` and `Release`) -/
 
@@ -1338,7 +1360,7 @@ def stepCreate (st : CASState) (addr : ObjAddr) (actor : ActorID) (scope : Scope
         | (.error _, _) => (.rejected .K101, st)
 
 def stepPlanMode (st : CASState) (addr : ObjAddr) (actor : ActorID) (scope : Scope)
-    (declDoc : Value) (mode : Mode) (oModRev ownModRev : Rev) (expectMatch : Bool) :
+    (declDoc : Value) (mode : PlanMode) (oModRev ownModRev : Rev) (expectMatch : Bool) :
     CASOutcome × CASState :=
   if !validAddr addr then (.rejected .K101, st)
   else
@@ -1381,6 +1403,11 @@ def stepPrune (st : CASState) (addr : ObjAddr) (actor : ActorID) (scope : Scope)
     (declDoc : Value) (oModRev ownModRev : Rev) (expectMatch : Bool) :
     CASOutcome × CASState :=
   stepPlanMode st addr actor scope declDoc .prune oModRev ownModRev expectMatch
+
+def stepApplyExact (st : CASState) (addr : ObjAddr) (actor : ActorID) (scope : Scope)
+    (declDoc : Value) (oModRev ownModRev : Rev) (expectMatch : Bool) :
+    CASOutcome × CASState :=
+  stepPlanMode st addr actor scope declDoc .applyExact oModRev ownModRev expectMatch
 
 def stepResolveKind (st : CASState) (kind : ResolveKind) (addr : ObjAddr) (actor : ActorID)
     (scope : Scope) (path : Path) (oModRev ownModRev : Rev) (expectMatch : Bool) :
@@ -1468,6 +1495,8 @@ inductive CASAction where
       (oModRev ownModRev : Rev) (expectMatch : Bool)
   | prune (addr : ObjAddr) (actor : ActorID) (scope : Scope) (declDoc : Value)
       (oModRev ownModRev : Rev) (expectMatch : Bool)
+  | applyExact (addr : ObjAddr) (actor : ActorID) (scope : Scope) (declDoc : Value)
+      (oModRev ownModRev : Rev) (expectMatch : Bool)
   | adopt (addr : ObjAddr) (actor : ActorID) (scope : Scope) (path : Path)
       (oModRev ownModRev : Rev) (expectMatch : Bool)
   | release (addr : ObjAddr) (actor : ActorID) (scope : Scope) (path : Path)
@@ -1481,6 +1510,8 @@ def stepCAS (st : CASState) : CASAction → CASOutcome × CASState
     stepApply st addr actor scope declDoc oRev ownRev exp
   | .prune addr actor scope declDoc oRev ownRev exp =>
     stepPrune st addr actor scope declDoc oRev ownRev exp
+  | .applyExact addr actor scope declDoc oRev ownRev exp =>
+    stepApplyExact st addr actor scope declDoc oRev ownRev exp
   | .adopt addr actor scope path oRev ownRev exp =>
     stepAdopt st addr actor scope path oRev ownRev exp
   | .release addr actor scope path oRev ownRev exp =>

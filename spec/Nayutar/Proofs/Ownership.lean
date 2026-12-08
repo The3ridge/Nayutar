@@ -6,7 +6,7 @@ namespace Nayutar.Ownership
 
 open Nayutar.Envelope (Value Values Fields optEqv)
 open Nayutar.Store (Store Rev Cmp Write KV)
-open Kisage (Origin PermSet Mode SelectionKind ActionKind DecisionKind
+open Kisage (Origin PermSet SelectionKind ActionKind DecisionKind
   permNone permOwn permSetOwn permDeleteOwn permOwnResolve permRegular permAll
   requiredPermissions authorizeSelection)
 
@@ -500,7 +500,7 @@ private theorem buildOps_some_implies_authorized (p : Path) (a : ActorID) (dec :
     Whenever `planLeaf` emits any document or ownership operation, the path is authorized,
     `inp.granted` satisfies `requiredPerms`, and the path lies in `M_A(d, σ)`. -/
 theorem plan_scope_and_frame
-    (inp : LeafInput) (mode : Mode)
+    (inp : LeafInput) (mode : PlanMode)
     (hWork : (planLeaf inp mode).docOp.isSome = true ∨
              (planLeaf inp mode).ownerOp.isSome = true) :
     (planLeaf inp mode).decision = .authorized ∧
@@ -599,7 +599,7 @@ private theorem classifyLeaf_protected_not_doc_action
     When the target or any proper ancestor is a protected structure (`record`, `opaque`,
     `nonRecord`, or `opaqueAnc`), `planLeaf` never emits a document operation. -/
 theorem plan_no_structure_destruction
-    (inp : LeafInput) (mode : Mode)
+    (inp : LeafInput) (mode : PlanMode)
     (hProt : isProtectedStructure inp.obs inp.anc = true) :
     (planLeaf inp mode).docOp = none := by
   have hNot := classifyLeaf_protected_not_doc_action
@@ -613,14 +613,15 @@ theorem plan_no_structure_destruction
     cases inp.obs <;>
     simp_all [buildDocOp]
 
-/-- **Theorem 3 (Conservative Deletion in `Prune`)**:
-    A leaf deletion `DocOp.delete p` is emitted ONLY when `mode = .prune`, the path is
-    undeclared, `Delete + Own` is granted, the leaf is self-owned with `Origin = .created`,
-    all ancestors are clear, and the observed leaf matches `lastApplied` (when provided). -/
+/-- **Theorem 3 (Conservative Deletion in `Prune` and `ApplyExact`)**:
+    A leaf deletion `DocOp.delete p` is emitted ONLY when `mode = .prune ∨ mode = .applyExact`,
+    the path is undeclared, `Delete + Own` is granted, the leaf is self-owned with
+    `Origin = .created`, all ancestors are clear, and the observed leaf matches `lastApplied`
+    (when provided). -/
 theorem prune_conservative_deletion
-    (inp : LeafInput) (mode : Mode) (p : Path)
+    (inp : LeafInput) (mode : PlanMode) (p : Path)
     (hDel : (planLeaf inp mode).docOp = some (.delete p)) :
-    mode = .prune ∧
+    (mode = .prune ∨ mode = .applyExact) ∧
     inp.declared = none ∧
     PermSet.allows inp.granted permDeleteOwn = true ∧
     inp.status = some (.owned inp.actor .created) ∧
@@ -645,14 +646,17 @@ theorem prune_conservative_deletion
   have hSc : (planLeaf inp mode).stateClass = .retiredCreatedPrunable := by
     change selectModeAction (planLeaf inp mode).stateClass = .deleteLeaf at hAct
     cases hs : (planLeaf inp mode).stateClass <;> simp_all [selectModeAction]
-  have hMode : mode = .prune := by
+  have hMode : mode = .prune ∨ mode = .applyExact := by
     change selectModeKind (planLeaf inp mode).stateClass mode = .candidate at hSelCand
     rw [hSc] at hSelCand
-    cases mode <;> simp_all [selectModeKind]
-  subst hMode
-  have hReq : (planLeaf inp .prune).requiredPerms = permDeleteOwn := by
-    change selectModePerms (planLeaf inp .prune).stateClass .prune = permDeleteOwn
-    rw [hSc]; rfl
+    cases mode with
+    | apply => simp [selectModeKind] at hSelCand
+    | prune => exact Or.inl rfl
+    | applyExact => exact Or.inr rfl
+  have hReq : (planLeaf inp mode).requiredPerms = permDeleteOwn := by
+    change selectModePerms (planLeaf inp mode).stateClass mode = permDeleteOwn
+    rw [hSc]
+    rcases hMode with hM | hM <;> rw [hM] <;> rfl
   rw [hReq] at hPerm
   change (classifyLeaf inp.actor inp.declared inp.obs inp.anc inp.status inp.lastApplied inp.hasForeignOverlap inp.selfOverlap).1 = .retiredCreatedPrunable at hSc
   rw [hDecl, hObs] at hSc
@@ -693,9 +697,9 @@ theorem prune_conservative_deletion
                   cases heq : Value.eqv actual la with
                   | true => rfl
                   | false => simp [heq] at hSc
-                exact ⟨rfl, hDecl, hPerm, rfl, hAnc, hpEq, actual, hObs, hNoDrift⟩
+                exact ⟨hMode, hDecl, hPerm, rfl, hAnc, hpEq, actual, hObs, hNoDrift⟩
 
-private theorem not_candidate_implies_no_ops (inp : LeafInput) (mode : Mode)
+private theorem not_candidate_implies_no_ops (inp : LeafInput) (mode : PlanMode)
     (hNotCand : (planLeaf inp mode).selection ≠ .candidate) :
     (planLeaf inp mode).docOp = none ∧ (planLeaf inp mode).ownerOp = none := by
   have hNotAuth : (planLeaf inp mode).decision ≠ .authorized := by
@@ -709,7 +713,7 @@ private theorem not_candidate_implies_no_ops (inp : LeafInput) (mode : Mode)
     `planLeaf` never silently overwrites (1) foreign-owned or foreign-overlapping paths,
     (2) drifted self-owned leaves, (3) drift-deleted declared self-owned leaves, or
     (4) conflicting unowned leaves (`K206`). -/
-theorem plan_no_silent_overwrite (inp : LeafInput) (mode : Mode) :
+theorem plan_no_silent_overwrite (inp : LeafInput) (mode : PlanMode) :
     ((∃ m o, inp.status = some (.owned m o) ∧ m ≠ inp.actor) ∨
      (inp.declared.isSome = true ∧ inp.hasForeignOverlap = true) →
        (planLeaf inp mode).docOp = none ∧ (planLeaf inp mode).ownerOp = none) ∧
@@ -834,10 +838,10 @@ theorem plan_no_silent_overwrite (inp : LeafInput) (mode : Mode) :
 
 /-- **Theorem 5 (Convergence Fixed Point)**:
     When a declared leaf matches the observed self-owned state without drift or overlaps,
-    both `Apply` and `Prune` emit `decision = .noOp` and zero document or ownership changes. -/
+    `Apply`, `Prune`, and `ApplyExact` emit `decision = .noOp` and zero document or ownership changes. -/
 theorem apply_fixed_point
     (path : Path) (actor : ActorID) (val actual : Value) (orig : Origin)
-    (granted : PermSet) (mode : Mode)
+    (granted : PermSet) (mode : PlanMode)
     (hEq : Value.eqv actual val = true) :
     let inp : LeafInput := {
       path := path
@@ -863,7 +867,7 @@ theorem apply_fixed_point
     Identical inputs always produce identical multi-path plans and outcomes. -/
 theorem plan_deterministic
     (doc₁ doc₂ decl₁ decl₂ : Value) (ow₁ ow₂ : OwnerState)
-    (a₁ a₂ : ActorID) (s₁ s₂ : Scope) (m₁ m₂ : Mode)
+    (a₁ a₂ : ActorID) (s₁ s₂ : Scope) (m₁ m₂ : PlanMode)
     (e₁ e₂ r₁ r₂ : Bool)
     (hDoc : doc₁ = doc₂) (hOw : ow₁ = ow₂) (hDecl : decl₁ = decl₂)
     (hA : a₁ = a₂) (hS : s₁ = s₂) (hM : m₁ = m₂) (hE : e₁ = e₂) (hR : r₁ = r₂) :
@@ -1031,8 +1035,8 @@ theorem resolve_safety (req : ResolveRequest) :
 theorem apply_never_deletes_leaves (inp : LeafInput) (p : Path) :
     (planLeaf inp .apply).docOp ≠ some (.delete p) := by
   intro hDel
-  have ⟨hPrune, _⟩ := prune_conservative_deletion inp .apply p hDel
-  cases hPrune
+  have ⟨hMode, _⟩ := prune_conservative_deletion inp .apply p hDel
+  rcases hMode with h | h <;> cases h
 
 /-! ### Multi-Path Foreign Frame Preservation -/
 
@@ -1191,7 +1195,7 @@ private theorem buildOwnerOp_path (p : Path) (a : ActorID) (dec : DecisionKind) 
     entry and receives no document operation. -/
 theorem planMulti_foreign_frame
     (doc declDoc : Value) (ow : OwnerState) (actor : ActorID) (scope : Scope)
-    (mode : Mode) (expectMatch ownerRevMatch : Bool) (out : PlanOutput)
+    (mode : PlanMode) (expectMatch ownerRevMatch : Bool) (out : PlanOutput)
     (hPlan : planMulti doc ow declDoc actor scope mode expectMatch ownerRevMatch = .ok out)
     (p : Path) (m : ActorID) (orig : Origin)
     (hForeign : ow.get p = some (.owned m orig)) (hNe : m ≠ actor) :
@@ -2977,7 +2981,7 @@ private theorem applyOwnerOps_and_witness_preserves_wf :
       rw [hWitEq]
       exact hKeep o (List.mem_cons_of_mem op ho) a hko
 
-private theorem planLeaf_ownerOp_addsOwned_spec (inp : LeafInput) (mode : Mode) (op : OwnerOp)
+private theorem planLeaf_ownerOp_addsOwned_spec (inp : LeafInput) (mode : PlanMode) (op : OwnerOp)
     (hOp : (planLeaf inp mode).ownerOp = some op) :
     op.path = inp.path ∧
     (∀ a, (op = .createOwned op.path a ∨ op = .adoptOwned op.path a ∨
@@ -3156,7 +3160,7 @@ private theorem filterMap_map_eq {α β γ : Type} (f : α → β) (g : β → O
 
 private theorem planMulti_preserves_wf
     (doc declDoc : Value) (ow : OwnerState) (w : Path → Option ActorID)
-    (actor : ActorID) (scope : Scope) (mode : Mode) (expectMatch : Bool) (plan : PlanOutput)
+    (actor : ActorID) (scope : Scope) (mode : PlanMode) (expectMatch : Bool) (plan : PlanOutput)
     (hRecWF : OwnerStateWF ow) (hRecProv : ProvenanceWF w ow)
     (hPlan : planMulti doc ow declDoc actor scope mode expectMatch true = .ok plan)
     (hNotBlocked : plan.blocked = false) :
@@ -3312,7 +3316,8 @@ private theorem planMulti_preserves_wf
                 dsimp only at hpEq hGet
                 rw [hpEq]
                 exact hRecProv p a (lookupPath_mem ow.entries p (.owned a .created) hGet)
-            exact applyDocOwnerOps_preserves_wf g.docOps doc
+            exact applyDocOwnerOps_preserves_wf
+              (g.docOps.filter isSetDocOp ++ g.docOps.filter (fun op => !isSetDocOp op)) doc
               (applyOwnerOps ow g.ownerOps) (updateWitnessOps w g.ownerOps) hOpsWF.1 hOpsWF.2
 
 private theorem planResolve_preserves_wf
@@ -3511,7 +3516,7 @@ private theorem stepCreate_preserves_invariant (st st' : CASState) (addr : ObjAd
         · cases hStep; exact hInv
 
 private theorem stepPlanMode_preserves_invariant (st st' : CASState) (addr : ObjAddr) (actor : ActorID)
-    (scope : Scope) (declDoc : Value) (mode : Mode) (oModRev ownModRev : Rev) (expectMatch : Bool)
+    (scope : Scope) (declDoc : Value) (mode : PlanMode) (oModRev ownModRev : Rev) (expectMatch : Bool)
     (out : CASOutcome) (hInv : CASInvariant st)
     (hStep : stepPlanMode st addr actor scope declDoc mode oModRev ownModRev expectMatch = (out, st')) :
     CASInvariant st' := by
@@ -3759,8 +3764,8 @@ private theorem stepDelete_preserves_invariant (st st' : CASState) (addr : ObjAd
           · cases hStep; exact hInv
 
 /-- **Theorem 11b (CAS Step Preserves Protocol Invariant)**:
-    Every single-`Txn` CAS protocol step (`create`, `apply`, `prune`, `adopt`, `release`,
-    `delete`) preserves multi-object single-owner exclusivity, `.created` provenance
+    Every single-`Txn` CAS protocol step (`create`, `apply`, `prune`, `applyExact`, `adopt`,
+    `release`, `delete`) preserves multi-object single-owner exclusivity, `.created` provenance
     soundness, and atomic `o/`+`own/` pairing in `Nayutar.Store`. -/
 theorem cas_step_preserves_invariant (st st' : CASState) (act : CASAction) (out : CASOutcome)
     (hInv : CASInvariant st) (hStep : stepCAS st act = (out, st')) :
@@ -3772,6 +3777,8 @@ theorem cas_step_preserves_invariant (st st' : CASState) (act : CASAction) (out 
     exact stepPlanMode_preserves_invariant st st' addr actor scope declDoc .apply oRev ownRev exp out hInv hStep
   | prune addr actor scope declDoc oRev ownRev exp =>
     exact stepPlanMode_preserves_invariant st st' addr actor scope declDoc .prune oRev ownRev exp out hInv hStep
+  | applyExact addr actor scope declDoc oRev ownRev exp =>
+    exact stepPlanMode_preserves_invariant st st' addr actor scope declDoc .applyExact oRev ownRev exp out hInv hStep
   | adopt addr actor scope path oRev ownRev exp =>
     exact stepResolveKind_preserves_invariant st st' .adopt addr actor scope path oRev ownRev exp out hInv hStep
   | release addr actor scope path oRev ownRev exp =>
@@ -3817,6 +3824,8 @@ theorem cas_conflict_unchanged (st st' : CASState) (act : CASAction)
     exact stepPlanMode_conflict_unchanged hStep
   | prune addr actor scope declDoc oRev ownRev exp =>
     exact stepPlanMode_conflict_unchanged hStep
+  | applyExact addr actor scope declDoc oRev ownRev exp =>
+    exact stepPlanMode_conflict_unchanged hStep
   | adopt addr actor scope path oRev ownRev exp =>
     exact stepResolveKind_conflict_unchanged hStep
   | release addr actor scope path oRev ownRev exp =>
@@ -3839,7 +3848,7 @@ theorem cas_conflict_unchanged (st st' : CASState) (act : CASAction)
             rfl
 where
   stepPlanMode_conflict_unchanged {st st' : CASState} {addr : ObjAddr} {actor : ActorID}
-      {scope : Scope} {declDoc : Value} {mode : Mode} {oRev ownRev : Rev} {exp : Bool}
+      {scope : Scope} {declDoc : Value} {mode : PlanMode} {oRev ownRev : Rev} {exp : Bool}
       (hStep : stepPlanMode st addr actor scope declDoc mode oRev ownRev exp = (.casConflict, st')) :
       st' = st := by
     unfold stepPlanMode at hStep

@@ -198,11 +198,11 @@ func TestEtcdControllerRoC(t *testing.T) {
 				"main": {Order: 10, Image: "app:v2", Env: map[string]string{"KEEP": "1"}},
 			},
 		})
-		out, err := wlClient.CheckThenPrune(ctx, "acme", u0Obj, &staleU0, func(lkal.Record) (lkal.Record, bool, error) {
+		out, err := wlClient.CheckThenApplyExact(ctx, "acme", u0Obj, &staleU0, func(lkal.Record) (lkal.Record, bool, error) {
 			return v2UnitSpec, true, nil
 		})
 		if err != nil || !out.Applied || out.Attempts != 2 {
-			t.Fatalf("CheckThenPrune under real etcd CAS conflict = (%+v, %v), want Applied=true Attempts=2", out, err)
+			t.Fatalf("CheckThenApplyExact under real etcd CAS conflict = (%+v, %v), want Applied=true Attempts=2", out, err)
 		}
 
 		// Update workload to replicas=1 v2 (triggers Delete of web-1) and reconcile.

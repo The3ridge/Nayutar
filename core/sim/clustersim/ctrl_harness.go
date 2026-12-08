@@ -104,7 +104,7 @@ func ControllerScopeResolver(p identity.Principal, obj keyspace.Object) (ownersh
 		return "ServiceAccount:workload", ownership.RootScope(ownership.PermRegular), nil
 	case PrincipalPlacement:
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
-			return "ServiceAccount:unit-placement", work.PlacementUnitScope(), nil
+			return "controller:unit-placement", work.PlacementUnitScope(), nil
 		}
 		return "", ownership.Scope{}, errors.New("unit-placement only writes unit objects")
 	default:
@@ -917,13 +917,12 @@ func NewControllerHarness(cfg ControllerSimConfig) (*ControllerHarness, error) {
 		},
 	}
 	h.objs = resource.NewObjects(h.histStore, resource.Config{
-		Now:            qClk.Now,
-		Rand:           sim.RandReader(q.SubRand(controllerObjectsRandStream)),
-		Tenant:         cfg.Tenant,
-		Schemas:        work.Schemas(),
-		SpecValidators: work.SpecValidators(),
-		Authorizer:     ctrlAllowAllRefs{},
-		ScopeResolver:  ControllerScopeResolver,
+		Now:           qClk.Now,
+		Rand:          sim.RandReader(q.SubRand(controllerObjectsRandStream)),
+		Tenant:        cfg.Tenant,
+		Schemas:       work.Schemas(),
+		Authorizer:    ctrlAllowAllRefs{},
+		ScopeResolver: ControllerScopeResolver,
 	})
 	h.nodes = liveness.NewRegistryWithClock(root, qClk)
 	h.nodeHealth = nodehealth.NewRegistryWithClock(root, qClk)
@@ -2710,7 +2709,7 @@ func (w *ctrlBackendWrapper) propagatePlacementAbortedRetryInputs() {
 	if !w.inReRead || w.retryInputs == nil || w.inst.spec.Role != RolePlacement {
 		return
 	}
-	if w.retryOp != "apply" && w.retryOp != "prune" {
+	if w.retryOp != "apply" && w.retryOp != "prune" && w.retryOp != "applyExact" {
 		return
 	}
 	if w.reReadNodes {
@@ -3160,6 +3159,22 @@ func (w *ctrlBackendWrapper) Prune(ctx context.Context, tenantName string, p ide
 	return res, err
 }
 
+func (w *ctrlBackendWrapper) ApplyExact(ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+	obj, _ := envelope.Object(decl)
+	expectedRev := controller.EnvelopeRevision(decl)
+	var (
+		res resource.ApplyResult
+		err error
+	)
+	err = w.execWrite(ctx, tenantName, obj, "applyExact", true, expectedRev, false, func() (bool, error) {
+		appliedDecl := w.maybeMutateApplyDecl(obj, decl)
+		r, aerr := w.h.baseBackend.ApplyExact(ctx, tenantName, p, appliedDecl, opts)
+		res = r
+		return r.Created, aerr
+	})
+	return res, err
+}
+
 func (w *ctrlBackendWrapper) Delete(ctx context.Context, tenantName string, obj keyspace.Object, rev int64) error {
 	return w.execWrite(ctx, tenantName, obj, "delete", true, rev, false, func() (bool, error) {
 		return false, w.h.baseBackend.Delete(ctx, tenantName, obj, rev)
@@ -3329,7 +3344,7 @@ func (w *ctrlBackendWrapper) execWrite(
 				}
 			}
 		}
-		needPlacementAfterDoc := rawErr == nil && w.inst.spec.Role == RolePlacement && isRetry && (op == "apply" || op == "prune")
+		needPlacementAfterDoc := rawErr == nil && w.inst.spec.Role == RolePlacement && isRetry && (op == "apply" || op == "prune" || op == "applyExact")
 		needChangedDocs := storeChanged && (w.h.refTrace != nil || (w.h.planRT != nil && w.h.planRT.plan.Family == PerturbationIntermediate))
 		if matchedEvIdx >= 0 {
 			cev := committedEvs[matchedEvIdx]
@@ -3450,7 +3465,7 @@ func (w *ctrlBackendWrapper) execWrite(
 					cnt := w.h.observedBounds[obj]
 					cnt.Deletes++
 					w.h.observedBounds[obj] = cnt
-				case "apply":
+				case "apply", "applyExact":
 					if !existedBefore && created {
 						cnt := w.h.observedBounds[obj]
 						cnt.Creates++
@@ -3549,7 +3564,7 @@ func (w *ctrlBackendWrapper) execWrite(
 				}
 			}
 		}
-		if w.inst.spec.Role == RolePlacement && isRetry && (op == "apply" || op == "prune") {
+		if w.inst.spec.Role == RolePlacement && isRetry && (op == "apply" || op == "prune" || op == "applyExact") {
 			if rawErr == nil {
 				if hadReReadNodes {
 					w.initialInputs.Nodes = cloneNodesInput(inputsSnap.Nodes)

@@ -1110,14 +1110,15 @@ func TestControllerClusterSimDelaySweepTieBreakAndDisjointSeeds(t *testing.T) {
 
 type k502PartitionBackend struct {
 	controller.Backend
-	q             *sim.Queue
-	dropResponses bool
-	applyCalls    int
-	pruneCalls    int
-	deleteCalls   int
-	statusCalls   int
-	patchCalls    int
-	k502Committed int
+	q               *sim.Queue
+	dropResponses   bool
+	applyCalls      int
+	pruneCalls      int
+	applyExactCalls int
+	deleteCalls     int
+	statusCalls     int
+	patchCalls      int
+	k502Committed   int
 }
 
 func (b *k502PartitionBackend) Apply(ctx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
@@ -1141,6 +1142,18 @@ func (b *k502PartitionBackend) Prune(ctx context.Context, tn string, p identity.
 		return resource.ApplyResult{}, &ownership.Error{Code: ownership.CodeIndeterminateOutcome, Detail: "committed but response lost"}
 	}
 	b.q.Record("k502-sim-prune", p.Type+":"+p.ID, strconv.FormatBool(err == nil), encodeRecordTrace(decl))
+	return res, err
+}
+
+func (b *k502PartitionBackend) ApplyExact(ctx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+	b.applyExactCalls++
+	res, err := b.Backend.ApplyExact(ctx, tn, p, decl, opts)
+	if err == nil && b.dropResponses {
+		b.k502Committed++
+		b.q.Record("k502-apply-exact-committed", p.Type+":"+p.ID, encodeRecordTrace(decl))
+		return resource.ApplyResult{}, &ownership.Error{Code: ownership.CodeIndeterminateOutcome, Detail: "committed but response lost"}
+	}
+	b.q.Record("k502-sim-apply-exact", p.Type+":"+p.ID, strconv.FormatBool(err == nil), encodeRecordTrace(decl))
 	return res, err
 }
 
@@ -1392,7 +1405,7 @@ func TestControllerClusterSimContainerRemovalPrunesUnits(t *testing.T) {
 	ev1 := runOnce()
 	prunedUnits := make(map[string]bool)
 	for _, w := range ev1.Sim.Writes {
-		if w.Role == clustersim.RoleWorkload && w.Op == "prune" && w.Err == nil && w.Object.Kind == work.KindUnit {
+		if w.Role == clustersim.RoleWorkload && w.Op == "applyExact" && w.Err == nil && w.Object.Kind == work.KindUnit {
 			prunedUnits[w.Object.Name] = true
 		}
 	}
@@ -1402,7 +1415,7 @@ func TestControllerClusterSimContainerRemovalPrunesUnits(t *testing.T) {
 	}
 	for _, name := range []string{"web-0", "web-1"} {
 		if !prunedUnits[name] {
-			t.Fatalf("expected workload controller Prune on %s after removing sidecar", name)
+			t.Fatalf("expected workload controller ApplyExact on %s after removing sidecar", name)
 		}
 		u, ok := units[name]
 		if !ok {

@@ -356,6 +356,12 @@ func (c *Client) Apply(ctx context.Context, tenantName string, obj keyspace.Obje
 	return c.doApplyOrPrune(ctx, http.MethodPut, objectPath(tenantName, obj)+"/apply", declaration, opts, true)
 }
 
+// ApplyExact declaratively creates an absent object or atomically sets declared leaves
+// and deletes retired created leaves via PUT /t/{tenant}/o/{group}/{kind}/{name}/apply-exact.
+func (c *Client) ApplyExact(ctx context.Context, tenantName string, obj keyspace.Object, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+	return c.doApplyOrPrune(ctx, http.MethodPut, objectPath(tenantName, obj)+"/apply-exact", declaration, opts, true)
+}
+
 // Prune conservatively deletes retired created leaves via POST /t/{tenant}/o/{group}/{kind}/{name}/prune.
 func (c *Client) Prune(ctx context.Context, tenantName string, obj keyspace.Object, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 	return c.doApplyOrPrune(ctx, http.MethodPost, objectPath(tenantName, obj)+"/prune", declaration, opts, false)

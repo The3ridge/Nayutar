@@ -1,6 +1,6 @@
 ---
 title: ノード記録 /sys/nodes/<node> の rack 欄を広域から狭域への階層トポロジパス topology で置き換える
-status: proposed
+status: accepted
 date: 2026-12-06
 depends-on: ["0008", "0022", "0024", "0027", "0042", "0078"]
 ---

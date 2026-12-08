@@ -18,8 +18,12 @@ import (
 // qualified kind is not registered in the Schemas map passed to ScanStoredSpecs.
 const ScanCodeUnregisteredKind = "UNREGISTERED_KIND"
 
+// ScanCodeUncompletedDefault is reported in ScanViolation.Code when a stored object's
+// spec is schema-valid before and after completion but differs from its completed form.
+const ScanCodeUncompletedDefault = "UNCOMPLETED_DEFAULT"
+
 // ScanViolation describes one stored object whose spec fails compiled spec sub-schema
-// validation or whose qualified kind is not registered in Schemas.
+// validation, is missing schema defaults, or whose qualified kind is not registered in Schemas.
 type ScanViolation struct {
 	Tenant string
 	Kind   string
@@ -38,8 +42,8 @@ type scanIssue struct {
 }
 
 // ScanStoredSpecs walks every registered tenant's stored objects at a single snapshot
-// revision using read-only store operations and returns every spec schema violation
-// and unregistered-kind finding in deterministic order.
+// revision using read-only store operations and returns every spec schema violation,
+// uncompleted-default finding, and unregistered-kind finding in deterministic order.
 func ScanStoredSpecs(ctx context.Context, st store.Store, schemas Schemas) ([]ScanViolation, error) {
 	if st == nil {
 		return nil, errors.New("resource: nil store")
@@ -130,6 +134,13 @@ func validateStoredSpec(ks *KindSchema, doc lkal.Record) []scanIssue {
 	}
 	if err := ks.specSchema.ValidateValue(completed); err != nil {
 		return extractScanIssues(err)
+	}
+	if !lkal.Equal(wrapper, completed) {
+		return []scanIssue{{
+			code:   ScanCodeUncompletedDefault,
+			path:   "spec",
+			detail: "stored spec is missing schema default values",
+		}}
 	}
 	return nil
 }

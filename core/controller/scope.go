@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"strings"
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
@@ -31,6 +32,7 @@ const (
 	VerbDelete
 	VerbUpdateStatus
 	VerbPatchStatus
+	VerbApplyExact
 )
 
 // String returns the canonical name of v.
@@ -52,6 +54,8 @@ func (v Verb) String() string {
 		return "updateStatus"
 	case VerbPatchStatus:
 		return "patchStatus"
+	case VerbApplyExact:
+		return "applyExact"
 	default:
 		return fmt.Sprintf("Verb(%d)", v)
 	}
@@ -64,7 +68,7 @@ func (v Verb) IsRead() bool {
 
 // IsWrite reports whether v is a mutating verb.
 func (v Verb) IsWrite() bool {
-	return v == VerbApply || v == VerbPrune || v == VerbDelete || v == VerbUpdateStatus || v == VerbPatchStatus
+	return v == VerbApply || v == VerbPrune || v == VerbApplyExact || v == VerbDelete || v == VerbUpdateStatus || v == VerbPatchStatus
 }
 
 // Entrance selects which resource envelope entrance a request targets.
@@ -133,6 +137,7 @@ type Request struct {
 	LeafPaths    []ownership.Path
 	Declaration  *lkal.Record
 	StatusPaths  []ownership.Path
+	TestPaths    []ownership.Path
 	RefProof     *RefProof
 	IdentityHash string
 }
@@ -204,6 +209,9 @@ func InScope(scope ControllerScope, req Request) error {
 	if !req.Verb.IsRead() && !req.Verb.IsWrite() {
 		return fmt.Errorf("%w: unknown verb %v", ErrOutOfScope, req.Verb)
 	}
+	if len(req.TestPaths) > 0 && req.Verb != VerbPatchStatus {
+		return fmt.Errorf("%w: TestPaths only permitted on patchStatus", ErrOutOfScope)
+	}
 
 	// 1. Cluster-wide /sys/ boundary: strictly read-only and explicitly allowlisted.
 	if req.SysResource != "" {
@@ -264,7 +272,7 @@ func InScope(scope ControllerScope, req Request) error {
 		return fmt.Errorf("%w: invalid object name %q", ErrOutOfScope, req.Object.Name)
 	}
 	switch req.Verb {
-	case VerbApply, VerbPrune, VerbDelete:
+	case VerbApply, VerbPrune, VerbApplyExact, VerbDelete:
 		if req.Entrance != EntranceSpec {
 			return fmt.Errorf("%w: verb %s requires EntranceSpec", ErrOutOfScope, req.Verb)
 		}
@@ -283,7 +291,7 @@ func InScope(scope ControllerScope, req Request) error {
 		return fmt.Errorf("%w: write (%s/%s, %s, %s) denied for controller %q", ErrOutOfScope, gk.Group, gk.Kind, req.Entrance, req.Verb, scope.Name)
 	}
 
-	if req.Entrance == EntranceSpec && (req.Verb == VerbApply || req.Verb == VerbPrune) {
+	if req.Entrance == EntranceSpec && (req.Verb == VerbApply || req.Verb == VerbPrune || req.Verb == VerbApplyExact) {
 		ownScope, ok := scope.OwnershipScopes[gk]
 		if !ok {
 			return fmt.Errorf("%w: missing ownership scope for %s/%s", ErrOutOfScope, gk.Group, gk.Kind)
@@ -292,8 +300,10 @@ func InScope(scope ControllerScope, req Request) error {
 			return fmt.Errorf("%w: invalid ownership scope: %v", ErrOutOfScope, err)
 		}
 		reqPerm := ownership.PermSet | ownership.PermOwn
-		if req.Verb == VerbPrune {
-			reqPerm |= ownership.PermDelete
+		if req.Verb == VerbPrune || req.Verb == VerbApplyExact {
+			if req.Verb == VerbPrune {
+				reqPerm |= ownership.PermDelete
+			}
 			hasDeleteRule := false
 			for _, r := range ownScope.Rules() {
 				if r.Perms.Has(ownership.PermDelete) {
@@ -302,7 +312,7 @@ func InScope(scope ControllerScope, req Request) error {
 				}
 			}
 			if !hasDeleteRule {
-				return fmt.Errorf("%w: ownership scope for %s/%s does not grant Delete for Prune", ErrOutOfScope, gk.Group, gk.Kind)
+				return fmt.Errorf("%w: ownership scope for %s/%s does not grant Delete for %s", ErrOutOfScope, gk.Group, gk.Kind, req.Verb)
 			}
 		}
 		var paths []ownership.Path
@@ -318,8 +328,8 @@ func InScope(scope ControllerScope, req Request) error {
 				paths = append(paths, lf.Path)
 			}
 		}
-		if req.Verb == VerbApply && len(paths) == 0 {
-			return fmt.Errorf("%w: Apply request must specify leaf paths or non-empty declaration", ErrOutOfScope)
+		if (req.Verb == VerbApply || req.Verb == VerbApplyExact) && len(paths) == 0 {
+			return fmt.Errorf("%w: %s request must specify leaf paths or non-empty declaration", ErrOutOfScope, req.Verb)
 		}
 		for _, p := range paths {
 			if !ownScope.Allows(p, reqPerm) {
@@ -330,6 +340,24 @@ func InScope(scope ControllerScope, req Request) error {
 	}
 
 	if req.Entrance == EntranceStatus {
+		if req.Verb == VerbPatchStatus {
+			if len(req.StatusPaths) == 0 {
+				return fmt.Errorf("%w: patchStatus on %s/%s must declare at least one mutation StatusPath", ErrOutOfScope, gk.Group, gk.Kind)
+			}
+			for _, sp := range req.StatusPaths {
+				if !isValidStatusMutationPath(sp) {
+					return fmt.Errorf("%w: invalid patchStatus mutation path %q", ErrOutOfScope, sp.String())
+				}
+			}
+			if len(req.TestPaths) > 0 && !slices.Contains(scope.PrimaryKinds, gk) {
+				return fmt.Errorf("%w: patchStatus TestPaths on non-primary kind %s/%s forbidden", ErrOutOfScope, gk.Group, gk.Kind)
+			}
+			for _, tp := range req.TestPaths {
+				if !isValidTestPath(tp) {
+					return fmt.Errorf("%w: invalid patchStatus test path %q", ErrOutOfScope, tp.String())
+				}
+			}
+		}
 		if prefixes := scope.StatusPrefixes[gk]; len(prefixes) > 0 {
 			if len(req.StatusPaths) == 0 {
 				return fmt.Errorf("%w: restricted status write on %s/%s must declare StatusPaths", ErrOutOfScope, gk.Group, gk.Kind)
@@ -456,6 +484,27 @@ func valueReferences(v lkal.Value, target keyspace.Object) bool {
 	}
 }
 
+func isValidTestPath(p ownership.Path) bool {
+	if len(p) < 2 || ownership.ValidatePath(p) != nil {
+		return false
+	}
+	switch p[0] {
+	case "meta", "spec", "status":
+	default:
+		return false
+	}
+	for _, seg := range p {
+		if seg == "." || seg == ".." || strings.Contains(seg, "/") {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidStatusMutationPath(p ownership.Path) bool {
+	return isValidTestPath(p) && p[0] == "status"
+}
+
 func matchesAnyPrefix(p ownership.Path, prefixes []ownership.Path) bool {
 	if len(p) == 0 {
 		return false
@@ -481,7 +530,7 @@ func ScopesDisjoint(a, b ControllerScope) bool {
 			switch wa.Entrance {
 			case EntranceSpec:
 				// Two controllers must not both hold Delete on the same kind;
-				// a parent lifecycle owner's Delete is disjoint from a sibling's leaf-path Apply/Prune.
+				// a parent lifecycle owner's Delete is disjoint from a sibling's leaf-path Apply/Prune/ApplyExact.
 				if wa.Verb == VerbDelete && wb.Verb == VerbDelete {
 					return false
 				}
@@ -547,9 +596,10 @@ func statusPrefixesOverlap(a, b []ownership.Path) bool {
 
 // WorkloadControllerScope returns the canonical scope for the workload controller:
 //   - Writes: work.nayutar/workload EntranceStatus (UpdateStatus/PatchStatus),
-//     work.nayutar/unit EntranceSpec (Apply/Prune on spec/owner, spec/containers/**,
-//     spec/runtimeClass, spec/restart, spec/stopGraceMs, spec/backoffBaseMs,
-//     spec/backoffMaxMs, spec/backoffResetMs, spec/refs/**; Delete).
+//     work.nayutar/unit EntranceSpec (Apply/ApplyExact across all 11 parent-owned rules:
+//     spec/owner, spec/containers/**, spec/runtimeClass, spec/restart, spec/stopGraceMs,
+//     spec/backoffBaseMs, spec/backoffMaxMs, spec/backoffResetMs, spec/devices/**,
+//     spec/deviceTopology/**, spec/refs/**; Delete).
 //   - Reads: work.nayutar/workload, work.nayutar/unit, plus intra-tenant Ref targets via RefProof.
 //   - /sys/: none.
 func WorkloadControllerScope(tenants ...string) ControllerScope {
@@ -564,7 +614,7 @@ func WorkloadControllerScope(tenants ...string) ControllerScope {
 			{Group: work.GroupWork, Kind: work.KindWorkload, Entrance: EntranceStatus, Verb: VerbUpdateStatus},
 			{Group: work.GroupWork, Kind: work.KindWorkload, Entrance: EntranceStatus, Verb: VerbPatchStatus},
 			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: EntranceSpec, Verb: VerbApply},
-			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: EntranceSpec, Verb: VerbPrune},
+			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: EntranceSpec, Verb: VerbApplyExact},
 			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: EntranceSpec, Verb: VerbDelete},
 		},
 		OwnershipScopes: map[GroupKind]ownership.Scope{
@@ -574,8 +624,8 @@ func WorkloadControllerScope(tenants ...string) ControllerScope {
 	}
 }
 
-// UnitPlacementControllerScope returns the canonical ADR 0038 scope for the unit-placement controller:
-//   - Writes: work.nayutar/unit EntranceSpec (Apply/Prune on spec/placement/**),
+// UnitPlacementControllerScope returns the canonical scope for the unit-placement controller:
+//   - Writes: work.nayutar/unit EntranceSpec (Apply/Prune/ApplyExact on spec/placement/**),
 //     work.nayutar/unit EntranceStatus (PatchStatus on status/condition/Scheduled and status/condition/Evicted).
 //   - Reads: work.nayutar/unit and read-only /sys/nodes/*, /sys/node-health/*.
 func UnitPlacementControllerScope(tenants ...string) ControllerScope {
@@ -588,6 +638,7 @@ func UnitPlacementControllerScope(tenants ...string) ControllerScope {
 		Writes: []WritePerm{
 			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: EntranceSpec, Verb: VerbApply},
 			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: EntranceSpec, Verb: VerbPrune},
+			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: EntranceSpec, Verb: VerbApplyExact},
 			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: EntranceStatus, Verb: VerbPatchStatus},
 		},
 		OwnershipScopes: map[GroupKind]ownership.Scope{
@@ -597,6 +648,36 @@ func UnitPlacementControllerScope(tenants ...string) ControllerScope {
 			unitGK: {
 				{"status", "condition", work.ConditionScheduled},
 				{"status", "condition", work.ConditionEvicted},
+			},
+		},
+		Bindings: IntraTenantOnlyBindingChecker{},
+	}
+}
+
+// NodeUnitStatusScope returns the canonical scope for the node-agent status writer on nodeName:
+//   - Writes: work.nayutar/unit EntranceStatus (PatchStatus only) restricted to the 7 node-owned
+//     status prefixes (observedGeneration, phase, assignedNode, restartCount, lastExitCode,
+//     containers, condition/Ready), disjoint from UnitPlacementControllerScope.
+//   - Reads: work.nayutar/unit (get/list/watch).
+//   - /sys/: none.
+func NodeUnitStatusScope(nodeName string, tenants ...string) ControllerScope {
+	unitGK := GroupKind{Group: work.GroupWork, Kind: work.KindUnit}
+	return ControllerScope{
+		Name:         "node:" + nodeName,
+		Tenants:      slices.Clone(tenants),
+		PrimaryKinds: []GroupKind{unitGK},
+		Writes: []WritePerm{
+			{Group: work.GroupWork, Kind: work.KindUnit, Entrance: EntranceStatus, Verb: VerbPatchStatus},
+		},
+		StatusPrefixes: map[GroupKind][]ownership.Path{
+			unitGK: {
+				{"status", "observedGeneration"},
+				{"status", "phase"},
+				{"status", "assignedNode"},
+				{"status", "restartCount"},
+				{"status", "lastExitCode"},
+				{"status", "containers"},
+				{"status", "condition", work.ConditionReady},
 			},
 		},
 		Bindings: IntraTenantOnlyBindingChecker{},

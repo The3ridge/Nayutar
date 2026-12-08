@@ -1,6 +1,6 @@
 ---
 title: スケジューラのデバイス割当書き込みを controller:unit-placement 単一 ActorID に統合し spec/placement/** 専有を維持する
-status: proposed
+status: accepted
 date: 2026-12-07
 depends-on: ["0030", "0051", "0078", "0094", "0096"]
 ---

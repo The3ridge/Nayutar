@@ -151,6 +151,34 @@ private theorem findLastIdx_some {cs : List ContainerSlot} {p : ContainerSlot �
   · cases hnone
   · simpa using ⟨h1, h2⟩
 
+private theorem findLastIdx_none_of_forall {cs : List ContainerSlot} {p : ContainerSlot → Bool}
+    (h : ∀ x ∈ cs, p x = false) :
+    findLastIdx cs p = none := by
+  cases hf : findLastIdx cs p with
+  | none => rfl
+  | some idx =>
+    obtain ⟨⟨x, hget, hpx⟩, _⟩ := findLastIdx_some hf
+    have hfx := h x (List.mem_of_getElem? hget)
+    rw [hfx] at hpx
+    cases hpx
+
+private theorem findLastIdxAux_updateSlot_eq (p : ContainerSlot → Bool)
+    (f : ContainerSlot → ContainerSlot) (hp : ∀ c, p (f c) = p c) :
+    ∀ (base : Nat) (cs : List ContainerSlot) (idx : Nat) (best : Option Nat),
+      findLastIdxAux p base (updateSlot cs idx f) best = findLastIdxAux p base cs best
+  | _, [], _, _ => rfl
+  | base, c :: rest, 0, best => by
+    simp only [updateSlot, findLastIdxAux, hp c]
+  | base, c :: rest, idx + 1, best => by
+    simp only [updateSlot, findLastIdxAux]
+    exact findLastIdxAux_updateSlot_eq p f hp (base + 1) rest idx _
+
+private theorem findLastIdx_updateSlot_eq (p : ContainerSlot → Bool)
+    (f : ContainerSlot → ContainerSlot) (hp : ∀ c, p (f c) = p c)
+    (cs : List ContainerSlot) (idx : Nat) :
+    findLastIdx (updateSlot cs idx f) p = findLastIdx cs p :=
+  findLastIdxAux_updateSlot_eq p f hp 0 cs idx none
+
 private theorem updateSlot_getElem?_eq (f : ContainerSlot → ContainerSlot) :
     ∀ (cs : List ContainerSlot) (idx : Nat),
       (updateSlot cs idx f)[idx]? = cs[idx]?.map f
@@ -262,6 +290,76 @@ private theorem stopTaskAction_killTask {spec : Spec} {c : ContainerSlot} {i idx
         exact ⟨rfl, hstop, hnk, (graceElapsed_iff nowMs c.stopSentAtMs spec.stopGraceMs).mp hgr⟩
       · cases h
     · cases h
+
+private theorem deleteTaskAction_eq_deleteTask {c : ContainerSlot} {i idx nowMs : Nat}
+    (h : deleteTaskAction c i nowMs = .deleteTask idx) :
+    i = idx ∧ (c.taskDeleteAttempts > 0 → c.taskDeleteRetryAtMs ≤ nowMs) := by
+  simp only [deleteTaskAction] at h
+  split at h
+  · split at h
+    · cases h
+    · rename_i hge
+      cases h
+      exact ⟨rfl, fun _ => by omega⟩
+  · rename_i hnpos
+    cases h
+    exact ⟨rfl, fun hpos => absurd hpos hnpos⟩
+
+private theorem deleteTaskAction_ne_deleteContainer (c : ContainerSlot) (i j nowMs : Nat) :
+    deleteTaskAction c i nowMs ≠ .deleteContainer j := by
+  simp only [deleteTaskAction]
+  split
+  · split <;> (intro h; cases h)
+  · intro h; cases h
+
+private theorem deleteTaskAction_ne_delCNI (c : ContainerSlot) (i j nowMs : Nat) :
+    deleteTaskAction c i nowMs ≠ .delCNI j := by
+  simp only [deleteTaskAction]
+  split
+  · split <;> (intro h; cases h)
+  · intro h; cases h
+
+private theorem deleteTaskAction_ne_removeNetns (c : ContainerSlot) (i nowMs : Nat) :
+    deleteTaskAction c i nowMs ≠ .removeNetns := by
+  simp only [deleteTaskAction]
+  split
+  · split <;> (intro h; cases h)
+  · intro h; cases h
+
+private theorem deleteTaskAction_ne_ensureImage (c : ContainerSlot) (i j nowMs : Nat) :
+    deleteTaskAction c i nowMs ≠ .ensureImage j := by
+  simp only [deleteTaskAction]
+  split
+  · split <;> (intro h; cases h)
+  · intro h; cases h
+
+private theorem deleteTaskAction_ne_createContainer (c : ContainerSlot) (i j nowMs : Nat) :
+    deleteTaskAction c i nowMs ≠ .createContainer j := by
+  simp only [deleteTaskAction]
+  split
+  · split <;> (intro h; cases h)
+  · intro h; cases h
+
+private theorem deleteTaskAction_ne_startTask (c : ContainerSlot) (i j nowMs : Nat) :
+    deleteTaskAction c i nowMs ≠ .startTask j := by
+  simp only [deleteTaskAction]
+  split
+  · split <;> (intro h; cases h)
+  · intro h; cases h
+
+private theorem deleteTaskAction_ne_termTask (c : ContainerSlot) (i j nowMs : Nat) :
+    deleteTaskAction c i nowMs ≠ .termTask j := by
+  simp only [deleteTaskAction]
+  split
+  · split <;> (intro h; cases h)
+  · intro h; cases h
+
+private theorem deleteTaskAction_ne_killTask (c : ContainerSlot) (i j nowMs : Nat) :
+    deleteTaskAction c i nowMs ≠ .killTask j := by
+  simp only [deleteTaskAction]
+  split
+  · split <;> (intro h; cases h)
+  · intro h; cases h
 
 private theorem updateSlot_length (f : ContainerSlot → ContainerSlot) :
     ∀ (cs : List ContainerSlot) (idx : Nat),
@@ -428,10 +526,9 @@ private theorem canCreateContainer_true {spec : Spec} {s : State} {idx nowMs : N
         exact ⟨hnet, hcni, hall', Or.inr h.1.1.1⟩
 
 private theorem step_preserves_startRequested (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .startRequested) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .startRequested) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i hcond
@@ -454,11 +551,10 @@ private theorem step_preserves_startRequested (spec : Spec) (s : State) (ev : Ev
       exact ⟨c, hc, (resourcesEmpty_slot_fields (hallEmp c hc)).2.2.1⟩
 
 private theorem step_preserves_stopRequested (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .stopRequested) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .stopRequested) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
-  cases hph : s.phase <;> simp only [hph]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
+  cases hph : s.phase <;> simp only
   · have hwfInit := h.2
     simp only [hph] at hwfInit
     exact ⟨hierarchy_congr h.1 rfl rfl rfl, hwfInit.1, rfl⟩
@@ -485,13 +581,13 @@ private theorem step_preserves_stopRequested (spec : Spec) (s : State) (ev : Eve
     exact ⟨hierarchy_congr (clearUncreatedImages_hierarchy h.1) rfl rfl rfl, rfl, hnet⟩
   · exact h
   · exact h
-  · exact absurd hph hstop
+  · simp only [hph, isTerminalPhase] at hnt; cases hnt
+  · simp only [hph, isTerminalPhase] at hnt; cases hnt
 
 private theorem step_preserves_netnsCreated (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .netnsCreated) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .netnsCreated) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i hcond
@@ -511,10 +607,9 @@ private theorem step_preserves_netnsCreated (spec : Spec) (s : State) (ev : Even
     exact hwfSt
 
 private theorem step_preserves_netnsCreateFailed (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .netnsCreateFailed) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .netnsCreateFailed) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i hcond
@@ -523,10 +618,9 @@ private theorem step_preserves_netnsCreateFailed (spec : Spec) (s : State) (ev :
     exact ⟨hierarchy_congr h.1 rfl rfl rfl, hcond.2, rfl⟩
 
 private theorem step_preserves_cniAdded (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .cniAdded) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .cniAdded) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i h1
@@ -550,10 +644,9 @@ private theorem step_preserves_cniAdded (spec : Spec) (s : State) (ev : Event)
       exact hwfSt
 
 private theorem step_preserves_cniAddFailed (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .cniAddFailed) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .cniAddFailed) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i h1
@@ -575,10 +668,9 @@ private theorem step_preserves_cniAddFailed (spec : Spec) (s : State) (ev : Even
       exact ⟨hHier, rfl, hnet⟩
 
 private theorem step_preserves_imageReady (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .imageReady) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .imageReady) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i h1
@@ -615,10 +707,9 @@ private theorem step_preserves_imageReady (spec : Spec) (s : State) (ev : Event)
         · have ht := (hall c (List.mem_of_getElem? hget)).1.2; simp at ht; exact ht
 
 private theorem step_preserves_imageFailed (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .imageFailed) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .imageFailed) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i h1
@@ -629,10 +720,9 @@ private theorem step_preserves_imageFailed (spec : Spec) (s : State) (ev : Event
       exact ⟨hierarchy_congr (clearUncreatedImages_hierarchy h.1) rfl rfl rfl, rfl, h1.1.1.2⟩
 
 private theorem step_preserves_containerCreated (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .containerCreated) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .containerCreated) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i hcan
@@ -714,10 +804,9 @@ private theorem step_preserves_containerCreated (spec : Spec) (s : State) (ev : 
           exact (hall c0 hc0).2.1
 
 private theorem step_preserves_containerCreateFailed (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .containerCreateFailed) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .containerCreateFailed) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i hcan
@@ -736,10 +825,9 @@ private theorem exists_false_of_all_false {α : Type} {p : α → Bool} :
       exact ⟨x, List.mem_cons_of_mem a hx, hpx⟩
 
 private theorem step_preserves_termSent (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .termSent) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .termSent) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i htb
@@ -778,13 +866,13 @@ private theorem step_preserves_termSent (spec : Spec) (s : State) (ev : Event)
             · exact hwfPh.2 c0 (List.mem_of_getElem? hget0)
           · exact hwfPh
           · exact hwfPh
-          · exact absurd hph hstop
+          · exact absurd rfl htb
+          · exact absurd rfl htb
 
 private theorem step_preserves_killSent (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .killSent) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .killSent) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i htb
@@ -824,13 +912,13 @@ private theorem step_preserves_killSent (spec : Spec) (s : State) (ev : Event)
               · exact hwfPh.2 c0 (List.mem_of_getElem? hget0)
             · exact hwfPh
             · exact hwfPh
-            · exact absurd hph hstop
+            · exact absurd rfl htb
+            · exact absurd rfl htb
 
 private theorem step_preserves_cniDeleted (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .cniDeleted) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .cniDeleted) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i htd
@@ -857,13 +945,13 @@ private theorem step_preserves_cniDeleted (spec : Spec) (s : State) (ev : Event)
         · exact absurd rfl htd
         · exact hwfPh
         · exact hwfPh
-        · exact absurd hph hstop
+        · exact absurd rfl htd
+        · exact absurd rfl htd
 
 private theorem step_preserves_netnsRemoved (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .netnsRemoved) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .netnsRemoved) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i htd
@@ -895,15 +983,15 @@ private theorem step_preserves_netnsRemoved (spec : Spec) (s : State) (ev : Even
           · exact absurd rfl htd
           · exact hwfPh.1
           · exact hwfPh.1
-          · exact absurd hph hstop
+          · exact absurd rfl htd
+          · exact absurd rfl htd
         refine ⟨hHier, ?_, hdes⟩
         simp [resourcesEmpty, hcni0, hemp]
 
 private theorem step_preserves_taskStarted (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .taskStarted) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .taskStarted) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i h1
@@ -957,10 +1045,9 @@ private theorem step_preserves_taskStarted (spec : Spec) (s : State) (ev : Event
             · exact exists_false_of_all_false hnotAll
 
 private theorem step_preserves_taskStartFailed (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .taskStartFailed) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .taskStartFailed) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i h1
@@ -977,13 +1064,29 @@ private theorem step_preserves_taskStartFailed (spec : Spec) (s : State) (ev : E
           have hc := List.mem_of_getElem? hget
           have hs := h.1.2.2.1 c hc
           have hnet : s.netnsCreated = true := (hs.2.2.2.2.2 (hs.2.2.2.2.1 (hallCC c hc))).1
-          exact ⟨hierarchy_congr h.1 rfl rfl rfl, rfl, hnet⟩
+          split
+          · obtain ⟨hcnt, hlen, hslots, hle, hpos⟩ := h.1
+            let f : ContainerSlot → ContainerSlot := fun slot => { slot with taskCreated := true }
+            have hHier : Hierarchy spec
+                { s with
+                  containers := updateSlot s.containers ev.containerIndex f
+                  failed := true
+                  desiredRunning := false
+                  phase := .rollingBack } := by
+              refine ⟨hcnt, by rw [updateSlot_length, hlen], ?_, hle, hpos⟩
+              intro c' hc'
+              rcases mem_updateSlot hc' with hmem | ⟨c0, hget0, rfl⟩
+              · exact hslots c' hmem
+              · have hc0 := List.mem_of_getElem? hget0
+                obtain ⟨hk, _, _, _, hcon, hi⟩ := hslots c0 hc0
+                exact ⟨hk, fun _ => rfl, fun _ => rfl, fun _ => hallCC c0 hc0, hcon, hi⟩
+            exact ⟨hHier, rfl, hnet⟩
+          · exact ⟨hierarchy_congr h.1 rfl rfl rfl, rfl, hnet⟩
 
 private theorem step_preserves_taskDeleted (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .taskDeleted) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .taskDeleted) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i htb
@@ -992,51 +1095,120 @@ private theorem step_preserves_taskDeleted (spec : Spec) (s : State) (ev : Event
     · rename_i hnoRun
       split
       · exact h
-      · have hallNR : ∀ c ∈ s.containers, c.taskRunning = false := by
+      · rename_i hlast
+        have hallNR : ∀ c ∈ s.containers, c.taskRunning = false := by
           intro c hc
           cases hr : c.taskRunning
           · rfl
           · exfalso
             exact hnoRun (List.any_eq_true.mpr ⟨c, hc, hr⟩)
         obtain ⟨hcnt, hlen, hslots, hle, hpos⟩ := h.1
-        let f : ContainerSlot → ContainerSlot := fun slot =>
-          { slot with taskCreated := false, stopSent := false, killSent := false }
-        have hHier : Hierarchy spec
-            { s with
-              containers := updateSlot s.containers ev.containerIndex f
-              cleanupErrors := if ev.ok then s.cleanupErrors else s.cleanupErrors + 1 } := by
-          refine ⟨hcnt, by rw [updateSlot_length, hlen], ?_, hle, hpos⟩
-          intro c' hc'
-          rcases mem_updateSlot hc' with hmem | ⟨c0, hget0, rfl⟩
-          · exact hslots c' hmem
-          · have hc0 := List.mem_of_getElem? hget0
-            obtain ⟨_, _, _, _, hcon, hi⟩ := hslots c0 hc0
-            have hnr := hallNR c0 hc0
-            refine ⟨?_, ?_, ?_, ?_, hcon, hi⟩
-            · intro h1; cases h1
-            · intro h1; cases h1
-            · intro h1; rw [hnr] at h1; cases h1
-            · intro h1; cases h1
-        refine ⟨hHier, ?_⟩
-        have hwfPh := h.2
-        cases hph : s.phase <;> simp only [hph, isTeardownOrBackoff] at htb hwfPh ⊢
-        · exact absurd rfl htb
-        · exact absurd rfl htb
-        · exact absurd rfl htb
-        · refine ⟨hwfPh.1, ?_⟩
-          intro c' hc'
-          rcases mem_updateSlot hc' with hmem | ⟨c0, hget0, rfl⟩
-          · exact hwfPh.2 c' hmem
-          · exact hwfPh.2 c0 (List.mem_of_getElem? hget0)
-        · exact hwfPh
-        · exact hwfPh
-        · exact absurd hph hstop
+        split
+        · let f : ContainerSlot → ContainerSlot := fun slot =>
+            { slot with
+              taskCreated := false
+              stopSent := false
+              killSent := false
+              taskDeleteAttempts := 0
+              taskDeleteRetryAtMs := 0 }
+          have hHier : Hierarchy spec
+              { s with containers := updateSlot s.containers ev.containerIndex f } := by
+            refine ⟨hcnt, by rw [updateSlot_length, hlen], ?_, hle, hpos⟩
+            intro c' hc'
+            rcases mem_updateSlot hc' with hmem | ⟨c0, hget0, rfl⟩
+            · exact hslots c' hmem
+            · have hc0 := List.mem_of_getElem? hget0
+              obtain ⟨_, _, _, _, hcon, hi⟩ := hslots c0 hc0
+              have hnr := hallNR c0 hc0
+              refine ⟨?_, ?_, ?_, ?_, hcon, hi⟩
+              · intro h1; cases h1
+              · intro h1; cases h1
+              · intro h1; rw [hnr] at h1; cases h1
+              · intro h1; cases h1
+          refine ⟨hHier, ?_⟩
+          have hwfPh := h.2
+          cases hph : s.phase <;> simp only [hph, isTeardownOrBackoff] at htb hwfPh ⊢
+          · exact absurd rfl htb
+          · exact absurd rfl htb
+          · exact absurd rfl htb
+          · refine ⟨hwfPh.1, ?_⟩
+            intro c' hc'
+            rcases mem_updateSlot hc' with hmem | ⟨c0, hget0, rfl⟩
+            · exact hwfPh.2 c' hmem
+            · exact hwfPh.2 c0 (List.mem_of_getElem? hget0)
+          · exact hwfPh
+          · exact hwfPh
+          · exact absurd rfl htb
+          · exact absurd rfl htb
+        · split
+          · exact h
+          · rename_i c hget
+            split
+            · let f : ContainerSlot → ContainerSlot := fun slot =>
+                { slot with
+                  taskDeleteAttempts := c.taskDeleteAttempts + 1
+                  taskDeleteRetryAtMs := ev.nowMs +
+                    backoffMs spec.effectiveDeleteTaskBackoffBaseMs
+                      spec.effectiveDeleteTaskBackoffMaxMs c.taskDeleteAttempts }
+              have hHier : Hierarchy spec
+                  { s with
+                    containers := updateSlot s.containers ev.containerIndex f
+                    cleanupErrors := s.cleanupErrors + 1 } := by
+                refine ⟨hcnt, by rw [updateSlot_length, hlen], ?_, hle, hpos⟩
+                intro c' hc'
+                rcases mem_updateSlot hc' with hmem | ⟨c0, hget0, rfl⟩
+                · exact hslots c' hmem
+                · exact hslots c0 (List.mem_of_getElem? hget0)
+              refine ⟨hHier, ?_⟩
+              have hwfPh := h.2
+              cases hph : s.phase <;> simp only [hph, isTeardownOrBackoff] at htb hwfPh ⊢
+              · exact absurd rfl htb
+              · exact absurd rfl htb
+              · exact absurd rfl htb
+              · refine ⟨hwfPh.1, ?_⟩
+                intro c' hc'
+                rcases mem_updateSlot hc' with hmem | ⟨c0, hget0, rfl⟩
+                · exact hwfPh.2 c' hmem
+                · exact hwfPh.2 c0 (List.mem_of_getElem? hget0)
+              · exact hwfPh
+              · exact hwfPh
+              · exact absurd rfl htb
+              · exact absurd rfl htb
+            · simp only [Bool.not_eq_true, bne_eq_false_iff_eq] at hlast
+              obtain ⟨⟨cLast, hgetLast, htcLast⟩, _⟩ := findLastIdx_some hlast
+              rw [hget] at hgetLast
+              cases hgetLast
+              have hcMem := List.mem_of_getElem? hget
+              have hs := hslots c hcMem
+              have hnet : s.netnsCreated = true :=
+                (hs.2.2.2.2.2 (hs.2.2.2.2.1 (hs.2.2.2.1 htcLast))).1
+              let f : ContainerSlot → ContainerSlot := fun slot =>
+                { slot with
+                  taskDeleteAttempts := c.taskDeleteAttempts + 1
+                  taskDeleteRetryAtMs := 0 }
+              have hHier : Hierarchy spec
+                  { s with
+                    containers := updateSlot s.containers ev.containerIndex f
+                    cleanupErrors := s.cleanupErrors + 1
+                    failed := true
+                    desiredRunning := false
+                    phase := .teardownFailed } := by
+                refine ⟨hcnt, by rw [updateSlot_length, hlen], ?_, hle, hpos⟩
+                intro c' hc'
+                rcases mem_updateSlot hc' with hmem | ⟨c0, hget0, rfl⟩
+                · exact hslots c' hmem
+                · exact hslots c0 (List.mem_of_getElem? hget0)
+              refine ⟨hHier, rfl, rfl, hnet, ?_, ?_⟩
+              · intro c' hc'
+                rcases mem_updateSlot hc' with hmem | ⟨c0, hget0, rfl⟩
+                · exact hallNR c' hmem
+                · exact hallNR c0 (List.mem_of_getElem? hget0)
+              · exact ⟨f c, mem_of_updateSlot_at hget, htcLast⟩
 
 private theorem step_preserves_containerDeleted (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .containerDeleted) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .containerDeleted) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind]
   split
   · exact h
   · rename_i htb
@@ -1103,11 +1275,12 @@ private theorem step_preserves_containerDeleted (spec : Spec) (s : State) (ev : 
           intro c' hc'
           rcases mem_updateSlot hc' with hmem | ⟨c0, hget0, rfl⟩
           · exact hwfPh.2 c' hmem
-          · simp only [f, hph, isTeardownPhase, Bool.false_eq_true, ↓reduceIte]
+          · simp only [isTeardownPhase, Bool.false_eq_true, ↓reduceIte]
             exact hwfPh.2 c0 (List.mem_of_getElem? hget0)
         · exact hwfPh
         · exact hwfPh
-        · exact absurd hph hstop
+        · exact absurd rfl htb
+        · exact absurd rfl htb
 
 private theorem taskExited_hierarchy (spec : Spec) (s : State) (idx exitCode : Nat)
     (hh : Hierarchy spec s) :
@@ -1140,8 +1313,8 @@ private theorem step_preserves_taskExited_starting (spec : Spec) (s : State) (ev
     (hrun : c.taskRunning = true)
     (hkind : ev.kind = .taskExited) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := by simp [hph]
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun, Bool.not_true]
+  have hnt : isTerminalPhase s.phase = false := by simp [hph, isTerminalPhase]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun, Bool.not_true]
   simp only [hph]
   have hHier := taskExited_hierarchy spec s ev.containerIndex ev.exitCode h.1
   have hnet := taskExited_netnsCreated h.1 hget hrun
@@ -1154,8 +1327,8 @@ private theorem step_preserves_taskExited_running (spec : Spec) (s : State) (ev 
     (hrun : c.taskRunning = true)
     (hkind : ev.kind = .taskExited) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := by simp [hph]
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun, Bool.not_true]
+  have hnt : isTerminalPhase s.phase = false := by simp [hph, isTerminalPhase]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun, Bool.not_true]
   simp only [hph]
   have hHier := taskExited_hierarchy spec s ev.containerIndex ev.exitCode h.1
   have hnet := taskExited_netnsCreated h.1 hget hrun
@@ -1195,8 +1368,8 @@ private theorem step_preserves_taskExited_backoff (spec : Spec) (s : State) (ev 
     (hrun : c.taskRunning = true)
     (hkind : ev.kind = .taskExited) :
     WellFormed spec (applyEvent spec s ev) := by
-  have hns : (s.phase == .stopped) = false := by simp [hph]
-  simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun, Bool.not_true]
+  have hnt : isTerminalPhase s.phase = false := by simp [hph, isTerminalPhase]
+  simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun, Bool.not_true]
   simp only [hph]
   have hHier := taskExited_hierarchy spec s ev.containerIndex ev.exitCode h.1
   have hwfBo := h.2
@@ -1224,20 +1397,20 @@ private theorem step_preserves_taskExited_teardown (spec : Spec) (s : State) (ev
     WellFormed spec (applyEvent spec s ev) := by
   have hHier := taskExited_hierarchy spec s ev.containerIndex ev.exitCode h.1
   rcases hph with hph | hph
-  · have hns : (s.phase == .stopped) = false := by simp [hph]
+  · have hnt : isTerminalPhase s.phase = false := by simp [hph, isTerminalPhase]
     have hwfTd := h.2
     simp only [hph] at hwfTd
-    simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun, Bool.not_true]
+    simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun, Bool.not_true]
     simp only [hph]
     split
     · exact ⟨hHier, hwfTd⟩
     · split
       · exact ⟨hierarchy_congr hHier rfl rfl rfl, hwfTd⟩
       · exact ⟨hierarchy_congr hHier rfl rfl rfl, hwfTd⟩
-  · have hns : (s.phase == .stopped) = false := by simp [hph]
+  · have hnt : isTerminalPhase s.phase = false := by simp [hph, isTerminalPhase]
     have hwfTd := h.2
     simp only [hph] at hwfTd
-    simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun, Bool.not_true]
+    simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun, Bool.not_true]
     simp only [hph]
     split
     · exact ⟨hHier, hwfTd⟩
@@ -1246,25 +1419,22 @@ private theorem step_preserves_taskExited_teardown (spec : Spec) (s : State) (ev
       · exact ⟨hierarchy_congr hHier rfl rfl rfl, hwfTd⟩
 
 private theorem step_preserves_taskExited (spec : Spec) (s : State) (ev : Event)
-    (h : WellFormed spec s) (hstop : s.phase ≠ .stopped) (hkind : ev.kind = .taskExited) :
+    (h : WellFormed spec s) (hnt : isTerminalPhase s.phase = false) (hkind : ev.kind = .taskExited) :
     WellFormed spec (applyEvent spec s ev) := by
   cases hget : s.containers[ev.containerIndex]? with
   | none =>
-    have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-    simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind, hget]
+    simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind, hget]
     exact h
   | some c =>
     cases hrun : c.taskRunning with
     | false =>
-      have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-      simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun,
+      simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun,
         Bool.not_false, ↓reduceIte]
       exact h
     | true =>
       cases hph : s.phase with
       | init =>
-        have hns : (s.phase == .stopped) = false := beq_eq_false_iff_ne.mpr hstop
-        simp only [applyEvent, hns, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun,
+        simp only [applyEvent, hnt, Bool.false_eq_true, ↓reduceIte, hkind, hget, hrun,
           Bool.not_true]
         simp only [hph]
         exact h
@@ -1279,35 +1449,38 @@ private theorem step_preserves_taskExited (spec : Spec) (s : State) (ev : Event)
       | stopping =>
         exact step_preserves_taskExited_teardown spec s ev c h (Or.inl hph) hget hrun hkind
       | stopped =>
-        exact absurd hph hstop
+        simp only [hph, isTerminalPhase] at hnt; cases hnt
+      | teardownFailed =>
+        simp only [hph, isTerminalPhase] at hnt; cases hnt
 
 theorem step_preserves_hierarchy (spec : Spec) (s : State) (ev : Event)
     (h : WellFormed spec s) :
     WellFormed spec (applyEvent spec s ev) := by
-  by_cases hstop : s.phase = .stopped
-  · have hst : (s.phase == .stopped) = true := beq_iff_eq.mpr hstop
-    simp only [applyEvent, hst, ↓reduceIte]
+  cases hterm : isTerminalPhase s.phase with
+  | true =>
+    simp only [applyEvent, hterm, ↓reduceIte]
     exact h
-  · cases hk : ev.kind
-    · exact step_preserves_startRequested spec s ev h hstop hk
-    · exact step_preserves_stopRequested spec s ev h hstop hk
-    · exact step_preserves_netnsCreated spec s ev h hstop hk
-    · exact step_preserves_netnsCreateFailed spec s ev h hstop hk
-    · exact step_preserves_cniAdded spec s ev h hstop hk
-    · exact step_preserves_cniAddFailed spec s ev h hstop hk
-    · exact step_preserves_imageReady spec s ev h hstop hk
-    · exact step_preserves_imageFailed spec s ev h hstop hk
-    · exact step_preserves_containerCreated spec s ev h hstop hk
-    · exact step_preserves_containerCreateFailed spec s ev h hstop hk
-    · exact step_preserves_taskStarted spec s ev h hstop hk
-    · exact step_preserves_taskStartFailed spec s ev h hstop hk
-    · exact step_preserves_termSent spec s ev h hstop hk
-    · exact step_preserves_killSent spec s ev h hstop hk
-    · exact step_preserves_taskExited spec s ev h hstop hk
-    · exact step_preserves_taskDeleted spec s ev h hstop hk
-    · exact step_preserves_containerDeleted spec s ev h hstop hk
-    · exact step_preserves_cniDeleted spec s ev h hstop hk
-    · exact step_preserves_netnsRemoved spec s ev h hstop hk
+  | false =>
+    cases hk : ev.kind
+    · exact step_preserves_startRequested spec s ev h hterm hk
+    · exact step_preserves_stopRequested spec s ev h hterm hk
+    · exact step_preserves_netnsCreated spec s ev h hterm hk
+    · exact step_preserves_netnsCreateFailed spec s ev h hterm hk
+    · exact step_preserves_cniAdded spec s ev h hterm hk
+    · exact step_preserves_cniAddFailed spec s ev h hterm hk
+    · exact step_preserves_imageReady spec s ev h hterm hk
+    · exact step_preserves_imageFailed spec s ev h hterm hk
+    · exact step_preserves_containerCreated spec s ev h hterm hk
+    · exact step_preserves_containerCreateFailed spec s ev h hterm hk
+    · exact step_preserves_taskStarted spec s ev h hterm hk
+    · exact step_preserves_taskStartFailed spec s ev h hterm hk
+    · exact step_preserves_termSent spec s ev h hterm hk
+    · exact step_preserves_killSent spec s ev h hterm hk
+    · exact step_preserves_taskExited spec s ev h hterm hk
+    · exact step_preserves_taskDeleted spec s ev h hterm hk
+    · exact step_preserves_containerDeleted spec s ev h hterm hk
+    · exact step_preserves_cniDeleted spec s ev h hterm hk
+    · exact step_preserves_netnsRemoved spec s ev h hterm hk
 
 theorem delete_container_requires_task_stopped (spec : Spec) (s : State) (nowMs idx : Nat) (ev : Event) :
     (nextStep spec s nowMs = .deleteTask idx →
@@ -1341,10 +1514,12 @@ theorem delete_container_requires_task_stopped (spec : Spec) (s : State) (nowMs 
         · cases h
       · rename_i hnr
         split at h
-        · rename_i htc
-          cases h
-          obtain ⟨h1, h2⟩ := findLastIdx_some htc
-          exact ⟨findLastIdx_none hnr, h1, h2⟩
+        · rename_i i htc
+          split at h
+          · obtain ⟨rfl, _⟩ := deleteTaskAction_eq_deleteTask h
+            obtain ⟨h1, h2⟩ := findLastIdx_some htc
+            exact ⟨findLastIdx_none hnr, h1, h2⟩
+          · cases h
         · repeat (split at h; try cases h)
           cases h
     · split at h
@@ -1353,10 +1528,12 @@ theorem delete_container_requires_task_stopped (spec : Spec) (s : State) (nowMs 
         · cases h
       · rename_i hnr
         split at h
-        · rename_i htc
-          cases h
-          obtain ⟨h1, h2⟩ := findLastIdx_some htc
-          exact ⟨findLastIdx_none hnr, h1, h2⟩
+        · rename_i i htc
+          split at h
+          · obtain ⟨rfl, _⟩ := deleteTaskAction_eq_deleteTask h
+            obtain ⟨h1, h2⟩ := findLastIdx_some htc
+            exact ⟨findLastIdx_none hnr, h1, h2⟩
+          · cases h
         · repeat (split at h; try cases h)
           cases h
     · split at h
@@ -1365,12 +1542,15 @@ theorem delete_container_requires_task_stopped (spec : Spec) (s : State) (nowMs 
         · cases h
       · rename_i hnr
         split at h
-        · rename_i htc
-          cases h
-          obtain ⟨h1, h2⟩ := findLastIdx_some htc
-          exact ⟨findLastIdx_none hnr, h1, h2⟩
+        · rename_i i htc
+          split at h
+          · obtain ⟨rfl, _⟩ := deleteTaskAction_eq_deleteTask h
+            obtain ⟨h1, h2⟩ := findLastIdx_some htc
+            exact ⟨findLastIdx_none hnr, h1, h2⟩
+          · cases h
         · repeat (split at h; try cases h)
           cases h
+    · cases h
     · cases h
   · intro h
     cases hph : s.phase <;> simp only [nextStep, hph] at h
@@ -1384,7 +1564,9 @@ theorem delete_container_requires_task_stopped (spec : Spec) (s : State) (nowMs 
         · cases h
       · rename_i hnr
         split at h
-        · cases h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_deleteContainer _ _ idx nowMs)
+          · cases h
         · rename_i hnt
           split at h
           · rename_i hcon
@@ -1399,7 +1581,9 @@ theorem delete_container_requires_task_stopped (spec : Spec) (s : State) (nowMs 
         · cases h
       · rename_i hnr
         split at h
-        · cases h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_deleteContainer _ _ idx nowMs)
+          · cases h
         · rename_i hnt
           split at h
           · rename_i hcon
@@ -1414,7 +1598,9 @@ theorem delete_container_requires_task_stopped (spec : Spec) (s : State) (nowMs 
         · cases h
       · rename_i hnr
         split at h
-        · cases h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_deleteContainer _ _ idx nowMs)
+          · cases h
         · rename_i hnt
           split at h
           · rename_i hcon
@@ -1423,6 +1609,7 @@ theorem delete_container_requires_task_stopped (spec : Spec) (s : State) (nowMs 
             exact ⟨h1, fun c hc => ⟨findLastIdx_none hnr c hc, findLastIdx_none hnt c hc⟩, h2⟩
           · repeat (split at h; try cases h)
             cases h
+    · cases h
     · cases h
   · intro hev hcond
     simp only [applyEvent, hev]
@@ -1489,15 +1676,21 @@ theorem del_cni_reverse_and_safe (spec : Spec) (s : State) (nowMs idx : Nat) (ev
       · split at h
         · exact absurd h (stopTaskAction_ne_delCNI spec _ _ idx nowMs)
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_delCNI _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
     · split at h
       · split at h
         · exact absurd h (stopTaskAction_ne_delCNI spec _ _ idx nowMs)
         · cases h
       · rename_i hnr
         split at h
-        · cases h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_delCNI _ _ idx nowMs)
+          · cases h
         · rename_i hnt
           split at h
           · cases h
@@ -1514,7 +1707,9 @@ theorem del_cni_reverse_and_safe (spec : Spec) (s : State) (nowMs idx : Nat) (ev
         · cases h
       · rename_i hnr
         split at h
-        · cases h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_delCNI _ _ idx nowMs)
+          · cases h
         · rename_i hnt
           split at h
           · cases h
@@ -1525,6 +1720,7 @@ theorem del_cni_reverse_and_safe (spec : Spec) (s : State) (nowMs idx : Nat) (ev
               exact ⟨fun c hc => ⟨findLastIdx_none hnr c hc, findLastIdx_none hnt c hc,
                 findLastIdx_none hnc c hc⟩, hpos, rfl⟩
             · split at h <;> cases h
+    · cases h
     · cases h
   · intro hev hne
     simp only [applyEvent, hev] at hne ⊢
@@ -1571,15 +1767,21 @@ theorem remove_netns_requires_clean_stack (spec : Spec) (s : State) (nowMs : Nat
       · split at h
         · exact absurd h (stopTaskAction_ne_removeNetns spec _ _ nowMs)
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_removeNetns _ _ nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
     · split at h
       · split at h
         · exact absurd h (stopTaskAction_ne_removeNetns spec _ _ nowMs)
         · cases h
       · rename_i hnr
         split at h
-        · cases h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_removeNetns _ _ nowMs)
+          · cases h
         · rename_i hnt
           split at h
           · cases h
@@ -1598,7 +1800,9 @@ theorem remove_netns_requires_clean_stack (spec : Spec) (s : State) (nowMs : Nat
         · cases h
       · rename_i hnr
         split at h
-        · cases h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_removeNetns _ _ nowMs)
+          · cases h
         · rename_i hnt
           split at h
           · cases h
@@ -1611,6 +1815,7 @@ theorem remove_netns_requires_clean_stack (spec : Spec) (s : State) (nowMs : Nat
                 exact ⟨fun c hc => ⟨findLastIdx_none hnr c hc, findLastIdx_none hnt c hc,
                   findLastIdx_none hnc c hc⟩, by omega, hnet⟩
               · cases h
+    · cases h
     · cases h
   · intro hev hne
     simp only [applyEvent, hev] at hne ⊢
@@ -1676,8 +1881,8 @@ private theorem step_preserves_zeroEmpty (spec : Spec) (s : State) (ev : Event)
   obtain ⟨hphOr, hnet, hcni, hcs⟩ := hz
   rcases hphOr with hph | hph
   · cases hk : ev.kind <;>
-      simp only [applyEvent, hph, h0, hnet, hcni, hcs, hk, canCreateContainer,
-        isTeardownOrBackoff, isTeardownPhase, Bool.not_false,
+      simp only [applyEvent, hph, h0, hnet, hcni, hcs, hk, isTerminalPhase, canCreateContainer,
+        isTeardownOrBackoff, isTeardownPhase, Bool.not_false, Bool.false_eq_true,
         Bool.true_or, Bool.or_true, beq_self_eq_true, bne_self_eq_false, ↓reduceIte,
         List.getElem?_nil]
     all_goals first
@@ -1685,9 +1890,8 @@ private theorem step_preserves_zeroEmpty (spec : Spec) (s : State) (ev : Event)
       | exact ⟨Or.inr rfl, hnet, hcni, hcs⟩
       | (simp; exact ⟨Or.inl hph, hnet, hcni, hcs⟩)
       | simp
-  · have hst : (s.phase == .stopped) = true := by simp [hph]
-    simp only [applyEvent, hst, ↓reduceIte]
-    exact ⟨Or.inr hph, hnet, hcni, hcs⟩
+  · simp only [applyEvent, hph, isTerminalPhase, ↓reduceIte]
+    exact ⟨Or.inr trivial, hnet, hcni, hcs⟩
 
 private theorem foldl_preserves_zeroEmpty (spec : Spec) (h0 : spec.containerCount = 0)
     (evs : List Event) :
@@ -1754,8 +1958,12 @@ theorem kill_requires_grace_elapsed (spec : Spec) (s : State) (nowMs idx : Nat) 
           rw [hget] at hget'; cases hget'
           exact ⟨c, hget, hrun, hstop, hnk, hgr⟩
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_killTask _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
     · split at h
       · rename_i i hlast
         split at h
@@ -1765,8 +1973,12 @@ theorem kill_requires_grace_elapsed (spec : Spec) (s : State) (nowMs idx : Nat) 
           rw [hget] at hget'; cases hget'
           exact ⟨c, hget, hrun, hstop, hnk, hgr⟩
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_killTask _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
     · split at h
       · rename_i i hlast
         split at h
@@ -1776,8 +1988,13 @@ theorem kill_requires_grace_elapsed (spec : Spec) (s : State) (nowMs idx : Nat) 
           rw [hget] at hget'; cases hget'
           exact ⟨c, hget, hrun, hstop, hnk, hgr⟩
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_killTask _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
+    · cases h
     · cases h
   · intro hev hne
     simp only [applyEvent, hev] at hne
@@ -1884,7 +2101,7 @@ theorem restart_policy_sound (spec : Spec) (s : State) (ev : Event) (c : Contain
           restartCount := s.restartCount + 1
           phase := .backoff
         } := by
-      simp [applyEvent, hph, hev, hslot, hrun, hp, hdes, shouldRestart, f]
+      simp [applyEvent, hph, isTerminalPhase, hev, hslot, hrun, hp, hdes, shouldRestart, f]
     simp only [hs']
     exact ⟨trivial, trivial, trivial, trivial, f c, hslot', rfl, rfl, rfl⟩
   · intro hp hne hdes
@@ -1904,7 +2121,7 @@ theorem restart_policy_sound (spec : Spec) (s : State) (ev : Event) (c : Contain
           restartCount := s.restartCount + 1
           phase := .backoff
         } := by
-      simp [applyEvent, hph, hev, hslot, hrun, hp, hdes, shouldRestart, hbn, f]
+      simp [applyEvent, hph, isTerminalPhase, hev, hslot, hrun, hp, hdes, shouldRestart, hbn, f]
     simp only [hs']
     exact ⟨trivial, trivial, trivial, trivial, f c, hslot', rfl, rfl, rfl⟩
   · intro hp hne
@@ -1918,7 +2135,7 @@ theorem restart_policy_sound (spec : Spec) (s : State) (ev : Event) (c : Contain
           desiredRunning := false
           phase := .stopping
         } := by
-      simp [applyEvent, hph, hev, hslot, hrun, hp, shouldRestart, hbn, f]
+      simp [applyEvent, hph, isTerminalPhase, hev, hslot, hrun, hp, shouldRestart, hbn, f]
     simp only [hs']
     exact ⟨trivial, trivial, trivial, trivial, trivial, f c, hslot', rfl, rfl, rfl⟩
   · intro hp h0 ⟨j, cj, hjne, hjget, hjrun⟩
@@ -1932,7 +2149,7 @@ theorem restart_policy_sound (spec : Spec) (s : State) (ev : Event) (c : Contain
         { s with containers := updateSlot s.containers ev.containerIndex f } := by
       have h0' : (ev.exitCode != 0) = false := by simp [h0]
       have hsr' : shouldRestart spec.restartPolicy ev.exitCode = false := by rw [h0]; exact hsr
-      simp [applyEvent, hph, hev, hslot, hrun, hsr', h0', f, hany]
+      simp [applyEvent, hph, isTerminalPhase, hev, hslot, hrun, hsr', h0', f, hany]
     simp only [hs']
     refine ⟨hph, trivial, trivial, trivial, trivial, trivial, ?_, f c, hslot', rfl, rfl, h0⟩
     intro j' hj'ne
@@ -1972,7 +2189,7 @@ theorem restart_policy_sound (spec : Spec) (s : State) (ev : Event) (c : Contain
         } := by
       have h0' : (ev.exitCode != 0) = false := by simp [h0]
       have hsr' : shouldRestart spec.restartPolicy ev.exitCode = false := by rw [h0]; exact hsr
-      simp [applyEvent, hph, hev, hslot, hrun, hsr', h0', f, hnoAny]
+      simp [applyEvent, hph, isTerminalPhase, hev, hslot, hrun, hsr', h0', f, hnoAny]
     simp only [hs']
     refine ⟨trivial, trivial, trivial, trivial, trivial, ?_⟩
     intro c' hc'
@@ -2108,11 +2325,11 @@ theorem backoff_resets_after_healthy_run (spec : Spec) (s : State) (ev : Event) 
   · intro hph hdes hsr hhealthy
     have hgr : graceElapsed ev.nowMs s.startedAtMs spec.backoffResetMs = true :=
       (graceElapsed_iff ev.nowMs s.startedAtMs spec.backoffResetMs).mpr hhealthy
-    simp [applyEvent, hph, hslot, hrun, hev, hdes, hsr, hgr]
+    simp [applyEvent, hph, isTerminalPhase, hslot, hrun, hev, hdes, hsr, hgr]
   · intro hph
     rcases hph with hph | hph | hph <;>
-      (simp only [applyEvent, hph, hslot, hrun, hev, Bool.not_true, Bool.false_eq_true,
-        ↓reduceIte, beq_iff_eq, reduceCtorEq];
+      (simp only [applyEvent, hph, isTerminalPhase, hslot, hrun, hev, Bool.not_true,
+        Bool.false_eq_true, ↓reduceIte];
        split <;> (try rfl); split <;> rfl)
 
 theorem multi_container_forward_order (spec : Spec) (s : State) (nowMs idx : Nat)
@@ -2147,20 +2364,33 @@ theorem multi_container_forward_order (spec : Spec) (s : State) (nowMs idx : Nat
       · split at h
         · exact absurd h (stopTaskAction_ne_ensureImage spec _ _ idx nowMs)
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_ensureImage _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
     · split at h
       · split at h
         · exact absurd h (stopTaskAction_ne_ensureImage spec _ _ idx nowMs)
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_ensureImage _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
     · split at h
       · split at h
         · exact absurd h (stopTaskAction_ne_ensureImage spec _ _ idx nowMs)
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_ensureImage _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
+    · cases h
     · cases h
   · intro h
     cases hph : s.phase <;> simp only [nextStep, hph] at h
@@ -2191,7 +2421,9 @@ theorem multi_container_forward_order (spec : Spec) (s : State) (nowMs idx : Nat
         · exact absurd h (stopTaskAction_ne_createContainer spec _ _ idx nowMs)
         · cases h
       · split at h
-        · cases h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_createContainer _ _ idx nowMs)
+          · cases h
         · split at h
           · cases h
           · split at h
@@ -2206,14 +2438,23 @@ theorem multi_container_forward_order (spec : Spec) (s : State) (nowMs idx : Nat
       · split at h
         · exact absurd h (stopTaskAction_ne_createContainer spec _ _ idx nowMs)
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_createContainer _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
     · split at h
       · split at h
         · exact absurd h (stopTaskAction_ne_createContainer spec _ _ idx nowMs)
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_createContainer _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
+    · cases h
     · cases h
   · intro h
     cases hph : s.phase <;> simp only [nextStep, hph] at h
@@ -2245,20 +2486,33 @@ theorem multi_container_forward_order (spec : Spec) (s : State) (nowMs idx : Nat
       · split at h
         · exact absurd h (stopTaskAction_ne_startTask spec _ _ idx nowMs)
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_startTask _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
     · split at h
       · split at h
         · exact absurd h (stopTaskAction_ne_startTask spec _ _ idx nowMs)
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_startTask _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
     · split at h
       · split at h
         · exact absurd h (stopTaskAction_ne_startTask spec _ _ idx nowMs)
         · cases h
-      · repeat (split at h; try cases h)
-        cases h
+      · split at h
+        · split at h
+          · exact absurd h (deleteTaskAction_ne_startTask _ _ idx nowMs)
+          · cases h
+        · repeat (split at h; try cases h)
+          cases h
+    · cases h
     · cases h
 
 theorem multi_container_reverse_teardown_order (spec : Spec) (s : State) (nowMs idx : Nat)
@@ -2272,6 +2526,7 @@ theorem multi_container_reverse_teardown_order (spec : Spec) (s : State) (nowMs 
     (nextStep spec s nowMs = .deleteContainer idx →
       (∀ c ∈ s.containers, c.taskCreated = false) ∧
       (∀ j c, j > idx → s.containers[j]? = some c → c.containerCreated = false)) := by
+  have _ := hwf
   have hd := delete_container_requires_task_stopped spec s nowMs idx { kind := .startRequested }
   refine ⟨?_, ?_, ?_⟩
   · intro h
@@ -2283,8 +2538,14 @@ theorem multi_container_reverse_teardown_order (spec : Spec) (s : State) (nowMs 
           subst heq
           exact (findLastIdx_some hlast).2
         · rcases h with h | h <;> cases h
-      · repeat (split at h; try (rcases h with h | h <;> cases h))
-        rcases h with h | h <;> cases h
+      · split at h
+        · split at h
+          · rcases h with h | h
+            · exact absurd h (deleteTaskAction_ne_termTask _ _ idx nowMs)
+            · exact absurd h (deleteTaskAction_ne_killTask _ _ idx nowMs)
+          · rcases h with h | h <;> cases h
+        · repeat (split at h; try (rcases h with h | h <;> cases h))
+          rcases h with h | h <;> cases h
     · split at h
       · rename_i i hlast
         split at h
@@ -2292,8 +2553,14 @@ theorem multi_container_reverse_teardown_order (spec : Spec) (s : State) (nowMs 
           subst heq
           exact (findLastIdx_some hlast).2
         · rcases h with h | h <;> cases h
-      · repeat (split at h; try (rcases h with h | h <;> cases h))
-        rcases h with h | h <;> cases h
+      · split at h
+        · split at h
+          · rcases h with h | h
+            · exact absurd h (deleteTaskAction_ne_termTask _ _ idx nowMs)
+            · exact absurd h (deleteTaskAction_ne_killTask _ _ idx nowMs)
+          · rcases h with h | h <;> cases h
+        · repeat (split at h; try (rcases h with h | h <;> cases h))
+          rcases h with h | h <;> cases h
     · split at h
       · rename_i i hlast
         split at h
@@ -2301,8 +2568,14 @@ theorem multi_container_reverse_teardown_order (spec : Spec) (s : State) (nowMs 
           subst heq
           exact (findLastIdx_some hlast).2
         · rcases h with h | h <;> cases h
-      · repeat (split at h; try (rcases h with h | h <;> cases h))
-        rcases h with h | h <;> cases h
+      · split at h
+        · split at h
+          · rcases h with h | h
+            · exact absurd h (deleteTaskAction_ne_termTask _ _ idx nowMs)
+            · exact absurd h (deleteTaskAction_ne_killTask _ _ idx nowMs)
+          · rcases h with h | h <;> cases h
+        · repeat (split at h; try (rcases h with h | h <;> cases h))
+          rcases h with h | h <;> cases h
   · intro h
     obtain ⟨h1, _, h3⟩ := hd.1 h
     exact ⟨h1, h3⟩
@@ -2583,6 +2856,823 @@ private theorem wellFormed_sound (spec : Spec) (s : State) (h : wellFormed spec 
     exact hph
   · simp only [Bool.and_eq_true, Bool.not_eq_true'] at hph
     exact hph
+  · simp only [Bool.and_eq_true, Bool.not_eq_true', List.all_eq_true, List.any_eq_true] at hph
+    obtain ⟨⟨⟨⟨hdes, hfail⟩, hnet⟩, hall⟩, hany⟩ := hph
+    exact ⟨hdes, hfail, hnet, hall, hany⟩
+
+theorem task_delete_failure_retains_task_created (spec : Spec) (s : State) (ev : Event) (c : ContainerSlot)
+    (hph : isTeardownOrBackoff s.phase = true)
+    (hnr : ∀ x ∈ s.containers, x.taskRunning = false)
+    (hlast : findLastIdx s.containers (fun x => x.taskCreated) = some ev.containerIndex)
+    (hslot : s.containers[ev.containerIndex]? = some c)
+    (hev : ev.kind = .taskDeleted)
+    (hfail : ev.ok = false) :
+    let s' := applyEvent spec s ev
+    let attempts := c.taskDeleteAttempts + 1
+    s'.cleanupErrors = s.cleanupErrors + 1 ∧
+    (∃ c', s'.containers[ev.containerIndex]? = some c' ∧
+      c'.taskCreated = true ∧ c'.taskDeleteAttempts = attempts) ∧
+    (attempts ≤ spec.effectiveDeleteTaskMaxRetries →
+      let retryAt := ev.nowMs +
+        backoffMs spec.effectiveDeleteTaskBackoffBaseMs
+          spec.effectiveDeleteTaskBackoffMaxMs c.taskDeleteAttempts
+      s'.phase = s.phase ∧
+      (∃ c', s'.containers[ev.containerIndex]? = some c' ∧
+        c'.taskCreated = true ∧ c'.taskDeleteRetryAtMs = retryAt) ∧
+      (∀ t, t < retryAt → nextStep spec s' t = .wait retryAt) ∧
+      (∀ t, retryAt ≤ t → nextStep spec s' t = .deleteTask ev.containerIndex)) ∧
+    (spec.effectiveDeleteTaskMaxRetries < attempts →
+      s'.phase = .teardownFailed ∧
+      s'.failed = true ∧
+      s'.desiredRunning = false ∧
+      (∃ c', s'.containers[ev.containerIndex]? = some c' ∧
+        c'.taskCreated = true ∧ c'.taskDeleteRetryAtMs = 0)) := by
+  have htc : c.taskCreated = true := by
+    obtain ⟨⟨c', hget', htc'⟩, _⟩ := findLastIdx_some hlast
+    rw [hslot] at hget'
+    cases hget'
+    exact htc'
+  have hphOr : s.phase = .stopping ∨ s.phase = .rollingBack ∨ s.phase = .backoff := by
+    cases hp : s.phase <;> simp only [hp, isTeardownOrBackoff] at hph <;>
+      first
+        | exact Or.inl rfl
+        | exact Or.inr (Or.inl rfl)
+        | exact Or.inr (Or.inr rfl)
+        | cases hph
+  have hterm : isTerminalPhase s.phase = false := by
+    rcases hphOr with hp | hp | hp <;> simp only [hp, isTerminalPhase]
+  have hany : s.containers.any (fun x => x.taskRunning) = false := by
+    cases h : s.containers.any (fun x => x.taskRunning)
+    · rfl
+    · obtain ⟨x, hx, hxr⟩ := List.any_eq_true.mp h
+      have hxf := hnr x hx
+      rw [hxf] at hxr
+      cases hxr
+  have hbne : (findLastIdx s.containers (fun x => x.taskCreated) != some ev.containerIndex) = false := by
+    simp only [hlast, bne_self_eq_false]
+  let retryAt := ev.nowMs +
+    backoffMs spec.effectiveDeleteTaskBackoffBaseMs
+      spec.effectiveDeleteTaskBackoffMaxMs c.taskDeleteAttempts
+  let fRetry : ContainerSlot → ContainerSlot := fun slot =>
+    { slot with
+      taskDeleteAttempts := c.taskDeleteAttempts + 1
+      taskDeleteRetryAtMs := retryAt }
+  let fExhaust : ContainerSlot → ContainerSlot := fun slot =>
+    { slot with
+      taskDeleteAttempts := c.taskDeleteAttempts + 1
+      taskDeleteRetryAtMs := 0 }
+  have hbase : applyEvent spec s ev =
+      if c.taskDeleteAttempts + 1 ≤ spec.effectiveDeleteTaskMaxRetries then
+        { s with
+          containers := updateSlot s.containers ev.containerIndex fRetry
+          cleanupErrors := s.cleanupErrors + 1 }
+      else
+        { s with
+          containers := updateSlot s.containers ev.containerIndex fExhaust
+          cleanupErrors := s.cleanupErrors + 1
+          failed := true
+          desiredRunning := false
+          phase := .teardownFailed } := by
+    simp only [applyEvent, hterm, hev, hph, hany, hbne, hfail, hslot,
+      Bool.not_true, Bool.false_eq_true, ↓reduceIte, retryAt, fRetry, fExhaust]
+  have hslotRetry : (updateSlot s.containers ev.containerIndex fRetry)[ev.containerIndex]? =
+      some (fRetry c) := by
+    rw [updateSlot_getElem?_eq, hslot]; rfl
+  have hslotExhaust : (updateSlot s.containers ev.containerIndex fExhaust)[ev.containerIndex]? =
+      some (fExhaust c) := by
+    rw [updateSlot_getElem?_eq, hslot]; rfl
+  refine ⟨?_, ?_, ?_, ?_⟩
+  · rw [hbase]
+    split <;> rfl
+  · rw [hbase]
+    split
+    · exact ⟨fRetry c, hslotRetry, htc, rfl⟩
+    · exact ⟨fExhaust c, hslotExhaust, htc, rfl⟩
+  · intro hle
+    have hle' : c.taskDeleteAttempts + 1 ≤ spec.effectiveDeleteTaskMaxRetries := hle
+    have hs' : applyEvent spec s ev =
+        { s with
+          containers := updateSlot s.containers ev.containerIndex fRetry
+          cleanupErrors := s.cleanupErrors + 1 } := by
+      rw [hbase]
+      split
+      · rfl
+      · rename_i h; exact absurd hle' h
+    have hnr' : findLastIdx (updateSlot s.containers ev.containerIndex fRetry)
+        (fun x => x.taskRunning) = none := by
+      rw [findLastIdx_updateSlot_eq (fun x => x.taskRunning) fRetry (fun _ => rfl)]
+      exact findLastIdx_none_of_forall hnr
+    have hlast' : findLastIdx (updateSlot s.containers ev.containerIndex fRetry)
+        (fun x => x.taskCreated) = some ev.containerIndex := by
+      rw [findLastIdx_updateSlot_eq (fun x => x.taskCreated) fRetry (fun _ => rfl)]
+      exact hlast
+    have hnext : ∀ t, nextStep spec (applyEvent spec s ev) t =
+        deleteTaskAction (fRetry c) ev.containerIndex t := by
+      intro t
+      rw [hs']
+      rcases hphOr with hp | hp | hp <;>
+        simp only [nextStep, hp, hnr', hlast', hslotRetry]
+    have hpos : c.taskDeleteAttempts + 1 > 0 := Nat.succ_pos c.taskDeleteAttempts
+    have hphEq := congrArg State.phase hs'
+    refine ⟨hphEq, ?_, ?_, ?_⟩
+    · refine ⟨fRetry c, ?_, htc, rfl⟩
+      rw [hs']
+      exact hslotRetry
+    · intro t hlt
+      have hlt' : t < retryAt := hlt
+      have hstep : deleteTaskAction (fRetry c) ev.containerIndex t = .wait retryAt := by
+        have _ := hlt'
+        simp only [deleteTaskAction, fRetry]
+        split
+        · rfl
+        · rename_i h; exact absurd hpos h
+      exact (hnext t).trans hstep
+    · intro t hge
+      have hnlt : ¬(t < retryAt) := Nat.not_lt.mpr hge
+      have hstep : deleteTaskAction (fRetry c) ev.containerIndex t = .deleteTask ev.containerIndex := by
+        have _ := hnlt
+        simp only [deleteTaskAction, fRetry]
+        split
+        · rfl
+        · rfl
+      exact (hnext t).trans hstep
+  · intro hgt
+    have hnle : ¬(c.taskDeleteAttempts + 1 ≤ spec.effectiveDeleteTaskMaxRetries) :=
+      Nat.not_le.mpr hgt
+    have hs' : applyEvent spec s ev =
+        { s with
+          containers := updateSlot s.containers ev.containerIndex fExhaust
+          cleanupErrors := s.cleanupErrors + 1
+          failed := true
+          desiredRunning := false
+          phase := .teardownFailed } := by
+      rw [hbase]
+      split
+      · rename_i h; exact absurd h hnle
+      · rfl
+    refine ⟨congrArg State.phase hs', congrArg State.failed hs',
+      congrArg State.desiredRunning hs',
+      fExhaust c, ?_, htc, rfl⟩
+    rw [hs']
+    exact hslotExhaust
+
+theorem teardown_failed_preserves_lifo (spec : Spec) (s : State) (hph : s.phase = .teardownFailed) :
+    (∀ nowMs, nextStep spec s nowMs = .none) ∧
+    (∀ ev, applyEvent spec s ev = s) ∧
+    (WellFormed spec s →
+      s.failed = true ∧
+      s.desiredRunning = false ∧
+      s.netnsCreated = true ∧
+      resourcesEmpty s = false ∧
+      (∀ c ∈ s.containers, c.taskRunning = false) ∧
+      (∃ c ∈ s.containers, c.taskCreated = true ∧ c.containerCreated = true ∧ c.imageReady = true)) := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro nowMs
+    simp only [nextStep, hph]
+  · intro ev
+    simp only [applyEvent, hph, isTerminalPhase, ↓reduceIte]
+  · intro hwf
+    obtain ⟨hHier, hPhase⟩ := hwf
+    simp only [hph] at hPhase
+    obtain ⟨hdes, hfail, hnet, hall, c, hc, htc⟩ := hPhase
+    have hslot := hHier.2.2.1 c hc
+    have hcon : c.containerCreated = true := hslot.2.2.2.1 htc
+    have himg : c.imageReady = true := hslot.2.2.2.2.1 hcon
+    have hne : resourcesEmpty s = false := by
+      simp only [resourcesEmpty, hnet, Bool.not_true, Bool.false_and]
+    exact ⟨hfail, hdes, hnet, hne, hall, c, hc, htc, hcon, himg⟩
+
+private theorem foldl_step (s' : State) {f : State → Event → State} {s s'' : State} {ev : Event}
+    {rest : List Event}
+    (h1 : f s ev = s')
+    (h2 : rest.foldl f s' = s'') :
+    (ev :: rest).foldl f s = s'' := by
+  cases h1
+  exact h2
+
+private theorem foldl_app (f : State → Event → State) : ∀ (xs ys : List Event) (s : State),
+    (xs ++ ys).foldl f s = ys.foldl f (xs.foldl f s)
+  | [], _, _ => rfl
+  | x :: xs, ys, s => foldl_app f xs ys (f s x)
+
+private def evStopPre1Tail : List Event :=
+  [ { kind := .stopRequested, nowMs := 70 }
+  , { kind := .termSent, nowMs := 80, containerIndex := 0 }
+  , { kind := .taskExited, nowMs := 90, containerIndex := 0, exitCode := 0 }
+  ]
+
+private def evStopPre1 : List Event :=
+  evStart1 ++ evStopPre1Tail
+
+private def evFourDeleteFails1 : List Event :=
+  [ { kind := .taskDeleted, nowMs := 100, containerIndex := 0, ok := false }
+  , { kind := .taskDeleted, nowMs := 200, containerIndex := 0, ok := false }
+  , { kind := .taskDeleted, nowMs := 400, containerIndex := 0, ok := false }
+  , { kind := .taskDeleted, nowMs := 800, containerIndex := 0, ok := false }
+  ]
+
+private def evPost1 : List Event :=
+  [ { kind := .containerDeleted, nowMs := 210, containerIndex := 0, ok := true }
+  , { kind := .cniDeleted, nowMs := 220, cniIndex := 0, ok := true }
+  , { kind := .netnsRemoved, nowMs := 230, ok := true }
+  ]
+
+private def evFail1 : Event :=
+  { kind := .taskDeleted, nowMs := 100, containerIndex := 0, ok := false }
+
+private def evPremCtr1 : Event :=
+  { kind := .containerDeleted, nowMs := 150, containerIndex := 0, ok := true }
+
+private def evOk1 : Event :=
+  { kind := .taskDeleted, nowMs := 200, containerIndex := 0, ok := true }
+
+private def evFifthFail1 : Event :=
+  { kind := .taskDeleted, nowMs := 1600, containerIndex := 0, ok := false }
+
+private def evPremCtr2 : Event :=
+  { kind := .containerDeleted, nowMs := 2000, containerIndex := 0, ok := true }
+
+private def wSpec1Bo : Spec :=
+  { restartPolicy := .onFailure
+    stopGraceMs := 100
+    backoffBaseMs := 1000
+    backoffMaxMs := 30000
+    backoffResetMs := 5000
+    cniCount := 1
+    containerCount := 1
+    deleteTaskMaxRetries := 1
+    deleteTaskBackoffBaseMs := 50
+    deleteTaskBackoffMaxMs := 200 }
+
+private def evBoExit1 : List Event :=
+  [ { kind := .taskExited, nowMs := 90, containerIndex := 0, exitCode := 1 } ]
+
+private def evBoPre1 : List Event :=
+  evStart1 ++ evBoExit1
+
+private def evBoFail1 : Event :=
+  { kind := .taskDeleted, nowMs := 100, containerIndex := 0, ok := false }
+
+private def evBoFail2 : Event :=
+  { kind := .taskDeleted, nowMs := 150, containerIndex := 0, ok := false }
+
+private def evStart2Pre9 : List Event :=
+  [ { kind := .startRequested, nowMs := 10 }
+  , { kind := .netnsCreated, nowMs := 20 }
+  , { kind := .cniAdded, nowMs := 30, cniIndex := 0 }
+  , { kind := .cniAdded, nowMs := 40, cniIndex := 1 }
+  , { kind := .imageReady, nowMs := 50, containerIndex := 0 }
+  , { kind := .imageReady, nowMs := 60, containerIndex := 1 }
+  , { kind := .containerCreated, nowMs := 70, containerIndex := 0 }
+  , { kind := .containerCreated, nowMs := 80, containerIndex := 1 }
+  , { kind := .taskStarted, nowMs := 90, containerIndex := 0 }
+  ]
+
+private def evLeak2 : Event :=
+  { kind := .taskStartFailed, nowMs := 100, containerIndex := 1, taskCreated := true }
+
+private def evRbTerm0 : List Event :=
+  [ { kind := .termSent, nowMs := 105, containerIndex := 0 }
+  , { kind := .taskExited, nowMs := 115, containerIndex := 0, exitCode := 143 }
+  ]
+
+private def evRbDel1 : List Event :=
+  [ { kind := .taskDeleted, nowMs := 120, containerIndex := 1, ok := true } ]
+
+private def evRbDel0 : List Event :=
+  [ { kind := .taskDeleted, nowMs := 130, containerIndex := 0, ok := true } ]
+
+private def evRbRest : List Event :=
+  [ { kind := .containerDeleted, nowMs := 140, containerIndex := 1, ok := true }
+  , { kind := .containerDeleted, nowMs := 150, containerIndex := 0, ok := true }
+  , { kind := .cniDeleted, nowMs := 160, cniIndex := 1, ok := true }
+  , { kind := .cniDeleted, nowMs := 170, cniIndex := 0, ok := true }
+  , { kind := .netnsRemoved, nowMs := 180, ok := true }
+  ]
+
+private def stStart1 : State :=
+  { phase := .running, desiredRunning := true, netnsCreated := true, cniAdded := 1,
+    containers := [ { imageReady := true, containerCreated := true,
+                      taskCreated := true, taskRunning := true } ],
+    startedAtMs := 60 }
+
+private def slotStopPre1 : ContainerSlot :=
+  { imageReady := true, containerCreated := true, taskCreated := true,
+    stopSent := true, hasExited := true, stopSentAtMs := 80 }
+
+private def stStopPre1 : State :=
+  { phase := .stopping, netnsCreated := true, cniAdded := 1,
+    containers := [ slotStopPre1 ], hasExited := true, startedAtMs := 60 }
+
+private def slotRetry1 : ContainerSlot :=
+  { imageReady := true, containerCreated := true, taskCreated := true,
+    stopSent := true, hasExited := true, stopSentAtMs := 80,
+    taskDeleteAttempts := 1, taskDeleteRetryAtMs := 200 }
+
+private def stRetry1 : State :=
+  { phase := .stopping, netnsCreated := true, cniAdded := 1,
+    containers := [ slotRetry1 ], cleanupErrors := 1, hasExited := true, startedAtMs := 60 }
+
+private def slotOk1 : ContainerSlot :=
+  { imageReady := true, containerCreated := true, hasExited := true, stopSentAtMs := 80 }
+
+private def stOk1 : State :=
+  { phase := .stopping, netnsCreated := true, cniAdded := 1,
+    containers := [ slotOk1 ], cleanupErrors := 1, hasExited := true, startedAtMs := 60 }
+
+private def stEnd1 : State :=
+  { phase := .stopped, containers := [ { hasExited := true, stopSentAtMs := 80 } ],
+    cleanupErrors := 1, hasExited := true, startedAtMs := 60 }
+
+private def stFourFails1 : State :=
+  { phase := .stopping, netnsCreated := true, cniAdded := 1,
+    containers := [ { imageReady := true, containerCreated := true, taskCreated := true,
+                      stopSent := true, hasExited := true, stopSentAtMs := 80,
+                      taskDeleteAttempts := 4, taskDeleteRetryAtMs := 1600 } ],
+    cleanupErrors := 4, hasExited := true, startedAtMs := 60 }
+
+private def slotFifthFail1 : ContainerSlot :=
+  { imageReady := true, containerCreated := true, taskCreated := true,
+    stopSent := true, hasExited := true, stopSentAtMs := 80, taskDeleteAttempts := 5 }
+
+private def stFifthFail1 : State :=
+  { phase := .teardownFailed, netnsCreated := true, cniAdded := 1,
+    containers := [ slotFifthFail1 ], failed := true, cleanupErrors := 5,
+    hasExited := true, startedAtMs := 60 }
+
+private def stBoPre1 : State :=
+  { phase := .backoff, desiredRunning := true, netnsCreated := true, cniAdded := 1,
+    containers := [ { imageReady := true, containerCreated := true, taskCreated := true,
+                      hasExited := true, lastExitCode := 1 } ],
+    restartCount := 1, hasExited := true, lastExitCode := 1, exitRecordedForCycle := true,
+    startedAtMs := 60, nextStartAtMs := 1090 }
+
+private def stBoFail1 : State :=
+  { phase := .backoff, desiredRunning := true, netnsCreated := true, cniAdded := 1,
+    containers := [ { imageReady := true, containerCreated := true, taskCreated := true,
+                      hasExited := true, lastExitCode := 1,
+                      taskDeleteAttempts := 1, taskDeleteRetryAtMs := 150 } ],
+    cleanupErrors := 1, restartCount := 1, hasExited := true, lastExitCode := 1,
+    exitRecordedForCycle := true, startedAtMs := 60, nextStartAtMs := 1090 }
+
+private def stBoFail2 : State :=
+  { phase := .teardownFailed, netnsCreated := true, cniAdded := 1,
+    containers := [ { imageReady := true, containerCreated := true, taskCreated := true,
+                      hasExited := true, lastExitCode := 1, taskDeleteAttempts := 2 } ],
+    failed := true, cleanupErrors := 2, restartCount := 1, hasExited := true,
+    lastExitCode := 1, exitRecordedForCycle := true, startedAtMs := 60, nextStartAtMs := 1090 }
+
+private def stStart2Pre9 : State :=
+  { phase := .starting, desiredRunning := true, netnsCreated := true, cniAdded := 2,
+    containers :=
+      [ { imageReady := true, containerCreated := true, taskCreated := true, taskRunning := true }
+      , { imageReady := true, containerCreated := true } ] }
+
+private def stRbLeak : State :=
+  { phase := .rollingBack, netnsCreated := true, cniAdded := 2,
+    containers :=
+      [ { imageReady := true, containerCreated := true, taskCreated := true, taskRunning := true }
+      , { imageReady := true, containerCreated := true, taskCreated := true } ],
+    failed := true }
+
+private def stRb1 : State :=
+  { phase := .rollingBack, netnsCreated := true, cniAdded := 2,
+    containers :=
+      [ { imageReady := true, containerCreated := true, taskCreated := true,
+          stopSent := true, hasExited := true, lastExitCode := 143, stopSentAtMs := 105 }
+      , { imageReady := true, containerCreated := true, taskCreated := true } ],
+    failed := true, hasExited := true, lastExitCode := 143, exitRecordedForCycle := true }
+
+private def stRb2 : State :=
+  { phase := .rollingBack, netnsCreated := true, cniAdded := 2,
+    containers :=
+      [ { imageReady := true, containerCreated := true, taskCreated := true,
+          stopSent := true, hasExited := true, lastExitCode := 143, stopSentAtMs := 105 }
+      , { imageReady := true, containerCreated := true } ],
+    failed := true, hasExited := true, lastExitCode := 143, exitRecordedForCycle := true }
+
+private def stRb3 : State :=
+  { phase := .rollingBack, netnsCreated := true, cniAdded := 2,
+    containers :=
+      [ { imageReady := true, containerCreated := true,
+          hasExited := true, lastExitCode := 143, stopSentAtMs := 105 }
+      , { imageReady := true, containerCreated := true } ],
+    failed := true, hasExited := true, lastExitCode := 143, exitRecordedForCycle := true }
+
+private def stRbEnd : State :=
+  { phase := .stopped,
+    containers := [ { hasExited := true, lastExitCode := 143, stopSentAtMs := 105 }, {} ],
+    failed := true, hasExited := true, lastExitCode := 143, exitRecordedForCycle := true }
+
+private theorem foldl_evStart1_wSpec1 :
+    evStart1.foldl (applyEvent wSpec1) (initState wSpec1.containerCount) = stStart1 := by
+  have hinit : initState wSpec1.containerCount = { containers := [ {} ] } := rfl
+  rw [hinit]
+  unfold evStart1
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, containers := [ {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      containers := [ {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 1, containers := [ {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 1, containers := [ { imageReady := true } ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 1, containers := [ { imageReady := true, containerCreated := true } ] }
+    (by rfl) ?_
+  exact foldl_step stStart1 (by rfl) (by rfl)
+
+private theorem run_evStopPre1 : run wSpec1 evStopPre1 = stStopPre1 := by
+  rw [run]
+  unfold evStopPre1
+  rw [foldl_app (applyEvent wSpec1) evStart1 evStopPre1Tail (initState wSpec1.containerCount),
+    foldl_evStart1_wSpec1]
+  unfold evStopPre1Tail
+  refine foldl_step
+    { phase := .stopping, netnsCreated := true, cniAdded := 1,
+      containers :=
+        [ { imageReady := true, containerCreated := true,
+            taskCreated := true, taskRunning := true } ],
+      startedAtMs := 60 }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .stopping, netnsCreated := true, cniAdded := 1,
+      containers :=
+        [ { imageReady := true, containerCreated := true,
+            taskCreated := true, taskRunning := true,
+            stopSent := true, stopSentAtMs := 80 } ],
+      startedAtMs := 60 }
+    (by rfl) ?_
+  exact foldl_step stStopPre1 (by rfl) (by rfl)
+
+private theorem step_retry1 : applyEvent wSpec1 stStopPre1 evFail1 = stRetry1 := rfl
+
+private theorem step_ok1 : applyEvent wSpec1 stRetry1 evOk1 = stOk1 := rfl
+
+private theorem step_end1 : evPost1.foldl (applyEvent wSpec1) stOk1 = stEnd1 := by
+  unfold evPost1
+  refine foldl_step
+    { phase := .stopping, netnsCreated := true, cniAdded := 1,
+      containers := [ { hasExited := true, stopSentAtMs := 80 } ],
+      cleanupErrors := 1, hasExited := true, startedAtMs := 60 }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .stopping, netnsCreated := true,
+      containers := [ { hasExited := true, stopSentAtMs := 80 } ],
+      cleanupErrors := 1, hasExited := true, startedAtMs := 60 }
+    (by rfl) ?_
+  exact foldl_step stEnd1 (by rfl) (by rfl)
+
+private theorem step_fourFails1 :
+    evFourDeleteFails1.foldl (applyEvent wSpec1) stStopPre1 = stFourFails1 := by
+  unfold evFourDeleteFails1
+  refine foldl_step stRetry1 (by exact step_retry1) ?_
+  refine foldl_step
+    { phase := .stopping, netnsCreated := true, cniAdded := 1,
+      containers :=
+        [ { imageReady := true, containerCreated := true, taskCreated := true,
+            stopSent := true, hasExited := true, stopSentAtMs := 80,
+            taskDeleteAttempts := 2, taskDeleteRetryAtMs := 400 } ],
+      cleanupErrors := 2, hasExited := true, startedAtMs := 60 }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .stopping, netnsCreated := true, cniAdded := 1,
+      containers :=
+        [ { imageReady := true, containerCreated := true, taskCreated := true,
+            stopSent := true, hasExited := true, stopSentAtMs := 80,
+            taskDeleteAttempts := 3, taskDeleteRetryAtMs := 800 } ],
+      cleanupErrors := 3, hasExited := true, startedAtMs := 60 }
+    (by rfl) ?_
+  exact foldl_step stFourFails1 (by rfl) (by rfl)
+
+private theorem step_fifthFail1 :
+    applyEvent wSpec1 stFourFails1 evFifthFail1 = stFifthFail1 := rfl
+
+private theorem foldl_evStart1_wSpec1Bo :
+    evStart1.foldl (applyEvent wSpec1Bo) (initState wSpec1Bo.containerCount) = stStart1 := by
+  have hinit : initState wSpec1Bo.containerCount = { containers := [ {} ] } := rfl
+  rw [hinit]
+  unfold evStart1
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, containers := [ {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      containers := [ {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 1, containers := [ {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 1, containers := [ { imageReady := true } ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 1, containers := [ { imageReady := true, containerCreated := true } ] }
+    (by rfl) ?_
+  exact foldl_step stStart1 (by rfl) (by rfl)
+
+private theorem run_evBoPre1 : run wSpec1Bo evBoPre1 = stBoPre1 := by
+  rw [run]
+  unfold evBoPre1
+  rw [foldl_app (applyEvent wSpec1Bo) evStart1 evBoExit1 (initState wSpec1Bo.containerCount),
+    foldl_evStart1_wSpec1Bo]
+  rfl
+
+private theorem step_boFail1 : applyEvent wSpec1Bo stBoPre1 evBoFail1 = stBoFail1 := rfl
+
+private theorem step_boFail2 : applyEvent wSpec1Bo stBoFail1 evBoFail2 = stBoFail2 := rfl
+
+private theorem run_evStart2Pre9 : run (wSpec2 .never) evStart2Pre9 = stStart2Pre9 := by
+  have hinit : initState (wSpec2 .never).containerCount = { containers := [ {}, {} ] } := rfl
+  rw [run, hinit]
+  unfold evStart2Pre9
+  refine foldl_step
+    { phase := .starting, desiredRunning := true,
+      containers := [ {}, {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      containers := [ {}, {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 1, containers := [ {}, {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 2, containers := [ {}, {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 2, containers := [ { imageReady := true }, {} ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 2, containers := [ { imageReady := true }, { imageReady := true } ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 2,
+      containers :=
+        [ { imageReady := true, containerCreated := true }
+        , { imageReady := true } ] }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .starting, desiredRunning := true, netnsCreated := true,
+      cniAdded := 2,
+      containers :=
+        [ { imageReady := true, containerCreated := true }
+        , { imageReady := true, containerCreated := true } ] }
+    (by rfl) ?_
+  exact foldl_step stStart2Pre9 (by rfl) (by rfl)
+
+private theorem step_rbLeak : applyEvent (wSpec2 .never) stStart2Pre9 evLeak2 = stRbLeak := rfl
+
+private theorem step_rbTerm0 : evRbTerm0.foldl (applyEvent (wSpec2 .never)) stRbLeak = stRb1 := by
+  unfold evRbTerm0
+  refine foldl_step
+    { phase := .rollingBack, netnsCreated := true, cniAdded := 2,
+      containers :=
+        [ { imageReady := true, containerCreated := true, taskCreated := true, taskRunning := true,
+            stopSent := true, stopSentAtMs := 105 }
+        , { imageReady := true, containerCreated := true, taskCreated := true } ],
+      failed := true }
+    (by rfl) ?_
+  exact foldl_step stRb1 (by rfl) (by rfl)
+
+private theorem step_rbDel1 : evRbDel1.foldl (applyEvent (wSpec2 .never)) stRb1 = stRb2 := rfl
+
+private theorem step_rbDel0 : evRbDel0.foldl (applyEvent (wSpec2 .never)) stRb2 = stRb3 := rfl
+
+private theorem step_rbRest : evRbRest.foldl (applyEvent (wSpec2 .never)) stRb3 = stRbEnd := by
+  unfold evRbRest
+  refine foldl_step
+    { phase := .rollingBack, netnsCreated := true, cniAdded := 2,
+      containers :=
+        [ { imageReady := true, containerCreated := true,
+            hasExited := true, lastExitCode := 143, stopSentAtMs := 105 }
+        , {} ],
+      failed := true, hasExited := true, lastExitCode := 143, exitRecordedForCycle := true }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .rollingBack, netnsCreated := true, cniAdded := 2,
+      containers := [ { hasExited := true, lastExitCode := 143, stopSentAtMs := 105 }, {} ],
+      failed := true, hasExited := true, lastExitCode := 143, exitRecordedForCycle := true }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .rollingBack, netnsCreated := true, cniAdded := 1,
+      containers := [ { hasExited := true, lastExitCode := 143, stopSentAtMs := 105 }, {} ],
+      failed := true, hasExited := true, lastExitCode := 143, exitRecordedForCycle := true }
+    (by rfl) ?_
+  refine foldl_step
+    { phase := .rollingBack, netnsCreated := true,
+      containers := [ { hasExited := true, lastExitCode := 143, stopSentAtMs := 105 }, {} ],
+      failed := true, hasExited := true, lastExitCode := 143, exitRecordedForCycle := true }
+    (by rfl) ?_
+  exact foldl_step stRbEnd (by rfl) (by rfl)
+
+private theorem task_delete_retry_witness_1 :
+    ∃ (spec : Spec) (evsPre evsPost : List Event) (evFail evPremCtr evOk : Event),
+      spec.deleteTaskMaxRetries = 0 ∧
+      spec.deleteTaskBackoffBaseMs = 0 ∧
+      spec.deleteTaskBackoffMaxMs = 0 ∧
+      evFail.kind = .taskDeleted ∧ evFail.ok = false ∧
+      evPremCtr.kind = .containerDeleted ∧
+      evOk.kind = .taskDeleted ∧ evOk.ok = true ∧
+      let sPre := run spec evsPre
+      let sRetry := applyEvent spec sPre evFail
+      let sOk := applyEvent spec sRetry evOk
+      let sEnd := evsPost.foldl (applyEvent spec) sOk
+      sRetry.phase = .stopping ∧
+      sRetry.failed = false ∧
+      sRetry.cleanupErrors = 1 ∧
+      (∃ c, sRetry.containers[0]? = some c ∧
+        c.taskCreated = true ∧ c.taskDeleteAttempts = 1 ∧ c.taskDeleteRetryAtMs = 200) ∧
+      nextStep spec sRetry 199 = .wait 200 ∧
+      nextStep spec sRetry 200 = .deleteTask 0 ∧
+      applyEvent spec sRetry evPremCtr = sRetry ∧
+      (∃ c, sOk.containers[0]? = some c ∧
+        c.taskCreated = false ∧ c.taskDeleteAttempts = 0 ∧ c.taskDeleteRetryAtMs = 0) ∧
+      nextStep spec sOk 200 = .deleteContainer 0 ∧
+      sEnd.phase = .stopped ∧
+      resourcesEmpty sEnd = true ∧
+      sEnd.cleanupErrors = 1 := by
+  refine ⟨wSpec1, evStopPre1, evPost1, evFail1, evPremCtr1, evOk1,
+    rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+  simp only [run_evStopPre1, step_retry1, step_ok1, step_end1]
+  refine ⟨rfl, rfl, rfl,
+    ⟨slotRetry1, rfl, rfl, rfl, rfl⟩,
+    rfl, rfl, rfl,
+    ⟨slotOk1, rfl, rfl, rfl, rfl⟩,
+    rfl, rfl, rfl, rfl⟩
+
+private theorem task_delete_retry_witness_2 :
+    ∃ (spec : Spec) (evsPre evsFourFails : List Event) (evFifthFail evPremCtr : Event),
+      spec.deleteTaskMaxRetries = 0 ∧
+      evFifthFail.kind = .taskDeleted ∧ evFifthFail.ok = false ∧
+      evPremCtr.kind = .containerDeleted ∧
+      let sPre := run spec evsPre
+      let s4 := evsFourFails.foldl (applyEvent spec) sPre
+      let sFail := applyEvent spec s4 evFifthFail
+      s4.phase = .stopping ∧
+      s4.cleanupErrors = 4 ∧
+      nextStep spec s4 1599 = .wait 1600 ∧
+      nextStep spec s4 1600 = .deleteTask 0 ∧
+      sFail.phase = .teardownFailed ∧
+      sFail.failed = true ∧
+      sFail.desiredRunning = false ∧
+      sFail.cleanupErrors = 5 ∧
+      resourcesEmpty sFail = false ∧
+      wellFormed spec sFail = true ∧
+      nextStep spec sFail 2000 = .none ∧
+      applyEvent spec sFail evPremCtr = sFail ∧
+      (∃ c, sFail.containers[0]? = some c ∧
+        c.taskCreated = true ∧ c.taskDeleteAttempts = 5 ∧ c.taskDeleteRetryAtMs = 0) := by
+  refine ⟨wSpec1, evStopPre1, evFourDeleteFails1, evFifthFail1, evPremCtr2,
+    rfl, rfl, rfl, rfl, ?_⟩
+  simp only [run_evStopPre1, step_fourFails1, step_fifthFail1]
+  refine ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+    by decide, rfl, rfl,
+    ⟨slotFifthFail1, rfl, rfl, rfl, rfl⟩⟩
+
+private theorem task_delete_retry_witness_3 :
+    ∃ (spec : Spec) (evsPre : List Event) (evFail1 evFail2 : Event),
+      spec.restartPolicy = .onFailure ∧
+      spec.deleteTaskMaxRetries = 1 ∧
+      evFail1.kind = .taskDeleted ∧ evFail1.ok = false ∧
+      evFail2.kind = .taskDeleted ∧ evFail2.ok = false ∧
+      let sBo := run spec evsPre
+      let s1 := applyEvent spec sBo evFail1
+      let sFail := applyEvent spec s1 evFail2
+      sBo.phase = .backoff ∧
+      s1.phase = .backoff ∧
+      nextStep spec s1 149 = .wait 150 ∧
+      nextStep spec s1 150 = .deleteTask 0 ∧
+      sFail.phase = .teardownFailed ∧
+      sFail.failed = true ∧
+      sFail.desiredRunning = false ∧
+      nextStep spec sFail 2000 = .none := by
+  refine ⟨wSpec1Bo, evBoPre1, evBoFail1, evBoFail2,
+    rfl, rfl, rfl, rfl, rfl, rfl, ?_⟩
+  simp only [run_evBoPre1, step_boFail1, step_boFail2]
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+private theorem task_delete_retry_witness_4 :
+    ∃ (spec : Spec) (evsPre : List Event) (evLeak : Event)
+        (evsTerm0 evsDel1 evsDel0 evsRest : List Event),
+      spec.containerCount = 2 ∧
+      evLeak.kind = .taskStartFailed ∧ evLeak.containerIndex = 1 ∧ evLeak.taskCreated = true ∧
+      let sRb := applyEvent spec (run spec evsPre) evLeak
+      let s1 := evsTerm0.foldl (applyEvent spec) sRb
+      let s2 := evsDel1.foldl (applyEvent spec) s1
+      let s3 := evsDel0.foldl (applyEvent spec) s2
+      let sEnd := evsRest.foldl (applyEvent spec) s3
+      sRb.phase = .rollingBack ∧
+      sRb.failed = true ∧
+      nextStep spec sRb 100 = .termTask 0 ∧
+      nextStep spec s1 120 = .deleteTask 1 ∧
+      nextStep spec s2 130 = .deleteTask 0 ∧
+      nextStep spec s3 140 = .deleteContainer 1 ∧
+      sEnd.phase = .stopped ∧
+      resourcesEmpty sEnd = true := by
+  refine ⟨wSpec2 .never, evStart2Pre9, evLeak2, evRbTerm0, evRbDel1, evRbDel0, evRbRest,
+    rfl, rfl, rfl, rfl, ?_⟩
+  simp only [run_evStart2Pre9, step_rbLeak, step_rbTerm0, step_rbDel1, step_rbDel0, step_rbRest]
+  exact ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+
+theorem task_delete_retry_witness :
+    (∃ (spec : Spec) (evsPre evsPost : List Event) (evFail evPremCtr evOk : Event),
+      spec.deleteTaskMaxRetries = 0 ∧
+      spec.deleteTaskBackoffBaseMs = 0 ∧
+      spec.deleteTaskBackoffMaxMs = 0 ∧
+      evFail.kind = .taskDeleted ∧ evFail.ok = false ∧
+      evPremCtr.kind = .containerDeleted ∧
+      evOk.kind = .taskDeleted ∧ evOk.ok = true ∧
+      let sPre := run spec evsPre
+      let sRetry := applyEvent spec sPre evFail
+      let sOk := applyEvent spec sRetry evOk
+      let sEnd := evsPost.foldl (applyEvent spec) sOk
+      sRetry.phase = .stopping ∧
+      sRetry.failed = false ∧
+      sRetry.cleanupErrors = 1 ∧
+      (∃ c, sRetry.containers[0]? = some c ∧
+        c.taskCreated = true ∧ c.taskDeleteAttempts = 1 ∧ c.taskDeleteRetryAtMs = 200) ∧
+      nextStep spec sRetry 199 = .wait 200 ∧
+      nextStep spec sRetry 200 = .deleteTask 0 ∧
+      applyEvent spec sRetry evPremCtr = sRetry ∧
+      (∃ c, sOk.containers[0]? = some c ∧
+        c.taskCreated = false ∧ c.taskDeleteAttempts = 0 ∧ c.taskDeleteRetryAtMs = 0) ∧
+      nextStep spec sOk 200 = .deleteContainer 0 ∧
+      sEnd.phase = .stopped ∧
+      resourcesEmpty sEnd = true ∧
+      sEnd.cleanupErrors = 1) ∧
+    (∃ (spec : Spec) (evsPre evsFourFails : List Event) (evFifthFail evPremCtr : Event),
+      spec.deleteTaskMaxRetries = 0 ∧
+      evFifthFail.kind = .taskDeleted ∧ evFifthFail.ok = false ∧
+      evPremCtr.kind = .containerDeleted ∧
+      let sPre := run spec evsPre
+      let s4 := evsFourFails.foldl (applyEvent spec) sPre
+      let sFail := applyEvent spec s4 evFifthFail
+      s4.phase = .stopping ∧
+      s4.cleanupErrors = 4 ∧
+      nextStep spec s4 1599 = .wait 1600 ∧
+      nextStep spec s4 1600 = .deleteTask 0 ∧
+      sFail.phase = .teardownFailed ∧
+      sFail.failed = true ∧
+      sFail.desiredRunning = false ∧
+      sFail.cleanupErrors = 5 ∧
+      resourcesEmpty sFail = false ∧
+      wellFormed spec sFail = true ∧
+      nextStep spec sFail 2000 = .none ∧
+      applyEvent spec sFail evPremCtr = sFail ∧
+      (∃ c, sFail.containers[0]? = some c ∧
+        c.taskCreated = true ∧ c.taskDeleteAttempts = 5 ∧ c.taskDeleteRetryAtMs = 0)) ∧
+    (∃ (spec : Spec) (evsPre : List Event) (evFail1 evFail2 : Event),
+      spec.restartPolicy = .onFailure ∧
+      spec.deleteTaskMaxRetries = 1 ∧
+      evFail1.kind = .taskDeleted ∧ evFail1.ok = false ∧
+      evFail2.kind = .taskDeleted ∧ evFail2.ok = false ∧
+      let sBo := run spec evsPre
+      let s1 := applyEvent spec sBo evFail1
+      let sFail := applyEvent spec s1 evFail2
+      sBo.phase = .backoff ∧
+      s1.phase = .backoff ∧
+      nextStep spec s1 149 = .wait 150 ∧
+      nextStep spec s1 150 = .deleteTask 0 ∧
+      sFail.phase = .teardownFailed ∧
+      sFail.failed = true ∧
+      sFail.desiredRunning = false ∧
+      nextStep spec sFail 2000 = .none) ∧
+    (∃ (spec : Spec) (evsPre : List Event) (evLeak : Event)
+        (evsTerm0 evsDel1 evsDel0 evsRest : List Event),
+      spec.containerCount = 2 ∧
+      evLeak.kind = .taskStartFailed ∧ evLeak.containerIndex = 1 ∧ evLeak.taskCreated = true ∧
+      let sRb := applyEvent spec (run spec evsPre) evLeak
+      let s1 := evsTerm0.foldl (applyEvent spec) sRb
+      let s2 := evsDel1.foldl (applyEvent spec) s1
+      let s3 := evsDel0.foldl (applyEvent spec) s2
+      let sEnd := evsRest.foldl (applyEvent spec) s3
+      sRb.phase = .rollingBack ∧
+      sRb.failed = true ∧
+      nextStep spec sRb 100 = .termTask 0 ∧
+      nextStep spec s1 120 = .deleteTask 1 ∧
+      nextStep spec s2 130 = .deleteTask 0 ∧
+      nextStep spec s3 140 = .deleteContainer 1 ∧
+      sEnd.phase = .stopped ∧
+      resourcesEmpty sEnd = true) :=
+  ⟨task_delete_retry_witness_1, task_delete_retry_witness_2,
+    task_delete_retry_witness_3, task_delete_retry_witness_4⟩
 
 -- Reachable 2-container non-vacuity examples for every theorem with hypotheses.
 
@@ -2634,5 +3724,30 @@ example :
     wellFormed_sound _ _ (by decide), rfl, rfl,
     wellFormed_sound _ _ (by decide), rfl, rfl,
     rfl, rfl, rfl⟩
+
+/-- Reachable states satisfy the hypotheses of `task_delete_failure_retains_task_created`
+and `teardown_failed_preserves_lifo`. -/
+example :
+    let spec := wSpec1
+    let sPre := run spec evStopPre1
+    let sFail := (evFourDeleteFails1 ++
+      [ ({ kind := .taskDeleted, nowMs := 1600, containerIndex := 0, ok := false } : Event) ]).foldl
+      (applyEvent spec) sPre
+    isTeardownOrBackoff sPre.phase = true ∧
+    (∀ x ∈ sPre.containers, x.taskRunning = false) ∧
+    findLastIdx sPre.containers (fun x => x.taskCreated) = some 0 ∧
+    (∃ c, sPre.containers[0]? = some c) ∧
+    sFail.phase = .teardownFailed ∧
+    WellFormed spec sFail := by
+  have hFail :
+      (evFourDeleteFails1 ++
+        [ ({ kind := .taskDeleted, nowMs := 1600, containerIndex := 0, ok := false } : Event) ]).foldl
+        (applyEvent wSpec1) stStopPre1 = stFifthFail1 := by
+    rw [foldl_app (applyEvent wSpec1) evFourDeleteFails1
+      [ ({ kind := .taskDeleted, nowMs := 1600, containerIndex := 0, ok := false } : Event) ]
+      stStopPre1, step_fourFails1]
+    exact step_fifthFail1
+  simp only [run_evStopPre1, hFail]
+  refine ⟨rfl, by decide, rfl, ⟨slotStopPre1, rfl⟩, rfl, wellFormed_sound _ _ (by decide)⟩
 
 end Nayutar.Node

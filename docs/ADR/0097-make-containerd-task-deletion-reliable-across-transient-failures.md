@@ -1,6 +1,6 @@
 ---
 title: containerd タスク削除を一過性失敗に耐える追跡・有界再試行・起動時照合で確実にする
-status: proposed
+status: accepted
 date: 2026-12-07
 depends-on: ["0031", "0089"]
 ---

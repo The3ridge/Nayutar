@@ -22,6 +22,7 @@ const (
 	ActionDelete
 	ActionUpdateStatus
 	ActionPatchStatus
+	ActionApplyExact
 )
 
 // String returns the canonical name of k.
@@ -37,6 +38,8 @@ func (k ActionKind) String() string {
 		return "updateStatus"
 	case ActionPatchStatus:
 		return "patchStatus"
+	case ActionApplyExact:
+		return "applyExact"
 	default:
 		return fmt.Sprintf("ActionKind(%d)", k)
 	}
@@ -76,6 +79,13 @@ func (a Action) ToRequest() Request {
 		}
 		decl := BuildSpecEnvelope(a.Object, a.ExpectedRev, spec)
 		req.Declaration = &decl
+	case ActionApplyExact:
+		req.Entrance = EntranceSpec
+		req.Verb = VerbApplyExact
+		if a.Spec != nil {
+			decl := BuildSpecEnvelope(a.Object, a.ExpectedRev, *a.Spec)
+			req.Declaration = &decl
+		}
 	case ActionDelete:
 		req.Entrance = EntranceSpec
 		req.Verb = VerbDelete
@@ -88,7 +98,7 @@ func (a Action) ToRequest() Request {
 	case ActionPatchStatus:
 		req.Entrance = EntranceStatus
 		req.Verb = VerbPatchStatus
-		req.StatusPaths = extractPatchOpPaths(a.StatusOps)
+		req.StatusPaths, req.TestPaths = extractPatchOpPaths(a.StatusOps)
 	}
 	return req
 }
@@ -330,21 +340,26 @@ func extractStatusRecordPaths(status lkal.Record) []ownership.Path {
 	return out
 }
 
-func extractPatchOpPaths(ops []patch.Op) []ownership.Path {
-	out := make([]ownership.Path, 0, len(ops))
+func extractPatchOpPaths(ops []patch.Op) (statusPaths, testPaths []ownership.Path) {
 	for _, op := range ops {
-		if op.Kind == patch.OpTest && op.Path == "meta/revision" {
-			continue
-		}
-		p, err := ownership.ParsePath(op.Path)
-		if err != nil {
+		segs, ok := patch.ParsePath(op.Path)
+		var p ownership.Path
+		if ok {
+			p = ownership.Path(segs)
+		} else {
 			// Preserve an invalid path as a single-segment slice so InScope fails closed.
-			out = append(out, ownership.Path{op.Path})
-			continue
+			p = ownership.Path{op.Path}
 		}
-		out = append(out, p)
+		switch op.Kind {
+		case patch.OpTest:
+			testPaths = append(testPaths, p)
+		case patch.OpSet, patch.OpDel:
+			statusPaths = append(statusPaths, p)
+		default:
+			statusPaths = append(statusPaths, ownership.Path{""})
+		}
 	}
-	return out
+	return statusPaths, testPaths
 }
 
 func getRecordField(rec lkal.Record, key string) (lkal.Record, bool) {

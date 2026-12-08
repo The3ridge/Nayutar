@@ -61,15 +61,14 @@ func startSpecValidatorWireEnv(
 
 	clk := &fixedClock{t: time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)}
 	h, err := wire.New(wire.Config{
-		Registry:       reg,
-		Caches:         caches,
-		Schemas:        work.Schemas(),
-		SpecValidators: work.SpecValidators(),
-		Authorizer:     allowAllWireRefs{},
-		ScopeResolver:  scopeResolver,
-		Authenticate:   authFn,
-		Now:            clk.Now,
-		Rand:           sim.RandReader(sim.NewDetRand(7)),
+		Registry:      reg,
+		Caches:        caches,
+		Schemas:       work.Schemas(),
+		Authorizer:    allowAllWireRefs{},
+		ScopeResolver: scopeResolver,
+		Authenticate:  authFn,
+		Now:           clk.Now,
+		Rand:          sim.RandReader(sim.NewDetRand(7)),
 	})
 	if err != nil {
 		t.Fatalf("wire.New: %v", err)
@@ -377,16 +376,27 @@ spec {
 `), resource.ApplyOptions{})
 		assertWireMalformed422(t, err, "spec/placement/devices/gpu/forNode")
 
-		// Seed invalid unit directly without SpecValidators, then verify wire Prune rejects it.
+		_, err = env.client.ApplyExact(ctx, "acme", keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "u-ae-ts"}, badTimeSliced("u-ae-ts"), resource.ApplyOptions{})
+		assertWireMalformed422(t, err, "spec/devices/gpu/timeSliced/containers")
+
+		_, err = env.client.ApplyExact(ctx, "acme", unitObj, badTimeSliced("u-mut"), resource.ApplyOptions{})
+		assertWireMalformed422(t, err, "spec/devices/gpu/timeSliced/containers")
+
+		_, err = env.client.ApplyExact(ctx, "acme", unitObj, badForNode("u-mut"), resource.ApplyOptions{})
+		assertWireMalformed422(t, err, "spec/placement/devices/gpu/forNode")
+
+		// Seed invalid unit directly using the test-only validator bypass, then verify wire Prune rejects it.
 		view, err := env.reg.View(ctx, "acme")
 		if err != nil {
 			t.Fatalf("tenant view: %v", err)
 		}
+		unvalidatedSchemas := work.Schemas()
+		unvalidatedSchemas[work.QualifiedUnit] = work.UnitSchema().UnsafeWithoutSpecValidatorForTest()
 		rawObjs := resource.NewObjects(view, resource.Config{
 			Now:        func() time.Time { return time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC) },
 			Rand:       sim.RandReader(sim.NewDetRand(11)),
 			Tenant:     "acme",
-			Schemas:    work.Schemas(),
+			Schemas:    unvalidatedSchemas,
 			Authorizer: allowAllWireRefs{},
 		})
 		pruneSeed := parseWireLKAL(t, `@lkal "0.1"
@@ -657,7 +667,7 @@ spec {
 	})
 }
 
-func TestWireNewRejectsInvalidSpecValidators(t *testing.T) {
+func TestWireNewRejectsInvalidSchemas(t *testing.T) {
 	root := memstore.New()
 	reg := tenant.NewRegistry(root)
 	caches, err := watchcache.NewManager(root, watchcache.Config{
@@ -671,19 +681,17 @@ func TestWireNewRejectsInvalidSpecValidators(t *testing.T) {
 	defer caches.Close()
 
 	if _, err := wire.New(wire.Config{
-		Registry:       reg,
-		Caches:         caches,
-		Schemas:        work.Schemas(),
-		SpecValidators: resource.SpecValidators{work.QualifiedUnit: nil},
+		Registry: reg,
+		Caches:   caches,
+		Schemas:  resource.Schemas{work.QualifiedUnit: nil},
 	}); err == nil {
-		t.Fatal("wire.New with nil SpecValidator succeeded, want error")
+		t.Fatal("wire.New with nil KindSchema succeeded, want error")
 	}
 	if _, err := wire.New(wire.Config{
-		Registry:       reg,
-		Caches:         caches,
-		Schemas:        work.Schemas(),
-		SpecValidators: resource.SpecValidators{"BadKind": work.ValidateUnitSpec},
+		Registry: reg,
+		Caches:   caches,
+		Schemas:  resource.Schemas{"BadKind": work.UnitSchema()},
 	}); err == nil {
-		t.Fatal("wire.New with invalid SpecValidator kind succeeded, want error")
+		t.Fatal("wire.New with invalid schema kind succeeded, want error")
 	}
 }

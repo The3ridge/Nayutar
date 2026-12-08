@@ -315,9 +315,28 @@ func pruneUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
 	}
 }
 
-// placementSpecRank delegates to controller.PlacementSpecRank.
-func placementSpecRank(nodes []work.NodeCandidate, units []controller.UnitItem) int {
-	return controller.PlacementSpecRank(nodes, units)
+// applyExactUnitOwnedSpec models ModeApplyExact on workload-owned fields: atomically replaces
+// parent-owned fields with desired and preserves sibling-owned placement.
+func applyExactUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
+	return work.UnitSpec{
+		Owner:          slices.Clone(desired.Owner),
+		Containers:     cloneContainerMap(desired.Containers),
+		RuntimeClass:   desired.RuntimeClass,
+		Restart:        desired.Restart,
+		StopGraceMs:    cloneInt64Ptr(desired.StopGraceMs),
+		BackoffBaseMs:  cloneInt64Ptr(desired.BackoffBaseMs),
+		BackoffMaxMs:   cloneInt64Ptr(desired.BackoffMaxMs),
+		BackoffResetMs: cloneInt64Ptr(desired.BackoffResetMs),
+		Devices:        desired.Devices,
+		DeviceTopology: desired.DeviceTopology,
+		Refs:           cloneRefMap(desired.Refs),
+		Placement:      clonePlacement(cur.Placement),
+	}
+}
+
+// placementSpecMeasure delegates to controller.PlacementSpecMeasure.
+func placementSpecMeasure(nodes []work.NodeCandidate, units []controller.UnitItem) int {
+	return controller.PlacementSpecMeasure(nodes, units)
 }
 
 func unitSpecsEqual(a, b work.UnitSpec) bool {
@@ -404,6 +423,21 @@ func (s *rankModelStore) applyWorkloadSpecOp(act controller.Action, createOnly b
 		}
 		next := cur
 		next.Spec = pruneUnitOwnedSpec(cur.Spec, desired)
+		changed = !unitSpecsEqual(cur.Spec, next.Spec)
+		s.nextRev++
+		next.Revision = s.nextRev
+		s.units[name] = next
+		return true, changed, nil
+	case controller.ActionApplyExact:
+		if act.Spec == nil || act.ExpectedRev == 0 || !exists || cur.Revision != act.ExpectedRev {
+			return false, false, nil
+		}
+		desired, derr := work.DecodeUnitSpec(*act.Spec)
+		if derr != nil {
+			return false, false, derr
+		}
+		next := cur
+		next.Spec = applyExactUnitOwnedSpec(cur.Spec, desired)
 		changed = !unitSpecsEqual(cur.Spec, next.Spec)
 		s.nextRev++
 		next.Revision = s.nextRev
@@ -646,8 +680,7 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 		monotoneWrites      int
 		laterOpWrites       int
 		createWrites        int
-		applyUpdateWrites   int
-		pruneWrites         int
+		applyExactWrites    int
 		deleteWrites        int
 		reuseNonIncreaseOps int
 	)
@@ -710,12 +743,14 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 								if act.ExpectedRev == 0 {
 									createWrites++
 								} else {
-									applyUpdateWrites++
+									t.Fatalf("unexpected non-create ActionApply in ReconcileWorkload: %+v", act)
 								}
-							case controller.ActionPrune:
-								pruneWrites++
+							case controller.ActionApplyExact:
+								applyExactWrites++
 							case controller.ActionDelete:
 								deleteWrites++
+							default:
+								t.Fatalf("unexpected workload spec action kind: %s", act.Kind)
 							}
 							if after > before {
 								t.Fatalf("monotone specRank INCREASED (rep=%d cur=%v stale=%v op=%d %s %s): %d -> %d",
@@ -760,9 +795,9 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 		}
 	}
 
-	if monotoneWrites == 0 || laterOpWrites == 0 || createWrites == 0 || applyUpdateWrites == 0 || pruneWrites == 0 || deleteWrites == 0 || reuseNonIncreaseOps == 0 {
-		t.Fatalf("vacuous workload grid: monotone=%d later=%d create=%d applyUpd=%d prune=%d del=%d reuse=%d",
-			monotoneWrites, laterOpWrites, createWrites, applyUpdateWrites, pruneWrites, deleteWrites, reuseNonIncreaseOps)
+	if monotoneWrites == 0 || laterOpWrites == 0 || createWrites == 0 || applyExactWrites == 0 || deleteWrites == 0 || reuseNonIncreaseOps == 0 {
+		t.Fatalf("vacuous workload grid: monotone=%d later=%d create=%d applyExact=%d del=%d reuse=%d",
+			monotoneWrites, laterOpWrites, createWrites, applyExactWrites, deleteWrites, reuseNonIncreaseOps)
 	}
 }
 
@@ -850,13 +885,13 @@ func TestSpecRankPlacementExhaustiveGrid(t *testing.T) {
 							if act.Kind == controller.ActionPatchStatus {
 								continue
 							}
-							before := placementSpecRank(nodes, st.listUnits())
+							before := placementSpecMeasure(nodes, st.listUnits())
 							ok, changed, err := st.applyPlacementSpecOp(act)
 							if err != nil {
 								t.Fatalf("applyPlacementSpecOp: %v", err)
 							}
 							if ok {
-								after := placementSpecRank(nodes, st.listUnits())
+								after := placementSpecMeasure(nodes, st.listUnits())
 								monotoneWrites++
 								switch act.Kind {
 								case controller.ActionApply:
@@ -865,17 +900,17 @@ func TestSpecRankPlacementExhaustiveGrid(t *testing.T) {
 									pruneWrites++
 								}
 								if after > before {
-									t.Fatalf("placement specRank INCREASED (nodes=%d cur=(%d,%d) stale=(%d,%d) %s): %d -> %d",
+									t.Fatalf("placement specMeasure INCREASED (nodes=%d cur=(%d,%d) stale=(%d,%d) %s): %d -> %d",
 										ni, curP, curImg, staleP, staleImg, act.Kind, before, after)
 								}
 								if changed && after >= before {
-									t.Fatalf("placement state-changing op did not STRICTLY decrease rank (nodes=%d cur=(%d,%d) stale=(%d,%d) %s): %d -> %d",
+									t.Fatalf("placement state-changing op did not STRICTLY decrease measure (nodes=%d cur=(%d,%d) stale=(%d,%d) %s): %d -> %d",
 										ni, curP, curImg, staleP, staleImg, act.Kind, before, after)
 								}
 							}
 						}
 
-						// (2) Revision reuse still satisfies half (a): never increases specRank when nodes are current.
+						// (2) Revision reuse still satisfies half (a): never increases specMeasure when nodes are current.
 						stReuse := &rankModelStore{
 							nextRev: 100,
 							units:   map[string]controller.UnitItem{"w-0": makeUnit(curP, curImg, 10)},
@@ -884,16 +919,16 @@ func TestSpecRankPlacementExhaustiveGrid(t *testing.T) {
 							if act.Kind == controller.ActionPatchStatus {
 								continue
 							}
-							before := placementSpecRank(nodes, stReuse.listUnits())
+							before := placementSpecMeasure(nodes, stReuse.listUnits())
 							ok, _, err := stReuse.applyPlacementSpecOp(act)
 							if err != nil {
 								t.Fatalf("reuse applyPlacementSpecOp: %v", err)
 							}
 							if ok {
 								reuseWrites++
-								after := placementSpecRank(nodes, stReuse.listUnits())
+								after := placementSpecMeasure(nodes, stReuse.listUnits())
 								if after > before {
-									t.Fatalf("placement specRank INCREASED under rev reuse (nodes=%d): %d -> %d", ni, before, after)
+									t.Fatalf("placement specMeasure INCREASED under rev reuse (nodes=%d): %d -> %d", ni, before, after)
 								}
 							}
 						}
@@ -916,14 +951,14 @@ func TestSpecRankPlacementExhaustiveGrid(t *testing.T) {
 		t.Fatalf("stale-node ReconcilePlacement: %v", err)
 	}
 	st := &rankModelStore{nextRev: 100, units: map[string]controller.UnitItem{"w-0": u}}
-	before := placementSpecRank(liveNodes, st.listUnits())
+	before := placementSpecMeasure(liveNodes, st.listUnits())
 	ok, _, err := st.applyPlacementSpecOp(acts[0])
 	if err != nil || !ok {
 		t.Fatalf("stale-node applyPlacementSpecOp = (%v, %v), want (true, nil)", ok, err)
 	}
-	after := placementSpecRank(liveNodes, st.listUnits())
+	after := placementSpecMeasure(liveNodes, st.listUnits())
 	if after <= before {
-		t.Fatalf("negative control failed: expected stale nodes to allow specRank increase, got %d -> %d", before, after)
+		t.Fatalf("negative control failed: expected stale nodes to allow specMeasure increase, got %d -> %d", before, after)
 	}
 }
 
@@ -1007,14 +1042,14 @@ func TestSpecRankPlacementDeviceAllocations(t *testing.T) {
 				if act.Kind == controller.ActionPatchStatus {
 					continue
 				}
-				before := placementSpecRank(readyNodes, st.listUnits())
+				before := placementSpecMeasure(readyNodes, st.listUnits())
 				ok, changed, err := st.applyPlacementSpecOp(act)
 				if err != nil || !ok || !changed {
 					t.Fatalf("applyPlacementSpecOp = (%v, %v, %v), want (true, true, nil)", ok, changed, err)
 				}
-				after := placementSpecRank(readyNodes, st.listUnits())
+				after := placementSpecMeasure(readyNodes, st.listUnits())
 				if before != 2 || after != 0 {
-					t.Fatalf("specRank transition = %d -> %d, want 2 -> 0", before, after)
+					t.Fatalf("specMeasure transition = %d -> %d, want 2 -> 0", before, after)
 				}
 				writes++
 			}
@@ -1023,6 +1058,70 @@ func TestSpecRankPlacementDeviceAllocations(t *testing.T) {
 			}
 		})
 	}
+
+	t.Run("EvictNonDeviceWithOrphanAllocTwoStep3To2To0", func(t *testing.T) {
+		evictNodes := []work.NodeCandidate{
+			{Name: "node-a", State: detector.StateNotReady, Evictable: true},
+			{Name: "node-b", State: detector.StateReady, Evictable: false},
+		}
+		u := controller.UnitItem{
+			Name: "gpu-0", Revision: 10,
+			Spec: work.UnitSpec{
+				Owner: ownerRef, Containers: containers,
+				Placement: &work.Placement{
+					Node: "node-a", Epoch: 1,
+					Devices: map[string]work.DeviceAllocation{
+						"gpu0": {ForNode: "node-a", ForRequest: reqA, IDs: []string{"gpu-0"}},
+					},
+				},
+			},
+		}
+		st := &rankModelStore{
+			nextRev: 100,
+			units:   map[string]controller.UnitItem{"gpu-0": u},
+		}
+		if got := placementSpecMeasure(evictNodes, st.listUnits()); got != 3 {
+			t.Fatalf("initial PlacementSpecMeasure = %d, want 3", got)
+		}
+		acts1, err := controller.ReconcilePlacement(controller.PlacementSnapshot{
+			Tenant: "acme", Unit: st.units["gpu-0"], Nodes: evictNodes,
+		})
+		if err != nil {
+			t.Fatalf("step 1 ReconcilePlacement: %v", err)
+		}
+		if len(acts1) == 0 || acts1[0].Kind != controller.ActionPrune {
+			t.Fatalf("step 1 actions = %+v, want ActionPrune first", acts1)
+		}
+		ok, changed, err := st.applyPlacementSpecOp(acts1[0])
+		if err != nil || !ok || !changed {
+			t.Fatalf("step 1 applyPlacementSpecOp = (%v, %v, %v), want (true, true, nil)", ok, changed, err)
+		}
+		if got := placementSpecMeasure(evictNodes, st.listUnits()); got != 2 {
+			t.Fatalf("after Prune PlacementSpecMeasure = %d, want 2", got)
+		}
+		if got := controller.PlacementSpecRank(evictNodes, st.listUnits()); got != 2 {
+			t.Fatalf("after Prune PlacementSpecRank = %d, want 2", got)
+		}
+		acts2, err := controller.ReconcilePlacement(controller.PlacementSnapshot{
+			Tenant: "acme", Unit: st.units["gpu-0"], Nodes: evictNodes,
+		})
+		if err != nil {
+			t.Fatalf("step 2 ReconcilePlacement: %v", err)
+		}
+		if len(acts2) == 0 || acts2[0].Kind != controller.ActionApply {
+			t.Fatalf("step 2 actions = %+v, want ActionApply first", acts2)
+		}
+		ok, changed, err = st.applyPlacementSpecOp(acts2[0])
+		if err != nil || !ok || !changed {
+			t.Fatalf("step 2 applyPlacementSpecOp = (%v, %v, %v), want (true, true, nil)", ok, changed, err)
+		}
+		if got := placementSpecMeasure(evictNodes, st.listUnits()); got != 0 {
+			t.Fatalf("after Apply PlacementSpecMeasure = %d, want 0", got)
+		}
+		if got := controller.PlacementSpecRank(evictNodes, st.listUnits()); got != 0 {
+			t.Fatalf("after Apply PlacementSpecRank = %d, want 0", got)
+		}
+	})
 }
 
 func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
@@ -1054,8 +1153,7 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 		wlSpecWrites    int
 		wlLaterOpWrites int
 		wlCreates       int
-		wlUpdates       int
-		wlPrunes        int
+		wlApplyExacts   int
 		wlDeletes       int
 		plSpecWrites    int
 		plApplies       int
@@ -1260,8 +1358,8 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 							opts.CreateOnly = true
 						}
 						_, werr = tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(act.Object, act.ExpectedRev, *act.Spec), opts)
-					case controller.ActionPrune:
-						_, werr = tc.objects.Prune(ctx, pWorkload, controller.BuildSpecEnvelope(act.Object, act.ExpectedRev, *act.Spec), resource.ApplyOptions{})
+					case controller.ActionApplyExact:
+						_, werr = tc.objects.ApplyExact(ctx, pWorkload, controller.BuildSpecEnvelope(act.Object, act.ExpectedRev, *act.Spec), resource.ApplyOptions{})
 					case controller.ActionDelete:
 						werr = tc.objects.Delete(ctx, act.Object, act.ExpectedRev)
 					}
@@ -1277,10 +1375,10 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 							if act.ExpectedRev == 0 {
 								wlCreates++
 							} else {
-								wlUpdates++
+								t.Fatalf("unexpected non-create ActionApply in ReconcileWorkload: %+v", act)
 							}
-						case controller.ActionPrune:
-							wlPrunes++
+						case controller.ActionApplyExact:
+							wlApplyExacts++
 						case controller.ActionDelete:
 							wlDeletes++
 						}
@@ -1322,7 +1420,7 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 						continue
 					}
 					beforeUnits := listUnitsFromObjects(t, tc.objects)
-					beforeRank := placementSpecRank(curNodes, beforeUnits)
+					beforeRank := placementSpecMeasure(curNodes, beforeUnits)
 					var werr error
 					switch act.Kind {
 					case controller.ActionApply:
@@ -1332,7 +1430,7 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 					}
 					if werr == nil {
 						afterUnits := listUnitsFromObjects(t, tc.objects)
-						afterRank := placementSpecRank(curNodes, afterUnits)
+						afterRank := placementSpecMeasure(curNodes, afterUnits)
 						plSpecWrites++
 						switch act.Kind {
 						case controller.ActionApply:
@@ -1341,11 +1439,11 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 							plPrunes++
 						}
 						if afterRank > beforeRank {
-							t.Fatalf("seed=%d step=%d pl %s %s increased specRank %d -> %d",
+							t.Fatalf("seed=%d step=%d pl %s %s increased specMeasure %d -> %d",
 								seed, step, act.Kind, act.Object.Name, beforeRank, afterRank)
 						}
 						if unitsSpecsChanged(beforeUnits, afterUnits) && afterRank >= beforeRank {
-							t.Fatalf("seed=%d step=%d pl state-changing %s %s did not strictly decrease specRank %d -> %d",
+							t.Fatalf("seed=%d step=%d pl state-changing %s %s did not strictly decrease specMeasure %d -> %d",
 								seed, step, act.Kind, act.Object.Name, beforeRank, afterRank)
 						}
 					}
@@ -1355,10 +1453,10 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 		}
 	}
 
-	if wlSpecWrites == 0 || wlLaterOpWrites == 0 || wlCreates == 0 || wlUpdates == 0 || wlPrunes == 0 || wlDeletes == 0 ||
+	if wlSpecWrites == 0 || wlLaterOpWrites == 0 || wlCreates == 0 || wlApplyExacts == 0 || wlDeletes == 0 ||
 		plSpecWrites == 0 || plApplies == 0 || plPrunes == 0 {
-		t.Fatalf("vacuous random trace test: wl=%d (later=%d create=%d upd=%d prune=%d del=%d) pl=%d (apply=%d prune=%d)",
-			wlSpecWrites, wlLaterOpWrites, wlCreates, wlUpdates, wlPrunes, wlDeletes, plSpecWrites, plApplies, plPrunes)
+		t.Fatalf("vacuous random trace test: wl=%d (later=%d create=%d applyExact=%d del=%d) pl=%d (apply=%d prune=%d)",
+			wlSpecWrites, wlLaterOpWrites, wlCreates, wlApplyExacts, wlDeletes, plSpecWrites, plApplies, plPrunes)
 	}
 }
 
@@ -1387,9 +1485,9 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 				Template: singleContainerTemplate("app:v2"),
 				Refs:     map[string]lkal.Ref{"cfg": cmA},
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
-			wantPassBefore: []int{4, 2},
-			wantPassAfter:  []int{2, 0},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{4},
+			wantPassAfter:  []int{0},
 		},
 		{
 			name: "RetireAllRefsWithImageChange",
@@ -1402,9 +1500,9 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 				Replicas: 1,
 				Template: singleContainerTemplate("app:v2"),
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
-			wantPassBefore: []int{4, 2},
-			wantPassAfter:  []int{2, 0},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{4},
+			wantPassAfter:  []int{0},
 		},
 		{
 			name: "RetireContainerKeyOnly",
@@ -1421,7 +1519,7 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 				Replicas: 1,
 				Template: singleContainerTemplate("app:v1"),
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
 			wantPassBefore: []int{4},
 			wantPassAfter:  []int{0},
 		},
@@ -1440,9 +1538,9 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 				Replicas: 1,
 				Template: singleContainerTemplate("app:v2"),
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
-			wantPassBefore: []int{4, 2},
-			wantPassAfter:  []int{2, 0},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{6},
+			wantPassAfter:  []int{0},
 		},
 		{
 			name: "AddContainer",
@@ -1459,8 +1557,8 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 					},
 				},
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionApply},
-			wantPassBefore: []int{2},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{4},
 			wantPassAfter:  []int{0},
 		},
 		{
@@ -1476,7 +1574,7 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 					RuntimeClass: "kata",
 				},
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionApply},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
 			wantPassBefore: []int{2},
 			wantPassAfter:  []int{0},
 		},
@@ -1498,9 +1596,9 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 					},
 				},
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
-			wantPassBefore: []int{4, 2},
-			wantPassAfter:  []int{2, 0},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{4},
+			wantPassAfter:  []int{0},
 		},
 		{
 			name: "RetireEnvKeyOnly",
@@ -1520,8 +1618,8 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 					},
 				},
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune},
-			wantPassBefore: []int{4},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{2},
 			wantPassAfter:  []int{0},
 		},
 		{
@@ -1555,9 +1653,9 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 					},
 				},
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
-			wantPassBefore: []int{4, 2},
-			wantPassAfter:  []int{2, 0},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{6},
+			wantPassAfter:  []int{0},
 		},
 		{
 			name: "RetireMountOptionsWithImageChange",
@@ -1589,9 +1687,9 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 					},
 				},
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
-			wantPassBefore: []int{4, 2},
-			wantPassAfter:  []int{2, 0},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{4},
+			wantPassAfter:  []int{0},
 		},
 		{
 			name: "RetireCommandWithImageChange",
@@ -1607,9 +1705,9 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 				Replicas: 1,
 				Template: singleContainerTemplate("app:v2"),
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
-			wantPassBefore: []int{4, 2},
-			wantPassAfter:  []int{2, 0},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{4},
+			wantPassAfter:  []int{0},
 		},
 		{
 			name: "RetireArgsWithImageChange",
@@ -1625,9 +1723,9 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 				Replicas: 1,
 				Template: singleContainerTemplate("app:v2"),
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
-			wantPassBefore: []int{4, 2},
-			wantPassAfter:  []int{2, 0},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{4},
+			wantPassAfter:  []int{0},
 		},
 		{
 			name: "RetireWorkingDirWithImageChange",
@@ -1643,9 +1741,9 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 				Replicas: 1,
 				Template: singleContainerTemplate("app:v2"),
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionPrune, controller.ActionApply},
-			wantPassBefore: []int{4, 2},
-			wantPassAfter:  []int{2, 0},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{4},
+			wantPassAfter:  []int{0},
 		},
 		{
 			name: "RevertDefaultedFieldsWithImageChange",
@@ -1680,8 +1778,8 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 					},
 				},
 			},
-			wantPassKinds:  []controller.ActionKind{controller.ActionApply},
-			wantPassBefore: []int{2},
+			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
+			wantPassBefore: []int{10},
 			wantPassAfter:  []int{0},
 		},
 	}
@@ -1766,8 +1864,8 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 							opts.CreateOnly = true
 						}
 						_, werr = tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(act.Object, act.ExpectedRev, *act.Spec), opts)
-					case controller.ActionPrune:
-						_, werr = tc.objects.Prune(ctx, pWorkload, controller.BuildSpecEnvelope(act.Object, act.ExpectedRev, *act.Spec), resource.ApplyOptions{})
+					case controller.ActionApplyExact:
+						_, werr = tc.objects.ApplyExact(ctx, pWorkload, controller.BuildSpecEnvelope(act.Object, act.ExpectedRev, *act.Spec), resource.ApplyOptions{})
 					case controller.ActionDelete:
 						werr = tc.objects.Delete(ctx, act.Object, act.ExpectedRev)
 					}

@@ -100,7 +100,6 @@ func netpolCandidate(name string, spec lkal.Record) lkal.Record {
 func TestNetpolV03SchemaRulesAndEntrances(t *testing.T) {
 	objs, ks := newTestNetpolObjects(t)
 	principal := identity.Principal{Type: "user", ID: "admin"}
-	alphaCIDRs := []netpol.Prefix{mustPrefix(t, "10.40.0.0/24")}
 
 	bundleCases := []struct {
 		name     string
@@ -247,10 +246,7 @@ spec {
 			assertSchemaError(t, ks.Schema().ValidateValue(f.Data()), tc.wantCode, tc.wantPath)
 
 			specRec := extractSpecField(t, f)
-			_, err := netpol.DecodeTenantPolicySpec("alpha", specRec, alphaCIDRs)
-			assertSchemaError(t, err, tc.wantCode, tc.wantPath)
-
-			_, err = objs.Create(context.Background(), principal, netpolCandidate("bad-"+strings.ReplaceAll(tc.name, "_", "-"), specRec))
+			_, err := objs.Create(context.Background(), principal, netpolCandidate("bad-"+strings.ReplaceAll(tc.name, "_", "-"), specRec))
 			assertEnvelopeMalformed(t, err, tc.wantCode, tc.wantPath)
 		})
 	}
@@ -269,16 +265,27 @@ spec {
 		if err := ks.Schema().Validate(f); err != nil {
 			t.Fatalf("kind schema rejected cross-tenant peer: %v", err)
 		}
+		if err := ks.Schema().ValidateValue(f.Data()); err != nil {
+			t.Fatalf("kind schema ValidateValue rejected cross-tenant peer: %v", err)
+		}
 		specRec := extractSpecField(t, f)
-		tp, err := netpol.DecodeTenantPolicySpec("alpha", specRec, alphaCIDRs)
+		created, err := objs.Create(context.Background(), principal, netpolCandidate("allow-beta", specRec))
 		if err != nil {
-			t.Fatalf("DecodeTenantPolicySpec rejected cross-tenant peer: %v", err)
-		}
-		if tp.IntraTenant != netpol.IntraTenantAllow || len(tp.Rules) != 1 || tp.Rules[0].Protocol != netpol.RuleProtoAny || tp.Rules[0].PeerKind != netpol.PeerKindTenant || tp.Rules[0].PeerTenant != "beta" {
-			t.Fatalf("unexpected decoded policy: %+v", tp)
-		}
-		if _, err := objs.Create(context.Background(), principal, netpolCandidate("allow-beta", specRec)); err != nil {
 			t.Fatalf("Objects.Create rejected cross-tenant peer: %v", err)
+		}
+		if got := mustRecordField(t, created, "spec", "intraTenant"); got != lkal.Enum("allow") {
+			t.Fatalf("spec/intraTenant = %#v, want .allow", got)
+		}
+		rulesVal := mustRecordField(t, created, "spec", "rules")
+		rulesRec, ok := rulesVal.(lkal.Record)
+		if !ok || len(rulesRec.Fields) != 1 {
+			t.Fatalf("spec/rules = %#v, want 1 rule", rulesVal)
+		}
+		if got := mustRecordField(t, created, "spec", "rules", "r1", "protocol"); got != lkal.Enum("any") {
+			t.Fatalf("spec/rules/r1/protocol = %#v, want .any", got)
+		}
+		if got := mustRecordField(t, created, "spec", "rules", "r1", "peerTenant"); got != lkal.String("beta") {
+			t.Fatalf("spec/rules/r1/peerTenant = %#v, want %q", got, "beta")
 		}
 	})
 }

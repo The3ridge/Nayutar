@@ -6,7 +6,7 @@ set_option autoImplicit false
 open Lean
 open Nayutar.Envelope (Value Values Fields)
 open Nayutar.Ownership
-open Kisage (Origin PermSet Mode)
+open Kisage (Origin PermSet)
 
 namespace Nayutar.Drt.Ownership
 
@@ -16,6 +16,8 @@ inductive CaseOp where
   | planApply (doc : Fields) (st : OwnerState) (decl : Fields) (actor : ActorID)
       (sc : Scope) (expectMatch ownerRevMatch : Bool)
   | planPrune (doc : Fields) (st : OwnerState) (decl : Fields) (actor : ActorID)
+      (sc : Scope) (expectMatch ownerRevMatch : Bool)
+  | planApplyExact (doc : Fields) (st : OwnerState) (decl : Fields) (actor : ActorID)
       (sc : Scope) (expectMatch ownerRevMatch : Bool)
   | adopt (doc : Fields) (st : OwnerState) (actor : ActorID) (sc : Scope)
       (path : Path) (expectMatch ownerRevMatch : Bool)
@@ -223,6 +225,15 @@ def parseCase (line : String) : Except String Case := do
       let exp ← boolField j "expectMatch"
       let rev ← boolField j "ownerRevMatch"
       pure (.planPrune doc st decl actor sc exp rev)
+    | "planApplyExact" => do
+      let doc ← recField j "doc"
+      let st ← ownerStateField j "state"
+      let decl ← recField j "decl"
+      let actor ← str j "actor"
+      let sc ← parseScopeField j "scope"
+      let exp ← boolField j "expectMatch"
+      let rev ← boolField j "ownerRevMatch"
+      pure (.planApplyExact doc st decl actor sc exp rev)
     | "adopt" => do
       let doc ← recField j "doc"
       let st ← ownerStateField j "state"
@@ -389,6 +400,8 @@ def caseToJson (c : Case) : Json :=
     planResToJson c.id (planMulti (.record doc) st (.record decl) actor sc .apply exp rev)
   | .planPrune doc st decl actor sc exp rev =>
     planResToJson c.id (planMulti (.record doc) st (.record decl) actor sc .prune exp rev)
+  | .planApplyExact doc st decl actor sc exp rev =>
+    planResToJson c.id (planApplyExact (.record doc) st (.record decl) actor sc exp rev)
   | .adopt doc st actor sc path exp rev =>
     resolveResToJson c.id (planResolve {
       kind := .adopt, actor := actor, scope := sc, path := path,

@@ -445,9 +445,6 @@ func TestRoundTripAllFiveKindsAndSchemas(t *testing.T) {
 						t.Fatalf("rule[%d] = (%q, %d), want (%q, %d)", i, e.Key, e.Order, wantKeys[i], wantOrders[i])
 					}
 				}
-				if _, err := netpol.DecodeTenantPolicySpec(back.Tenant, specRec, nil); err != nil {
-					t.Fatalf("netpol.DecodeTenantPolicySpec failed: %v", err)
-				}
 			}
 		})
 	}

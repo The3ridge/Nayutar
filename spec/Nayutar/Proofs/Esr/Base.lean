@@ -872,6 +872,35 @@ theorem two_layer_scopes_disjoint (ts1 ts2 : List String) :
     scopesDisjoint (workloadControllerScope ts1) (unitPlacementControllerScope ts2) = true :=
   rfl
 
+theorem two_layer_scopes_disjoint_symm (ts1 ts2 : List String) :
+    scopesDisjoint (unitPlacementControllerScope ts1) (workloadControllerScope ts2) = true :=
+  rfl
+
+theorem wl_node_scopes_disjoint (nodeName : String) (ts1 ts2 : List String) :
+    scopesDisjoint (workloadControllerScope ts1) (nodeUnitStatusScope nodeName ts2) = true :=
+  rfl
+
+theorem node_wl_scopes_disjoint (nodeName : String) (ts1 ts2 : List String) :
+    scopesDisjoint (nodeUnitStatusScope nodeName ts1) (workloadControllerScope ts2) = true :=
+  rfl
+
+theorem pl_node_scopes_disjoint (nodeName : String) (ts1 ts2 : List String) :
+    scopesDisjoint (unitPlacementControllerScope ts1) (nodeUnitStatusScope nodeName ts2) = true :=
+  rfl
+
+theorem node_pl_scopes_disjoint (nodeName : String) (ts1 ts2 : List String) :
+    scopesDisjoint (nodeUnitStatusScope nodeName ts1) (unitPlacementControllerScope ts2) = true :=
+  rfl
+
+theorem canonical_scopes_pairwise_disjoint (nodeName : String) (ts1 ts2 ts3 : List String) :
+    scopesDisjoint (workloadControllerScope ts1) (unitPlacementControllerScope ts2) = true ∧
+    scopesDisjoint (unitPlacementControllerScope ts2) (workloadControllerScope ts1) = true ∧
+    scopesDisjoint (workloadControllerScope ts1) (nodeUnitStatusScope nodeName ts3) = true ∧
+    scopesDisjoint (nodeUnitStatusScope nodeName ts3) (workloadControllerScope ts1) = true ∧
+    scopesDisjoint (unitPlacementControllerScope ts2) (nodeUnitStatusScope nodeName ts3) = true ∧
+    scopesDisjoint (nodeUnitStatusScope nodeName ts3) (unitPlacementControllerScope ts2) = true :=
+  ⟨rfl, rfl, rfl, rfl, rfl, rfl⟩
+
 theorem unitsWorkloadSame_refl (us : List UnitItem) : UnitsWorkloadSame us us := by
   induction us with
   | nil => exact .nil
@@ -922,28 +951,100 @@ theorem unitsWorkloadSame_badDesiredCount (d : DesiredWorkload) {us1 us2 : List 
       rw [h1, h2] at hf
       simp only [hf.2.1, unitOwnedSpecMatches, hf.2.2.1, hf.2.2.2.1]
 
-theorem retiredDesiredCount_le_badDesiredCount (d : DesiredWorkload) (units : List UnitItem) :
-    retiredDesiredCount d units ≤ badDesiredCount d units := by
-  unfold retiredDesiredCount badDesiredCount
-  apply filter_length_le_of_imp
-  intro i hi
-  unfold unitHasRetiredDesired at hi
-  unfold unitMatchesDesired
-  cases h : findUnit units (unitName d.name i) with
-  | none => rw [h] at hi; cases hi
-  | some u =>
-    rw [h] at hi
-    simp only [Bool.and_eq_true] at hi
-    exact hi.1
+theorem natSum_eq_zero_iff (xs : List Nat) :
+    natSum xs = 0 ↔ ∀ x, x ∈ xs → x = 0 := by
+  induction xs with
+  | nil =>
+    constructor
+    · intro _ x hx; cases hx
+    · intro _; rfl
+  | cons a rest ih =>
+    unfold natSum
+    constructor
+    · intro h x hx
+      rcases List.mem_cons.mp hx with rfl | hx'
+      · omega
+      · exact ih.mp (by omega) x hx'
+    · intro h
+      have ha : a = 0 := h a List.mem_cons_self
+      have hr : natSum rest = 0 := ih.mpr (fun x hx => h x (List.mem_cons_of_mem a hx))
+      omega
 
-theorem unitsWorkloadSame_retiredDesiredCount (d : DesiredWorkload) {us1 us2 : List UnitItem}
+theorem natSum_map_congr {α : Type} (l : List α) (f g : α → Nat)
+    (h : ∀ x, x ∈ l → f x = g x) :
+    natSum (l.map f) = natSum (l.map g) := by
+  induction l with
+  | nil => rfl
+  | cons a rest ih =>
+    simp only [List.map_cons, natSum]
+    rw [h a List.mem_cons_self, ih (fun x hx => h x (List.mem_cons_of_mem a hx))]
+
+theorem natSum_map_le {α : Type} (l : List α) (f g : α → Nat)
+    (h : ∀ x, x ∈ l → f x ≤ g x) :
+    natSum (l.map f) ≤ natSum (l.map g) := by
+  induction l with
+  | nil => exact Nat.le_refl 0
+  | cons a rest ih =>
+    simp only [List.map_cons, natSum]
+    have h1 := h a List.mem_cons_self
+    have h2 := ih (fun x hx => h x (List.mem_cons_of_mem a hx))
+    omega
+
+theorem natSum_map_lt {α : Type} (l : List α) (f g : α → Nat)
+    (hle : ∀ x, x ∈ l → f x ≤ g x)
+    (a : α) (ha : a ∈ l) (hlt : f a < g a) :
+    natSum (l.map f) < natSum (l.map g) := by
+  induction l with
+  | nil => cases ha
+  | cons x xs ih =>
+    simp only [List.map_cons, natSum]
+    rcases List.mem_cons.mp ha with rfl | ha'
+    · have hr := natSum_map_le xs f g (fun y hy => hle y (List.mem_cons_of_mem _ hy))
+      omega
+    · have hx := hle x List.mem_cons_self
+      have hr := ih (fun y hy => hle y (List.mem_cons_of_mem x hy)) ha'
+      omega
+
+theorem unitWorkloadSame_leafDiffCount (ds : UnitSpec) {u1 u2 : UnitItem}
+    (h : unitWorkloadSame u1 u2) :
+    leafDiffCount ds u2.spec = leafDiffCount ds u1.spec := by
+  have hCont : u1.spec.containers = u2.spec.containers := congrArg UnitTemplate.containers h.2.2.1
+  have hRc : u1.spec.runtimeClass = u2.spec.runtimeClass := congrArg UnitTemplate.runtimeClass h.2.2.1
+  have hRes : u1.spec.restart = u2.spec.restart := congrArg UnitTemplate.restart h.2.2.1
+  have hSg : u1.spec.stopGraceMs = u2.spec.stopGraceMs := congrArg UnitTemplate.stopGraceMs h.2.2.1
+  have hBb : u1.spec.backoffBaseMs = u2.spec.backoffBaseMs := congrArg UnitTemplate.backoffBaseMs h.2.2.1
+  have hBm : u1.spec.backoffMaxMs = u2.spec.backoffMaxMs := congrArg UnitTemplate.backoffMaxMs h.2.2.1
+  have hBr : u1.spec.backoffResetMs = u2.spec.backoffResetMs := congrArg UnitTemplate.backoffResetMs h.2.2.1
+  have hDev : u1.spec.devices = u2.spec.devices := congrArg UnitTemplate.devices h.2.2.1
+  have hTopo : u1.spec.deviceTopology = u2.spec.deviceTopology := congrArg UnitTemplate.deviceTopology h.2.2.1
+  simp only [leafDiffCount, h.2.1, hCont, hRc, hRes, hSg, hBb, hBm, hBr, hDev, hTopo, h.2.2.2.1]
+
+theorem unitsWorkloadSame_absentDesiredCount (d : DesiredWorkload) {us1 us2 : List UnitItem}
     (hs : UnitsWorkloadSame us1 us2) :
-    retiredDesiredCount d us2 = retiredDesiredCount d us1 := by
-  unfold retiredDesiredCount
+    absentDesiredCount d us2 = absentDesiredCount d us1 := by
+  unfold absentDesiredCount
   apply filter_length_eq_of_eq
   intro i _
   have hf := unitsWorkloadSame_findUnit hs (unitName d.name i)
-  unfold unitHasRetiredDesired
+  unfold unitAbsentDesired
+  cases h1 : findUnit us1 (unitName d.name i) with
+  | none =>
+    cases h2 : findUnit us2 (unitName d.name i) with
+    | none => rfl
+    | some _ => rw [h1, h2] at hf; exact False.elim hf
+  | some _ =>
+    cases h2 : findUnit us2 (unitName d.name i) with
+    | none => rw [h1, h2] at hf; exact False.elim hf
+    | some _ => rfl
+
+theorem unitsWorkloadSame_desiredUnitsLeafDiffSum (d : DesiredWorkload) {us1 us2 : List UnitItem}
+    (hs : UnitsWorkloadSame us1 us2) :
+    desiredUnitsLeafDiffSum d us2 = desiredUnitsLeafDiffSum d us1 := by
+  unfold desiredUnitsLeafDiffSum
+  apply natSum_map_congr
+  intro i _
+  have hf := unitsWorkloadSame_findUnit hs (unitName d.name i)
+  unfold desiredUnitLeafDiff
   cases h1 : findUnit us1 (unitName d.name i) with
   | none =>
     cases h2 : findUnit us2 (unitName d.name i) with
@@ -954,12 +1055,7 @@ theorem unitsWorkloadSame_retiredDesiredCount (d : DesiredWorkload) {us1 us2 : L
     | none => rw [h1, h2] at hf; exact False.elim hf
     | some u2 =>
       rw [h1, h2] at hf
-      have hCont : u1.spec.containers = u2.spec.containers := congrArg UnitTemplate.containers hf.2.2.1
-      have hDev : u1.spec.devices = u2.spec.devices := congrArg UnitTemplate.devices hf.2.2.1
-      have hTopo : u1.spec.deviceTopology = u2.spec.deviceTopology :=
-        congrArg UnitTemplate.deviceTopology hf.2.2.1
-      simp only [hf.2.1, unitOwnedSpecMatches, hasRetiredUnitOwnedFields, hf.2.2.1,
-        hCont, hDev, hTopo, hf.2.2.2.1]
+      exact unitWorkloadSame_leafDiffCount (desiredUnitSpecOf d) hf
 
 theorem unitsWorkloadSame_surplusCount (d : DesiredWorkload) {us1 us2 : List UnitItem}
     (hs : UnitsWorkloadSame us1 us2) :
@@ -978,8 +1074,8 @@ theorem unitsWorkloadSame_workloadSpecRank (d : DesiredWorkload) {us1 us2 : List
     (hs : UnitsWorkloadSame us1 us2) :
     workloadSpecRank d us2 = workloadSpecRank d us1 := by
   unfold workloadSpecRank
-  rw [unitsWorkloadSame_badDesiredCount d hs,
-      unitsWorkloadSame_retiredDesiredCount d hs,
+  rw [unitsWorkloadSame_absentDesiredCount d hs,
+      unitsWorkloadSame_desiredUnitsLeafDiffSum d hs,
       unitsWorkloadSame_surplusCount d hs]
 
 theorem unitsWorkloadSame_nodup {us1 us2 : List UnitItem}
@@ -1164,9 +1260,7 @@ theorem workloadPreserved_workloadRank {cfg : ClusterConfig} {d : DesiredWorkloa
     intro u hu
     rw [hWlName]
     exact (hUnitsWf u hu).2.2.1
-  have hBad := unitsWorkloadSame_badDesiredCount d hUnits
-  have hRet := unitsWorkloadSame_retiredDesiredCount d hUnits
-  have hSur := unitsWorkloadSame_surplusCount d hUnits
+  have hSpec := unitsWorkloadSame_workloadSpecRank d hUnits
   have hnd' := unitsWorkloadSame_nodup hUnits hnd
   have hOwn' := unitsWorkloadSame_owners hUnits hOwn
   have hp1 := collectOwnedUnits_props s.workload.name s.units hnd hOwn
@@ -1184,8 +1278,8 @@ theorem workloadPreserved_workloadRank {cfg : ClusterConfig} {d : DesiredWorkloa
     unfold wlStatusActs wlDesiredStatus
     dsimp only
     rw [hLen, hRC]
-  unfold workloadRank workloadSpecRank wlStatusBad
-  rw [hBad, hRet, hSur, hSt]
+  unfold workloadRank wlStatusBad
+  rw [hSpec, hSt]
 
 theorem applyPlacementAction_preserves_workload {s s' : ClusterState} {act : Action}
     (h : applyPlacementAction s act = some s') : workloadPreserved s s' := by
@@ -1208,18 +1302,23 @@ theorem applyPlacementAction_preserves_workload {s s' : ClusterState} {act : Act
     rw [hFind] at h
     cases hRev : (cur.revision != act.expectedRev)
     · simp only [hRev, Bool.false_eq_true, ite_false] at h
-      cases hKind : act.kind <;> simp only [hKind] at h
-      · cases hPl : act.placement with
+      cases hKind : act.kind with
+      | apply =>
+        simp only [hKind] at h
+        cases hPl : act.placement with
         | none => rw [hPl] at h; cases h
         | some p =>
           rw [hPl] at h; cases h
           exact ⟨rfl, rfl, hUpdate s.units act.object.name _ (fun _ => ⟨rfl, rfl, rfl, rfl, rfl⟩)⟩
-      · cases h
+      | prune =>
+        simp only [hKind] at h; cases h
         exact ⟨rfl, rfl, hUpdate s.units act.object.name _ (fun _ => ⟨rfl, rfl, rfl, rfl, rfl⟩)⟩
-      · cases h
-      · cases h
-      · cases h
+      | delete => simp only [hKind] at h; cases h
+      | updateStatus => simp only [hKind] at h; cases h
+      | patchStatus =>
+        simp only [hKind] at h; cases h
         exact ⟨rfl, rfl, hUpdate s.units act.object.name _ (fun _ => ⟨rfl, rfl, rfl, rfl, rfl⟩)⟩
+      | applyExact => simp only [hKind] at h; cases h
     · simp only [hRev, ite_true] at h; cases h
 
 /-! ### Section 4: ADR 0071 `unitName_isSubdomain` -/
@@ -1727,8 +1826,9 @@ theorem inScope_wl_unit_apply {tenants : List String} {tenant uName : String} {d
       { tenant := tenant, sysResource := "",
         object := { group := groupWork, kind := kindUnit, name := uName },
         entrance := .spec, verb := .apply,
-        leafPaths := desiredUnitLeafPaths ds, statusPaths := [],
+        leafPaths := desiredUnitLeafPaths ds, statusPaths := [], testPaths := [],
         refProof := none, identityHash := "" } = true := by
+  have hTp : ([] : List (List String)).isEmpty = true := rfl
   have h1 : ("" != "") = false := rfl
   have h2 : isGroup groupWork = true := by decide
   have h3 : isLabel kindUnit = true := by decide
@@ -1736,50 +1836,60 @@ theorem inScope_wl_unit_apply {tenants : List String} {tenant uName : String} {d
   have h5 : (Entrance.spec == Entrance.spec) = true := rfl
   have h6 : (workloadControllerScope tenants).writes.any
       (fun w => w == { group := groupWork, kind := kindUnit, entrance := .spec, verb := .apply }) = true := rfl
-  have h7 : (Verb.apply == Verb.apply) = true := rfl
+  have hEqA : (Verb.apply == Verb.apply) = true := rfl
+  have hEqP : (Verb.apply == Verb.prune) = false := rfl
+  have hEqE : (Verb.apply == Verb.applyExact) = false := rfl
+  have hNeA : (Verb.apply != Verb.apply) = false := rfl
+  have hNeE : (Verb.apply != Verb.applyExact) = true := rfl
   have h8 : lookupOwnershipRules (workloadControllerScope tenants).ownershipScopes
       { group := groupWork, kind := kindUnit } = some wlOwnershipRules := rfl
-  have h9 : (Verb.apply == Verb.prune) = false := rfl
-  have h10 : (Verb.apply != Verb.apply) = false := rfl
   have h11 : (desiredUnitLeafPaths ds).isEmpty = false := desiredUnitLeafPaths_isEmpty_false ds hOwn
   have h12 := desiredUnitLeafPaths_inScope ds false hKeys
   have hVR : wlOwnershipRules.all validScopeRule = true := by decide
   have hTen' : (workloadControllerScope tenants).tenants.any (fun t => t == tenant) = true := hTen
   unfold inScope
-  simp only [h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, h7, h8, h9, h10, h11, h12,
-    hVR, Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or, Bool.true_or,
-    Bool.true_and, Bool.false_eq_true, ite_false, ite_true]
+  simp only [hTp, h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, hEqA, hEqP, hEqE, hNeA, hNeE,
+    h8, h11, h12, hVR, Bool.not_true, Bool.not_false, Bool.or_false,
+    Bool.true_or, Bool.or_true, Bool.and_true, Bool.and_false, Bool.false_and,
+    Bool.false_eq_true, ite_false, ite_true]
 
-theorem inScope_wl_unit_prune {tenants : List String} {tenant uName : String} {ds : UnitSpec}
+theorem inScope_wl_unit_applyExact {tenants : List String} {tenant uName : String} {ds : UnitSpec}
     (hLab : isLabel tenant = true)
     (hTen : tenants.any (fun t => t == tenant) = true)
     (hSub : isSubdomain uName = true)
+    (hOwn : ds.owner.isEmpty = false)
     (hKeys : validSpecMapKeys ds.unitTemplate ds.refs = true) :
     inScope (workloadControllerScope tenants)
       { tenant := tenant, sysResource := "",
         object := { group := groupWork, kind := kindUnit, name := uName },
-        entrance := .spec, verb := .prune,
-        leafPaths := desiredUnitLeafPaths ds, statusPaths := [],
+        entrance := .spec, verb := .applyExact,
+        leafPaths := desiredUnitLeafPaths ds, statusPaths := [], testPaths := [],
         refProof := none, identityHash := "" } = true := by
+  have hTp : ([] : List (List String)).isEmpty = true := rfl
   have h1 : ("" != "") = false := rfl
   have h2 : isGroup groupWork = true := by decide
   have h3 : isLabel kindUnit = true := by decide
-  have h4 : Verb.prune.isRead = false := rfl
+  have h4 : Verb.applyExact.isRead = false := rfl
   have h5 : (Entrance.spec == Entrance.spec) = true := rfl
   have h6 : (workloadControllerScope tenants).writes.any
-      (fun w => w == { group := groupWork, kind := kindUnit, entrance := .spec, verb := .prune }) = true := rfl
+      (fun w => w == { group := groupWork, kind := kindUnit, entrance := .spec, verb := .applyExact }) = true := rfl
+  have hEqA : (Verb.applyExact == Verb.apply) = false := rfl
+  have hEqP : (Verb.applyExact == Verb.prune) = false := rfl
+  have hEqE : (Verb.applyExact == Verb.applyExact) = true := rfl
+  have hNeA : (Verb.applyExact != Verb.apply) = true := rfl
+  have hNeE : (Verb.applyExact != Verb.applyExact) = false := rfl
   have h8 : lookupOwnershipRules (workloadControllerScope tenants).ownershipScopes
       { group := groupWork, kind := kindUnit } = some wlOwnershipRules := rfl
-  have h9 : (Verb.prune == Verb.prune) = true := rfl
-  have h10 : (Verb.prune != Verb.apply) = true := rfl
-  have h11 : wlOwnershipRules.any (fun r => r.allowDelete) = true := rfl
+  have hDel : wlOwnershipRules.any (fun r => r.allowDelete) = true := rfl
+  have h11 : (desiredUnitLeafPaths ds).isEmpty = false := desiredUnitLeafPaths_isEmpty_false ds hOwn
   have hVR : wlOwnershipRules.all validScopeRule = true := by decide
-  have h12 := desiredUnitLeafPaths_inScope ds true hKeys
+  have h12 := desiredUnitLeafPaths_inScope ds false hKeys
   have hTen' : (workloadControllerScope tenants).tenants.any (fun t => t == tenant) = true := hTen
   unfold inScope
-  simp only [h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, h8, h9, h10, hVR, h11, h12,
-    Bool.not_true, Bool.or_false, Bool.true_or, Bool.or_true,
-    Bool.and_true, Bool.false_eq_true, ite_false, ite_true]
+  simp only [hTp, h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, hEqA, hEqP, hEqE, hNeA, hNeE,
+    h8, hVR, hDel, h11, h12, Bool.not_true, Bool.not_false, Bool.or_false,
+    Bool.true_or, Bool.or_true, Bool.and_true, Bool.and_false, Bool.false_and,
+    Bool.false_eq_true, ite_false, ite_true]
 
 theorem inScope_wl_unit_delete {tenants : List String} {tenant uName : String}
     (hLab : isLabel tenant = true)
@@ -1789,8 +1899,9 @@ theorem inScope_wl_unit_delete {tenants : List String} {tenant uName : String}
       { tenant := tenant, sysResource := "",
         object := { group := groupWork, kind := kindUnit, name := uName },
         entrance := .spec, verb := .delete,
-        leafPaths := [], statusPaths := [],
+        leafPaths := [], statusPaths := [], testPaths := [],
         refProof := none, identityHash := "" } = true := by
+  have hTp : ([] : List (List String)).isEmpty = true := rfl
   have h1 : ("" != "") = false := rfl
   have h2 : isGroup groupWork = true := rfl
   have h3 : isLabel kindUnit = true := rfl
@@ -1798,12 +1909,14 @@ theorem inScope_wl_unit_delete {tenants : List String} {tenant uName : String}
   have h5 : (Entrance.spec == Entrance.spec) = true := rfl
   have h6 : (workloadControllerScope tenants).writes.any
       (fun w => w == { group := groupWork, kind := kindUnit, entrance := .spec, verb := .delete }) = true := rfl
-  have h7 : (Verb.delete == Verb.apply || Verb.delete == Verb.prune) = false := rfl
+  have hEqA : (Verb.delete == Verb.apply) = false := rfl
+  have hEqP : (Verb.delete == Verb.prune) = false := rfl
+  have hEqE : (Verb.delete == Verb.applyExact) = false := rfl
   have h8 : (Entrance.spec == Entrance.status) = false := rfl
   have hTen' : (workloadControllerScope tenants).tenants.any (fun t => t == tenant) = true := hTen
   unfold inScope
-  simp only [h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, h7, h8,
-    Bool.not_true, Bool.or_false, Bool.true_and, Bool.false_eq_true, ite_false]
+  simp only [hTp, h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, hEqA, hEqP, hEqE, h8,
+    Bool.not_true, Bool.or_false, Bool.true_and, Bool.false_and, Bool.false_eq_true, ite_false]
 
 theorem inScope_wl_updateStatus {tenants : List String} {tenant wlName : String}
     {statusPaths : List (List String)}
@@ -1814,8 +1927,9 @@ theorem inScope_wl_updateStatus {tenants : List String} {tenant wlName : String}
       { tenant := tenant, sysResource := "",
         object := { group := groupWork, kind := kindWorkload, name := wlName },
         entrance := .status, verb := .updateStatus,
-        leafPaths := [], statusPaths := statusPaths,
+        leafPaths := [], statusPaths := statusPaths, testPaths := [],
         refProof := none, identityHash := "" } = true := by
+  have hTp : ([] : List (List String)).isEmpty = true := rfl
   have h1 : ("" != "") = false := rfl
   have h2 : isGroup groupWork = true := rfl
   have h3 : isLabel kindWorkload = true := rfl
@@ -1823,14 +1937,15 @@ theorem inScope_wl_updateStatus {tenants : List String} {tenant wlName : String}
   have h5 : (Entrance.status == Entrance.status) = true := rfl
   have h6 : (workloadControllerScope tenants).writes.any
       (fun w => w == { group := groupWork, kind := kindWorkload, entrance := .status, verb := .updateStatus }) = true := rfl
-  have h7 : (Entrance.status == Entrance.spec && (Verb.updateStatus == Verb.apply || Verb.updateStatus == Verb.prune)) = false := rfl
+  have hEntSpec : (Entrance.status == Entrance.spec) = false := rfl
+  have hIsPatch : (Verb.updateStatus == Verb.patchStatus) = false := rfl
   have h8 : lookupStatusPrefixes (workloadControllerScope tenants).statusPrefixes
       { group := groupWork, kind := kindWorkload } = [] := rfl
-  have h9 : ([] : List (List String)).isEmpty = true := rfl
   have hTen' : (workloadControllerScope tenants).tenants.any (fun t => t == tenant) = true := hTen
   unfold inScope
-  simp only [h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, h7, h8, h9,
-    Bool.not_true, Bool.or_false, Bool.false_eq_true, ite_false, ite_true]
+  simp only [hTp, h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, hEntSpec, hIsPatch, h8,
+    Bool.not_true, Bool.or_false, Bool.and_true, Bool.false_and, Bool.false_eq_true,
+    ite_false, ite_true]
 
 theorem inScope_pl_unit_apply {tenants : List String} {tenant uName : String}
     (hLab : isLabel tenant = true)
@@ -1841,7 +1956,8 @@ theorem inScope_pl_unit_apply {tenants : List String} {tenant uName : String}
         object := { group := groupWork, kind := kindUnit, name := uName },
         entrance := .spec, verb := .apply,
         leafPaths := [["spec", "placement", "node"], ["spec", "placement", "epoch"]],
-        statusPaths := [], refProof := none, identityHash := "" } = true := by
+        statusPaths := [], testPaths := [], refProof := none, identityHash := "" } = true := by
+  have hTp : ([] : List (List String)).isEmpty = true := rfl
   have h1 : ("" != "") = false := rfl
   have h2 : isGroup groupWork = true := rfl
   have h3 : isLabel kindUnit = true := rfl
@@ -1849,12 +1965,14 @@ theorem inScope_pl_unit_apply {tenants : List String} {tenant uName : String}
   have h5 : (Entrance.spec == Entrance.spec) = true := rfl
   have h6 : (unitPlacementControllerScope tenants).writes.any
       (fun w => w == { group := groupWork, kind := kindUnit, entrance := .spec, verb := .apply }) = true := rfl
-  have h7 : (Verb.apply == Verb.apply) = true := rfl
+  have hEqA : (Verb.apply == Verb.apply) = true := rfl
+  have hEqP : (Verb.apply == Verb.prune) = false := rfl
+  have hEqE : (Verb.apply == Verb.applyExact) = false := rfl
+  have hNeA : (Verb.apply != Verb.apply) = false := rfl
+  have hNeE : (Verb.apply != Verb.applyExact) = true := rfl
   have h8 : lookupOwnershipRules (unitPlacementControllerScope tenants).ownershipScopes
       { group := groupWork, kind := kindUnit } =
       some [{ matchKind := .subtree, prefixPath := ["spec", "placement"], allowDelete := true }] := rfl
-  have h9 : (Verb.apply == Verb.prune) = false := rfl
-  have h10 : (Verb.apply != Verb.apply) = false := rfl
   have h11 : ([["spec", "placement", "node"], ["spec", "placement", "epoch"]]).isEmpty = false := rfl
   have h12 : ([["spec", "placement", "node"], ["spec", "placement", "epoch"]]).all
       (fun p => scopeAllowsPath [{ matchKind := .subtree, prefixPath := ["spec", "placement"], allowDelete := true }] p false) = true := rfl
@@ -1862,9 +1980,10 @@ theorem inScope_pl_unit_apply {tenants : List String} {tenant uName : String}
       validScopeRule = true := rfl
   have hTen' : (unitPlacementControllerScope tenants).tenants.any (fun t => t == tenant) = true := hTen
   unfold inScope
-  simp only [h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, h7, h8, h9, h10, h11, h12, hVR,
-    Bool.not_true, Bool.not_false, Bool.or_false, Bool.false_or, Bool.true_or,
-    Bool.true_and, Bool.false_eq_true, ite_false, ite_true]
+  simp only [hTp, h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, hEqA, hEqP, hEqE, hNeA, hNeE,
+    h8, h11, h12, hVR, Bool.not_true, Bool.not_false, Bool.or_false,
+    Bool.true_or, Bool.or_true, Bool.and_true, Bool.and_false, Bool.false_and,
+    Bool.false_eq_true, ite_false, ite_true]
 
 theorem inScope_pl_unit_prune {tenants : List String} {tenant uName : String}
     (hLab : isLabel tenant = true)
@@ -1874,8 +1993,9 @@ theorem inScope_pl_unit_prune {tenants : List String} {tenant uName : String}
       { tenant := tenant, sysResource := "",
         object := { group := groupWork, kind := kindUnit, name := uName },
         entrance := .spec, verb := .prune,
-        leafPaths := [], statusPaths := [],
+        leafPaths := [], statusPaths := [], testPaths := [],
         refProof := none, identityHash := "" } = true := by
+  have hTp : ([] : List (List String)).isEmpty = true := rfl
   have h1 : ("" != "") = false := rfl
   have h2 : isGroup groupWork = true := rfl
   have h3 : isLabel kindUnit = true := rfl
@@ -1883,11 +2003,14 @@ theorem inScope_pl_unit_prune {tenants : List String} {tenant uName : String}
   have h5 : (Entrance.spec == Entrance.spec) = true := rfl
   have h6 : (unitPlacementControllerScope tenants).writes.any
       (fun w => w == { group := groupWork, kind := kindUnit, entrance := .spec, verb := .prune }) = true := rfl
+  have hEqA : (Verb.prune == Verb.apply) = false := rfl
+  have hEqP : (Verb.prune == Verb.prune) = true := rfl
+  have hEqE : (Verb.prune == Verb.applyExact) = false := rfl
+  have hNeA : (Verb.prune != Verb.apply) = true := rfl
+  have hNeE : (Verb.prune != Verb.applyExact) = true := rfl
   have h8 : lookupOwnershipRules (unitPlacementControllerScope tenants).ownershipScopes
       { group := groupWork, kind := kindUnit } =
       some [{ matchKind := .subtree, prefixPath := ["spec", "placement"], allowDelete := true }] := rfl
-  have h9 : (Verb.prune == Verb.prune) = true := rfl
-  have h10 : (Verb.prune != Verb.apply) = true := rfl
   have h11 : ([{ matchKind := .subtree, prefixPath := ["spec", "placement"], allowDelete := true }] : List ScopeRule).any
       (fun r => r.allowDelete) = true := rfl
   have hVR : ([{ matchKind := .subtree, prefixPath := ["spec", "placement"], allowDelete := true }] : List ScopeRule).all
@@ -1896,9 +2019,10 @@ theorem inScope_pl_unit_prune {tenants : List String} {tenant uName : String}
       (fun p => scopeAllowsPath [{ matchKind := .subtree, prefixPath := ["spec", "placement"], allowDelete := true }] p true) = true := rfl
   have hTen' : (unitPlacementControllerScope tenants).tenants.any (fun t => t == tenant) = true := hTen
   unfold inScope
-  simp only [h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, h8, h9, h10, hVR, h11, h12,
-    Bool.not_true, Bool.or_false, Bool.true_or, Bool.or_true,
-    Bool.and_true, Bool.false_eq_true, ite_false, ite_true]
+  simp only [hTp, h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, hEqA, hEqP, hEqE, hNeA, hNeE,
+    h8, hVR, h11, h12, Bool.not_true, Bool.or_false,
+    Bool.true_or, Bool.or_true, Bool.and_true, Bool.and_false, Bool.false_and,
+    Bool.false_eq_true, ite_false, ite_true]
 
 theorem mem_dedupLast_mem {α : Type} {l : List (String × α)} {x : String × α}
     (h : x ∈ dedupLast l) : x ∈ l := by
@@ -1947,8 +2071,9 @@ theorem inScope_pl_unit_prune_placement {tenants : List String} {tenant uName : 
       { tenant := tenant, sysResource := "",
         object := { group := groupWork, kind := kindUnit, name := uName },
         entrance := .spec, verb := .prune,
-        leafPaths := placementLeafPaths p, statusPaths := [],
+        leafPaths := placementLeafPaths p, statusPaths := [], testPaths := [],
         refProof := none, identityHash := "" } = true := by
+  have hTp : ([] : List (List String)).isEmpty = true := rfl
   have h1 : ("" != "") = false := rfl
   have h2 : isGroup groupWork = true := rfl
   have h3 : isLabel kindUnit = true := rfl
@@ -1956,11 +2081,14 @@ theorem inScope_pl_unit_prune_placement {tenants : List String} {tenant uName : 
   have h5 : (Entrance.spec == Entrance.spec) = true := rfl
   have h6 : (unitPlacementControllerScope tenants).writes.any
       (fun w => w == { group := groupWork, kind := kindUnit, entrance := .spec, verb := .prune }) = true := rfl
+  have hEqA : (Verb.prune == Verb.apply) = false := rfl
+  have hEqP : (Verb.prune == Verb.prune) = true := rfl
+  have hEqE : (Verb.prune == Verb.applyExact) = false := rfl
+  have hNeA : (Verb.prune != Verb.apply) = true := rfl
+  have hNeE : (Verb.prune != Verb.applyExact) = true := rfl
   have h8 : lookupOwnershipRules (unitPlacementControllerScope tenants).ownershipScopes
       { group := groupWork, kind := kindUnit } =
       some [{ matchKind := .subtree, prefixPath := ["spec", "placement"], allowDelete := true }] := rfl
-  have h9 : (Verb.prune == Verb.prune) = true := rfl
-  have h10 : (Verb.prune != Verb.apply) = true := rfl
   have h11 : ([{ matchKind := .subtree, prefixPath := ["spec", "placement"], allowDelete := true }] : List ScopeRule).any
       (fun r => r.allowDelete) = true := rfl
   have hVR : ([{ matchKind := .subtree, prefixPath := ["spec", "placement"], allowDelete := true }] : List ScopeRule).all
@@ -2039,9 +2167,10 @@ theorem inScope_pl_unit_prune_placement {tenants : List String} {tenant uName : 
       · rfl
   have hTen' : (unitPlacementControllerScope tenants).tenants.any (fun t => t == tenant) = true := hTen
   unfold inScope
-  simp only [h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, h8, h9, h10, hVR, h11, h12,
-    Bool.not_true, Bool.or_false, Bool.true_or, Bool.or_true,
-    Bool.and_true, Bool.false_eq_true, ite_false, ite_true]
+  simp only [hTp, h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, hEqA, hEqP, hEqE, hNeA, hNeE,
+    h8, hVR, h11, h12, Bool.not_true, Bool.or_false,
+    Bool.true_or, Bool.or_true, Bool.and_true, Bool.and_false, Bool.false_and,
+    Bool.false_eq_true, ite_false, ite_true]
 
 theorem inScope_pl_patchStatus {tenants : List String} {tenant uName : String}
     {statusPaths : List (List String)}
@@ -2049,14 +2178,17 @@ theorem inScope_pl_patchStatus {tenants : List String} {tenant uName : String}
     (hTen : tenants.any (fun t => t == tenant) = true)
     (hSub : isSubdomain uName = true)
     (hNonEmpty : statusPaths.isEmpty = false)
+    (hAllValid : statusPaths.all isValidStatusMutationPath = true)
     (hAllMatch : statusPaths.all
       (fun sp => matchesAnyPrefix sp [["status", "condition", "Scheduled"], ["status", "condition", "Evicted"]]) = true) :
     inScope (unitPlacementControllerScope tenants)
       { tenant := tenant, sysResource := "",
         object := { group := groupWork, kind := kindUnit, name := uName },
         entrance := .status, verb := .patchStatus,
-        leafPaths := [], statusPaths := statusPaths,
+        leafPaths := [], statusPaths := statusPaths, testPaths := [],
         refProof := none, identityHash := "" } = true := by
+  have hTp : ([] : List (List String)).isEmpty = true := rfl
+  have hTpAll : ([] : List (List String)).all isValidTestPath = true := rfl
   have h1 : ("" != "") = false := rfl
   have h2 : isGroup groupWork = true := rfl
   have h3 : isLabel kindUnit = true := rfl
@@ -2064,16 +2196,18 @@ theorem inScope_pl_patchStatus {tenants : List String} {tenant uName : String}
   have h5 : (Entrance.status == Entrance.status) = true := rfl
   have h6 : (unitPlacementControllerScope tenants).writes.any
       (fun w => w == { group := groupWork, kind := kindUnit, entrance := .status, verb := .patchStatus }) = true := rfl
-  have h7 : (Entrance.status == Entrance.spec && (Verb.patchStatus == Verb.apply || Verb.patchStatus == Verb.prune)) = false := rfl
+  have hEntSpec : (Entrance.status == Entrance.spec) = false := rfl
+  have hIsPatch : (Verb.patchStatus == Verb.patchStatus) = true := rfl
   have h8 : lookupStatusPrefixes (unitPlacementControllerScope tenants).statusPrefixes
       { group := groupWork, kind := kindUnit } =
       [["status", "condition", "Scheduled"], ["status", "condition", "Evicted"]] := rfl
   have h9 : ([["status", "condition", "Scheduled"], ["status", "condition", "Evicted"]]).isEmpty = false := rfl
   have hTen' : (unitPlacementControllerScope tenants).tenants.any (fun t => t == tenant) = true := hTen
   unfold inScope
-  simp only [h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, h7, h8, h9, hNonEmpty, hAllMatch,
-    Bool.not_true, Bool.not_false, Bool.or_false,
-    Bool.true_and, Bool.false_eq_true, ite_false, ite_true]
+  simp only [hTp, hTpAll, h1, hLab, hTen', h2, h3, h4, hSub, h5, h6, hEntSpec, hIsPatch,
+    h8, h9, hNonEmpty, hAllValid, hAllMatch, Bool.not_true, Bool.not_false,
+    Bool.or_false, Bool.true_or, Bool.and_true, Bool.false_and,
+    Bool.false_eq_true, ite_false, ite_true]
 
 private theorem collectOwnedUnits_subdomains (wlName : String) (units : List UnitItem)
     (hUnits : ∀ u, u ∈ units → isSubdomain u.name = true) :
@@ -2168,13 +2302,8 @@ theorem reconcileWorkload_inScope {snap : WorkloadSnapshot} {tenants : List Stri
             | true => simp only [hMatch, Bool.not_true, Bool.false_eq_true, ite_false] at hiAct; cases hiAct
             | false =>
               simp only [hMatch, Bool.not_false, ite_true] at hiAct
-              cases hRet : hasRetiredUnitOwnedFields
-                  (unitSpecFromTemplate [qualifiedWorkload, snap.workload.name]
-                    snap.workload.spec.template snap.workload.spec.refs none) existing.spec
-              · simp only [hRet, Bool.false_eq_true, ite_false] at hiAct; cases hiAct
-                exact inScope_wl_unit_apply hLab hTenAny hSubChild rfl hKeys
-              · simp only [hRet, ite_true] at hiAct; cases hiAct
-                exact inScope_wl_unit_prune hLab hTenAny hSubChild hKeys
+              cases hiAct
+              exact inScope_wl_unit_applyExact hLab hTenAny hSubChild rfl hKeys
         · obtain ⟨u, huOwn, huAct⟩ := (mem_filterMap_iff _ _ _).mp hD
           cases hIn : ((List.range snap.workload.spec.replicas).map (unitName snap.workload.name)).any
               (fun n => n == u.name)
@@ -2305,10 +2434,9 @@ theorem reconcilePlacement_inScope {snap : PlacementSnapshot} {tenants : List St
                 (plPlan snap.tenant snap.unit snap.nodes).2.2
             · rw [hOps] at hEmpty; cases hEmpty
             · rfl
-          have hAllMatch : ((plStatusOps snap.unit (plPlan snap.tenant snap.unit snap.nodes).2.1
-              (plPlan snap.tenant snap.unit snap.nodes).2.2).map (fun (c, _) => ["status", "condition", c])).all
-              (fun sp => matchesAnyPrefix sp [["status", "condition", "Scheduled"], ["status", "condition", "Evicted"]]) = true := by
-            rw [List.all_eq_true]
+          have hMemCond : ∀ sp, sp ∈ (plStatusOps snap.unit (plPlan snap.tenant snap.unit snap.nodes).2.1
+              (plPlan snap.tenant snap.unit snap.nodes).2.2).map (fun (c, _) => ["status", "condition", c]) →
+              sp = ["status", "condition", "Scheduled"] ∨ sp = ["status", "condition", "Evicted"] := by
             intro sp hsp
             obtain ⟨⟨k, c⟩, hkc, rfl⟩ := List.mem_map.mp hsp
             unfold plStatusOps at hkc
@@ -2317,7 +2445,7 @@ theorem reconcilePlacement_inScope {snap : PlacementSnapshot} {tenants : List St
             · cases hcm : conditionMatches snap.unit.status.conditions "Scheduled"
                   (plPlan snap.tenant snap.unit snap.nodes).2.1
               · simp only [hcm, Bool.not_false, ite_true, List.mem_singleton] at hS
-                cases hS; rfl
+                cases hS; exact Or.inl rfl
               · simp only [hcm, Bool.not_true, Bool.false_eq_true, ite_false] at hS; cases hS
             · cases hwe : (plPlan snap.tenant snap.unit snap.nodes).2.2 with
               | none => simp only [hwe] at hE; cases hE
@@ -2325,9 +2453,21 @@ theorem reconcilePlacement_inScope {snap : PlacementSnapshot} {tenants : List St
                 simp only [hwe] at hE
                 cases hcm : conditionMatches snap.unit.status.conditions "Evicted" we
                 · simp only [hcm, Bool.not_false, ite_true, List.mem_singleton] at hE
-                  cases hE; rfl
+                  cases hE; exact Or.inr rfl
                 · simp only [hcm, Bool.not_true, Bool.false_eq_true, ite_false] at hE; cases hE
-          exact inScope_pl_patchStatus hLab hTenAny hSub hMapNotEmpty hAllMatch
+          have hAllValid : ((plStatusOps snap.unit (plPlan snap.tenant snap.unit snap.nodes).2.1
+              (plPlan snap.tenant snap.unit snap.nodes).2.2).map (fun (c, _) => ["status", "condition", c])).all
+              isValidStatusMutationPath = true := by
+            rw [List.all_eq_true]
+            intro sp hsp
+            rcases hMemCond sp hsp with rfl | rfl <;> decide
+          have hAllMatch : ((plStatusOps snap.unit (plPlan snap.tenant snap.unit snap.nodes).2.1
+              (plPlan snap.tenant snap.unit snap.nodes).2.2).map (fun (c, _) => ["status", "condition", c])).all
+              (fun sp => matchesAnyPrefix sp [["status", "condition", "Scheduled"], ["status", "condition", "Evicted"]]) = true := by
+            rw [List.all_eq_true]
+            intro sp hsp
+            rcases hMemCond sp hsp with rfl | rfl <;> rfl
+          exact inScope_pl_patchStatus hLab hTenAny hSub hMapNotEmpty hAllValid hAllMatch
         · simp only [hEmpty, ite_true] at hStat; cases hStat
 
 theorem reconcile_workload_in_scope_proof (cfg : ClusterConfig) (s : ClusterState)
@@ -2441,9 +2581,9 @@ private theorem wlWritePerm_apply_unit {tenants : List String} {g k : String}
   rcases hwMem with rfl | rfl | rfl | rfl | rfl <;> cases hEq
   exact ⟨rfl, rfl⟩
 
-private theorem wlWritePerm_prune_unit {tenants : List String} {g k : String}
+private theorem wlWritePerm_applyExact_unit {tenants : List String} {g k : String}
     (h : (workloadControllerScope tenants).writes.any
-      (fun w => w == { group := g, kind := k, entrance := .spec, verb := .prune }) = true) :
+      (fun w => w == { group := g, kind := k, entrance := .spec, verb := .applyExact }) = true) :
     g = groupWork ∧ k = kindUnit := by
   rw [List.any_eq_true] at h
   obtain ⟨w, hwMem, hwEq⟩ := h
@@ -2453,18 +2593,19 @@ private theorem wlWritePerm_prune_unit {tenants : List String} {g k : String}
   rcases hwMem with rfl | rfl | rfl | rfl | rfl <;> cases hEq
   exact ⟨rfl, rfl⟩
 
-private theorem wlInScope_extract_apply_or_prune {tenants : List String} {act : Action}
-    (hKind : act.kind = .apply ∨ act.kind = .prune)
+private theorem wlInScope_extract_apply_or_applyExact {tenants : List String} {act : Action}
+    (hKind : act.kind = .apply ∨ act.kind = .applyExact)
     (hIn : inScope (workloadControllerScope tenants) act.toRequest = true) :
     isLabel act.tenant = true ∧
     tenants.any (fun t => t == act.tenant) = true ∧
     act.object.group = groupWork ∧
     act.object.kind = kindUnit ∧
     isSubdomain act.object.name = true := by
+  have hTp : ([] : List (List String)).isEmpty = true := rfl
   have hSys : ("" != "") = false := rfl
   rcases hKind with hk | hk
   · unfold inScope Action.toRequest at hIn
-    simp only [hk, hSys, Bool.false_eq_true, ite_false] at hIn
+    simp only [hk, hTp, hSys, Bool.not_true, Bool.false_and, Bool.false_eq_true, ite_false] at hIn
     split at hIn
     · cases hIn
     · rename_i hTenNot
@@ -2497,7 +2638,7 @@ private theorem wlInScope_extract_apply_or_prune {tenants : List String} {act : 
             obtain ⟨hg, hkd⟩ := wlWritePerm_apply_unit hPerm
             exact ⟨hLab, hTenAny, hg, hkd, hSub⟩
   · unfold inScope Action.toRequest at hIn
-    simp only [hk, hSys, Bool.false_eq_true, ite_false] at hIn
+    simp only [hk, hTp, hSys, Bool.not_true, Bool.false_and, Bool.false_eq_true, ite_false] at hIn
     split at hIn
     · cases hIn
     · rename_i hTenNot
@@ -2522,12 +2663,12 @@ private theorem wlInScope_extract_apply_or_prune {tenants : List String} {act : 
           split at hIn
           · cases hIn
           · rename_i hPermNot
-            let perm : WritePerm := { group := act.object.group, kind := act.object.kind, entrance := .spec, verb := .prune }
+            let perm : WritePerm := { group := act.object.group, kind := act.object.kind, entrance := .spec, verb := .applyExact }
             have hPerm : (workloadControllerScope tenants).writes.any (fun w => w == perm) = true := by
               cases hp : (workloadControllerScope tenants).writes.any (fun w => w == perm)
               · exfalso; apply hPermNot; simp [perm, hp]
               · rfl
-            obtain ⟨hg, hkd⟩ := wlWritePerm_prune_unit hPerm
+            obtain ⟨hg, hkd⟩ := wlWritePerm_applyExact_unit hPerm
             exact ⟨hLab, hTenAny, hg, hkd, hSub⟩
 
 theorem wlRecomputeAction_inScope {tenants : List String} {tenant : String} {wl : WorkloadItem}
@@ -2539,8 +2680,10 @@ theorem wlRecomputeAction_inScope {tenants : List String} {tenant : String} {wl 
     inScope (workloadControllerScope tenants) act'.toRequest = true := by
   unfold wlRecomputeAction at hRecomp
   dsimp only at hRecomp
-  cases hk : act.kind <;> simp only [hk] at hRecomp
-  · obtain ⟨hLab, hTenAny, hg, hkd, hSub⟩ := wlInScope_extract_apply_or_prune (Or.inl hk) hIn
+  cases hk : act.kind with
+  | apply =>
+    simp only [hk] at hRecomp
+    obtain ⟨hLab, hTenAny, hg, hkd, hSub⟩ := wlInScope_extract_apply_or_applyExact (Or.inl hk) hIn
     rw [hTen] at hLab hTenAny
     have hObjEq : act.object = { group := groupWork, kind := kindUnit, name := act.object.name } := by
       cases ho : act.object with
@@ -2554,16 +2697,41 @@ theorem wlRecomputeAction_inScope {tenants : List String} {tenant : String} {wl 
       dsimp only
       rw [hObjEq]
       exact inScope_wl_unit_apply hLab hTenAny hSub rfl hKeys
+    | some _ =>
+      simp only [hFind] at hRecomp; cases hRecomp
+  | prune =>
+    simp only [hk] at hRecomp; cases hRecomp
+  | delete =>
+    simp only [hk] at hRecomp
+    cases hFind : findUnit s.units act.object.name with
+    | none => simp only [hFind] at hRecomp; cases hRecomp
     | some cur =>
       simp only [hFind] at hRecomp
       split at hRecomp
       · cases hRecomp
+        unfold Action.toRequest at hIn ⊢
+        simp only [hk] at hIn
+        exact hIn
       · cases hRecomp
-        unfold Action.toRequest
-        dsimp only
-        rw [hObjEq]
-        exact inScope_wl_unit_apply hLab hTenAny hSub rfl hKeys
-  · obtain ⟨hLab, hTenAny, hg, hkd, hSub⟩ := wlInScope_extract_apply_or_prune (Or.inr hk) hIn
+  | updateStatus =>
+    simp only [hk] at hRecomp
+    split at hRecomp
+    · cases hRecomp
+    · cases hSt : act.workloadStatus with
+      | none => simp only [hSt] at hRecomp; cases hRecomp
+      | some st =>
+        simp only [hSt] at hRecomp
+        split at hRecomp
+        · cases hRecomp
+        · cases hRecomp
+          unfold Action.toRequest at hIn ⊢
+          simp only [hk] at hIn
+          exact hIn
+  | patchStatus =>
+    simp only [hk] at hRecomp; cases hRecomp
+  | applyExact =>
+    simp only [hk] at hRecomp
+    obtain ⟨hLab, hTenAny, hg, hkd, hSub⟩ := wlInScope_extract_apply_or_applyExact (Or.inr hk) hIn
     rw [hTen] at hLab hTenAny
     have hObjEq : act.object = { group := groupWork, kind := kindUnit, name := act.object.name } := by
       cases ho : act.object with
@@ -2580,30 +2748,7 @@ theorem wlRecomputeAction_inScope {tenants : List String} {tenant : String} {wl 
         unfold Action.toRequest
         dsimp only
         rw [hObjEq]
-        exact inScope_wl_unit_prune hLab hTenAny hSub hKeys
-  · cases hFind : findUnit s.units act.object.name with
-    | none => simp only [hFind] at hRecomp; cases hRecomp
-    | some cur =>
-      simp only [hFind] at hRecomp
-      split at hRecomp
-      · cases hRecomp
-        unfold Action.toRequest at hIn ⊢
-        simp only [hk] at hIn
-        exact hIn
-      · cases hRecomp
-  · split at hRecomp
-    · cases hRecomp
-    · cases hSt : act.workloadStatus with
-      | none => simp only [hSt] at hRecomp; cases hRecomp
-      | some st =>
-        simp only [hSt] at hRecomp
-        split at hRecomp
-        · cases hRecomp
-        · cases hRecomp
-          unfold Action.toRequest at hIn ⊢
-          simp only [hk] at hIn
-          exact hIn
-  · cases hRecomp
+        exact inScope_wl_unit_applyExact hLab hTenAny hSub rfl hKeys
 
 /-! ### Section 6: ADR 0067 `Store.txn` Correspondence Lemmas -/
 
@@ -3353,7 +3498,7 @@ theorem commitStore_preserves_cacheBounds {s : ClusterState}
   exact ⟨hWl, hPl, fun ⟨hw, hp⟩ => ⟨hWl hw, hPl hp⟩⟩
 
 def ValidWlAction (cfg : ClusterConfig) (act : Action) : Prop :=
-  act.kind = .apply ∨ act.kind = .prune →
+  act.kind = .apply ∨ act.kind = .applyExact →
     isSubdomain act.object.name = true ∧
     ∀ ds, act.unitSpec = some ds →
       ds.owner = [qualifiedWorkload, cfg.workloadName] ∧ validUnitOwnedSpec ds
@@ -3429,8 +3574,10 @@ theorem wlRecomputeAction_validWlAction {cfg : ClusterConfig} {tenant : String}
     ValidWlAction cfg act' := by
   unfold wlRecomputeAction at hRecomp
   dsimp only at hRecomp
-  cases hk : act.kind <;> simp only [hk] at hRecomp
-  · have hSub := (hAct (Or.inl hk)).1
+  cases hk : act.kind with
+  | apply =>
+    simp only [hk] at hRecomp
+    have hSub := (hAct (Or.inl hk)).1
     cases hFind : findUnit s.units act.object.name with
     | none =>
       simp only [hFind] at hRecomp; cases hRecomp
@@ -3438,28 +3585,13 @@ theorem wlRecomputeAction_validWlAction {cfg : ClusterConfig} {tenant : String}
       refine ⟨hSub, fun ds hds => ?_⟩
       cases hds
       exact ⟨by simp [unitSpecFromTemplate, hWlName], ⟨hWlSpec.2.1, hWlSpec.2.2⟩⟩
-    | some cur =>
-      simp only [hFind] at hRecomp
-      split at hRecomp
-      · cases hRecomp
-      · cases hRecomp
-        intro _
-        refine ⟨hSub, fun ds hds => ?_⟩
-        cases hds
-        exact ⟨by simp [unitSpecFromTemplate, hWlName], ⟨hWlSpec.2.1, hWlSpec.2.2⟩⟩
-  · have hSub := (hAct (Or.inr hk)).1
+    | some _ =>
+      simp only [hFind] at hRecomp; cases hRecomp
+  | prune =>
+    simp only [hk] at hRecomp; cases hRecomp
+  | delete =>
+    simp only [hk] at hRecomp
     cases hFind : findUnit s.units act.object.name with
-    | none => simp only [hFind] at hRecomp; cases hRecomp
-    | some cur =>
-      simp only [hFind] at hRecomp
-      split at hRecomp
-      · cases hRecomp
-      · cases hRecomp
-        intro _
-        refine ⟨hSub, fun ds hds => ?_⟩
-        cases hds
-        exact ⟨by simp [unitSpecFromTemplate, hWlName], ⟨hWlSpec.2.1, hWlSpec.2.2⟩⟩
-  · cases hFind : findUnit s.units act.object.name with
     | none => simp only [hFind] at hRecomp; cases hRecomp
     | some cur =>
       simp only [hFind] at hRecomp
@@ -3467,7 +3599,9 @@ theorem wlRecomputeAction_validWlAction {cfg : ClusterConfig} {tenant : String}
       · cases hRecomp
         intro hK; rcases hK with h1 | h1 <;> cases h1
       · cases hRecomp
-  · split at hRecomp
+  | updateStatus =>
+    simp only [hk] at hRecomp
+    split at hRecomp
     · cases hRecomp
     · cases hSt : act.workloadStatus with
       | none => simp only [hSt] at hRecomp; cases hRecomp
@@ -3477,9 +3611,24 @@ theorem wlRecomputeAction_validWlAction {cfg : ClusterConfig} {tenant : String}
         · cases hRecomp
         · cases hRecomp
           intro hK; rcases hK with h1 | h1 <;> cases h1
-  · cases hRecomp
+  | patchStatus =>
+    simp only [hk] at hRecomp; cases hRecomp
+  | applyExact =>
+    simp only [hk] at hRecomp
+    have hSub := (hAct (Or.inr hk)).1
+    cases hFind : findUnit s.units act.object.name with
+    | none => simp only [hFind] at hRecomp; cases hRecomp
+    | some cur =>
+      simp only [hFind] at hRecomp
+      split at hRecomp
+      · cases hRecomp
+      · cases hRecomp
+        intro _
+        refine ⟨hSub, fun ds hds => ?_⟩
+        cases hds
+        exact ⟨by simp [unitSpecFromTemplate, hWlName], ⟨hWlSpec.2.1, hWlSpec.2.2⟩⟩
 
-/-! ### Algebraic Lemmas for `dedupLast`, `applyUnitOwnedSpec`, and `pruneUnitOwnedSpec` -/
+/-! ### Algebraic Lemmas for `dedupLast`, `leafDiffCount`, and `applyExactUnitOwnedSpec` -/
 
 theorem hasAssocKey_eq_true_iff {α : Type} (k : String) (l : List (String × α)) :
     hasAssocKey k l = true ↔ ∃ v, (k, v) ∈ l := by
@@ -3692,118 +3841,6 @@ theorem assocLast_map_val {α β : Type} (k : String) (f : String → α → β)
           have heq := beq_iff_eq.mp hkeq
           subst heq
           rfl
-
-private theorem assocLast_pruneMounts_aux (k : String) (ds : List (String × Mount))
-    (f : String × Mount → Option (String × Mount))
-    (hf : ∀ k' cm, f (k', cm) =
-      match assocLast k' ds with
-      | none => none
-      | some dm => some (k', { cm with options := if dm.options.isEmpty then [] else cm.options }))
-    (l : List (String × Mount)) :
-    assocLast k (l.filterMap f) =
-    match assocLast k ds, assocLast k l with
-    | some dm, some cm =>
-      some { cm with options := if dm.options.isEmpty then [] else cm.options }
-    | _, _ => none := by
-  induction l with
-  | nil =>
-    simp only [List.filterMap, assocLast]
-    cases assocLast k ds <;> rfl
-  | cons kv rest ih =>
-    cases kv with
-    | mk k' cm' =>
-      simp only [List.filterMap, hf k' cm', assocLast]
-      cases hq' : assocLast k' ds with
-      | none =>
-        rw [ih]
-        cases hqk : assocLast k ds with
-        | none => rfl
-        | some dm =>
-          cases hrest : assocLast k rest with
-          | some cm => rfl
-          | none =>
-            have hne : (k' == k) = false := by
-              cases h : (k' == k)
-              · rfl
-              · have heq := beq_iff_eq.mp h; subst heq; rw [hqk] at hq'; cases hq'
-            simp only [hne, Bool.false_eq_true, ite_false]
-      | some dm' =>
-        simp only [assocLast, ih]
-        cases hqk : assocLast k ds with
-        | none =>
-          have hne : (k' == k) = false := by
-            cases h : (k' == k)
-            · rfl
-            · have heq := beq_iff_eq.mp h; subst heq; rw [hqk] at hq'; cases hq'
-          simp only [hne, Bool.false_eq_true, ite_false]
-        | some dm =>
-          cases hrest : assocLast k rest with
-          | some cm => rfl
-          | none =>
-            cases hkeq : (k' == k) with
-            | false => rfl
-            | true =>
-              have heq := beq_iff_eq.mp hkeq
-              subst heq
-              rw [hqk] at hq'
-              cases hq'
-              rfl
-
-theorem assocLast_applyEnv (k : String) (cur ds : List (String × String)) :
-    assocLast k (applyEnv cur ds) =
-      match assocLast k ds with
-      | some v => some v
-      | none => assocLast k cur := by
-  unfold applyEnv
-  rw [assocLast_append, assocLast_dedupLast,
-    assocLast_filter_key k _ (fun k' => (assocLast k' ds).isNone) (fun _ _ => rfl),
-    assocLast_dedupLast]
-  cases assocLast k ds <;> rfl
-
-theorem assocLast_applyRefs (k : String) (cur ds : List (String × (String × String))) :
-    assocLast k (applyRefs cur ds) =
-      match assocLast k ds with
-      | some v => some v
-      | none => assocLast k cur := by
-  unfold applyRefs
-  rw [assocLast_append, assocLast_dedupLast,
-    assocLast_filter_key k _ (fun k' => (assocLast k' ds).isNone) (fun _ _ => rfl),
-    assocLast_dedupLast]
-  cases assocLast k ds <;> rfl
-
-theorem assocLast_applyMounts (k : String) (cur ds : List (String × Mount)) :
-    assocLast k (applyMounts cur ds) =
-      match assocLast k ds with
-      | some dm => some (applyMount cur k dm)
-      | none => assocLast k cur := by
-  unfold applyMounts
-  rw [assocLast_append, assocLast_map_val, assocLast_dedupLast,
-    assocLast_filter_key k _ (fun k' => (assocLast k' ds).isNone) (fun _ _ => rfl),
-    assocLast_dedupLast]
-  cases assocLast k ds <;> rfl
-
-theorem assocLast_pruneEnv (k : String) (cur ds : List (String × String)) :
-    assocLast k (pruneEnv cur ds) =
-      if (assocLast k ds).isSome then assocLast k cur else none := by
-  unfold pruneEnv
-  rw [assocLast_filter_key k _ (fun k' => (assocLast k' ds).isSome) (fun _ _ => rfl),
-    assocLast_dedupLast]
-
-theorem assocLast_pruneRefs (k : String) (cur ds : List (String × (String × String))) :
-    assocLast k (pruneRefs cur ds) =
-      if (assocLast k ds).isSome then assocLast k cur else none := by
-  unfold pruneRefs
-  rw [assocLast_filter_key k _ (fun k' => (assocLast k' ds).isSome) (fun _ _ => rfl),
-    assocLast_dedupLast]
-
-theorem assocLast_pruneMounts (k : String) (cur ds : List (String × Mount)) :
-    assocLast k (pruneMounts cur ds) =
-      match assocLast k ds, assocLast k cur with
-      | some dm, some cm =>
-        some { cm with options := if dm.options.isEmpty then [] else cm.options }
-      | _, _ => none := by
-  unfold pruneMounts
-  rw [assocLast_pruneMounts_aux k ds _ (fun _ _ => rfl), assocLast_dedupLast]
 
 theorem stringMapEqual_iff (a b : List (String × String)) :
     stringMapEqual a b = true ↔ ∀ k, assocLast k a = assocLast k b := by
@@ -4057,24 +4094,6 @@ theorem assocLastPath_filter_key (k : List String) (f : List String × String �
             · have heq := beq_iff_eq.mp h; subst heq; rw [hpk] at hpk'; cases hpk'
           cases assocLastPath k rest <;> simp only [hne, Bool.false_eq_true, ite_false]
 
-theorem assocLastPath_applyOpaqueLeaves (k : List String) (cur ds : List (List String × String)) :
-    assocLastPath k (applyOpaqueLeaves cur ds) =
-      match assocLastPath k ds with
-      | some v => some v
-      | none => assocLastPath k cur := by
-  unfold applyOpaqueLeaves
-  rw [assocLastPath_append, assocLastPath_dedupLastPath,
-    assocLastPath_filter_key k _ (fun k' => (assocLastPath k' ds).isNone) (fun _ _ => rfl),
-    assocLastPath_dedupLastPath]
-  cases assocLastPath k ds <;> rfl
-
-theorem assocLastPath_pruneOpaqueLeaves (k : List String) (cur ds : List (List String × String)) :
-    assocLastPath k (pruneOpaqueLeaves cur ds) =
-      if (assocLastPath k ds).isSome then assocLastPath k cur else none := by
-  unfold pruneOpaqueLeaves
-  rw [assocLastPath_filter_key k _ (fun k' => (assocLastPath k' ds).isSome) (fun _ _ => rfl),
-    assocLastPath_dedupLastPath]
-
 theorem opaqueLeafMapEqual_iff (a b : List (List String × String)) :
     opaqueLeafMapEqual a b = true ↔ ∀ k, assocLastPath k a = assocLastPath k b := by
   unfold opaqueLeafMapEqual
@@ -4102,113 +4121,6 @@ theorem opaqueLeafMapEqual_iff (a b : List (List String × String)) :
         rw [haN, hbN]
   · intro h
     exact ⟨fun ⟨k, _⟩ _ => h k, fun ⟨k, _⟩ _ => h k⟩
-
-theorem validOpaqueLeafPaths_applyOpaqueLeaves {cur ds : List (List String × String)}
-    (hCur : validOpaqueLeafPaths cur = true) (hDs : validOpaqueLeafPaths ds = true) :
-    validOpaqueLeafPaths (applyOpaqueLeaves cur ds) = true := by
-  unfold validOpaqueLeafPaths at hCur hDs ⊢
-  simp only [List.all_eq_true] at hCur hDs ⊢
-  intro ⟨p, v⟩ hmem
-  have hAssoc := (mem_dedupLastPath_iff_assocLastPath _ p v).mp hmem
-  rw [assocLastPath_applyOpaqueLeaves] at hAssoc
-  cases hds : assocLastPath p ds with
-  | some dv => exact hDs (p, dv) ((mem_dedupLastPath_iff_assocLastPath _ p dv).mpr hds)
-  | none =>
-    rw [hds] at hAssoc
-    exact hCur (p, v) ((mem_dedupLastPath_iff_assocLastPath _ p v).mpr hAssoc)
-
-theorem validOpaqueLeafPaths_pruneOpaqueLeaves {cur ds : List (List String × String)}
-    (hCur : validOpaqueLeafPaths cur = true) :
-    validOpaqueLeafPaths (pruneOpaqueLeaves cur ds) = true := by
-  unfold validOpaqueLeafPaths at hCur ⊢
-  simp only [List.all_eq_true] at hCur ⊢
-  intro ⟨p, v⟩ hmem
-  have hAssoc := (mem_dedupLastPath_iff_assocLastPath _ p v).mp hmem
-  rw [assocLastPath_pruneOpaqueLeaves] at hAssoc
-  split at hAssoc
-  · exact hCur (p, v) ((mem_dedupLastPath_iff_assocLastPath _ p v).mpr hAssoc)
-  · cases hAssoc
-
-theorem hasRetiredOpaqueLeaves_eq_false_of_equal {ds cur : List (List String × String)}
-    (hEq : opaqueLeafMapEqual ds cur = true) :
-    hasRetiredOpaqueLeaves ds cur = false := by
-  have hAll := (opaqueLeafMapEqual_iff ds cur).mp hEq
-  unfold hasRetiredOpaqueLeaves
-  rw [List.any_eq_false]
-  intro ⟨p, v⟩ hmem
-  have hhas : hasAssocPath p cur = true := (hasAssocPath_eq_true_iff p cur).mpr ⟨v, hmem⟩
-  have hSome := assocLastPath_isSome_iff_hasAssocPath p cur
-  rw [hhas, ← hAll p] at hSome
-  cases hds : assocLastPath p ds with
-  | none => rw [hds] at hSome; cases hSome
-  | some _ => simp [hds]
-
-theorem opaqueLeafMapEqual_applyOpaqueLeaves_of_not_retired {ds cur : List (List String × String)}
-    (hNotRet : hasRetiredOpaqueLeaves ds cur = false) :
-    opaqueLeafMapEqual ds (applyOpaqueLeaves cur ds) = true := by
-  rw [opaqueLeafMapEqual_iff]
-  intro p
-  rw [assocLastPath_applyOpaqueLeaves]
-  cases hds : assocLastPath p ds with
-  | some v => rfl
-  | none =>
-    cases hcur : assocLastPath p cur with
-    | none => rfl
-    | some cv =>
-      exfalso
-      have hSome := assocLastPath_isSome_iff_hasAssocPath p cur
-      rw [hcur] at hSome
-      obtain ⟨v', hv'⟩ := (hasAssocPath_eq_true_iff p cur).mp hSome.symm
-      have hF := List.any_eq_false.mp hNotRet (p, v') hv'
-      simp [hds] at hF
-
-theorem hasRetiredOpaqueLeaves_applyOpaqueLeaves (ds cur : List (List String × String)) :
-    hasRetiredOpaqueLeaves ds (applyOpaqueLeaves cur ds) = hasRetiredOpaqueLeaves ds cur := by
-  unfold hasRetiredOpaqueLeaves
-  apply Bool.eq_iff_iff.mpr
-  simp only [List.any_eq_true]
-  constructor
-  · rintro ⟨⟨p, v⟩, hmem, hNone⟩
-    dsimp only at hNone
-    have hhas := (hasAssocPath_eq_true_iff p _).mpr ⟨v, hmem⟩
-    have hSome := assocLastPath_isSome_iff_hasAssocPath p (applyOpaqueLeaves cur ds)
-    rw [hhas, assocLastPath_applyOpaqueLeaves] at hSome
-    cases hds : assocLastPath p ds with
-    | some _ => rw [hds] at hNone; cases hNone
-    | none =>
-      rw [hds, assocLastPath_isSome_iff_hasAssocPath] at hSome
-      obtain ⟨v', hv'⟩ := (hasAssocPath_eq_true_iff p cur).mp hSome
-      exact ⟨(p, v'), hv', hNone⟩
-  · rintro ⟨⟨p, v⟩, hmem, hNone⟩
-    dsimp only at hNone
-    have hhas := (hasAssocPath_eq_true_iff p cur).mpr ⟨v, hmem⟩
-    have hSome := assocLastPath_isSome_iff_hasAssocPath p cur
-    rw [hhas] at hSome
-    have hSome2 := assocLastPath_isSome_iff_hasAssocPath p (applyOpaqueLeaves cur ds)
-    rw [assocLastPath_applyOpaqueLeaves] at hSome2
-    cases hds : assocLastPath p ds with
-    | some _ => rw [hds] at hNone; cases hNone
-    | none =>
-      rw [hds, hSome] at hSome2
-      obtain ⟨v', hv'⟩ := (hasAssocPath_eq_true_iff p _).mp hSome2.symm
-      exact ⟨(p, v'), hv', hNone⟩
-
-theorem hasRetiredOpaqueLeaves_pruneOpaqueLeaves (ds cur : List (List String × String)) :
-    hasRetiredOpaqueLeaves ds (pruneOpaqueLeaves cur ds) = false := by
-  unfold hasRetiredOpaqueLeaves pruneOpaqueLeaves
-  rw [List.any_eq_false]
-  intro ⟨p, v⟩ hmem
-  have hSome := (List.mem_filter.mp hmem).2
-  cases hds : assocLastPath p ds <;> simp [hds] at hSome ⊢
-
-theorem opaqueLeafMapEqual_pruneOpaqueLeaves_of_equal {ds cur : List (List String × String)}
-    (hEq : opaqueLeafMapEqual ds cur = true) :
-    opaqueLeafMapEqual ds (pruneOpaqueLeaves cur ds) = true := by
-  have hAll := (opaqueLeafMapEqual_iff ds cur).mp hEq
-  rw [opaqueLeafMapEqual_iff]
-  intro p
-  rw [assocLastPath_pruneOpaqueLeaves, ← hAll p]
-  cases assocLastPath p ds <;> rfl
 
 theorem mountMapEqual_iff (a b : List (String × Mount)) :
     mountMapEqual a b = true ↔
@@ -4243,80 +4155,6 @@ theorem mountMapEqual_iff (a b : List (String × Mount)) :
   · intro h
     exact ⟨fun ⟨k, _⟩ _ => h k, fun ⟨k, _⟩ _ => h k⟩
 
-private theorem assocLast_pruneContainers_aux (k : String) (ds : List (String × ContainerSpec))
-    (f : String × ContainerSpec → Option (String × ContainerSpec))
-    (hf : ∀ k' cc, f (k', cc) =
-      match assocLast k' ds with
-      | none => none
-      | some dc => some (k', pruneContainer cc dc))
-    (l : List (String × ContainerSpec)) :
-    assocLast k (l.filterMap f) =
-    match assocLast k ds, assocLast k l with
-    | some dc, some cc => some (pruneContainer cc dc)
-    | _, _ => none := by
-  induction l with
-  | nil =>
-    simp only [List.filterMap, assocLast]
-    cases assocLast k ds <;> rfl
-  | cons kv rest ih =>
-    cases kv with
-    | mk k' cc' =>
-      simp only [List.filterMap, hf k' cc', assocLast]
-      cases hq' : assocLast k' ds with
-      | none =>
-        rw [ih]
-        cases hqk : assocLast k ds with
-        | none => rfl
-        | some dc =>
-          cases hrest : assocLast k rest with
-          | some cc => rfl
-          | none =>
-            have hne : (k' == k) = false := by
-              cases h : (k' == k)
-              · rfl
-              · have heq := beq_iff_eq.mp h; subst heq; rw [hqk] at hq'; cases hq'
-            simp only [hne, Bool.false_eq_true, ite_false]
-      | some dc' =>
-        simp only [assocLast, ih]
-        cases hqk : assocLast k ds with
-        | none =>
-          have hne : (k' == k) = false := by
-            cases h : (k' == k)
-            · rfl
-            · have heq := beq_iff_eq.mp h; subst heq; rw [hqk] at hq'; cases hq'
-          simp only [hne, Bool.false_eq_true, ite_false]
-        | some dc =>
-          cases hrest : assocLast k rest with
-          | some cc => rfl
-          | none =>
-            cases hkeq : (k' == k) with
-            | false => rfl
-            | true =>
-              have heq := beq_iff_eq.mp hkeq
-              subst heq
-              rw [hqk] at hq'
-              cases hq'
-              rfl
-
-theorem assocLast_applyContainers (k : String) (cur ds : List (String × ContainerSpec)) :
-    assocLast k (applyContainers cur ds) =
-      match assocLast k ds with
-      | some dc => some (applyContainer cur k dc)
-      | none => assocLast k cur := by
-  unfold applyContainers
-  rw [assocLast_append, assocLast_map_val, assocLast_dedupLast,
-    assocLast_filter_key k _ (fun k' => (assocLast k' ds).isNone) (fun _ _ => rfl),
-    assocLast_dedupLast]
-  cases assocLast k ds <;> rfl
-
-theorem assocLast_pruneContainers (k : String) (cur ds : List (String × ContainerSpec)) :
-    assocLast k (pruneContainers cur ds) =
-      match assocLast k ds, assocLast k cur with
-      | some dc, some cc => some (pruneContainer cc dc)
-      | _, _ => none := by
-  unfold pruneContainers
-  rw [assocLast_pruneContainers_aux k ds _ (fun _ _ => rfl), assocLast_dedupLast]
-
 theorem containerMapEquivalent_iff (a b : List (String × ContainerSpec)) :
     containerMapEquivalent a b = true ↔
       ∀ k,
@@ -4350,691 +4188,516 @@ theorem containerMapEquivalent_iff (a b : List (String × ContainerSpec)) :
   · intro h
     exact ⟨fun ⟨k, _⟩ _ => h k, fun ⟨k, _⟩ _ => h k⟩
 
-theorem hasRetiredContainerFields_self (c : ContainerSpec) :
-    hasRetiredContainerFields c c = false := by
-  unfold hasRetiredContainerFields
+private theorem bne_ite_eq_zero_iff {α : Type} [BEq α] (a b : α) :
+    (if (a != b) then (1 : Nat) else 0) = 0 ↔ (a == b) = true := by
+  unfold bne
+  cases h : (a == b) <;> simp
+
+theorem desiredMountLeafCount_pos (m : Mount) : 0 < desiredMountLeafCount m := by
+  unfold desiredMountLeafCount; omega
+
+theorem extraMountLeafCount_pos (m : Mount) : 0 < extraMountLeafCount m := by
+  unfold extraMountLeafCount; omega
+
+theorem mountLeafDiff_eq_zero_iff (dm cm : Mount) :
+    mountLeafDiff dm cm = 0 ↔ mountEquiv dm cm = true := by
+  unfold mountLeafDiff mountEquiv
+  have h1 := bne_ite_eq_zero_iff dm.source cm.source
+  have h2 := bne_ite_eq_zero_iff dm.destination cm.destination
+  have h3 := bne_ite_eq_zero_iff (effMountType dm.mountType) (effMountType cm.mountType)
+  have h4 := bne_ite_eq_zero_iff dm.options cm.options
+  simp only [Bool.and_eq_true]
+  constructor
+  · intro h
+    exact ⟨⟨⟨h1.mp (by omega), h2.mp (by omega)⟩, h3.mp (by omega)⟩, h4.mp (by omega)⟩
+  · intro ⟨⟨⟨a, b⟩, c⟩, d⟩
+    have e1 := h1.mpr a
+    have e2 := h2.mpr b
+    have e3 := h3.mpr c
+    have e4 := h4.mpr d
+    omega
+
+private theorem nat_add_eq_zero_iff {x y : Nat} : x + y = 0 ↔ x = 0 ∧ y = 0 := by omega
+
+theorem mountMapLeafDiff_eq_zero_iff (a b : List (String × Mount)) :
+    mountMapLeafDiff a b = 0 ↔ mountMapEqual a b = true := by
+  rw [mountMapEqual_iff]
+  unfold mountMapLeafDiff
   dsimp only
-  simp only [Bool.or_eq_false_iff]
-  refine ⟨⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩, ?_⟩
-  · rw [List.any_eq_false]
-    intro ⟨k, v⟩ hmem
-    have hhas : hasAssocKey k c.env = true := (hasAssocKey_eq_true_iff k c.env).mpr ⟨v, hmem⟩
-    have hSome := assocLast_isSome_iff_hasAssocKey k c.env
-    rw [hhas] at hSome
-    cases h : assocLast k c.env with
-    | none => rw [h] at hSome; cases hSome
-    | some _ => simp
-  · rw [List.any_eq_false]
-    intro ⟨k, m⟩ hmem
-    have hAssoc := (mem_dedupLast_iff_assocLast _ k m).mp hmem
-    dsimp only
-    rw [hAssoc]
-    cases hopt : m.options.isEmpty <;> simp [hopt]
-  · cases c.command.isEmpty <;> rfl
-  · cases c.args.isEmpty <;> rfl
-  · cases h : (c.workingDir == "") <;> simp [bne, h]
-
-theorem containerSpecEquivalent_not_hasRetired (dc cc : ContainerSpec)
-    (hEq : containerSpecEquivalent dc cc = true) :
-    hasRetiredContainerFields dc cc = false := by
-  unfold containerSpecEquivalent at hEq
-  simp only [Bool.and_eq_true, beq_iff_eq] at hEq
-  obtain ⟨⟨⟨⟨⟨⟨_, _⟩, hWd⟩, hCmd⟩, hArgs⟩, hEnv⟩, hMnt⟩ := hEq
-  have hEnvEq := (stringMapEqual_iff dc.env cc.env).mp hEnv
-  have hMntEq := (mountMapEqual_iff dc.mounts cc.mounts).mp hMnt
-  unfold hasRetiredContainerFields
-  dsimp only
-  simp only [Bool.or_eq_false_iff]
-  refine ⟨⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩, ?_⟩
-  · rw [List.any_eq_false]
-    intro ⟨k, v⟩ hmem
-    have hhas : hasAssocKey k cc.env = true := (hasAssocKey_eq_true_iff k cc.env).mpr ⟨v, hmem⟩
-    have hSome := assocLast_isSome_iff_hasAssocKey k cc.env
-    rw [hhas, ← hEnvEq k] at hSome
-    cases hds : assocLast k dc.env with
-    | none => rw [hds] at hSome; cases hSome
-    | some _ => simp
-  · rw [List.any_eq_false]
-    intro ⟨k, cm⟩ hmem
-    have hCur := (mem_dedupLast_iff_assocLast _ k cm).mp hmem
-    have hm := hMntEq k
-    rw [hCur] at hm
-    cases hds : assocLast k dc.mounts with
-    | none => rw [hds] at hm; cases hm
-    | some dm =>
-      rw [hds] at hm
-      unfold mountEquiv at hm
-      simp only [Bool.and_eq_true, beq_iff_eq] at hm
-      simp only [hm.2]
-      cases cm.options.isEmpty <;> simp
-  · rw [hCmd]; cases cc.command.isEmpty <;> rfl
-  · rw [hArgs]; cases cc.args.isEmpty <;> rfl
-  · rw [hWd]; cases h : (cc.workingDir == "") <;> simp [bne, h]
-
-theorem applyContainer_equiv_of_not_retired (cur : List (String × ContainerSpec))
-    (name : String) (dc : ContainerSpec)
-    (hNotRet : ∀ cc, assocLast name cur = some cc → hasRetiredContainerFields dc cc = false) :
-    containerSpecEquivalent dc (applyContainer cur name dc) = true := by
-  unfold applyContainer
-  cases hcur : assocLast name cur with
-  | none => exact containerSpecEquivalent_refl dc
-  | some cc =>
-    have hNR := hNotRet cc hcur
-    unfold hasRetiredContainerFields at hNR
-    simp only [Bool.or_eq_false_iff] at hNR
-    obtain ⟨⟨⟨⟨hRetEnv, hRetMnt⟩, hRetCmd⟩, hRetArgs⟩, hRetWd⟩ := hNR
-    unfold containerSpecEquivalent
-    dsimp only
-    have hCmdEq : (if dc.command.isEmpty then cc.command else dc.command) = dc.command := by
-      cases h : dc.command.isEmpty with
-      | false => rfl
-      | true =>
-        rw [h, Bool.and_true, Bool.not_eq_false'] at hRetCmd
-        cases hc : cc.command with
-        | nil =>
-          cases hd : dc.command with
-          | nil => rfl
-          | cons _ _ => rw [hd] at h; cases h
-        | cons _ _ => rw [hc] at hRetCmd; cases hRetCmd
-    have hArgsEq : (if dc.args.isEmpty then cc.args else dc.args) = dc.args := by
-      cases h : dc.args.isEmpty with
-      | false => rfl
-      | true =>
-        rw [h, Bool.and_true, Bool.not_eq_false'] at hRetArgs
-        cases hc : cc.args with
-        | nil =>
-          cases hd : dc.args with
-          | nil => rfl
-          | cons _ _ => rw [hd] at h; cases h
-        | cons _ _ => rw [hc] at hRetArgs; cases hRetArgs
-    have hWdEq : (if dc.workingDir == "" then cc.workingDir else dc.workingDir) = dc.workingDir := by
-      cases h : (dc.workingDir == "") with
-      | false => rfl
-      | true =>
-        rw [h, Bool.and_true] at hRetWd
-        have hdw : dc.workingDir = "" := beq_iff_eq.mp h
-        have hcw : cc.workingDir = "" := by
-          cases h1 : (cc.workingDir == "") with
-          | true => exact beq_iff_eq.mp h1
-          | false => simp [bne, h1] at hRetWd
-        simp only [ite_true, hdw, hcw]
-    have hEnvEq : stringMapEqual dc.env (applyEnv cc.env dc.env) = true := by
-      rw [stringMapEqual_iff]
-      intro k
-      rw [assocLast_applyEnv]
-      cases hds : assocLast k dc.env with
-      | some v => rfl
-      | none =>
-        cases hc : assocLast k cc.env with
-        | none => rfl
-        | some cv =>
-          exfalso
-          have hSome := assocLast_isSome_iff_hasAssocKey k cc.env
-          rw [hc] at hSome
-          obtain ⟨v', hv'⟩ := (hasAssocKey_eq_true_iff k cc.env).mp hSome.symm
-          have hF := List.any_eq_false.mp hRetEnv (k, v') hv'
-          simp [hds] at hF
-    have hMntEq : mountMapEqual dc.mounts (applyMounts cc.mounts dc.mounts) = true := by
-      rw [mountMapEqual_iff]
-      intro k
-      rw [assocLast_applyMounts]
-      cases hds : assocLast k dc.mounts with
-      | none =>
-        cases hc : assocLast k cc.mounts with
-        | none => rfl
-        | some cm =>
-          exfalso
-          have hmem := (mem_dedupLast_iff_assocLast _ k cm).mpr hc
-          have hF := List.any_eq_false.mp hRetMnt (k, cm) hmem
-          simp [hds] at hF
-      | some dm =>
-        unfold applyMount mountEquiv
-        simp only [beq_self_eq_true, Bool.true_and]
-        cases hdmOpt : dm.options.isEmpty with
-        | false => simp only [Bool.false_eq_true, ite_false, beq_self_eq_true]
-        | true =>
-          simp only [ite_true]
-          have hdmNil : dm.options = [] := by
-            cases h : dm.options with
-            | nil => rfl | cons _ _ => rw [h] at hdmOpt; cases hdmOpt
-          cases hc : assocLast k cc.mounts with
-          | none => rw [hdmNil]; rfl
-          | some cm =>
-            have hcmOpt : cm.options.isEmpty = true := by
-              cases h : cm.options.isEmpty with
-              | true => rfl
-              | false =>
-                exfalso
-                have hmem := (mem_dedupLast_iff_assocLast _ k cm).mpr hc
-                have hF := List.any_eq_false.mp hRetMnt (k, cm) hmem
-                simp [hds, h, hdmOpt] at hF
-            have hcmNil : cm.options = [] := by
-              cases h : cm.options with
-              | nil => rfl | cons _ _ => rw [h] at hcmOpt; cases hcmOpt
-            dsimp only
-            rw [hdmNil, hcmNil]
-            rfl
-    simp only [hWdEq, hCmdEq, hArgsEq, hEnvEq, hMntEq, beq_self_eq_true, Bool.and_self]
-
-theorem hasRetiredContainerFields_applyContainer (cur : List (String × ContainerSpec))
-    (name : String) (dc cc : ContainerSpec) (hCur : assocLast name cur = some cc) :
-    hasRetiredContainerFields dc (applyContainer cur name dc) = hasRetiredContainerFields dc cc := by
-  unfold hasRetiredContainerFields applyContainer
-  rw [hCur]
-  dsimp only
-  have hEnv : (applyEnv cc.env dc.env).any (fun x => (assocLast x.1 dc.env).isNone) =
-      cc.env.any (fun x => (assocLast x.1 dc.env).isNone) := by
-    apply Bool.eq_iff_iff.mpr
-    simp only [List.any_eq_true]
-    constructor
-    · rintro ⟨⟨k, v⟩, hmem, hNone⟩
-      dsimp only at hNone
-      have hhas := (hasAssocKey_eq_true_iff k _).mpr ⟨v, hmem⟩
-      have hSome := assocLast_isSome_iff_hasAssocKey k (applyEnv cc.env dc.env)
-      rw [hhas, assocLast_applyEnv] at hSome
-      cases hds : assocLast k dc.env with
-      | some _ => rw [hds] at hNone; cases hNone
-      | none =>
-        rw [hds, assocLast_isSome_iff_hasAssocKey] at hSome
-        obtain ⟨v', hv'⟩ := (hasAssocKey_eq_true_iff k cc.env).mp hSome
-        exact ⟨(k, v'), hv', hNone⟩
-    · rintro ⟨⟨k, v⟩, hmem, hNone⟩
-      dsimp only at hNone
-      have hhas := (hasAssocKey_eq_true_iff k cc.env).mpr ⟨v, hmem⟩
-      have hSome := assocLast_isSome_iff_hasAssocKey k cc.env
-      rw [hhas] at hSome
-      have hSome2 := assocLast_isSome_iff_hasAssocKey k (applyEnv cc.env dc.env)
-      rw [assocLast_applyEnv] at hSome2
-      cases hds : assocLast k dc.env with
-      | some _ => rw [hds] at hNone; cases hNone
-      | none =>
-        rw [hds, hSome] at hSome2
-        obtain ⟨v', hv'⟩ := (hasAssocKey_eq_true_iff k _).mp hSome2.symm
-        exact ⟨(k, v'), hv', hNone⟩
-  have hMnt : (dedupLast (applyMounts cc.mounts dc.mounts)).any (fun x =>
-        match assocLast x.1 dc.mounts with
-        | none => true
-        | some dm => !x.2.options.isEmpty && dm.options.isEmpty) =
-      (dedupLast cc.mounts).any (fun x =>
-        match assocLast x.1 dc.mounts with
-        | none => true
-        | some dm => !x.2.options.isEmpty && dm.options.isEmpty) := by
-    apply Bool.eq_iff_iff.mpr
-    simp only [List.any_eq_true]
-    constructor
-    · rintro ⟨⟨k, m⟩, hmem, hBad⟩
-      dsimp only at hBad
-      have hAssoc := (mem_dedupLast_iff_assocLast _ k m).mp hmem
-      rw [assocLast_applyMounts] at hAssoc
-      cases hds : assocLast k dc.mounts with
-      | none =>
-        rw [hds] at hAssoc
-        exact ⟨(k, m), (mem_dedupLast_iff_assocLast _ k m).mpr hAssoc, by dsimp only; rw [hds]⟩
-      | some dm =>
-        rw [hds] at hAssoc hBad
-        cases hAssoc
-        unfold applyMount at hBad
-        dsimp only at hBad
-        cases hdmOpt : dm.options.isEmpty with
-        | false => simp [hdmOpt] at hBad
-        | true =>
-          simp only [hdmOpt, ite_true, Bool.and_true] at hBad
-          cases hc : assocLast k cc.mounts with
-          | none => rw [hc] at hBad; cases hBad
-          | some cm =>
-            rw [hc] at hBad
-            exact ⟨(k, cm), (mem_dedupLast_iff_assocLast _ k cm).mpr hc, by simp [hds, hdmOpt, hBad]⟩
-    · rintro ⟨⟨k, cm⟩, hmem, hBad⟩
-      dsimp only at hBad
-      have hc := (mem_dedupLast_iff_assocLast _ k cm).mp hmem
-      cases hds : assocLast k dc.mounts with
-      | none =>
-        have hAssoc : assocLast k (applyMounts cc.mounts dc.mounts) = some cm := by
-          rw [assocLast_applyMounts, hds, hc]
-        exact ⟨(k, cm), (mem_dedupLast_iff_assocLast _ k cm).mpr hAssoc, by dsimp only; rw [hds]⟩
-      | some dm =>
-        rw [hds] at hBad
-        simp only [Bool.and_eq_true] at hBad
-        have hAssoc : assocLast k (applyMounts cc.mounts dc.mounts) =
-            some (applyMount cc.mounts k dm) := by
-          rw [assocLast_applyMounts, hds]
-        refine ⟨(k, applyMount cc.mounts k dm), (mem_dedupLast_iff_assocLast _ k _).mpr hAssoc, ?_⟩
-        simp only [hds, applyMount, hBad.2, ite_true, hc, hBad.1, Bool.and_self]
-  have hCmd : (!(if dc.command.isEmpty then cc.command else dc.command).isEmpty &&
-        dc.command.isEmpty) =
-      (!cc.command.isEmpty && dc.command.isEmpty) := by
-    cases dc.command.isEmpty <;> simp
-  have hArgs : (!(if dc.args.isEmpty then cc.args else dc.args).isEmpty &&
-        dc.args.isEmpty) =
-      (!cc.args.isEmpty && dc.args.isEmpty) := by
-    cases dc.args.isEmpty <;> simp
-  have hWd : ((if dc.workingDir == "" then cc.workingDir else dc.workingDir) != "" &&
-        dc.workingDir == "") =
-      (cc.workingDir != "" && dc.workingDir == "") := by
-    cases (dc.workingDir == "") <;> simp
-  rw [hEnv, hCmd, hArgs, hWd]
-  congr 1; congr 1; congr 1; congr 1
-
-theorem hasRetiredContainerFields_pruneContainer (dc cc : ContainerSpec) :
-    hasRetiredContainerFields dc (pruneContainer cc dc) = false := by
-  unfold hasRetiredContainerFields pruneContainer
-  dsimp only
-  simp only [Bool.or_eq_false_iff]
-  refine ⟨⟨⟨⟨?_, ?_⟩, ?_⟩, ?_⟩, ?_⟩
-  · rw [List.any_eq_false]
-    intro ⟨k, v⟩ hmem
-    unfold pruneEnv at hmem
-    have hSome := (List.mem_filter.mp hmem).2
-    cases hds : assocLast k dc.env <;> simp [hds] at hSome ⊢
-  · rw [List.any_eq_false]
-    intro ⟨k, m⟩ hmem
-    have hAssoc := (mem_dedupLast_iff_assocLast _ k m).mp hmem
-    rw [assocLast_pruneMounts] at hAssoc
-    cases hds : assocLast k dc.mounts with
-    | none => rw [hds] at hAssoc; cases hAssoc
-    | some dm =>
-      cases hc : assocLast k cc.mounts with
-      | none => rw [hds, hc] at hAssoc; cases hAssoc
-      | some cm =>
-        rw [hds, hc] at hAssoc
-        cases hAssoc
-        cases hopt : dm.options.isEmpty <;> simp [hopt]
-  · cases dc.command.isEmpty <;> simp
-  · cases dc.args.isEmpty <;> simp
-  · cases (dc.workingDir == "") <;> simp
-
-theorem pruneContainer_preserves_equiv (dc cc : ContainerSpec)
-    (hEq : containerSpecEquivalent dc cc = true) :
-    containerSpecEquivalent dc (pruneContainer cc dc) = true := by
-  unfold containerSpecEquivalent at hEq ⊢
-  unfold pruneContainer
-  dsimp only
-  simp only [Bool.and_eq_true, beq_iff_eq] at hEq
-  obtain ⟨⟨⟨⟨⟨⟨hOrd, hImg⟩, hWd⟩, hCmd⟩, hArgs⟩, hEnv⟩, hMnt⟩ := hEq
-  have hEnvEq : stringMapEqual dc.env (pruneEnv cc.env dc.env) = true := by
-    have hE := (stringMapEqual_iff dc.env cc.env).mp hEnv
-    rw [stringMapEqual_iff]
-    intro k
-    rw [assocLast_pruneEnv, ← hE k]
-    cases assocLast k dc.env <;> rfl
-  have hMntEq : mountMapEqual dc.mounts (pruneMounts cc.mounts dc.mounts) = true := by
-    have hM := (mountMapEqual_iff dc.mounts cc.mounts).mp hMnt
-    rw [mountMapEqual_iff]
-    intro k
-    have hk := hM k
-    rw [assocLast_pruneMounts]
-    cases hds : assocLast k dc.mounts with
-    | none => rfl
-    | some dm =>
-      rw [hds] at hk
-      cases hc : assocLast k cc.mounts with
-      | none => rw [hc] at hk; cases hk
-      | some cm =>
-        rw [hc] at hk
-        unfold mountEquiv at hk ⊢
-        simp only [Bool.and_eq_true, beq_iff_eq] at hk
-        obtain ⟨⟨⟨hSrc, hDst⟩, hMt⟩, hOpt⟩ := hk
-        simp only [hSrc, hDst, hMt, beq_self_eq_true, Bool.true_and]
-        cases hde : dm.options.isEmpty with
-        | false => simp [hOpt]
-        | true =>
-          have hdmNil : dm.options = [] := by
-            cases h : dm.options with
-            | nil => rfl | cons _ _ => rw [h] at hde; cases hde
-          simp [hdmNil]
-  have hCmdEq : (if dc.command.isEmpty then [] else cc.command) = dc.command := by
-    rw [← hCmd]
-    cases dc.command <;> rfl
-  have hArgsEq : (if dc.args.isEmpty then [] else cc.args) = dc.args := by
-    rw [← hArgs]
-    cases dc.args <;> rfl
-  have hWdEq : (if dc.workingDir == "" then "" else cc.workingDir) = dc.workingDir := by
-    rw [← hWd]
-    cases h : (dc.workingDir == "") with
-    | false => rfl
-    | true => exact (beq_iff_eq.mp h).symm
-  simp only [hOrd, hImg, hWdEq, hCmdEq, hArgsEq, hEnvEq, hMntEq, beq_self_eq_true, Bool.and_self]
-
-theorem validSpecMapKeys_applyUnitOwnedSpec {cur ds : UnitSpec}
-    (hCur : validSpecMapKeys cur.unitTemplate cur.refs = true)
-    (hDs : validSpecMapKeys ds.unitTemplate ds.refs = true) :
-    validSpecMapKeys (applyUnitOwnedSpec cur ds).unitTemplate (applyUnitOwnedSpec cur ds).refs = true := by
-  unfold validSpecMapKeys at hCur hDs ⊢
-  unfold applyUnitOwnedSpec UnitSpec.unitTemplate at *
-  dsimp only at *
-  simp only [Bool.and_eq_true, List.all_eq_true] at hCur hDs ⊢
-  obtain ⟨⟨⟨hCurC, hCurR⟩, hCurD⟩, hCurT⟩ := hCur
-  obtain ⟨⟨⟨hDsC, hDsR⟩, hDsD⟩, hDsT⟩ := hDs
-  refine ⟨⟨⟨fun ⟨name, c⟩ hmem => ?_, fun ⟨k, v⟩ hmem => ?_⟩,
-      validOpaqueLeafPaths_applyOpaqueLeaves hCurD hDsD⟩,
-      validOpaqueLeafPaths_applyOpaqueLeaves hCurT hDsT⟩
-  · have hAssoc := (mem_dedupLast_iff_assocLast _ name c).mp hmem
-    rw [assocLast_applyContainers] at hAssoc
-    cases hds : assocLast name ds.containers with
+  constructor
+  · intro h k
+    have hDesSum : natSum ((dedupLast a).map fun (k, dm) =>
+        match assocLast k b with
+        | none => desiredMountLeafCount dm
+        | some cm => mountLeafDiff dm cm) = 0 :=
+      (nat_add_eq_zero_iff.mp h).1
+    have hExtSum : natSum ((dedupLast b).map fun (k, cm) =>
+        match assocLast k a with
+        | none => extraMountLeafCount cm
+        | some _ => 0) = 0 :=
+      (nat_add_eq_zero_iff.mp h).2
+    have hDes0 := (natSum_eq_zero_iff _).mp hDesSum
+    have hExt0 := (natSum_eq_zero_iff _).mp hExtSum
+    cases ha : assocLast k a with
     | none =>
-      rw [hds] at hAssoc
-      exact hCurC (name, c) ((mem_dedupLast_iff_assocLast _ name c).mpr hAssoc)
-    | some dc =>
-      rw [hds] at hAssoc
-      cases hAssoc
-      have hDsK := hDsC (name, dc) ((mem_dedupLast_iff_assocLast _ name dc).mpr hds)
-      unfold applyContainer
-      cases hc : assocLast name cur.containers with
-      | none => exact hDsK
-      | some cc =>
-        have hCurK := hCurC (name, cc) ((mem_dedupLast_iff_assocLast _ name cc).mpr hc)
-        unfold validContainerMapKeys at hDsK hCurK ⊢
-        simp only [Bool.and_eq_true, List.all_eq_true] at hDsK hCurK ⊢
-        refine ⟨hDsK.1, ⟨fun ⟨k, v⟩ hm => ?_, fun ⟨k, m⟩ hm => ?_⟩⟩
-        · have hA := (mem_dedupLast_iff_assocLast _ k v).mp hm
-          rw [assocLast_applyEnv] at hA
-          cases hd : assocLast k dc.env with
-          | some dv => exact hDsK.2.1 (k, dv) ((mem_dedupLast_iff_assocLast _ k dv).mpr hd)
-          | none =>
-            rw [hd] at hA
-            exact hCurK.2.1 (k, v) ((mem_dedupLast_iff_assocLast _ k v).mpr hA)
-        · have hA := (mem_dedupLast_iff_assocLast _ k m).mp hm
-          rw [assocLast_applyMounts] at hA
-          cases hd : assocLast k dc.mounts with
-          | some dm => exact hDsK.2.2 (k, dm) ((mem_dedupLast_iff_assocLast _ k dm).mpr hd)
-          | none =>
-            rw [hd] at hA
-            exact hCurK.2.2 (k, m) ((mem_dedupLast_iff_assocLast _ k m).mpr hA)
-  · have hAssoc := (mem_dedupLast_iff_assocLast _ k v).mp hmem
-    rw [assocLast_applyRefs] at hAssoc
-    cases hds : assocLast k ds.refs with
-    | some dv => exact hDsR (k, dv) ((mem_dedupLast_iff_assocLast _ k dv).mpr hds)
-    | none =>
-      rw [hds] at hAssoc
-      exact hCurR (k, v) ((mem_dedupLast_iff_assocLast _ k v).mpr hAssoc)
-
-theorem validSpecMapKeys_pruneUnitOwnedSpec {cur ds : UnitSpec}
-    (hCur : validSpecMapKeys cur.unitTemplate cur.refs = true) :
-    validSpecMapKeys (pruneUnitOwnedSpec cur ds).unitTemplate (pruneUnitOwnedSpec cur ds).refs = true := by
-  unfold validSpecMapKeys at hCur ⊢
-  unfold pruneUnitOwnedSpec UnitSpec.unitTemplate at *
-  dsimp only at *
-  simp only [Bool.and_eq_true, List.all_eq_true] at hCur ⊢
-  obtain ⟨⟨⟨hCurC, hCurR⟩, hCurD⟩, hCurT⟩ := hCur
-  refine ⟨⟨⟨fun ⟨name, c⟩ hmem => ?_, fun ⟨k, v⟩ hmem => ?_⟩,
-      validOpaqueLeafPaths_pruneOpaqueLeaves hCurD⟩,
-      validOpaqueLeafPaths_pruneOpaqueLeaves hCurT⟩
-  · have hAssoc := (mem_dedupLast_iff_assocLast _ name c).mp hmem
-    rw [assocLast_pruneContainers] at hAssoc
-    cases hds : assocLast name ds.containers with
-    | none => rw [hds] at hAssoc; cases hAssoc
-    | some dc =>
-      cases hc : assocLast name cur.containers with
-      | none => rw [hds, hc] at hAssoc; cases hAssoc
-      | some cc =>
-        rw [hds, hc] at hAssoc
-        cases hAssoc
-        have hCurK := hCurC (name, cc) ((mem_dedupLast_iff_assocLast _ name cc).mpr hc)
-        unfold validContainerMapKeys at hCurK ⊢
-        unfold pruneContainer
-        dsimp only at hCurK ⊢
-        simp only [Bool.and_eq_true, List.all_eq_true] at hCurK ⊢
-        refine ⟨hCurK.1, ⟨fun ⟨k, v⟩ hm => ?_, fun ⟨k, m⟩ hm => ?_⟩⟩
-        · have hA := (mem_dedupLast_iff_assocLast _ k v).mp hm
-          rw [assocLast_pruneEnv] at hA
-          split at hA
-          · exact hCurK.2.1 (k, v) ((mem_dedupLast_iff_assocLast _ k v).mpr hA)
-          · cases hA
-        · have hA := (mem_dedupLast_iff_assocLast _ k m).mp hm
-          rw [assocLast_pruneMounts] at hA
-          cases hd : assocLast k dc.mounts with
-          | none => rw [hd] at hA; cases hA
-          | some dm =>
-            cases hm0 : assocLast k cc.mounts with
-            | none => rw [hd, hm0] at hA; cases hA
-            | some cm =>
-              exact hCurK.2.2 (k, cm) ((mem_dedupLast_iff_assocLast _ k cm).mpr hm0)
-  · have hAssoc := (mem_dedupLast_iff_assocLast _ k v).mp hmem
-    rw [assocLast_pruneRefs] at hAssoc
-    split at hAssoc
-    · exact hCurR (k, v) ((mem_dedupLast_iff_assocLast _ k v).mpr hAssoc)
-    · cases hAssoc
-
-theorem unitOwnedSpecMatches_not_hasRetired (ds cur : UnitSpec)
-    (hMatch : unitOwnedSpecMatches ds cur = true) :
-    hasRetiredUnitOwnedFields ds cur = false := by
-  unfold unitOwnedSpecMatches templateEquivalent at hMatch
-  simp only [Bool.and_eq_true, beq_iff_eq] at hMatch
-  obtain ⟨⟨hOwn, hRefs⟩, ⟨⟨⟨⟨⟨⟨⟨⟨hCont, _⟩, _⟩, _⟩, _⟩, _⟩, _⟩, hDev⟩, hTopo⟩⟩ := hMatch
-  have hRefEq := (refMapEqual_iff ds.refs cur.refs).mp hRefs
-  have hContEq := (containerMapEquivalent_iff ds.containers cur.containers).mp hCont
-  unfold hasRetiredUnitOwnedFields
-  dsimp only
-  simp only [Bool.or_eq_false_iff]
-  refine ⟨⟨⟨?_, ?_⟩, hasRetiredOpaqueLeaves_eq_false_of_equal hDev⟩,
-      hasRetiredOpaqueLeaves_eq_false_of_equal hTopo⟩
-  · rw [List.any_eq_false]
-    intro ⟨k, v⟩ hmem
-    have hhas : hasAssocKey k cur.refs = true := (hasAssocKey_eq_true_iff k cur.refs).mpr ⟨v, hmem⟩
-    have hSome := assocLast_isSome_iff_hasAssocKey k cur.refs
-    rw [hhas, ← hRefEq k] at hSome
-    cases hds : assocLast k ds.refs with
-    | none => rw [hds] at hSome; cases hSome
-    | some _ => simp
-  · rw [List.any_eq_false]
-    intro ⟨name, cc⟩ hmem
-    have hCur := (mem_dedupLast_iff_assocLast _ name cc).mp hmem
-    have hc := hContEq name
-    rw [hCur] at hc
-    cases hds : assocLast name ds.containers with
-    | none => rw [hds] at hc; cases hc
-    | some dc =>
-      rw [hds] at hc
-      simp [containerSpecEquivalent_not_hasRetired dc cc hc]
-
-/-- Lemma M1: `applyUnitOwnedSpec` produces an exact match when no retired leaves exist
-    and `ds.owner` is non-empty. -/
-theorem applyUnitOwnedSpec_matches_of_not_retired (ds cur : UnitSpec)
-    (hOwn : ds.owner.isEmpty = false)
-    (hNotRet : hasRetiredUnitOwnedFields ds cur = false) :
-    unitOwnedSpecMatches ds (applyUnitOwnedSpec cur ds) = true := by
-  unfold hasRetiredUnitOwnedFields at hNotRet
-  simp only [Bool.or_eq_false_iff] at hNotRet
-  obtain ⟨⟨⟨hRetRef, hRetCont⟩, hRetDev⟩, hRetTopo⟩ := hNotRet
-  unfold unitOwnedSpecMatches templateEquivalent applyUnitOwnedSpec UnitSpec.unitTemplate
-  simp only [hOwn, Bool.false_eq_true, ite_false, beq_self_eq_true, Bool.true_and, Bool.and_true]
-  have hRefEq : refMapEqual ds.refs (applyRefs cur.refs ds.refs) = true := by
-    rw [refMapEqual_iff]
-    intro k
-    rw [assocLast_applyRefs]
-    cases hds : assocLast k ds.refs with
-    | some v => rfl
-    | none =>
-      cases hcur : assocLast k cur.refs with
+      cases hb : assocLast k b with
       | none => rfl
-      | some cv =>
-        exfalso
-        have hSome := assocLast_isSome_iff_hasAssocKey k cur.refs
-        rw [hcur] at hSome
-        obtain ⟨v', hv'⟩ := (hasAssocKey_eq_true_iff k cur.refs).mp hSome.symm
-        have hF := List.any_eq_false.mp hRetRef (k, v') hv'
-        simp [hds] at hF
-  have hContEq : containerMapEquivalent ds.containers (applyContainers cur.containers ds.containers) = true := by
-    rw [containerMapEquivalent_iff]
-    intro name
-    rw [assocLast_applyContainers]
-    cases hds : assocLast name ds.containers with
+      | some bm =>
+        have hmem := (mem_dedupLast_iff_assocLast b k bm).mpr hb
+        have h0 := hExt0 _ (List.mem_map.mpr ⟨(k, bm), hmem, rfl⟩)
+        simp only [ha] at h0
+        have hpos := extraMountLeafCount_pos bm
+        omega
+    | some am =>
+      have hmem := (mem_dedupLast_iff_assocLast a k am).mpr ha
+      have h0 := hDes0 _ (List.mem_map.mpr ⟨(k, am), hmem, rfl⟩)
+      cases hb : assocLast k b with
+      | none =>
+        simp only [hb] at h0
+        have hpos := desiredMountLeafCount_pos am
+        omega
+      | some bm =>
+        simp only [hb] at h0
+        exact (mountLeafDiff_eq_zero_iff am bm).mp h0
+  · intro h
+    have hDes0 : natSum ((dedupLast a).map fun (k, dm) =>
+        match assocLast k b with
+        | none => desiredMountLeafCount dm
+        | some cm => mountLeafDiff dm cm) = 0 := by
+      rw [natSum_eq_zero_iff]
+      intro x hx
+      obtain ⟨⟨k, dm⟩, hmem, rfl⟩ := List.mem_map.mp hx
+      dsimp only
+      have ha := (mem_dedupLast_iff_assocLast a k dm).mp hmem
+      have hk := h k
+      rw [ha] at hk
+      cases hb : assocLast k b with
+      | none => simp only [hb] at hk; cases hk
+      | some cm =>
+        simp only [hb] at hk
+        exact (mountLeafDiff_eq_zero_iff dm cm).mpr hk
+    have hExt0 : natSum ((dedupLast b).map fun (k, cm) =>
+        match assocLast k a with
+        | none => extraMountLeafCount cm
+        | some _ => 0) = 0 := by
+      rw [natSum_eq_zero_iff]
+      intro x hx
+      obtain ⟨⟨k, cm⟩, hmem, rfl⟩ := List.mem_map.mp hx
+      dsimp only
+      have hb := (mem_dedupLast_iff_assocLast b k cm).mp hmem
+      have hk := h k
+      rw [hb] at hk
+      cases ha : assocLast k a with
+      | none => simp only [ha] at hk; cases hk
+      | some _ => rfl
+    exact nat_add_eq_zero_iff.mpr ⟨hDes0, hExt0⟩
+
+theorem stringMapLeafDiff_eq_zero_iff (a b : List (String × String)) :
+    stringMapLeafDiff a b = 0 ↔ stringMapEqual a b = true := by
+  rw [stringMapEqual_iff]
+  unfold stringMapLeafDiff
+  dsimp only
+  constructor
+  · intro h k
+    have hDesLen : ((dedupLast a).filter fun (k, dv) =>
+        match assocLast k b with
+        | none => true
+        | some cv => cv != dv).length = 0 :=
+      (nat_add_eq_zero_iff.mp h).1
+    have hExtLen : ((dedupLast b).filter fun (k, _) =>
+        (assocLast k a).isNone).length = 0 :=
+      (nat_add_eq_zero_iff.mp h).2
+    have hDes0 := (filter_length_zero_iff _ _).mp hDesLen
+    have hExt0 := (filter_length_zero_iff _ _).mp hExtLen
+    cases ha : assocLast k a with
     | none =>
-      cases hcur : assocLast name cur.containers with
+      cases hb : assocLast k b with
       | none => rfl
-      | some cc =>
-        exfalso
-        have hmem := (mem_dedupLast_iff_assocLast _ name cc).mpr hcur
-        have hF := List.any_eq_false.mp hRetCont (name, cc) hmem
-        simp [hds] at hF
-    | some dc =>
-      exact applyContainer_equiv_of_not_retired cur.containers name dc fun cc hcur => by
-        have hmem := (mem_dedupLast_iff_assocLast _ name cc).mpr hcur
-        have hF := List.any_eq_false.mp hRetCont (name, cc) hmem
-        simpa [hds] using hF
-  have hDevEq := opaqueLeafMapEqual_applyOpaqueLeaves_of_not_retired hRetDev
-  have hTopoEq := opaqueLeafMapEqual_applyOpaqueLeaves_of_not_retired hRetTopo
-  simp only [hRefEq, hContEq, hDevEq, hTopoEq, Bool.and_self]
-
-/-- Lemma M2(a): `applyUnitOwnedSpec` preserves `hasRetiredUnitOwnedFields`. -/
-theorem hasRetiredUnitOwnedFields_applyUnitOwnedSpec (ds cur : UnitSpec) :
-    hasRetiredUnitOwnedFields ds (applyUnitOwnedSpec cur ds) = hasRetiredUnitOwnedFields ds cur := by
-  unfold hasRetiredUnitOwnedFields applyUnitOwnedSpec
-  dsimp only
-  have hRef : (applyRefs cur.refs ds.refs).any (fun x => (assocLast x.1 ds.refs).isNone) =
-      cur.refs.any (fun x => (assocLast x.1 ds.refs).isNone) := by
-    apply Bool.eq_iff_iff.mpr
-    simp only [List.any_eq_true]
-    constructor
-    · rintro ⟨⟨k, v⟩, hmem, hNone⟩
-      dsimp only at hNone
-      have hhas := (hasAssocKey_eq_true_iff k _).mpr ⟨v, hmem⟩
-      have hSome := assocLast_isSome_iff_hasAssocKey k (applyRefs cur.refs ds.refs)
-      rw [hhas, assocLast_applyRefs] at hSome
-      cases hds : assocLast k ds.refs with
-      | some _ => rw [hds] at hNone; cases hNone
-      | none =>
-        rw [hds, assocLast_isSome_iff_hasAssocKey] at hSome
-        obtain ⟨v', hv'⟩ := (hasAssocKey_eq_true_iff k cur.refs).mp hSome
-        exact ⟨(k, v'), hv', hNone⟩
-    · rintro ⟨⟨k, v⟩, hmem, hNone⟩
-      dsimp only at hNone
-      have hhas := (hasAssocKey_eq_true_iff k cur.refs).mpr ⟨v, hmem⟩
-      have hSome := assocLast_isSome_iff_hasAssocKey k cur.refs
-      rw [hhas] at hSome
-      have hSome2 := assocLast_isSome_iff_hasAssocKey k (applyRefs cur.refs ds.refs)
-      rw [assocLast_applyRefs] at hSome2
-      cases hds : assocLast k ds.refs with
-      | some _ => rw [hds] at hNone; cases hNone
-      | none =>
-        rw [hds, hSome] at hSome2
-        obtain ⟨v', hv'⟩ := (hasAssocKey_eq_true_iff k _).mp hSome2.symm
-        exact ⟨(k, v'), hv', hNone⟩
-  have hCont : (dedupLast (applyContainers cur.containers ds.containers)).any (fun x =>
-        match assocLast x.1 ds.containers with
+      | some bv =>
+        have hmem := (mem_dedupLast_iff_assocLast b k bv).mpr hb
+        have hf := hExt0 (k, bv) hmem
+        simp only [ha, Option.isNone] at hf
+        cases hf
+    | some av =>
+      have hmem := (mem_dedupLast_iff_assocLast a k av).mpr ha
+      have hf := hDes0 (k, av) hmem
+      cases hb : assocLast k b with
+      | none => simp only [hb] at hf; cases hf
+      | some bv =>
+        simp only [hb, bne] at hf
+        cases heq : (bv == av) with
+        | false => rw [heq] at hf; cases hf
+        | true => exact congrArg some (beq_iff_eq.mp heq).symm
+  · intro h
+    have hDes0 : ((dedupLast a).filter fun (k, dv) =>
+        match assocLast k b with
         | none => true
-        | some dc => hasRetiredContainerFields dc x.2) =
-      (dedupLast cur.containers).any (fun x =>
-        match assocLast x.1 ds.containers with
-        | none => true
-        | some dc => hasRetiredContainerFields dc x.2) := by
-    apply Bool.eq_iff_iff.mpr
-    simp only [List.any_eq_true]
-    constructor
-    · rintro ⟨⟨name, c⟩, hmem, hBad⟩
-      dsimp only at hBad
-      have hAssoc := (mem_dedupLast_iff_assocLast _ name c).mp hmem
-      rw [assocLast_applyContainers] at hAssoc
-      cases hds : assocLast name ds.containers with
-      | none =>
-        rw [hds] at hAssoc
-        exact ⟨(name, c), (mem_dedupLast_iff_assocLast _ name c).mpr hAssoc, by dsimp only; rw [hds]⟩
-      | some dc =>
-        rw [hds] at hAssoc hBad
-        cases hAssoc
-        dsimp only at hBad
-        cases hcur : assocLast name cur.containers with
-        | none =>
-          have hAppNone : applyContainer cur.containers name dc = dc := by
-            unfold applyContainer; rw [hcur]
-          rw [hAppNone, hasRetiredContainerFields_self] at hBad
-          cases hBad
-        | some cc =>
-          rw [hasRetiredContainerFields_applyContainer cur.containers name dc cc hcur] at hBad
-          exact ⟨(name, cc), (mem_dedupLast_iff_assocLast _ name cc).mpr hcur, by dsimp only; rw [hds]; exact hBad⟩
-    · rintro ⟨⟨name, cc⟩, hmem, hBad⟩
-      dsimp only at hBad
-      have hCur := (mem_dedupLast_iff_assocLast _ name cc).mp hmem
-      cases hds : assocLast name ds.containers with
-      | none =>
-        have hAssoc : assocLast name (applyContainers cur.containers ds.containers) = some cc := by
-          rw [assocLast_applyContainers, hds, hCur]
-        exact ⟨(name, cc), (mem_dedupLast_iff_assocLast _ name cc).mpr hAssoc, by dsimp only; rw [hds]⟩
-      | some dc =>
-        rw [hds] at hBad
-        dsimp only at hBad
-        have hAssoc : assocLast name (applyContainers cur.containers ds.containers) =
-            some (applyContainer cur.containers name dc) := by
-          rw [assocLast_applyContainers, hds]
-        refine ⟨(name, applyContainer cur.containers name dc),
-          (mem_dedupLast_iff_assocLast _ name _).mpr hAssoc, ?_⟩
-        dsimp only
-        rw [hds]
-        dsimp only
-        rw [hasRetiredContainerFields_applyContainer cur.containers name dc cc hCur]
-        exact hBad
-  rw [hRef, hasRetiredOpaqueLeaves_applyOpaqueLeaves,
-    hasRetiredOpaqueLeaves_applyOpaqueLeaves]
-  exact congrArg (fun b => ((_ || b) || _) || _) hCont
+        | some cv => cv != dv).length = 0 := by
+      rw [filter_length_zero_iff]
+      intro x hmem
+      rcases x with ⟨k, dv⟩
+      dsimp only
+      have ha := (mem_dedupLast_iff_assocLast a k dv).mp hmem
+      rw [← h k, ha]
+      simp only [bne, beq_self_eq_true, Bool.not_true]
+    have hExt0 : ((dedupLast b).filter fun (k, _) =>
+        (assocLast k a).isNone).length = 0 := by
+      rw [filter_length_zero_iff]
+      intro x hmem
+      rcases x with ⟨k, cv⟩
+      dsimp only
+      have hb := (mem_dedupLast_iff_assocLast b k cv).mp hmem
+      rw [h k, hb]
+      rfl
+    exact nat_add_eq_zero_iff.mpr ⟨hDes0, hExt0⟩
 
-/-- Lemma M2(b): `applyUnitOwnedSpec` preserves `unitOwnedSpecMatches`. -/
-theorem applyUnitOwnedSpec_preserves_matches (ds cur : UnitSpec)
-    (hOwn : ds.owner.isEmpty = false)
-    (hMatch : unitOwnedSpecMatches ds cur = true) :
-    unitOwnedSpecMatches ds (applyUnitOwnedSpec cur ds) = true :=
-  applyUnitOwnedSpec_matches_of_not_retired ds cur hOwn (unitOwnedSpecMatches_not_hasRetired ds cur hMatch)
-
-/-- Lemma M3: `pruneUnitOwnedSpec` removes all retired workload-owned leaves. -/
-theorem hasRetiredUnitOwnedFields_pruneUnitOwnedSpec (ds cur : UnitSpec) :
-    hasRetiredUnitOwnedFields ds (pruneUnitOwnedSpec cur ds) = false := by
-  unfold hasRetiredUnitOwnedFields pruneUnitOwnedSpec
+theorem refMapLeafDiff_eq_zero_iff (a b : List (String × (String × String))) :
+    refMapLeafDiff a b = 0 ↔ refMapEqual a b = true := by
+  rw [refMapEqual_iff]
+  unfold refMapLeafDiff
   dsimp only
-  simp only [Bool.or_eq_false_iff]
-  refine ⟨⟨⟨?_, ?_⟩, hasRetiredOpaqueLeaves_pruneOpaqueLeaves ds.devices cur.devices⟩,
-      hasRetiredOpaqueLeaves_pruneOpaqueLeaves ds.deviceTopology cur.deviceTopology⟩
-  · rw [List.any_eq_false]
-    intro ⟨k, v⟩ hmem
-    unfold pruneRefs at hmem
-    have hSome := (List.mem_filter.mp hmem).2
-    cases hds : assocLast k ds.refs <;> simp [hds] at hSome ⊢
-  · rw [List.any_eq_false]
-    intro ⟨name, c⟩ hmem
-    have hAssoc := (mem_dedupLast_iff_assocLast _ name c).mp hmem
-    rw [assocLast_pruneContainers] at hAssoc
-    cases hds : assocLast name ds.containers with
-    | none => rw [hds] at hAssoc; cases hAssoc
-    | some dc =>
-      cases hcur : assocLast name cur.containers with
-      | none => rw [hds, hcur] at hAssoc; cases hAssoc
-      | some cc =>
-        rw [hds, hcur] at hAssoc
-        cases hAssoc
-        simp [hasRetiredContainerFields_pruneContainer dc cc]
+  constructor
+  · intro h k
+    have hDesLen : ((dedupLast a).filter fun (k, dv) =>
+        match assocLast k b with
+        | none => true
+        | some cv => cv != dv).length = 0 :=
+      (nat_add_eq_zero_iff.mp h).1
+    have hExtLen : ((dedupLast b).filter fun (k, _) =>
+        (assocLast k a).isNone).length = 0 :=
+      (nat_add_eq_zero_iff.mp h).2
+    have hDes0 := (filter_length_zero_iff _ _).mp hDesLen
+    have hExt0 := (filter_length_zero_iff _ _).mp hExtLen
+    cases ha : assocLast k a with
+    | none =>
+      cases hb : assocLast k b with
+      | none => rfl
+      | some bv =>
+        have hmem := (mem_dedupLast_iff_assocLast b k bv).mpr hb
+        have hf := hExt0 (k, bv) hmem
+        simp only [ha, Option.isNone] at hf
+        cases hf
+    | some av =>
+      have hmem := (mem_dedupLast_iff_assocLast a k av).mpr ha
+      have hf := hDes0 (k, av) hmem
+      cases hb : assocLast k b with
+      | none => simp only [hb] at hf; cases hf
+      | some bv =>
+        simp only [hb, bne] at hf
+        cases heq : (bv == av) with
+        | false => rw [heq] at hf; cases hf
+        | true => exact congrArg some (beq_iff_eq.mp heq).symm
+  · intro h
+    have hDes0 : ((dedupLast a).filter fun (k, dv) =>
+        match assocLast k b with
+        | none => true
+        | some cv => cv != dv).length = 0 := by
+      rw [filter_length_zero_iff]
+      intro x hmem
+      rcases x with ⟨k, dv⟩
+      dsimp only
+      have ha := (mem_dedupLast_iff_assocLast a k dv).mp hmem
+      rw [← h k, ha]
+      simp only [bne, beq_self_eq_true, Bool.not_true]
+    have hExt0 : ((dedupLast b).filter fun (k, _) =>
+        (assocLast k a).isNone).length = 0 := by
+      rw [filter_length_zero_iff]
+      intro x hmem
+      rcases x with ⟨k, cv⟩
+      dsimp only
+      have hb := (mem_dedupLast_iff_assocLast b k cv).mp hmem
+      rw [h k, hb]
+      rfl
+    exact nat_add_eq_zero_iff.mpr ⟨hDes0, hExt0⟩
 
-/-- Lemma M4: `pruneUnitOwnedSpec` preserves `unitOwnedSpecMatches`. -/
-theorem pruneUnitOwnedSpec_preserves_matches (ds cur : UnitSpec)
-    (hMatch : unitOwnedSpecMatches ds cur = true) :
-    unitOwnedSpecMatches ds (pruneUnitOwnedSpec cur ds) = true := by
-  unfold unitOwnedSpecMatches templateEquivalent at hMatch ⊢
-  unfold pruneUnitOwnedSpec UnitSpec.unitTemplate at *
-  dsimp only at *
-  simp only [Bool.and_eq_true, beq_iff_eq] at hMatch
-  obtain ⟨⟨hOwn, hRefs⟩, ⟨⟨⟨⟨⟨⟨⟨⟨hCont, hRc⟩, hRst⟩, hSg⟩, hBb⟩, hBm⟩, hBr⟩, hDev⟩, hTopo⟩⟩ := hMatch
-  have hRefEq : refMapEqual ds.refs (pruneRefs cur.refs ds.refs) = true := by
-    have hR := (refMapEqual_iff ds.refs cur.refs).mp hRefs
-    rw [refMapEqual_iff]
-    intro k
-    rw [assocLast_pruneRefs, ← hR k]
-    cases assocLast k ds.refs <;> rfl
-  have hContEq : containerMapEquivalent ds.containers (pruneContainers cur.containers ds.containers) = true := by
-    have hC := (containerMapEquivalent_iff ds.containers cur.containers).mp hCont
-    rw [containerMapEquivalent_iff]
-    intro name
-    have hk := hC name
-    rw [assocLast_pruneContainers]
-    cases hds : assocLast name ds.containers with
-    | none => rfl
-    | some dc =>
-      rw [hds] at hk
-      cases hcur : assocLast name cur.containers with
-      | none => rw [hcur] at hk; cases hk
+theorem opaqueRecordLeafDiff_eq_zero_iff (a b : List (List String × String)) :
+    opaqueRecordLeafDiff a b = 0 ↔ opaqueLeafMapEqual a b = true := by
+  rw [opaqueLeafMapEqual_iff]
+  unfold opaqueRecordLeafDiff
+  dsimp only
+  constructor
+  · intro h p
+    have hDesLen : ((dedupLastPath a).filter fun (p, dv) =>
+        match assocLastPath p b with
+        | none => true
+        | some cv => cv != dv).length = 0 :=
+      (nat_add_eq_zero_iff.mp h).1
+    have hExtLen : ((dedupLastPath b).filter fun (p, _) =>
+        (assocLastPath p a).isNone).length = 0 :=
+      (nat_add_eq_zero_iff.mp h).2
+    have hDes0 := (filter_length_zero_iff _ _).mp hDesLen
+    have hExt0 := (filter_length_zero_iff _ _).mp hExtLen
+    cases ha : assocLastPath p a with
+    | none =>
+      cases hb : assocLastPath p b with
+      | none => rfl
+      | some bv =>
+        have hmem := (mem_dedupLastPath_iff_assocLastPath b p bv).mpr hb
+        have hf := hExt0 (p, bv) hmem
+        simp only [ha, Option.isNone] at hf
+        cases hf
+    | some av =>
+      have hmem := (mem_dedupLastPath_iff_assocLastPath a p av).mpr ha
+      have hf := hDes0 (p, av) hmem
+      cases hb : assocLastPath p b with
+      | none => simp only [hb] at hf; cases hf
+      | some bv =>
+        simp only [hb, bne] at hf
+        cases heq : (bv == av) with
+        | false => rw [heq] at hf; cases hf
+        | true => exact congrArg some (beq_iff_eq.mp heq).symm
+  · intro h
+    have hDes0 : ((dedupLastPath a).filter fun (p, dv) =>
+        match assocLastPath p b with
+        | none => true
+        | some cv => cv != dv).length = 0 := by
+      rw [filter_length_zero_iff]
+      intro x hmem
+      rcases x with ⟨p, dv⟩
+      dsimp only
+      have ha := (mem_dedupLastPath_iff_assocLastPath a p dv).mp hmem
+      rw [← h p, ha]
+      simp only [bne, beq_self_eq_true, Bool.not_true]
+    have hExt0 : ((dedupLastPath b).filter fun (p, _) =>
+        (assocLastPath p a).isNone).length = 0 := by
+      rw [filter_length_zero_iff]
+      intro x hmem
+      rcases x with ⟨p, cv⟩
+      dsimp only
+      have hb := (mem_dedupLastPath_iff_assocLastPath b p cv).mp hmem
+      rw [h p, hb]
+      rfl
+    exact nat_add_eq_zero_iff.mpr ⟨hDes0, hExt0⟩
+
+theorem desiredContainerLeafCount_pos (c : ContainerSpec) : 0 < desiredContainerLeafCount c := by
+  unfold desiredContainerLeafCount; omega
+
+theorem extraContainerLeafCount_pos (c : ContainerSpec) : 0 < extraContainerLeafCount c := by
+  unfold extraContainerLeafCount; omega
+
+theorem containerLeafDiff_eq_zero_iff (dc cc : ContainerSpec) :
+    containerLeafDiff dc cc = 0 ↔ containerSpecEquivalent dc cc = true := by
+  unfold containerLeafDiff containerSpecEquivalent
+  have hOrd := bne_ite_eq_zero_iff dc.order cc.order
+  have hImg := bne_ite_eq_zero_iff dc.image cc.image
+  have hCmd := bne_ite_eq_zero_iff dc.command cc.command
+  have hArgs := bne_ite_eq_zero_iff dc.args cc.args
+  have hEnv := stringMapLeafDiff_eq_zero_iff dc.env cc.env
+  have hMnt := mountMapLeafDiff_eq_zero_iff dc.mounts cc.mounts
+  have hWd := bne_ite_eq_zero_iff dc.workingDir cc.workingDir
+  simp only [Bool.and_eq_true]
+  constructor
+  · intro h
+    exact ⟨⟨⟨⟨⟨⟨hOrd.mp (by omega), hImg.mp (by omega)⟩, hWd.mp (by omega)⟩,
+      hCmd.mp (by omega)⟩, hArgs.mp (by omega)⟩, hEnv.mp (by omega)⟩, hMnt.mp (by omega)⟩
+  · intro ⟨⟨⟨⟨⟨⟨a, b⟩, c⟩, d⟩, e⟩, f⟩, g⟩
+    have e1 := hOrd.mpr a
+    have e2 := hImg.mpr b
+    have e3 := hWd.mpr c
+    have e4 := hCmd.mpr d
+    have e5 := hArgs.mpr e
+    have e6 := hEnv.mpr f
+    have e7 := hMnt.mpr g
+    omega
+
+theorem containerMapLeafDiff_eq_zero_iff (a b : List (String × ContainerSpec)) :
+    containerMapLeafDiff a b = 0 ↔ containerMapEquivalent a b = true := by
+  rw [containerMapEquivalent_iff]
+  unfold containerMapLeafDiff
+  dsimp only
+  constructor
+  · intro h k
+    have hDesSum : natSum ((dedupLast a).map fun (name, dc) =>
+        match assocLast name b with
+        | none => desiredContainerLeafCount dc
+        | some cc => containerLeafDiff dc cc) = 0 :=
+      (nat_add_eq_zero_iff.mp h).1
+    have hExtSum : natSum ((dedupLast b).map fun (name, cc) =>
+        match assocLast name a with
+        | none => extraContainerLeafCount cc
+        | some _ => 0) = 0 :=
+      (nat_add_eq_zero_iff.mp h).2
+    have hDes0 := (natSum_eq_zero_iff _).mp hDesSum
+    have hExt0 := (natSum_eq_zero_iff _).mp hExtSum
+    cases ha : assocLast k a with
+    | none =>
+      cases hb : assocLast k b with
+      | none => rfl
+      | some bc =>
+        have hmem := (mem_dedupLast_iff_assocLast b k bc).mpr hb
+        have h0 := hExt0 _ (List.mem_map.mpr ⟨(k, bc), hmem, rfl⟩)
+        simp only [ha] at h0
+        have hpos := extraContainerLeafCount_pos bc
+        omega
+    | some ac =>
+      have hmem := (mem_dedupLast_iff_assocLast a k ac).mpr ha
+      have h0 := hDes0 _ (List.mem_map.mpr ⟨(k, ac), hmem, rfl⟩)
+      cases hb : assocLast k b with
+      | none =>
+        simp only [hb] at h0
+        have hpos := desiredContainerLeafCount_pos ac
+        omega
+      | some bc =>
+        simp only [hb] at h0
+        exact (containerLeafDiff_eq_zero_iff ac bc).mp h0
+  · intro h
+    have hDes0 : natSum ((dedupLast a).map fun (name, dc) =>
+        match assocLast name b with
+        | none => desiredContainerLeafCount dc
+        | some cc => containerLeafDiff dc cc) = 0 := by
+      rw [natSum_eq_zero_iff]
+      intro x hx
+      obtain ⟨⟨k, dc⟩, hmem, rfl⟩ := List.mem_map.mp hx
+      dsimp only
+      have ha := (mem_dedupLast_iff_assocLast a k dc).mp hmem
+      have hk := h k
+      rw [ha] at hk
+      cases hb : assocLast k b with
+      | none => simp only [hb] at hk; cases hk
       | some cc =>
-        rw [hcur] at hk
-        exact pruneContainer_preserves_equiv dc cc hk
-  have hDevEq := opaqueLeafMapEqual_pruneOpaqueLeaves_of_equal hDev
-  have hTopoEq := opaqueLeafMapEqual_pruneOpaqueLeaves_of_equal hTopo
-  simp only [hOwn, hRefEq, hContEq, hRc, hRst, hSg, hBb, hBm, hBr, hDevEq, hTopoEq,
-    beq_self_eq_true, Bool.and_self]
+        simp only [hb] at hk
+        exact (containerLeafDiff_eq_zero_iff dc cc).mpr hk
+    have hExt0 : natSum ((dedupLast b).map fun (name, cc) =>
+        match assocLast name a with
+        | none => extraContainerLeafCount cc
+        | some _ => 0) = 0 := by
+      rw [natSum_eq_zero_iff]
+      intro x hx
+      obtain ⟨⟨k, cc⟩, hmem, rfl⟩ := List.mem_map.mp hx
+      dsimp only
+      have hb := (mem_dedupLast_iff_assocLast b k cc).mp hmem
+      have hk := h k
+      rw [hb] at hk
+      cases ha : assocLast k a with
+      | none => simp only [ha] at hk; cases hk
+      | some _ => rfl
+    exact nat_add_eq_zero_iff.mpr ⟨hDes0, hExt0⟩
+
+theorem leafDiffCount_eq_zero_iff (ds cur : UnitSpec) :
+    leafDiffCount ds cur = 0 ↔ unitOwnedSpecMatches ds cur = true := by
+  unfold leafDiffCount unitOwnedSpecMatches templateEquivalent UnitSpec.unitTemplate
+  dsimp only
+  have hOwn := bne_ite_eq_zero_iff ds.owner cur.owner
+  have hRc := bne_ite_eq_zero_iff (effRuntimeClass ds.runtimeClass) (effRuntimeClass cur.runtimeClass)
+  have hRes := bne_ite_eq_zero_iff (effRestart ds.restart) (effRestart cur.restart)
+  have hSg := bne_ite_eq_zero_iff (effNat ds.stopGraceMs defaultStopGraceMs) (effNat cur.stopGraceMs defaultStopGraceMs)
+  have hBb := bne_ite_eq_zero_iff (effNat ds.backoffBaseMs defaultBackoffBaseMs) (effNat cur.backoffBaseMs defaultBackoffBaseMs)
+  have hBm := bne_ite_eq_zero_iff (effNat ds.backoffMaxMs defaultBackoffMaxMs) (effNat cur.backoffMaxMs defaultBackoffMaxMs)
+  have hBr := bne_ite_eq_zero_iff (effNat ds.backoffResetMs defaultBackoffResetMs) (effNat cur.backoffResetMs defaultBackoffResetMs)
+  have hCont := containerMapLeafDiff_eq_zero_iff ds.containers cur.containers
+  have hDev := opaqueRecordLeafDiff_eq_zero_iff ds.devices cur.devices
+  have hTopo := opaqueRecordLeafDiff_eq_zero_iff ds.deviceTopology cur.deviceTopology
+  have hRef := refMapLeafDiff_eq_zero_iff ds.refs cur.refs
+  simp only [Bool.and_eq_true]
+  constructor
+  · intro h
+    exact ⟨⟨hOwn.mp (by omega), hRef.mp (by omega)⟩,
+      ⟨⟨⟨⟨⟨⟨⟨⟨hCont.mp (by omega), hRc.mp (by omega)⟩, hRes.mp (by omega)⟩,
+        hSg.mp (by omega)⟩, hBb.mp (by omega)⟩, hBm.mp (by omega)⟩,
+        hBr.mp (by omega)⟩, hDev.mp (by omega)⟩, hTopo.mp (by omega)⟩⟩
+  · intro ⟨⟨a, b⟩, ⟨⟨⟨⟨⟨⟨⟨⟨c, d⟩, e⟩, f⟩, g⟩, h⟩, i⟩, j⟩, k⟩⟩
+    have e1 := hOwn.mpr a
+    have e2 := hRef.mpr b
+    have e3 := hCont.mpr c
+    have e4 := hRc.mpr d
+    have e5 := hRes.mpr e
+    have e6 := hSg.mpr f
+    have e7 := hBb.mpr g
+    have e8 := hBm.mpr h
+    have e9 := hBr.mpr i
+    have e10 := hDev.mpr j
+    have e11 := hTopo.mpr k
+    omega
+
+theorem leafDiffCount_pos_of_not_matches {ds cur : UnitSpec}
+    (h : unitOwnedSpecMatches ds cur = false) :
+    0 < leafDiffCount ds cur := by
+  cases hn : leafDiffCount ds cur with
+  | zero =>
+    have hm := (leafDiffCount_eq_zero_iff ds cur).mp hn
+    rw [hm] at h; cases h
+  | succ _ => omega
+
+theorem leafDiffCount_self (us : UnitSpec) : leafDiffCount us us = 0 :=
+  (leafDiffCount_eq_zero_iff us us).mpr (unitOwnedSpecMatches_refl us)
+
+theorem leafDiffCount_applyExact (cur ds : UnitSpec) :
+    leafDiffCount ds (applyExactUnitOwnedSpec cur ds) = 0 := by
+  unfold applyExactUnitOwnedSpec
+  exact leafDiffCount_self ds
+
+theorem unitOwnedSpecMatches_applyExact (cur ds : UnitSpec) :
+    unitOwnedSpecMatches ds (applyExactUnitOwnedSpec cur ds) = true :=
+  (leafDiffCount_eq_zero_iff ds (applyExactUnitOwnedSpec cur ds)).mp (leafDiffCount_applyExact cur ds)
+
+theorem workloadSpecRank_eq_zero_iff (d : DesiredWorkload) (units : List UnitItem) :
+    workloadSpecRank d units = 0 ↔
+      badDesiredCount d units = 0 ∧ surplusCount d units = 0 := by
+  unfold workloadSpecRank
+  constructor
+  · intro h
+    have hAbs0 : absentDesiredCount d units = 0 := by omega
+    have hDiff0 : desiredUnitsLeafDiffSum d units = 0 := by omega
+    have hSur0 : surplusCount d units = 0 := by omega
+    refine ⟨?_, hSur0⟩
+    unfold badDesiredCount
+    rw [filter_length_zero_iff]
+    intro i hi
+    have hNotAbs := (filter_length_zero_iff _ _).mp hAbs0 i hi
+    have hLeaf0 := (natSum_eq_zero_iff _).mp hDiff0 _ (List.mem_map.mpr ⟨i, hi, rfl⟩)
+    unfold unitAbsentDesired at hNotAbs
+    unfold desiredUnitLeafDiff at hLeaf0
+    unfold unitMatchesDesired
+    cases hf : findUnit units (unitName d.name i) with
+    | none => simp only [hf, Option.isNone] at hNotAbs; cases hNotAbs
+    | some u =>
+      simp only [hf] at hLeaf0
+      have hMat := (leafDiffCount_eq_zero_iff (desiredUnitSpecOf d) u.spec).mp hLeaf0
+      have hOwnEq : ([qualifiedWorkload, d.name] == u.spec.owner) = true := by
+        unfold unitOwnedSpecMatches desiredUnitSpecOf unitSpecFromTemplate at hMat
+        simp only [Bool.and_eq_true] at hMat
+        exact hMat.1.1
+      have hOwnSym : (u.spec.owner == [qualifiedWorkload, d.name]) = true :=
+        beq_iff_eq.mpr (beq_iff_eq.mp hOwnEq).symm
+      simp only [hOwnSym, hMat, Bool.and_true, Bool.not_true]
+  · intro ⟨hBad0, hSur0⟩
+    have hAbs0 : absentDesiredCount d units = 0 := by
+      unfold absentDesiredCount
+      rw [filter_length_zero_iff]
+      intro i hi
+      have hNotBad := (filter_length_zero_iff _ _).mp hBad0 i hi
+      unfold unitMatchesDesired at hNotBad
+      unfold unitAbsentDesired
+      cases hf : findUnit units (unitName d.name i) with
+      | none => simp only [hf, Bool.not_false] at hNotBad; cases hNotBad
+      | some _ => rfl
+    have hDiff0 : desiredUnitsLeafDiffSum d units = 0 := by
+      unfold desiredUnitsLeafDiffSum
+      rw [natSum_eq_zero_iff]
+      intro x hx
+      obtain ⟨i, hi, rfl⟩ := List.mem_map.mp hx
+      have hNotBad := (filter_length_zero_iff _ _).mp hBad0 i hi
+      unfold unitMatchesDesired at hNotBad
+      unfold desiredUnitLeafDiff
+      cases hf : findUnit units (unitName d.name i) with
+      | none => rfl
+      | some u =>
+        simp only [hf] at hNotBad
+        have hAnd : (u.spec.owner == [qualifiedWorkload, d.name] &&
+            unitOwnedSpecMatches (desiredUnitSpecOf d) u.spec) = true := by
+          cases hb : (u.spec.owner == [qualifiedWorkload, d.name] &&
+              unitOwnedSpecMatches (desiredUnitSpecOf d) u.spec)
+          · rw [hb] at hNotBad; cases hNotBad
+          · rfl
+        exact (leafDiffCount_eq_zero_iff (desiredUnitSpecOf d) u.spec).mpr
+          ((Bool.and_eq_true _ _).mp hAnd).2
+    omega
+
+theorem workloadSpecRank_pos_iff (d : DesiredWorkload) (units : List UnitItem) :
+    0 < workloadSpecRank d units ↔
+      0 < badDesiredCount d units ∨ 0 < surplusCount d units := by
+  have h := workloadSpecRank_eq_zero_iff d units
+  omega
 
 theorem applyWorkloadAction_preserves_invs {cfg : ClusterConfig} {s s' : ClusterState} {act : Action}
     (hWf : CoreStoreWF cfg s)
@@ -5107,8 +4770,10 @@ theorem applyWorkloadAction_preserves_invs {cfg : ClusterConfig} {s s' : Cluster
           (actor := some .workload) (req := some act.toRequest) hHist.1
         exact ⟨⟨hTen, hWfSnap'⟩, hHR.1, hHR.2, hCB.1, hCB.2.1, hCB.2.2⟩
   unfold applyWorkloadAction at hApp
-  cases hk : act.kind <;> simp only [hk] at hApp
-  · cases hds : act.unitSpec with
+  cases hk : act.kind with
+  | apply =>
+    simp only [hk] at hApp
+    cases hds : act.unitSpec with
     | none => simp only [hds] at hApp; cases hApp
     | some ds =>
       simp only [hds] at hApp
@@ -5148,22 +4813,12 @@ theorem applyWorkloadAction_preserves_invs {cfg : ClusterConfig} {s s' : Cluster
             (units' := s.units ++ [newUnit]) (nodes' := s.nodes)
             (actor := some .workload) (req := some act.toRequest) hHist.1
           exact ⟨⟨hTen, hWfSnap'⟩, hHR.1, hHR.2, hCB.1, hCB.2.1, hCB.2.2⟩
-      · exact hUpdate (fun us => applyUnitOwnedSpec us ds)
-          (fun _ _ => by
-            simp only [applyUnitOwnedSpec, hOwnDs, List.isEmpty_cons, Bool.false_eq_true, ite_false])
-          (fun _ _ => rfl)
-          hApp
-  · cases hds : act.unitSpec with
-    | none => simp only [hds] at hApp; cases hApp
-    | some ds =>
-      simp only [hds] at hApp
-      split at hApp
       · cases hApp
-      · exact hUpdate (fun us => pruneUnitOwnedSpec us ds)
-          (fun u hu => (hUnitsWf u hu).2.2.1)
-          (fun _ _ => rfl)
-          hApp
-  · cases hFind : findUnit s.units act.object.name with
+  | prune =>
+    simp only [hk] at hApp; cases hApp
+  | delete =>
+    simp only [hk] at hApp
+    cases hFind : findUnit s.units act.object.name with
     | none => simp only [hFind] at hApp; cases hApp
     | some cur =>
       simp only [hFind] at hApp
@@ -5184,7 +4839,9 @@ theorem applyWorkloadAction_preserves_invs {cfg : ClusterConfig} {s s' : Cluster
           (units' := removeUnitByName act.object.name s.units) (nodes' := s.nodes)
           (actor := some .workload) (req := some act.toRequest) hHist.1
         exact ⟨⟨hTen, hWfSnap'⟩, hHR.1, hHR.2, hCB.1, hCB.2.1, hCB.2.2⟩
-  · cases hSt : act.workloadStatus with
+  | updateStatus =>
+    simp only [hk] at hApp
+    cases hSt : act.workloadStatus with
     | none => simp only [hSt] at hApp; cases hApp
     | some st =>
       simp only [hSt] at hApp
@@ -5206,7 +4863,22 @@ theorem applyWorkloadAction_preserves_invs {cfg : ClusterConfig} {s s' : Cluster
         have hCB := commitStore_preserves_cacheBounds (wl' := wl') (units' := s.units)
           (nodes' := s.nodes) (actor := some .workload) (req := some act.toRequest) hHist.1
         exact ⟨⟨hTen, hWfSnap'⟩, hHR.1, hHR.2, hCB.1, hCB.2.1, hCB.2.2⟩
-  · cases hApp
+  | patchStatus =>
+    simp only [hk] at hApp; cases hApp
+  | applyExact =>
+    simp only [hk] at hApp
+    cases hds : act.unitSpec with
+    | none => simp only [hds] at hApp; cases hApp
+    | some ds =>
+      simp only [hds] at hApp
+      obtain ⟨_, hSpecF⟩ := hAct (Or.inr hk)
+      obtain ⟨hOwnDs, _⟩ := hSpecF ds hds
+      split at hApp
+      · cases hApp
+      · exact hUpdate (fun us => applyExactUnitOwnedSpec us ds)
+          (fun _ _ => hOwnDs)
+          (fun _ _ => rfl)
+          hApp
 
 theorem applyPlacementAction_preserves_invs {cfg : ClusterConfig} {s s' : ClusterState} {act : Action}
     (hWf : CoreStoreWF cfg s)
@@ -5262,20 +4934,25 @@ theorem applyPlacementAction_preserves_invs {cfg : ClusterConfig} {s s' : Cluste
     simp only [hFind] at hApp
     split at hApp
     · cases hApp
-    · cases hk : act.kind <;> simp only [hk] at hApp
-      · cases hPl : act.placement with
+    · cases hk : act.kind with
+      | apply =>
+        simp only [hk] at hApp
+        cases hPl : act.placement with
         | none => simp only [hPl] at hApp; cases hApp
         | some p =>
           simp only [hPl] at hApp; cases hApp
           rw [hPl] at hActPl
           exact hUpd _ (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ _ => hActPl)
-      · cases hApp
+      | prune =>
+        simp only [hk] at hApp; cases hApp
         exact hUpd _ (fun _ => rfl) (fun _ => rfl) (fun _ => rfl) (fun _ _ => hActPl)
-      · cases hApp
-      · cases hApp
-      · cases hApp
+      | delete => simp only [hk] at hApp; cases hApp
+      | updateStatus => simp only [hk] at hApp; cases hApp
+      | patchStatus =>
+        simp only [hk] at hApp; cases hApp
         exact hUpd _ (fun _ => rfl) (fun _ => rfl) (fun _ => rfl)
           (fun u hu => (hUnitsWf u hu).2.2.2.1)
+      | applyExact => simp only [hk] at hApp; cases hApp
 
 theorem faultStep_preserves_invs {cfg : ClusterConfig} {s s' : ClusterState}
     (hWf : CoreStoreWF cfg s)

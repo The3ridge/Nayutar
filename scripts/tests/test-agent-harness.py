@@ -1299,7 +1299,7 @@ sys.exit(0)
 
     paired_schema = post_repo / "config" / "paired.schema.lkal"
     paired_doc = post_repo / "config" / "paired.lkal"
-    _write(post_repo, "config/paired.schema.lkal", 'lkal-schema = "0.2"\nroot {}\n')
+    _write(post_repo, "config/paired.schema.lkal", 'lkal-schema = "0.3"\nroot {}\n')
     _write(post_repo, "config/paired.lkal", "x = 1\n")
 
     log_file.write_text("", encoding="utf-8")

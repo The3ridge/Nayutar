@@ -113,7 +113,7 @@ func NewRunner(cfg RunnerConfig) (*Runner, error) {
 	}, nil
 }
 
-// Run executes the unit lifecycle until terminal PhaseStopped with all acquired resources released.
+// Run executes the unit lifecycle until terminal PhaseStopped or PhaseTeardownFailed.
 // Canceling ctx initiates strict LIFO teardown using a detached bounded cleanup context.
 func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
 	containerCount := len(r.unit.Containers)
@@ -195,7 +195,7 @@ func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
 		})
 	}
 
-	for st.Phase != lifecycle.PhaseStopped {
+	for st.Phase != lifecycle.PhaseStopped && st.Phase != lifecycle.PhaseTeardownFailed {
 		if !stopSignaled {
 			select {
 			case <-ctx.Done():
@@ -307,7 +307,12 @@ func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
 			}
 			if err != nil {
 				recordSetupErr(fmt.Errorf("start task %s (%s): %w", c.Name, cid, err))
-				apply(lifecycle.Event{Kind: lifecycle.EvTaskStartFailed, NowMs: nowMs(), ContainerIndex: idx})
+				apply(lifecycle.Event{
+					Kind:           lifecycle.EvTaskStartFailed,
+					NowMs:          nowMs(),
+					ContainerIndex: idx,
+					TaskCreated:    errors.Is(err, ErrTaskNotDeleted),
+				})
 				continue
 			}
 			forwardWG.Add(1)

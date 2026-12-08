@@ -1,6 +1,6 @@
 ---
 title: 種別固有の SpecValidator を KindSchema に束縛し、全オブジェクト書き込み入口で一様に強制する
-status: proposed
+status: accepted
 date: 2026-12-07
 depends-on: ["0027", "0029", "0096"]
 ---

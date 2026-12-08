@@ -565,11 +565,11 @@ func TestCtrlCoreInitialVsRetryInputsSeparation(t *testing.T) {
 		sawU1Initial   bool
 	)
 	for _, w := range normalWrites {
-		if w.Object == u0Obj && w.Op == "apply" && w.Conflict == clustersim.ConflictRealCAS {
+		if w.Object == u0Obj && w.Op == "applyExact" && w.Conflict == clustersim.ConflictRealCAS {
 			conflictRecSeq = w.ReconcileSeq
 		}
 		if conflictRecSeq != 0 && w.ReconcileSeq == conflictRecSeq {
-			if w.Object == u0Obj && w.Op == "apply" && w.IsRetry && w.Err == nil {
+			if w.Object == u0Obj && w.Op == "applyExact" && w.IsRetry && w.Err == nil {
 				sawU0Retry = true
 				wlIn := w.Inputs.Objects[wlObj]
 				wlItem, _ := controller.DecodeWorkloadItem(wlIn.Doc)
@@ -583,7 +583,7 @@ func TestCtrlCoreInitialVsRetryInputsSeparation(t *testing.T) {
 					t.Fatal("expected RetryUsedFreshNonTarget = true in normal run")
 				}
 			}
-			if w.Object == u1Obj && w.Op == "apply" && !w.IsRetry {
+			if w.Object == u1Obj && w.Op == "applyExact" && !w.IsRetry {
 				sawU1Initial = true
 				wlIn := w.Inputs.Objects[wlObj]
 				wlItem, _ := controller.DecodeWorkloadItem(wlIn.Doc)
@@ -601,7 +601,7 @@ func TestCtrlCoreInitialVsRetryInputsSeparation(t *testing.T) {
 	staleWrites := runCase(clustersim.ControllerSimMutations{ReuseStaleNonTargetInputsOnRetry: true})
 	sawStaleRetry := false
 	for _, w := range staleWrites {
-		if w.Object == u0Obj && w.Op == "apply" && w.IsRetry && w.Err == nil {
+		if w.Object == u0Obj && w.Op == "applyExact" && w.IsRetry && w.Err == nil {
 			wlItem, _ := controller.DecodeWorkloadItem(w.Inputs.Objects[wlObj].Doc)
 			if wlItem.Spec.Template.Containers["main"].Image != "img:v2" {
 				t.Fatalf("expected stale non-target retry image img:v2, got %q", wlItem.Spec.Template.Containers["main"].Image)
@@ -828,9 +828,9 @@ func TestCtrlCoreDelaySchedulerAndSweepRule(t *testing.T) {
 		t.Fatalf("backoff run failed: %v", err)
 	}
 	for _, w := range boRes.Writes {
-		if w.Op == "apply" && w.Err != nil && conflictMs == 0 {
+		if w.Op == "applyExact" && w.Err != nil && conflictMs == 0 {
 			conflictMs = w.NowMs
-		} else if w.Op == "apply" && w.IsRetry && w.Err == nil {
+		} else if w.Op == "applyExact" && w.IsRetry && w.Err == nil {
 			retryWriteMs = w.NowMs
 			break
 		}
@@ -1083,6 +1083,118 @@ func TestCtrlCoreScriptBoundsADR0074(t *testing.T) {
 	viols := clustersim.CheckJitterFreeBounds(sabBounds, sabRes.ObservedBounds)
 	if len(viols) == 0 {
 		t.Fatalf("expected ExtraDeleteCreateOnRestart to violate bounds; observed=%+v bounds=%+v", sabRes.ObservedBounds, sabBounds)
+	}
+}
+
+func TestEffectiveJitterFreeBoundsMatrix(t *testing.T) {
+	unitObj := func(name string) keyspace.Object {
+		return keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: name}
+	}
+	wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "web"}
+
+	script := []clustersim.AdminWrite{
+		{AtMs: 1, Kind: clustersim.AdminApplyUnit, Name: "web-0"},
+		{AtMs: 5, Kind: clustersim.AdminCreateWorkload, Name: "web", Workload: work.WorkloadSpec{Replicas: 3}},
+		{AtMs: 45, Kind: clustersim.AdminUpdateWorkload, Name: "web", Workload: work.WorkloadSpec{Replicas: 2}},
+		{AtMs: 60, Kind: clustersim.AdminApplyUnit, Name: "stray-9"},
+	}
+	base := clustersim.ComputeScriptBounds(script)
+	// web-0 has MaxCreates=1, MaxDeletes=1 via early AdminApplyUnit, but never transitions desired->undesired.
+	if got := base[unitObj("web-0")]; got != (clustersim.ObjectOpBound{MaxCreates: 1, MaxDeletes: 1}) {
+		t.Fatalf("base[web-0] = %+v, want {1 1}", got)
+	}
+	if got := base[unitObj("web-1")]; got != (clustersim.ObjectOpBound{MaxCreates: 1, MaxDeletes: 0}) {
+		t.Fatalf("base[web-1] = %+v, want {1 0}", got)
+	}
+	if got := base[unitObj("web-2")]; got != (clustersim.ObjectOpBound{MaxCreates: 1, MaxDeletes: 1}) {
+		t.Fatalf("base[web-2] = %+v, want {1 1}", got)
+	}
+	if got := base[unitObj("stray-9")]; got != (clustersim.ObjectOpBound{MaxCreates: 0, MaxDeletes: 1}) {
+		t.Fatalf("base[stray-9] = %+v, want {0 1}", got)
+	}
+	base[wlObj] = clustersim.ObjectOpBound{MaxCreates: 1, MaxDeletes: 1}
+
+	twoWL := []clustersim.ControllerSpec{
+		{Name: "wl-a", Role: clustersim.RoleWorkload, Tenant: "alpha"},
+		{Name: "wl-b", Role: clustersim.RoleWorkload, Tenant: "alpha"},
+		{Name: clustersim.ControllerPlacement, Role: clustersim.RolePlacement, Tenant: "alpha"},
+	}
+	oneWL := []clustersim.ControllerSpec{
+		{Name: "wl-a", Role: clustersim.RoleWorkload, Tenant: "alpha"},
+		{Name: clustersim.ControllerPlacement, Role: clustersim.RolePlacement, Tenant: "alpha"},
+	}
+	splitTenantWL := []clustersim.ControllerSpec{
+		{Name: "wl-a", Role: clustersim.RoleWorkload, Tenant: "alpha"},
+		{Name: "wl-b", Role: clustersim.RoleWorkload, Tenant: "beta"},
+	}
+	unitKind := clustersim.KindKey{Tenant: "alpha", Group: work.GroupWork, Kind: work.KindUnit}
+	wlKind := clustersim.KindKey{Tenant: "alpha", Group: work.GroupWork, Kind: work.KindWorkload}
+	unobsUnitPlan := &clustersim.PerturbationPlan{
+		Family:     clustersim.PerturbationUnobserved,
+		Controller: "wl-b",
+		Kind:       unitKind,
+		Object:     unitObj("web-1"),
+	}
+
+	cases := []struct {
+		name      string
+		ctrls     []clustersim.ControllerSpec
+		plan      *clustersim.PerturbationPlan
+		wantSlack bool
+	}{
+		{"reference_nil_plan", twoWL, nil, false},
+		{"single_workload_replica", oneWL, &clustersim.PerturbationPlan{Family: clustersim.PerturbationUnobserved, Controller: "wl-a", Kind: unitKind}, false},
+		{"default_empty_controllers", nil, &clustersim.PerturbationPlan{Family: clustersim.PerturbationUnobserved, Controller: clustersim.ControllerWorkload, Kind: unitKind}, false},
+		{"split_tenants_one_per_tenant", splitTenantWL, &clustersim.PerturbationPlan{Family: clustersim.PerturbationUnobserved, Controller: "wl-a", Kind: unitKind}, false},
+		{"intermediate_family", twoWL, &clustersim.PerturbationPlan{Family: clustersim.PerturbationIntermediate, Controller: "wl-b", Kind: unitKind}, false},
+		{"non_unit_watch_kind", twoWL, &clustersim.PerturbationPlan{Family: clustersim.PerturbationUnobserved, Controller: "wl-b", Kind: wlKind}, false},
+		{"non_workload_controller", twoWL, &clustersim.PerturbationPlan{Family: clustersim.PerturbationUnobserved, Controller: clustersim.ControllerPlacement, Kind: unitKind}, false},
+		{"mismatched_plan_tenant", twoWL, &clustersim.PerturbationPlan{Family: clustersim.PerturbationUnobserved, Controller: "wl-b", Kind: clustersim.KindKey{Tenant: "beta", Group: work.GroupWork, Kind: work.KindUnit}}, false},
+		{"unknown_controller", twoWL, &clustersim.PerturbationPlan{Family: clustersim.PerturbationUnobserved, Controller: "wl-missing", Kind: unitKind}, false},
+		{"leaderless_unobserved_unit_watch", twoWL, unobsUnitPlan, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			eff := clustersim.EffectiveJitterFreeBounds(base, script, tc.ctrls, "alpha", tc.plan)
+			if base[unitObj("web-2")] != (clustersim.ObjectOpBound{MaxCreates: 1, MaxDeletes: 1}) {
+				t.Fatalf("caller base map was mutated: %+v", base[unitObj("web-2")])
+			}
+			// Always-desired, stray, non-unit, and early-AdminApplyUnit objects never get slack.
+			if got := eff[unitObj("web-0")]; got != (clustersim.ObjectOpBound{MaxCreates: 1, MaxDeletes: 1}) {
+				t.Fatalf("web-0 = %+v, want {1 1}", got)
+			}
+			if got := eff[unitObj("web-1")]; got != (clustersim.ObjectOpBound{MaxCreates: 1, MaxDeletes: 0}) {
+				t.Fatalf("web-1 = %+v, want {1 0}", got)
+			}
+			if got := eff[unitObj("stray-9")]; got != (clustersim.ObjectOpBound{MaxCreates: 0, MaxDeletes: 1}) {
+				t.Fatalf("stray-9 = %+v, want {0 1}", got)
+			}
+			if got := eff[wlObj]; got != (clustersim.ObjectOpBound{MaxCreates: 1, MaxDeletes: 1}) {
+				t.Fatalf("workload web = %+v, want {1 1}", got)
+			}
+			wantWeb2 := clustersim.ObjectOpBound{MaxCreates: 1, MaxDeletes: 1}
+			if tc.wantSlack {
+				wantWeb2 = clustersim.ObjectOpBound{MaxCreates: 2, MaxDeletes: 2}
+			}
+			if got := eff[unitObj("web-2")]; got != wantWeb2 {
+				t.Fatalf("web-2 = %+v, want %+v", got, wantWeb2)
+			}
+		})
+	}
+
+	eff := clustersim.EffectiveJitterFreeBounds(base, script, twoWL, "alpha", unobsUnitPlan)
+	if viols := clustersim.CheckJitterFreeBounds(eff, map[keyspace.Object]clustersim.ObjectOpCount{
+		unitObj("web-2"): {Creates: 2, Deletes: 2},
+	}); len(viols) != 0 {
+		t.Fatalf("expected +1/+1 to pass, got %v", viols)
+	}
+	for _, over := range []clustersim.ObjectOpCount{{Creates: 3, Deletes: 2}, {Creates: 2, Deletes: 3}} {
+		if viols := clustersim.CheckJitterFreeBounds(eff, map[keyspace.Object]clustersim.ObjectOpCount{
+			unitObj("web-2"): over,
+		}); len(viols) != 1 {
+			t.Fatalf("expected +2 (%+v) to fail, got %v", over, viols)
+		}
 	}
 }
 
@@ -1506,14 +1618,14 @@ func TestCtrlCoreReReadStateMachineAndPlacementPropagation(t *testing.T) {
 						if gerr != nil || !exists {
 							return gerr
 						}
-						_, perr := client.CheckThenPrune(rctx, tn, u0Obj, &doc, func(lkal.Record) (lkal.Record, bool, error) {
+						_, perr := client.CheckThenApplyExact(rctx, tn, u0Obj, &doc, func(lkal.Record) (lkal.Record, bool, error) {
 							rec, _ := work.EncodeUnitSpec(singleContainerUnitSpec(nil, "img:v1", nil))
 							return rec, true, nil
 						})
 						if perr != nil {
-							t.Errorf("unexpected prune err: %v", perr)
+							t.Errorf("unexpected applyExact err: %v", perr)
 						}
-						// After !exists abort on Prune retry, List(unit) must be a "first" read.
+						// After !exists abort on ApplyExact retry, List(unit) must be a "first" read.
 						_, _ = client.List(rctx, tn, work.GroupWork, work.KindUnit, resource.ListOptions{})
 						return nil
 					},

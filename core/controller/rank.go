@@ -2,6 +2,8 @@ package controller
 
 import (
 	"slices"
+	"strconv"
+	"strings"
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
@@ -57,8 +59,11 @@ func NodeCandidatesEqual(a, b []work.NodeCandidate) bool {
 	return slices.Equal(a, b)
 }
 
-// WorkloadSpecRank computes 2 * (badDesiredCount + retiredDesiredCount + surplusCount)
+// WorkloadSpecRank computes 2 * (absentDesiredCount + sum_u leafDiffCount(desiredSpec, u.Spec) + surplusCount)
 // projected onto CollectOwnedUnits(desired.Name, units). Negative Replicas is clamped to 0.
+// Callers must pass schema-default-completed (store-originated or schema.Complete'd) templates;
+// uncompleted Devices/DeviceTopology or future defaulted fields are compared verbatim as opaque
+// (path, val) leaf pairs without default normalization.
 func WorkloadSpecRank(desired DesiredWorkload, units []UnitItem) int {
 	owned := CollectOwnedUnits(desired.Name, units)
 	byName := make(map[string]UnitItem, len(owned))
@@ -73,22 +78,17 @@ func WorkloadSpecRank(desired DesiredWorkload, units []UnitItem) int {
 		nil,
 	)
 	desiredNames := make(map[string]struct{}, replicas)
-	badDesired := 0
-	retiredDesired := 0
+	absentDesired := 0
+	leafDiffs := 0
 	for i := range replicas {
 		name := UnitName(desired.Name, i)
 		desiredNames[name] = struct{}{}
 		u, ok := byName[name]
 		if !ok {
-			badDesired++
+			absentDesired++
 			continue
 		}
-		if !unitOwnedSpecMatches(desiredSpec, u.Spec) {
-			badDesired++
-			if hasRetiredUnitOwnedFields(desiredSpec, u.Spec) {
-				retiredDesired++
-			}
-		}
+		leafDiffs += leafDiffCount(desiredSpec, u.Spec)
 	}
 	surplus := 0
 	for _, u := range owned {
@@ -96,7 +96,238 @@ func WorkloadSpecRank(desired DesiredWorkload, units []UnitItem) int {
 			surplus++
 		}
 	}
-	return 2 * (badDesired + retiredDesired + surplus)
+	return 2 * (absentDesired + leafDiffs + surplus)
+}
+
+func leafDiffCount(desired, current work.UnitSpec) int {
+	diff := 0
+	if !slices.Equal(desired.Owner, current.Owner) {
+		diff++
+	}
+	if effRuntimeClass(desired.RuntimeClass) != effRuntimeClass(current.RuntimeClass) {
+		diff++
+	}
+	if effRestart(desired.Restart) != effRestart(current.Restart) {
+		diff++
+	}
+	if effInt64(desired.StopGraceMs, defaultStopGraceMs) != effInt64(current.StopGraceMs, defaultStopGraceMs) {
+		diff++
+	}
+	if effInt64(desired.BackoffBaseMs, defaultBackoffBaseMs) != effInt64(current.BackoffBaseMs, defaultBackoffBaseMs) {
+		diff++
+	}
+	if effInt64(desired.BackoffMaxMs, defaultBackoffMaxMs) != effInt64(current.BackoffMaxMs, defaultBackoffMaxMs) {
+		diff++
+	}
+	if effInt64(desired.BackoffResetMs, defaultBackoffResetMs) != effInt64(current.BackoffResetMs, defaultBackoffResetMs) {
+		diff++
+	}
+	diff += containerMapLeafDiff(desired.Containers, current.Containers)
+	diff += opaqueRecordLeafDiff(desired.Devices, current.Devices)
+	diff += opaqueRecordLeafDiff(desired.DeviceTopology, current.DeviceTopology)
+	diff += refMapLeafDiff(desired.Refs, current.Refs)
+	return diff
+}
+
+func desiredMountLeafCount(m work.Mount) int {
+	n := 3
+	if len(m.Options) > 0 {
+		n++
+	}
+	return n
+}
+
+func extraMountLeafCount(m work.Mount) int {
+	n := 2
+	if effMountType(m.Type) != defaultMountType {
+		n++
+	}
+	if len(m.Options) > 0 {
+		n++
+	}
+	return n
+}
+
+func mountMapLeafDiff(desired, current map[string]work.Mount) int {
+	diff := 0
+	for k, dm := range desired {
+		cm, ok := current[k]
+		if !ok {
+			diff += desiredMountLeafCount(dm)
+			continue
+		}
+		if dm.Source != cm.Source {
+			diff++
+		}
+		if dm.Destination != cm.Destination {
+			diff++
+		}
+		if effMountType(dm.Type) != effMountType(cm.Type) {
+			diff++
+		}
+		if !slices.Equal(dm.Options, cm.Options) {
+			diff++
+		}
+	}
+	for k, cm := range current {
+		if _, ok := desired[k]; !ok {
+			diff += extraMountLeafCount(cm)
+		}
+	}
+	return diff
+}
+
+func desiredContainerLeafCount(c work.ContainerSpec) int {
+	n := 2
+	if len(c.Command) > 0 {
+		n++
+	}
+	if len(c.Args) > 0 {
+		n++
+	}
+	n += len(c.Env)
+	for _, m := range c.Mounts {
+		n += desiredMountLeafCount(m)
+	}
+	if c.WorkingDir != "" {
+		n++
+	}
+	return n
+}
+
+func extraContainerLeafCount(c work.ContainerSpec) int {
+	n := 2
+	if len(c.Command) > 0 {
+		n++
+	}
+	if len(c.Args) > 0 {
+		n++
+	}
+	n += len(c.Env)
+	for _, m := range c.Mounts {
+		n += extraMountLeafCount(m)
+	}
+	if c.WorkingDir != "" {
+		n++
+	}
+	return n
+}
+
+func containerLeafDiff(desired, current work.ContainerSpec) int {
+	diff := 0
+	if desired.Order != current.Order {
+		diff++
+	}
+	if desired.Image != current.Image {
+		diff++
+	}
+	if !slices.Equal(desired.Command, current.Command) {
+		diff++
+	}
+	if !slices.Equal(desired.Args, current.Args) {
+		diff++
+	}
+	diff += stringMapLeafDiff(desired.Env, current.Env)
+	diff += mountMapLeafDiff(desired.Mounts, current.Mounts)
+	if desired.WorkingDir != current.WorkingDir {
+		diff++
+	}
+	return diff
+}
+
+func containerMapLeafDiff(desired, current map[string]work.ContainerSpec) int {
+	diff := 0
+	for name, dc := range desired {
+		cc, ok := current[name]
+		if !ok {
+			diff += desiredContainerLeafCount(dc)
+			continue
+		}
+		diff += containerLeafDiff(dc, cc)
+	}
+	for name, cc := range current {
+		if _, ok := desired[name]; !ok {
+			diff += extraContainerLeafCount(cc)
+		}
+	}
+	return diff
+}
+
+func stringMapLeafDiff(desired, current map[string]string) int {
+	diff := 0
+	for k, dv := range desired {
+		if cv, ok := current[k]; !ok || cv != dv {
+			diff++
+		}
+	}
+	for k := range current {
+		if _, ok := desired[k]; !ok {
+			diff++
+		}
+	}
+	return diff
+}
+
+func refMapLeafDiff(desired, current map[string]lkal.Ref) int {
+	diff := 0
+	for k, dv := range desired {
+		if cv, ok := current[k]; !ok || !slices.Equal(dv, cv) {
+			diff++
+		}
+	}
+	for k := range current {
+		if _, ok := desired[k]; !ok {
+			diff++
+		}
+	}
+	return diff
+}
+
+func opaqueLeafPathKey(path []string) string {
+	var b strings.Builder
+	for _, seg := range path {
+		b.WriteString(strconv.Itoa(len(seg)))
+		b.WriteByte(':')
+		b.WriteString(seg)
+	}
+	return b.String()
+}
+
+func flattenOpaqueLeaves(rec lkal.Record) map[string]lkal.Value {
+	if len(rec.Fields) == 0 {
+		return nil
+	}
+	out := make(map[string]lkal.Value)
+	var walk func(prefix []string, r lkal.Record)
+	walk = func(prefix []string, r lkal.Record) {
+		for _, f := range r.Fields {
+			next := append(prefix, f.Key)
+			if sub, ok := f.Value.(lkal.Record); ok {
+				walk(next, sub)
+				continue
+			}
+			out[opaqueLeafPathKey(next)] = f.Value
+		}
+	}
+	walk(nil, rec)
+	return out
+}
+
+func opaqueRecordLeafDiff(desired, current lkal.Record) int {
+	des := flattenOpaqueLeaves(desired)
+	cur := flattenOpaqueLeaves(current)
+	diff := 0
+	for k, dv := range des {
+		if cv, ok := cur[k]; !ok || !lkal.Equal(dv, cv) {
+			diff++
+		}
+	}
+	for k := range cur {
+		if _, ok := des[k]; !ok {
+			diff++
+		}
+	}
+	return diff
 }
 
 // WorkloadStatusBad returns 0 when wl.Status matches the baseline workload reconciler's
@@ -231,6 +462,25 @@ func PlacementSpecRank(nodes []work.NodeCandidate, units []UnitItem) int {
 		}
 	}
 	return 2 * bad
+}
+
+func unitPlacementEvictDevices(nodes []work.NodeCandidate, u UnitItem) bool {
+	if u.Spec.Placement == nil {
+		return false
+	}
+	return work.ShouldEvictPlacement(u.Spec.Placement.Node, nodes) && len(u.Spec.Placement.Devices) > 0
+}
+
+// PlacementSpecMeasure returns PlacementSpecRank(nodes, units) plus the count of units
+// placed on an evictable node with non-empty placement device allocations.
+func PlacementSpecMeasure(nodes []work.NodeCandidate, units []UnitItem) int {
+	extra := 0
+	for _, u := range units {
+		if unitPlacementEvictDevices(nodes, u) {
+			extra++
+		}
+	}
+	return PlacementSpecRank(nodes, units) + extra
 }
 
 // PlacementStatusRank returns count(unitPlacementStatusBad(nodes, u)) over all units passed in.

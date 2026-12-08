@@ -12,11 +12,13 @@ namespace Nayutar.Drt.Esr
 inductive ScopeWire where
   | workload (tenants : List String)
   | placement (tenants : List String)
+  | node (nodeName : String) (tenants : List String)
   | custom (scope : ControllerScope)
 
 def ScopeWire.resolve : ScopeWire → ControllerScope
   | .workload ts => workloadControllerScope ts
   | .placement ts => unitPlacementControllerScope ts
+  | .node nodeName ts => nodeUnitStatusScope nodeName ts
   | .custom s => s
 
 /-- Wire operation for the `esr` DRT suite covering Layer 1 controller primitives,
@@ -88,6 +90,7 @@ private def parseVerb : String → Except String Verb
   | "delete" => pure .delete
   | "updateStatus" => pure .updateStatus
   | "patchStatus" => pure .patchStatus
+  | "applyExact" => pure .applyExact
   | other => throw s!"unknown verb: {other}"
 
 private def parseEntrance : String → Except String Entrance
@@ -179,6 +182,7 @@ private def parseScopeWire (j : Json) : Except String ScopeWire := do
   match preset with
   | "workload" => pure (.workload tenants)
   | "placement" => pure (.placement tenants)
+  | "node" => pure (.node (← str j "name") tenants)
   | "custom" =>
     return .custom {
       name := ← str j "name"
@@ -208,6 +212,7 @@ private def parseRequest (j : Json) : Except String Request := do
     verb := ← parseVerb (← str j "verb")
     leafPaths := ← list j "leaf_paths" parsePath
     statusPaths := ← list j "status_paths" parsePath
+    testPaths := ← optList j "test_paths" parsePath
     refProof := ← optField j "ref_proof" parseRefProof
     identityHash := ← str j "identity_hash"
   }
@@ -408,6 +413,7 @@ private def actionKindName : ActionKind → String
   | .delete => "delete"
   | .updateStatus => "updateStatus"
   | .patchStatus => "patchStatus"
+  | .applyExact => "applyExact"
 
 private def dispositionName : RetryDisposition → String
   | .failClosed => "fail_closed"
@@ -674,7 +680,7 @@ private def reconcileErrorClass (msg : String) : String :=
   else "other"
 
 private def actionToJson (scope : ControllerScope) (act : Action) : Json :=
-  let hasSpec := act.kind == .apply || act.kind == .prune
+  let hasSpec := act.kind == .apply || act.kind == .prune || act.kind == .applyExact
   let req := act.toRequest
   let projFailed := hasSpec && !req.leafPaths.all isEntranceSpecPath
   let leafPaths := if projFailed then [] else req.leafPaths
@@ -792,6 +798,7 @@ private def evalOp : DrtOp → Json
       ("op", toJson "placement_rank"),
       ("ok", toJson true),
       ("placement_spec_rank", toJson (placementSpecRank nodes units)),
+      ("placement_spec_measure", toJson (placementSpecMeasure nodes units)),
       ("placement_status_rank", toJson (placementStatusRank nodes units)),
       ("placement_rank", toJson (placementRank nodes units))
     ]

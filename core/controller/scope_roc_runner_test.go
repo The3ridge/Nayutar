@@ -338,13 +338,30 @@ func TestRoCAllFiveEntrancesFailClosedBudgetCreateOnlyAndReadFailures(t *testing
 					},
 				}
 				cl, _ := controller.NewScopedClient(controller.ClientConfig{
-					Scope: controller.WorkloadControllerScope("acme"), Principal: pWorkload, Backend: fb, Clock: tc.clock, Rand: tc.rand,
+					Scope: controller.UnitPlacementControllerScope("acme"), Principal: pPlacement, Backend: fb, Clock: tc.clock, Rand: tc.rand,
 				})
 				out, err := cl.CheckThenPrune(ctx, "acme", uObj, nil, func(lkal.Record) (lkal.Record, bool, error) {
-					return uSpecV2, true, nil
+					return lkal.Record{}, true, nil
 				})
 				if err == nil || fb.pruneCalls != 1 || out.Attempts != 1 {
 					t.Fatalf("CheckThenPrune(%s): calls=%d attempts=%d err=%v, want 1/1/non-nil", fc.name, fb.pruneCalls, out.Attempts, err)
+				}
+			})
+			t.Run("ApplyExact/"+fc.name, func(t *testing.T) {
+				fb := &faultBackend{
+					Backend: tc.backend,
+					onApplyExact: func(int, context.Context, string, identity.Principal, lkal.Record, resource.ApplyOptions) (resource.ApplyResult, error) {
+						return resource.ApplyResult{}, fc.err
+					},
+				}
+				cl, _ := controller.NewScopedClient(controller.ClientConfig{
+					Scope: controller.WorkloadControllerScope("acme"), Principal: pWorkload, Backend: fb, Clock: tc.clock, Rand: tc.rand,
+				})
+				out, err := cl.CheckThenApplyExact(ctx, "acme", uObj, nil, func(lkal.Record) (lkal.Record, bool, error) {
+					return uSpecV2, true, nil
+				})
+				if err == nil || fb.applyExactCalls != 1 || out.Attempts != 1 {
+					t.Fatalf("CheckThenApplyExact(%s): calls=%d attempts=%d err=%v, want 1/1/non-nil", fc.name, fb.applyExactCalls, out.Attempts, err)
 				}
 			})
 			t.Run("UpdateStatus/"+fc.name, func(t *testing.T) {
@@ -407,22 +424,22 @@ func TestRoCAllFiveEntrancesFailClosedBudgetCreateOnlyAndReadFailures(t *testing
 			})
 		}
 
-		// Positive CheckThenPrune execution against real Objects retires removed env leaf.
+		// Positive CheckThenApplyExact execution against real Objects retires removed env leaf atomically.
 		wlClient, _ := controller.NewScopedClient(controller.ClientConfig{
 			Scope: controller.WorkloadControllerScope("acme"), Principal: pWorkload, Backend: tc.backend, Clock: tc.clock, Rand: tc.rand,
 		})
-		pruned, err := wlClient.CheckThenPrune(ctx, "acme", uObj, nil, func(lkal.Record) (lkal.Record, bool, error) {
+		pruned, err := wlClient.CheckThenApplyExact(ctx, "acme", uObj, nil, func(lkal.Record) (lkal.Record, bool, error) {
 			return uSpecV2, true, nil
 		})
 		if err != nil || !pruned.Applied || pruned.Attempts != 1 {
-			t.Fatalf("CheckThenPrune real objects = (%+v, %v), want Applied=true Attempts=1", pruned, err)
+			t.Fatalf("CheckThenApplyExact real objects = (%+v, %v), want Applied=true Attempts=1", pruned, err)
 		}
 		gotU, err := controller.DecodeUnitItem(pruned.Object)
 		if err != nil {
 			t.Fatalf("DecodeUnitItem: %v", err)
 		}
 		if _, stillHasB := gotU.Spec.Containers["main"].Env["B"]; stillHasB {
-			t.Fatalf("CheckThenPrune did not retire env B: %+v", gotU.Spec.Containers["main"].Env)
+			t.Fatalf("CheckThenApplyExact did not retire env B: %+v", gotU.Spec.Containers["main"].Env)
 		}
 	})
 
@@ -809,14 +826,14 @@ func TestRoCFullInputReevaluationOnRetry(t *testing.T) {
 			}
 		}
 
-		// When Apply(w-1) hits call 1, scale workload down to replicas=1 so w-1 now wants ActionDelete (changed kind!).
-		var w1ApplyCalls int
+		// When ApplyExact(w-1) hits call 1, scale workload down to replicas=1 so w-1 now wants ActionDelete (changed kind!).
+		var w1ApplyExactCalls int
 		fb := &faultBackend{Backend: tc.backend}
-		fb.onApply = func(call int, callCtx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+		fb.onApplyExact = func(call int, callCtx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 			obj, _ := envelope.Object(decl)
 			if obj == u1 {
-				w1ApplyCalls++
-				if w1ApplyCalls == 1 {
+				w1ApplyExactCalls++
+				if w1ApplyExactCalls == 1 {
 					scaledSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{
 						Replicas: 1, Template: singleContainerTemplate("v2"),
 					})
@@ -826,7 +843,7 @@ func TestRoCFullInputReevaluationOnRetry(t *testing.T) {
 					return resource.ApplyResult{}, &envelope.Error{Kind: envelope.ErrConflict, Path: resource.RevisionPath, Detail: "cas"}
 				}
 			}
-			return tc.backend.Apply(callCtx, tn, p, decl, opts)
+			return tc.backend.ApplyExact(callCtx, tn, p, decl, opts)
 		}
 
 		wlClient, _ := controller.NewScopedClient(controller.ClientConfig{
@@ -836,8 +853,8 @@ func TestRoCFullInputReevaluationOnRetry(t *testing.T) {
 		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "w"); err != nil {
 			t.Fatalf("ExecuteWorkloadReconcile: %v", err)
 		}
-		if w1ApplyCalls != 1 || fb.deleteCalls != 0 {
-			t.Fatalf("w1ApplyCalls=%d deleteCalls=%d, want 1 and 0 (changed kind finishes as no-op)", w1ApplyCalls, fb.deleteCalls)
+		if w1ApplyExactCalls != 1 || fb.deleteCalls != 0 {
+			t.Fatalf("w1ApplyExactCalls=%d deleteCalls=%d, want 1 and 0 (changed kind finishes as no-op)", w1ApplyExactCalls, fb.deleteCalls)
 		}
 		// w-1 must still exist with v1 (neither updated to v2 nor deleted during the Apply retry).
 		u1Doc, err := tc.objects.Get(ctx, u1)
@@ -3199,7 +3216,7 @@ func TestWorkloadPruneAndDeleteRoCRetryReevaluation(t *testing.T) {
 		}
 
 		fb := &faultBackend{Backend: tc.backend}
-		fb.onPrune = func(call int, cctx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+		fb.onApplyExact = func(call int, cctx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 			if call == 1 {
 				// Update workload to keep OLD1 (only OLD2 remains retired) and bump w-0 ModRev -> real CAS conflict.
 				nextWlSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{
@@ -3220,7 +3237,7 @@ func TestWorkloadPruneAndDeleteRoCRetryReevaluation(t *testing.T) {
 					return resource.ApplyResult{}, err
 				}
 			}
-			return tc.backend.Prune(cctx, tn, p, decl, opts)
+			return tc.backend.ApplyExact(cctx, tn, p, decl, opts)
 		}
 
 		wlClient, _ := controller.NewScopedClient(controller.ClientConfig{
@@ -3229,8 +3246,8 @@ func TestWorkloadPruneAndDeleteRoCRetryReevaluation(t *testing.T) {
 		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "w"); err != nil {
 			t.Fatalf("ExecuteWorkloadReconcile: %v", err)
 		}
-		if fb.pruneCalls != 2 {
-			t.Fatalf("pruneCalls = %d, want 2 (1 CAS conflict + 1 recomputed retry)", fb.pruneCalls)
+		if fb.applyExactCalls != 2 {
+			t.Fatalf("applyExactCalls = %d, want 2 (1 CAS conflict + 1 recomputed retry)", fb.applyExactCalls)
 		}
 		stored, err := tc.objects.Get(ctx, uObj)
 		if err != nil {
@@ -3275,7 +3292,7 @@ func TestWorkloadPruneAndDeleteRoCRetryReevaluation(t *testing.T) {
 		}
 
 		fb := &faultBackend{Backend: tc.backend}
-		fb.onPrune = func(call int, cctx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+		fb.onApplyExact = func(call int, cctx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
 			if call == 1 {
 				// Restore OLD on workload so no retired leaf remains, and bump w-0 ModRev -> real CAS conflict.
 				nextWlSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{
@@ -3296,7 +3313,7 @@ func TestWorkloadPruneAndDeleteRoCRetryReevaluation(t *testing.T) {
 					return resource.ApplyResult{}, err
 				}
 			}
-			return tc.backend.Prune(cctx, tn, p, decl, opts)
+			return tc.backend.ApplyExact(cctx, tn, p, decl, opts)
 		}
 
 		wlClient, _ := controller.NewScopedClient(controller.ClientConfig{
@@ -3305,8 +3322,8 @@ func TestWorkloadPruneAndDeleteRoCRetryReevaluation(t *testing.T) {
 		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "w"); err != nil {
 			t.Fatalf("ExecuteWorkloadReconcile: %v", err)
 		}
-		if fb.pruneCalls != 1 {
-			t.Fatalf("pruneCalls = %d, want 1 (abort on retry when retired leaf disappears)", fb.pruneCalls)
+		if fb.applyExactCalls != 1 {
+			t.Fatalf("applyExactCalls = %d, want 1 (abort on retry when retired leaf disappears)", fb.applyExactCalls)
 		}
 		stored, err := tc.objects.Get(ctx, uObj)
 		if err != nil {
@@ -3437,6 +3454,7 @@ func TestNodeHealthScopeSameSnapshotCordonAndFailClosed(t *testing.T) {
 		for _, verb := range []controller.Verb{
 			controller.VerbApply,
 			controller.VerbPrune,
+			controller.VerbApplyExact,
 			controller.VerbDelete,
 			controller.VerbUpdateStatus,
 			controller.VerbPatchStatus,

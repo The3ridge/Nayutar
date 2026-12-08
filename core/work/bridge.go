@@ -495,7 +495,7 @@ func ProjectLifecyclePhase(st lifecycle.State) Phase {
 		return PhasePending
 	case lifecycle.PhaseRunning:
 		return PhaseRunning
-	case lifecycle.PhaseRollingBack:
+	case lifecycle.PhaseRollingBack, lifecycle.PhaseTeardownFailed:
 		return PhaseFailed
 	case lifecycle.PhaseStopping, lifecycle.PhaseStopped:
 		if st.Failed {

@@ -28,10 +28,15 @@ func UnitName(workloadName string, index int) string {
 
 // ReconcileWorkload computes the deterministic declarative actions needed to converge
 // child work.nayutar/unit objects and work.nayutar/workload status toward snap.Workload.
-// It touches only parent-owned unit spec paths (spec/owner, spec/containers/**,
+// It touches only the 11 parent-owned unit spec rules (spec/owner, spec/containers/**,
 // spec/runtimeClass, spec/restart, spec/stopGraceMs, spec/backoffBaseMs,
-// spec/backoffMaxMs, spec/backoffResetMs, spec/refs/**), never emitting spec/placement
-// or unit status writes.
+// spec/backoffMaxMs, spec/backoffResetMs, spec/devices/**, spec/deviceTopology/**,
+// spec/refs/**), emitting ActionApply for absent units and ActionApplyExact for existing
+// divergent units, never emitting spec/placement or unit status writes.
+//
+// Callers must pass schema-default-completed (store-originated or schema.Complete'd)
+// workload and unit templates; uncompleted Devices/DeviceTopology or future defaulted
+// fields are not normalized as equivalent.
 func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 	wl := snap.Workload
 	if err := keyspace.ValidateTenant(snap.Tenant); err != nil {
@@ -93,12 +98,8 @@ func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 		matches := unitOwnedSpecMatches(desiredUnitSpec, existing.Spec)
 		if !matches {
 			specCopy := desiredUnitSpecRec
-			actKind := ActionApply
-			if hasRetiredUnitOwnedFields(desiredUnitSpec, existing.Spec) {
-				actKind = ActionPrune
-			}
 			actions = append(actions, Action{
-				Kind:        actKind,
+				Kind:        ActionApplyExact,
 				Tenant:      snap.Tenant,
 				Object:      uObj,
 				ExpectedRev: existing.Revision,
@@ -185,8 +186,11 @@ func unitOwnedSpecMatches(desired, current work.UnitSpec) bool {
 	return TemplateEquivalent(desired.UnitTemplate(), current.UnitTemplate())
 }
 
-// TemplateEquivalent reports whether a and b describe the same unit template
-// after applying the schema defaults of def "unit-template" and def "mount".
+// TemplateEquivalent reports whether a and b describe the same unit template.
+// Callers must pass schema-default-completed (store-originated or schema.Complete'd)
+// templates: Devices and DeviceTopology (and any future defaulted fields) are compared
+// verbatim with lkal.Equal and uncompleted values are not treated as equivalent.
+// The seven legacy template and mount eff* normalizations are frozen for Lean model parity.
 func TemplateEquivalent(a, b work.UnitTemplate) bool {
 	if !containerMapEquivalent(a.Containers, b.Containers) {
 		return false
@@ -242,119 +246,6 @@ func containerSpecEquivalent(a, b work.ContainerSpec) bool {
 		return false
 	}
 	return mountMapEqual(a.Mounts, b.Mounts)
-}
-
-func hasRetiredUnitOwnedFields(desired, current work.UnitSpec) bool {
-	for k := range current.Refs {
-		if _, ok := desired.Refs[k]; !ok {
-			return true
-		}
-	}
-	for name, cc := range current.Containers {
-		dc, ok := desired.Containers[name]
-		if !ok {
-			return true
-		}
-		if hasRetiredContainerFields(dc, cc) {
-			return true
-		}
-	}
-	if hasRetiredRecordLeaves(desired.Devices, current.Devices) {
-		return true
-	}
-	if hasRetiredRecordLeaves(desired.DeviceTopology, current.DeviceTopology) {
-		return true
-	}
-	return false
-}
-
-func hasRetiredRecordLeaves(desired, current lkal.Record) bool {
-	for _, cf := range current.Fields {
-		dv, found := findRecordField(desired, cf.Key)
-		if curSub, isRec := cf.Value.(lkal.Record); isRec {
-			if len(curSub.Fields) == 0 {
-				continue
-			}
-			if !found {
-				if recordHasAnyLeaf(curSub) {
-					return true
-				}
-				continue
-			}
-			desSub, desIsRec := dv.(lkal.Record)
-			if !desIsRec {
-				if recordHasAnyLeaf(curSub) {
-					return true
-				}
-				continue
-			}
-			if hasRetiredRecordLeaves(desSub, curSub) {
-				return true
-			}
-			continue
-		}
-		if !found {
-			return true
-		}
-		if _, desIsRec := dv.(lkal.Record); desIsRec {
-			return true
-		}
-	}
-	return false
-}
-
-func recordHasAnyLeaf(rec lkal.Record) bool {
-	for _, f := range rec.Fields {
-		if sub, isRec := f.Value.(lkal.Record); isRec {
-			if recordHasAnyLeaf(sub) {
-				return true
-			}
-			continue
-		}
-		return true
-	}
-	return false
-}
-
-func findRecordField(rec lkal.Record, key string) (lkal.Value, bool) {
-	var (
-		val   lkal.Value
-		found bool
-	)
-	for _, f := range rec.Fields {
-		if f.Key == key {
-			val = f.Value
-			found = true
-		}
-	}
-	return val, found
-}
-
-func hasRetiredContainerFields(desired, current work.ContainerSpec) bool {
-	for k := range current.Env {
-		if _, ok := desired.Env[k]; !ok {
-			return true
-		}
-	}
-	for k, cm := range current.Mounts {
-		dm, ok := desired.Mounts[k]
-		if !ok {
-			return true
-		}
-		if len(cm.Options) > 0 && len(dm.Options) == 0 {
-			return true
-		}
-	}
-	if len(current.Command) > 0 && len(desired.Command) == 0 {
-		return true
-	}
-	if len(current.Args) > 0 && len(desired.Args) == 0 {
-		return true
-	}
-	if current.WorkingDir != "" && desired.WorkingDir == "" {
-		return true
-	}
-	return false
 }
 
 func workloadStatusMatches(desired, current work.WorkloadStatus) bool {

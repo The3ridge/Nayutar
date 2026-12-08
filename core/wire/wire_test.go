@@ -1921,6 +1921,9 @@ func TestWireUnitPrincipalTenantIsolation(t *testing.T) {
 		_, err = env.client.Apply(ctx, "beta", betaObj, workloadDoc("svc", 3), resource.ApplyOptions{})
 		assertForbidden("Apply(beta)", err)
 
+		_, err = env.client.ApplyExact(ctx, "beta", betaObj, workloadDoc("svc", 3), resource.ApplyOptions{})
+		assertForbidden("ApplyExact(beta)", err)
+
 		_, err = env.client.Prune(ctx, "beta", betaObj, workloadDoc("svc", 2), resource.ApplyOptions{})
 		assertForbidden("Prune(beta)", err)
 
@@ -1992,7 +1995,10 @@ func TestWireUnitPrincipalTenantIsolation(t *testing.T) {
 		if _, err := env.client.Apply(ctx, "alpha", alphaObj, workloadDoc("mine", 5), resource.ApplyOptions{}); err != nil {
 			t.Fatalf("same-tenant Apply(alpha): %v", err)
 		}
-		if _, err := env.client.Prune(ctx, "alpha", alphaObj, workloadDoc("mine", 5), resource.ApplyOptions{}); err != nil {
+		if _, err := env.client.ApplyExact(ctx, "alpha", alphaObj, workloadDoc("mine", 6), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("same-tenant ApplyExact(alpha): %v", err)
+		}
+		if _, err := env.client.Prune(ctx, "alpha", alphaObj, workloadDoc("mine", 6), resource.ApplyOptions{}); err != nil {
 			t.Fatalf("same-tenant Prune(alpha): %v", err)
 		}
 		if err := env.client.Delete(ctx, "alpha", alphaObj, 0); err != nil {
@@ -2110,6 +2116,9 @@ func TestWireRejectsReservedNayutarPrincipals(t *testing.T) {
 
 			_, err = env.client.Apply(ctx, "alpha", obj, workloadDoc("svc", 3), resource.ApplyOptions{})
 			assertForbidden("Apply("+p.Type+")", err)
+
+			_, err = env.client.ApplyExact(ctx, "alpha", obj, workloadDoc("svc", 3), resource.ApplyOptions{})
+			assertForbidden("ApplyExact("+p.Type+")", err)
 
 			_, err = env.client.Prune(ctx, "alpha", obj, workloadDoc("svc", 2), resource.ApplyOptions{})
 			assertForbidden("Prune("+p.Type+")", err)

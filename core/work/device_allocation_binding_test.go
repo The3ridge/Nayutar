@@ -447,12 +447,11 @@ func TestToNodeUnitWithDevicesStoreRoundTrip(t *testing.T) {
 	pWorkload := identity.Principal{Type: "Controller", ID: "workload"}
 	pPlacement := identity.Principal{Type: "Controller", ID: "unit-placement"}
 	objs := resource.NewObjects(view, resource.Config{
-		Now:            func() time.Time { return time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC) },
-		Rand:           sim.RandReader(sim.NewDetRand(96)),
-		Tenant:         "acme",
-		Schemas:        work.Schemas(),
-		SpecValidators: work.SpecValidators(),
-		Authorizer:     allowAllAuthorizer{},
+		Now:        func() time.Time { return time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC) },
+		Rand:       sim.RandReader(sim.NewDetRand(96)),
+		Tenant:     "acme",
+		Schemas:    work.Schemas(),
+		Authorizer: allowAllAuthorizer{},
 		ScopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 			switch p {
 			case pWorkload:

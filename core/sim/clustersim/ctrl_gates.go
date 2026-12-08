@@ -416,7 +416,7 @@ func (m *RankMonitor) ObserveWrite(hist *StoreHistory, obs WriteObservation) {
 		case RolePlacement:
 			nodesB := nodeCandidatesFromRecords(obs.BeforeStore.Nodes, obs.BeforeStore.NodeHealth)
 			nodesA := nodeCandidatesFromRecords(obs.AfterStore.Nodes, obs.AfterStore.NodeHealth)
-			if controller.PlacementSpecRank(nodesB, beforeUnits) != controller.PlacementSpecRank(nodesA, afterUnits) {
+			if controller.PlacementSpecMeasure(nodesB, beforeUnits) != controller.PlacementSpecMeasure(nodesA, afterUnits) {
 				st.StatusChangedSpecRank++
 			}
 			if controller.PlacementRank(nodesA, afterUnits) > controller.PlacementRank(nodesB, beforeUnits) {
@@ -502,13 +502,13 @@ func (m *RankMonitor) ObserveWrite(hist *StoreHistory, obs WriteObservation) {
 			return
 		}
 		st.SpecWritesChecked++
-		// Evaluate PlacementSpecRank on ALL tenant units including unowned probes (user decision A5).
-		rankBefore := controller.PlacementSpecRank(liveNodes, beforeUnits)
-		rankAfter := controller.PlacementSpecRank(liveNodes, afterUnits)
+		// Evaluate PlacementSpecMeasure on ALL tenant units including unowned probes.
+		rankBefore := controller.PlacementSpecMeasure(liveNodes, beforeUnits)
+		rankAfter := controller.PlacementSpecMeasure(liveNodes, afterUnits)
 		if rankAfter > rankBefore {
-			m.appendViolation(obs, rankBefore, rankAfter, "rank_increased", "all-units placement specRank increased")
+			m.appendViolation(obs, rankBefore, rankAfter, "rank_increased", "all-units placement specMeasure increased")
 		} else if obs.RevAfter > obs.RevBefore && rankAfter >= rankBefore {
-			m.appendViolation(obs, rankBefore, rankAfter, "non_strict_decrease", "all-units placement specRank did not strictly decrease on store-changing spec write")
+			m.appendViolation(obs, rankBefore, rankAfter, "non_strict_decrease", "all-units placement specMeasure did not strictly decrease on store-changing spec write")
 		}
 	}
 }
@@ -1397,7 +1397,12 @@ func RunEvaluatedControllerSim(cfg ControllerSimConfig, opts EvalOptions) (*Eval
 		if bounds == nil {
 			bounds = ComputeScriptBounds(cfg.AdminWrites)
 		}
-		viols := CheckJitterFreeBounds(bounds, simRes.ObservedBounds)
+		var activePlan *PerturbationPlan
+		if simRes.Perturbation.Triggered {
+			activePlan = cfg.Plan
+		}
+		effective := EffectiveJitterFreeBounds(bounds, cfg.AdminWrites, cfg.Controllers, cfg.Tenant, activePlan)
+		viols := CheckJitterFreeBounds(effective, simRes.ObservedBounds)
 		ev.BoundViolations = viols
 		for _, bv := range viols {
 			errs = append(errs, bv)

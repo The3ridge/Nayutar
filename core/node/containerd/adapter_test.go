@@ -8,12 +8,18 @@ import (
 	"reflect"
 	"slices"
 	"strings"
+	"sync"
+	"syscall"
 	"testing"
+	"testing/synctest"
 
 	"github.com/Kaikei-e/Nayutar/core/node"
+	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
 	"github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
+	"github.com/containerd/containerd/v2/pkg/cio"
 	"github.com/containerd/containerd/v2/pkg/oci"
+	"github.com/containerd/errdefs"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"tags.cncf.io/container-device-interface/pkg/cdi"
 )
@@ -28,7 +34,10 @@ func TestConfigDefaults(t *testing.T) {
 		cfg.Snapshotter != DefaultSnapshotter ||
 		!reflect.DeepEqual(cfg.Runtimes, wantRuntimes) ||
 		cfg.CleanupTimeout <= 0 ||
-		cfg.IOCreator == nil {
+		cfg.IOCreator == nil ||
+		cfg.DeleteTaskMaxRetries != lifecycle.DefaultDeleteTaskMaxRetries ||
+		cfg.DeleteTaskBackoffBaseMs != lifecycle.DefaultDeleteTaskBackoffBaseMs ||
+		cfg.DeleteTaskBackoffMaxMs != lifecycle.DefaultDeleteTaskBackoffMaxMs {
 		t.Fatalf("unexpected defaults: %+v", cfg)
 	}
 }
@@ -42,6 +51,12 @@ func TestConfigValidationRejectsInvalidRuntimesAndCDIDirs(t *testing.T) {
 		{"empty_runtime_value", Config{Runtimes: map[string]string{"runc": ""}}},
 		{"empty_runtime_key", Config{Runtimes: map[string]string{"": node.DefaultRuntimeShim}}},
 		{"empty_cdi_spec_dir", Config{CDISpecDirs: []string{""}}},
+		{"negative_delete_task_retries", Config{DeleteTaskMaxRetries: -1}},
+		{"negative_delete_task_base", Config{DeleteTaskBackoffBaseMs: -1}},
+		{"negative_delete_task_max", Config{DeleteTaskBackoffMaxMs: -1}},
+		{"delete_task_max_lt_base", Config{DeleteTaskBackoffBaseMs: 500, DeleteTaskBackoffMaxMs: 200}},
+		{"delete_task_base_gt_default_max", Config{DeleteTaskBackoffBaseMs: 2000}},
+		{"delete_task_max_lt_default_base", Config{DeleteTaskBackoffMaxMs: 50}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -447,5 +462,512 @@ func TestCreateContainerPrechecksCDIDevicesBeforeSnapshot(t *testing.T) {
 		if !errors.Is(err, node.ErrCDIDeviceUnresolved) {
 			t.Fatalf("err = %v, want ErrCDIDeviceUnresolved", err)
 		}
+	})
+}
+
+type fakeTask struct {
+	client.Task
+	id string
+
+	mu          sync.Mutex
+	waitFn      func(context.Context) (<-chan client.ExitStatus, error)
+	startFn     func(context.Context) error
+	deleteFn    func(context.Context, ...client.ProcessDeleteOpts) (*client.ExitStatus, error)
+	killFn      func(context.Context, syscall.Signal, ...client.KillOpts) error
+	deleteCalls int
+	deleteOpts  int
+}
+
+func (f *fakeTask) ID() string { return f.id }
+
+func (f *fakeTask) Wait(ctx context.Context) (<-chan client.ExitStatus, error) {
+	if f.waitFn != nil {
+		return f.waitFn(ctx)
+	}
+	return make(chan client.ExitStatus, 1), nil
+}
+
+func (f *fakeTask) Start(ctx context.Context) error {
+	if f.startFn != nil {
+		return f.startFn(ctx)
+	}
+	return nil
+}
+
+func (f *fakeTask) Delete(ctx context.Context, opts ...client.ProcessDeleteOpts) (*client.ExitStatus, error) {
+	f.mu.Lock()
+	f.deleteCalls++
+	f.deleteOpts = len(opts)
+	fn := f.deleteFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, opts...)
+	}
+	return nil, nil
+}
+
+func (f *fakeTask) Kill(ctx context.Context, sig syscall.Signal, opts ...client.KillOpts) error {
+	if f.killFn != nil {
+		return f.killFn(ctx, sig, opts...)
+	}
+	return nil
+}
+
+type fakeContainer struct {
+	client.Container
+	id string
+
+	mu          sync.Mutex
+	labels      map[string]string
+	labelsErr   error
+	task        client.Task
+	taskErr     error
+	newTaskFn   func(context.Context, cio.Creator, ...client.NewTaskOpts) (client.Task, error)
+	deleteFn    func(context.Context, ...client.DeleteOpts) error
+	taskCalls   int
+	deleteCalls int
+	deleteOpts  int
+}
+
+func (f *fakeContainer) ID() string { return f.id }
+
+func (f *fakeContainer) Labels(_ context.Context) (map[string]string, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.labelsErr != nil {
+		return nil, f.labelsErr
+	}
+	return f.labels, nil
+}
+
+func (f *fakeContainer) Task(_ context.Context, _ cio.Attach) (client.Task, error) {
+	f.mu.Lock()
+	f.taskCalls++
+	tk, err := f.task, f.taskErr
+	f.mu.Unlock()
+	return tk, err
+}
+
+func (f *fakeContainer) NewTask(ctx context.Context, ioCreate cio.Creator, opts ...client.NewTaskOpts) (client.Task, error) {
+	if f.newTaskFn != nil {
+		return f.newTaskFn(ctx, ioCreate, opts...)
+	}
+	return f.task, nil
+}
+
+func (f *fakeContainer) Delete(ctx context.Context, opts ...client.DeleteOpts) error {
+	f.mu.Lock()
+	f.deleteCalls++
+	f.deleteOpts = len(opts)
+	fn := f.deleteFn
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(ctx, opts...)
+	}
+	return nil
+}
+
+func TestContainerLabelsSetAcrossAllRuntimes(t *testing.T) {
+	got := ContainerLabels(node.ContainerSpec{ID: "c1", UnitID: "u-kata", RuntimeClass: "kata"})
+	want := map[string]string{
+		LabelManagedBy: ManagedByValue,
+		LabelUnitID:    "u-kata",
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("ContainerLabels = %v, want %v", got, want)
+	}
+	gotEmpty := ContainerLabels(node.ContainerSpec{ID: "c2"})
+	wantEmpty := map[string]string{
+		LabelManagedBy: ManagedByValue,
+	}
+	if !reflect.DeepEqual(gotEmpty, wantEmpty) {
+		t.Fatalf("ContainerLabels(empty unit) = %v, want %v", gotEmpty, wantEmpty)
+	}
+}
+
+func TestDeleteTaskTrackingRetentionAndNotFoundIdempotency(t *testing.T) {
+	t.Run("retains_cached_task_on_error_and_clears_on_success", func(t *testing.T) {
+		a, err := NewWithClient((*client.Client)(nil), Config{Clock: node.RealClock()})
+		if err != nil {
+			t.Fatalf("NewWithClient: %v", err)
+		}
+		transientErr := errors.New("shim busy")
+		failNext := true
+		tk := &fakeTask{
+			id: "cid-1",
+			deleteFn: func(_ context.Context, _ ...client.ProcessDeleteOpts) (*client.ExitStatus, error) {
+				if failNext {
+					failNext = false
+					return nil, transientErr
+				}
+				return nil, nil
+			},
+		}
+		loadCalls := 0
+		a.loadContainerFn = func(_ context.Context, _ string) (client.Container, error) {
+			loadCalls++
+			return nil, errors.New("unexpected LoadContainer fallback")
+		}
+		a.tasks["cid-1"] = tk
+
+		err = a.DeleteTask(context.Background(), "cid-1")
+		if !errors.Is(err, transientErr) {
+			t.Fatalf("first DeleteTask err = %v, want transientErr", err)
+		}
+		if _, ok := a.tasks["cid-1"]; !ok {
+			t.Fatal("a.tasks[cid-1] was dropped despite non-NotFound DeleteTask failure")
+		}
+		if err := a.DeleteTask(context.Background(), "cid-1"); err != nil {
+			t.Fatalf("second DeleteTask err = %v, want nil", err)
+		}
+		if _, ok := a.tasks["cid-1"]; ok {
+			t.Fatal("a.tasks[cid-1] was not removed after successful DeleteTask")
+		}
+		if loadCalls != 0 || tk.deleteCalls != 2 || tk.deleteOpts != 1 {
+			t.Fatalf("loadCalls=%d deleteCalls=%d deleteOpts=%d, want 0/2/1", loadCalls, tk.deleteCalls, tk.deleteOpts)
+		}
+	})
+
+	t.Run("caches_fallback_task_on_error_and_clears_on_not_found", func(t *testing.T) {
+		a, err := NewWithClient((*client.Client)(nil), Config{Clock: node.RealClock()})
+		if err != nil {
+			t.Fatalf("NewWithClient: %v", err)
+		}
+		transientErr := errors.New("failed precondition")
+		call := 0
+		tk := &fakeTask{
+			id: "cid-fb",
+			deleteFn: func(_ context.Context, _ ...client.ProcessDeleteOpts) (*client.ExitStatus, error) {
+				call++
+				if call == 1 {
+					return nil, transientErr
+				}
+				return nil, errdefs.ErrNotFound
+			},
+		}
+		ctr := &fakeContainer{id: "cid-fb", task: tk}
+		loadCalls := 0
+		a.loadContainerFn = func(_ context.Context, id string) (client.Container, error) {
+			loadCalls++
+			if id != "cid-fb" {
+				return nil, errdefs.ErrNotFound
+			}
+			return ctr, nil
+		}
+
+		if err := a.DeleteTask(context.Background(), "cid-fb"); !errors.Is(err, transientErr) {
+			t.Fatalf("first DeleteTask err = %v, want transientErr", err)
+		}
+		if a.tasks["cid-fb"] != tk {
+			t.Fatal("fallback-loaded task was not retained in a.tasks after error")
+		}
+		if err := a.DeleteTask(context.Background(), "cid-fb"); err != nil {
+			t.Fatalf("second DeleteTask (NotFound) err = %v, want nil", err)
+		}
+		if _, ok := a.tasks["cid-fb"]; ok {
+			t.Fatal("a.tasks[cid-fb] was not cleared on task.Delete NotFound")
+		}
+		if loadCalls != 1 || ctr.taskCalls != 1 || tk.deleteCalls != 2 {
+			t.Fatalf("loadCalls=%d taskCalls=%d deleteCalls=%d, want 1/1/2", loadCalls, ctr.taskCalls, tk.deleteCalls)
+		}
+	})
+
+	t.Run("not_found_from_load_container_and_ctr_task_is_idempotent", func(t *testing.T) {
+		a, err := NewWithClient((*client.Client)(nil), Config{Clock: node.RealClock()})
+		if err != nil {
+			t.Fatalf("NewWithClient: %v", err)
+		}
+		a.loadContainerFn = func(_ context.Context, id string) (client.Container, error) {
+			if id == "missing-ctr" {
+				return nil, errdefs.ErrNotFound
+			}
+			return &fakeContainer{id: id, taskErr: errdefs.ErrNotFound}, nil
+		}
+		if err := a.DeleteTask(context.Background(), "missing-ctr"); err != nil {
+			t.Fatalf("DeleteTask(missing-ctr) = %v, want nil", err)
+		}
+		if err := a.DeleteTask(context.Background(), "missing-task"); err != nil {
+			t.Fatalf("DeleteTask(missing-task) = %v, want nil", err)
+		}
+		if len(a.tasks) != 0 {
+			t.Fatalf("expected empty tasks map, got %v", a.tasks)
+		}
+	})
+}
+
+func TestStartTaskCleanupLeakPropagation(t *testing.T) {
+	waitErr := errors.New("wait subscribe failed")
+	startErr := errors.New("start exec failed")
+	delErr := errors.New("delete leaked task failed")
+
+	cases := []struct {
+		name       string
+		failStage  string
+		cleanupErr error
+		wantLeak   bool
+	}{
+		{"wait_fail_cleanup_ok", "wait", nil, false},
+		{"wait_fail_cleanup_not_found", "wait", errdefs.ErrNotFound, false},
+		{"wait_fail_cleanup_error_leaks", "wait", delErr, true},
+		{"start_fail_cleanup_ok", "start", nil, false},
+		{"start_fail_cleanup_not_found", "start", errdefs.ErrNotFound, false},
+		{"start_fail_cleanup_error_leaks", "start", delErr, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a, err := NewWithClient((*client.Client)(nil), Config{Clock: node.RealClock()})
+			if err != nil {
+				t.Fatalf("NewWithClient: %v", err)
+			}
+			delCalls := 0
+			tk := &fakeTask{
+				id: "cid-start",
+				waitFn: func(_ context.Context) (<-chan client.ExitStatus, error) {
+					if tc.failStage == "wait" {
+						return nil, waitErr
+					}
+					return make(chan client.ExitStatus, 1), nil
+				},
+				startFn: func(_ context.Context) error {
+					if tc.failStage == "start" {
+						return startErr
+					}
+					return nil
+				},
+				deleteFn: func(_ context.Context, _ ...client.ProcessDeleteOpts) (*client.ExitStatus, error) {
+					delCalls++
+					if delCalls == 1 {
+						return nil, tc.cleanupErr
+					}
+					return nil, nil
+				},
+			}
+			ctr := &fakeContainer{id: "cid-start", task: tk}
+			a.loadContainerFn = func(_ context.Context, _ string) (client.Container, error) {
+				return ctr, nil
+			}
+
+			_, err = a.StartTask(context.Background(), "cid-start")
+			if err == nil {
+				t.Fatal("StartTask succeeded, want error")
+			}
+			wantStageErr := waitErr
+			if tc.failStage == "start" {
+				wantStageErr = startErr
+			}
+			if !errors.Is(err, wantStageErr) {
+				t.Fatalf("err = %v, want wrapped %v", err, wantStageErr)
+			}
+			if gotLeak := errors.Is(err, node.ErrTaskNotDeleted); gotLeak != tc.wantLeak {
+				t.Fatalf("errors.Is(ErrTaskNotDeleted) = %v, want %v (err=%v)", gotLeak, tc.wantLeak, err)
+			}
+			_, tracked := a.tasks["cid-start"]
+			if tracked != tc.wantLeak {
+				t.Fatalf("tracked = %v, want %v", tracked, tc.wantLeak)
+			}
+			if tc.wantLeak {
+				if !errors.Is(err, delErr) {
+					t.Fatalf("err = %v, want wrapped cleanup error %v", err, delErr)
+				}
+				if err := a.DeleteTask(context.Background(), "cid-start"); err != nil {
+					t.Fatalf("subsequent DeleteTask err = %v, want nil", err)
+				}
+				if _, stillTracked := a.tasks["cid-start"]; stillTracked {
+					t.Fatal("task still tracked after subsequent DeleteTask succeeded")
+				}
+			}
+		})
+	}
+}
+
+func TestReconcileUnitScopedRetryAndFailClosed(t *testing.T) {
+	t.Run("matches_known_id_and_unit_label_retries_with_clock_and_preserves_other_unit", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			clk := node.RealClock()
+			start := clk.Now()
+			a, err := NewWithClient((*client.Client)(nil), Config{Clock: clk})
+			if err != nil {
+				t.Fatalf("NewWithClient: %v", err)
+			}
+
+			var ops []string
+			var knownDelTimes []int64
+			knownFails := 2
+			knownTask := &fakeTask{
+				id: "u1-legacy-id",
+				deleteFn: func(_ context.Context, _ ...client.ProcessDeleteOpts) (*client.ExitStatus, error) {
+					knownDelTimes = append(knownDelTimes, clk.Now().Sub(start).Milliseconds())
+					if knownFails > 0 {
+						knownFails--
+						ops = append(ops, "del-task:u1-legacy-id:fail")
+						return nil, errors.New("busy")
+					}
+					ops = append(ops, "del-task:u1-legacy-id:ok")
+					return nil, nil
+				},
+			}
+			knownCtr := &fakeContainer{
+				id:   "u1-legacy-id",
+				task: knownTask,
+				deleteFn: func(_ context.Context, _ ...client.DeleteOpts) error {
+					ops = append(ops, "del-ctr:u1-legacy-id")
+					return nil
+				},
+			}
+
+			labeledTask := &fakeTask{
+				id: "u1-renamed-id",
+				deleteFn: func(_ context.Context, _ ...client.ProcessDeleteOpts) (*client.ExitStatus, error) {
+					ops = append(ops, "del-task:u1-renamed-id:notfound")
+					return nil, errdefs.ErrNotFound
+				},
+			}
+			labeledCtr := &fakeContainer{
+				id:     "u1-renamed-id",
+				labels: map[string]string{LabelManagedBy: ManagedByValue, LabelUnitID: "unit-1"},
+				task:   labeledTask,
+				deleteFn: func(_ context.Context, _ ...client.DeleteOpts) error {
+					ops = append(ops, "del-ctr:u1-renamed-id:notfound")
+					return errdefs.ErrNotFound
+				},
+			}
+
+			otherTask := &fakeTask{
+				id: "u2-live-id",
+				deleteFn: func(_ context.Context, _ ...client.ProcessDeleteOpts) (*client.ExitStatus, error) {
+					t.Error("ReconcileUnit touched another unit's task")
+					return nil, nil
+				},
+			}
+			otherCtr := &fakeContainer{
+				id:     "u2-live-id",
+				labels: map[string]string{LabelManagedBy: ManagedByValue, LabelUnitID: "unit-2"},
+				task:   otherTask,
+				deleteFn: func(_ context.Context, _ ...client.DeleteOpts) error {
+					t.Error("ReconcileUnit deleted another unit's container")
+					return nil
+				},
+			}
+
+			ctrs := map[string]*fakeContainer{
+				"u1-legacy-id":  knownCtr,
+				"u1-renamed-id": labeledCtr,
+				"u2-live-id":    otherCtr,
+			}
+			a.listTaskIDsFn = func(_ context.Context) ([]string, error) {
+				return []string{"u2-live-id", "u1-renamed-id", "vanished-id", "u1-legacy-id", "u1-legacy-id"}, nil
+			}
+			a.loadContainerFn = func(_ context.Context, id string) (client.Container, error) {
+				c, ok := ctrs[id]
+				if !ok {
+					return nil, errdefs.ErrNotFound
+				}
+				return c, nil
+			}
+
+			if err := a.ReconcileUnit(context.Background(), "unit-1", []string{"u1-legacy-id"}); err != nil {
+				t.Fatalf("ReconcileUnit: %v", err)
+			}
+			wantOps := []string{
+				"del-task:u1-legacy-id:fail",
+				"del-task:u1-legacy-id:fail",
+				"del-task:u1-legacy-id:ok",
+				"del-ctr:u1-legacy-id",
+				"del-task:u1-renamed-id:notfound",
+				"del-ctr:u1-renamed-id:notfound",
+			}
+			if !reflect.DeepEqual(ops, wantOps) {
+				t.Fatalf("ops = %v, want %v", ops, wantOps)
+			}
+			wantTimes := []int64{0, 100, 300}
+			if !reflect.DeepEqual(knownDelTimes, wantTimes) {
+				t.Fatalf("retry timestamps = %v, want %v", knownDelTimes, wantTimes)
+			}
+			if otherTask.deleteCalls != 0 || otherCtr.deleteCalls != 0 {
+				t.Fatalf("other unit touched: taskDel=%d ctrDel=%d", otherTask.deleteCalls, otherCtr.deleteCalls)
+			}
+			if len(a.tasks) != 0 {
+				t.Fatalf("expected empty tracked tasks map after reconcile, got %v", a.tasks)
+			}
+		})
+	})
+
+	t.Run("fail_closed_on_empty_unit_list_error_inspect_error_and_delete_exhaustion", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			a, err := NewWithClient((*client.Client)(nil), Config{Clock: node.RealClock()})
+			if err != nil {
+				t.Fatalf("NewWithClient: %v", err)
+			}
+			if err := a.ReconcileUnit(context.Background(), "", nil); err == nil {
+				t.Fatal("expected error for empty unitID")
+			}
+
+			listErr := errors.New("daemon unavailable")
+			a.listTaskIDsFn = func(_ context.Context) ([]string, error) {
+				return nil, listErr
+			}
+			if err := a.ReconcileUnit(context.Background(), "u1", nil); !errors.Is(err, listErr) {
+				t.Fatalf("list err = %v, want %v", err, listErr)
+			}
+
+			labelErr := errors.New("metadata io error")
+			a.listTaskIDsFn = func(_ context.Context) ([]string, error) {
+				return []string{"unknown-id"}, nil
+			}
+			a.loadContainerFn = func(_ context.Context, id string) (client.Container, error) {
+				return &fakeContainer{id: id, labelsErr: labelErr}, nil
+			}
+			if err := a.ReconcileUnit(context.Background(), "u1", nil); !errors.Is(err, labelErr) {
+				t.Fatalf("label err = %v, want %v", err, labelErr)
+			}
+
+			stuckErr := errors.New("shim wedged")
+			stuckTask := &fakeTask{
+				id: "u1-stuck",
+				deleteFn: func(_ context.Context, _ ...client.ProcessDeleteOpts) (*client.ExitStatus, error) {
+					return nil, stuckErr
+				},
+			}
+			stuckCtr := &fakeContainer{id: "u1-stuck", task: stuckTask}
+			a.listTaskIDsFn = func(_ context.Context) ([]string, error) {
+				return []string{"u1-stuck"}, nil
+			}
+			a.loadContainerFn = func(_ context.Context, _ string) (client.Container, error) {
+				return stuckCtr, nil
+			}
+			err = a.ReconcileUnit(context.Background(), "u1", []string{"u1-stuck"})
+			if !errors.Is(err, stuckErr) {
+				t.Fatalf("stuck err = %v, want %v", err, stuckErr)
+			}
+			if stuckTask.deleteCalls != lifecycle.DefaultDeleteTaskMaxRetries+1 {
+				t.Fatalf("deleteCalls = %d, want %d", stuckTask.deleteCalls, lifecycle.DefaultDeleteTaskMaxRetries+1)
+			}
+			if stuckCtr.deleteCalls != 0 {
+				t.Fatalf("DeleteContainer called %d times despite DeleteTask exhaustion", stuckCtr.deleteCalls)
+			}
+			if _, ok := a.tasks["u1-stuck"]; !ok {
+				t.Fatal("stuck task handle was dropped from a.tasks on exhaustion")
+			}
+
+			ctrDelErr := errors.New("snapshot busy")
+			okTask := &fakeTask{id: "u1-ctr-err"}
+			errCtr := &fakeContainer{
+				id:   "u1-ctr-err",
+				task: okTask,
+				deleteFn: func(_ context.Context, _ ...client.DeleteOpts) error {
+					return ctrDelErr
+				},
+			}
+			a.listTaskIDsFn = func(_ context.Context) ([]string, error) {
+				return []string{"u1-ctr-err"}, nil
+			}
+			a.loadContainerFn = func(_ context.Context, _ string) (client.Container, error) {
+				return errCtr, nil
+			}
+			if err := a.ReconcileUnit(context.Background(), "u1", []string{"u1-ctr-err"}); !errors.Is(err, ctrDelErr) {
+				t.Fatalf("container delete err = %v, want %v", err, ctrDelErr)
+			}
+		})
 	})
 }

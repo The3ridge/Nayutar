@@ -18,7 +18,7 @@ func TestCheckEditedPath(t *testing.T) {
 
 	// Add post-edit fixture files matching test_post_edit_checks and differential_test.go.
 	f.fs.addFile(r+"/config/solo.lkal", "x = 1\n")
-	f.fs.addFile(r+"/config/orphan.schema.lkal", "lkal-schema = \"0.2\"\n")
+	f.fs.addFile(r+"/config/orphan.schema.lkal", "lkal-schema = \"0.3\"\n")
 	f.fs.addFile(r+"/config/DEV.LKAL", "x = 1\n")
 	f.fs.addFile(r+"/config/.lkal", "x = 1\n")
 	f.fs.addFile(r+"/docs/ADR/0099-settled.md", "REWRITTEN_SETTLED_BODY\n")

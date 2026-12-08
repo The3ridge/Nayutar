@@ -1,6 +1,6 @@
 ---
 title: ノードエージェント lk-node が非重複スコープと配置フェンス付き PatchStatus で unit の status/containers ほかノード実行状態を書き込む方式を定める
-status: proposed
+status: accepted
 date: 2026-12-07
 depends-on: ["0031", "0037", "0051", "0089"]
 ---

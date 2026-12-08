@@ -10,7 +10,6 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/controller"
 	"github.com/Kaikei-e/Nayutar/core/liveness/detector"
 	"github.com/Kaikei-e/Nayutar/core/resource"
-	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 	"github.com/Kaikei-e/Nayutar/core/work"
@@ -76,7 +75,7 @@ func TestWorkloadUnitScopeElevenRulesAndDisjointness(t *testing.T) {
 	}
 
 	uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "app-0"}
-	for _, verb := range []controller.Verb{controller.VerbApply, controller.VerbPrune} {
+	for _, verb := range []controller.Verb{controller.VerbApply, controller.VerbApplyExact} {
 		for _, p := range []ownership.Path{
 			{"spec", "devices", "gpu0", "class"},
 			{"spec", "devices", "gpu0", "attributes", "memory", "min"},
@@ -99,19 +98,30 @@ func TestWorkloadUnitScopeElevenRulesAndDisjointness(t *testing.T) {
 			}
 		}
 	}
-
-	plDevReq := controller.Request{
+	if err := controller.InScope(wlScope, controller.Request{
 		Tenant:    "acme",
 		Object:    uObj,
 		Entrance:  controller.EntranceSpec,
-		Verb:      controller.VerbApply,
-		LeafPaths: []ownership.Path{{"spec", "placement", "devices", "gpu0", "forNode"}},
+		Verb:      controller.VerbPrune,
+		LeafPaths: []ownership.Path{{"spec", "devices", "gpu0", "class"}},
+	}); !errors.Is(err, controller.ErrOutOfScope) {
+		t.Fatalf("InScope(workload, VerbPrune) = %v, want ErrOutOfScope", err)
 	}
-	if err := controller.InScope(plScope, plDevReq); err != nil {
-		t.Fatalf("InScope(placement, spec/placement/devices/...) = %v, want nil", err)
-	}
-	if err := controller.InScope(wlScope, plDevReq); !errors.Is(err, controller.ErrOutOfScope) {
-		t.Fatalf("InScope(workload, spec/placement/devices/...) = %v, want ErrOutOfScope", err)
+
+	for _, verb := range []controller.Verb{controller.VerbApply, controller.VerbPrune, controller.VerbApplyExact} {
+		plDevReq := controller.Request{
+			Tenant:    "acme",
+			Object:    uObj,
+			Entrance:  controller.EntranceSpec,
+			Verb:      verb,
+			LeafPaths: []ownership.Path{{"spec", "placement", "devices", "gpu0", "forNode"}},
+		}
+		if err := controller.InScope(plScope, plDevReq); err != nil {
+			t.Fatalf("InScope(placement, %s spec/placement/devices/...) = %v, want nil", verb, err)
+		}
+		if err := controller.InScope(wlScope, plDevReq); !errors.Is(err, controller.ErrOutOfScope) {
+			t.Fatalf("InScope(workload, %s spec/placement/devices/...) = %v, want ErrOutOfScope", verb, err)
+		}
 	}
 }
 
@@ -235,13 +245,13 @@ gpu0 { class = "gpu", container = "main" }
 gpu1 { class = "gpu", container = "sidecar" }
 `,
 			desDev:   `gpu0 { class = "gpu", container = "main" }`,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name:     "remove-all-devices",
 			curDev:   `gpu0 { class = "gpu", container = "main" }`,
 			desDev:   ``,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name: "remove-topology-constraint",
@@ -255,7 +265,7 @@ gpu0 { class = "gpu", container = "main" }
 gpu1 { class = "gpu", container = "sidecar" }
 `,
 			desTopo:  ``,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name: "remove-entire-attributes",
@@ -269,7 +279,7 @@ gpu0 {
 }
 `,
 			desDev:   `gpu0 { class = "gpu", container = "main" }`,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name: "remove-single-attribute-entry",
@@ -292,13 +302,13 @@ gpu0 {
   }
 }
 `,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name:     "remove-profile",
 			curDev:   `gpu0 { class = "gpu", profile = "1g.10gb", container = "main" }`,
 			desDev:   `gpu0 { class = "gpu", container = "main" }`,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name: "switch-profile-to-slice",
@@ -308,25 +318,25 @@ gpu0 { class = "gpu", profile = "1g.10gb", container = "main" }
 			desDev: `
 gpu0 { class = "gpu", slice { memory = 10Gi }, container = "main" }
 `,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name:     "remove-slice",
 			curDev:   `gpu0 { class = "gpu", slice { memory = 10Gi, compute = 0.5 }, container = "main" }`,
 			desDev:   `gpu0 { class = "gpu", container = "main" }`,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name:     "remove-slice-memory",
 			curDev:   `gpu0 { class = "gpu", slice { memory = 10Gi, compute = 0.5 }, container = "main" }`,
 			desDev:   `gpu0 { class = "gpu", slice { compute = 0.5 }, container = "main" }`,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name:     "remove-slice-compute",
 			curDev:   `gpu0 { class = "gpu", slice { memory = 10Gi, compute = 0.5 }, container = "main" }`,
 			desDev:   `gpu0 { class = "gpu", slice { memory = 10Gi }, container = "main" }`,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name: "switch-container-to-timeSliced",
@@ -336,7 +346,7 @@ gpu0 { class = "gpu", container = "main" }
 			desDev: `
 gpu0 { class = "gpu", timeSliced { maxClients = 4, containers = ["main", "sidecar"] } }
 `,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name: "switch-timeSliced-to-fractional",
@@ -346,7 +356,7 @@ gpu0 { class = "gpu", timeSliced { maxClients = 4, containers = ["main", "sideca
 			desDev: `
 gpu0 { class = "gpu", fractional { share = 0.5, containers = ["main", "sidecar"] } }
 `,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
 			name: "switch-fractional-to-container",
@@ -356,10 +366,10 @@ gpu0 { class = "gpu", fractional { share = 0.5, containers = ["main", "sidecar"]
 			desDev: `
 gpu0 { class = "gpu", container = "main" }
 `,
-			wantKind: controller.ActionPrune,
+			wantKind: controller.ActionApplyExact,
 		},
 		{
-			name: "additive-update-uses-apply",
+			name: "additive-update-uses-apply-exact",
 			curDev: `
 gpu0 { class = "gpu", count = 1, container = "main" }
 `,
@@ -375,7 +385,7 @@ gpu0 {
 gpu1 { class = "gpu", container = "sidecar" }
 `,
 			desTopo:  `nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .numa }`,
-			wantKind: controller.ActionApply,
+			wantKind: controller.ActionApplyExact,
 		},
 	}
 
@@ -660,12 +670,13 @@ func TestPlacementReconcileDeviceUnsupportedAndEvictionPrune(t *testing.T) {
 func TestWorkloadPreApplyExactRenameFailClosedL512(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("RenameReferencedRequestStopsWithL512", func(t *testing.T) {
+	t.Run("RenameReferencedRequestConvergesInOneApplyExact", func(t *testing.T) {
 		tc := newTestCluster(t, "acme", 9602)
+		fb := &faultBackend{Backend: tc.backend}
 		wlClient, err := controller.NewScopedClient(controller.ClientConfig{
 			Scope:     controller.WorkloadControllerScope("acme"),
 			Principal: pWorkload,
-			Backend:   tc.backend,
+			Backend:   fb,
 			Clock:     tc.clock,
 			Rand:      tc.rand,
 		})
@@ -701,7 +712,7 @@ nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .numa }
 			t.Fatalf("initial ExecuteWorkloadReconcile: %v", err)
 		}
 
-		// Rename referenced device request gpu0 -> gpu2 and update topology to match.
+		// Rename referenced device request gpu0 -> gpu2 and update topology to match in one atomic step.
 		updatedSpec, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
 			Replicas: 1,
 			Template: work.UnitTemplate{
@@ -726,21 +737,40 @@ nvlink { requests = ["gpu2", "gpu1"], relation = .same, level = .numa }
 			t.Fatalf("Update workload: %v", err)
 		}
 
-		err = controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "topo-app")
-		if err == nil {
-			t.Fatalf("ExecuteWorkloadReconcile succeeded on pre-ApplyExact request rename, want L512 fail-closed error")
+		fb.applyCalls = 0
+		fb.pruneCalls = 0
+		fb.applyExactCalls = 0
+		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "topo-app"); err != nil {
+			t.Fatalf("ExecuteWorkloadReconcile failed on ApplyExact request rename: %v", err)
 		}
-		if !errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), "L512") {
-			t.Fatalf("ExecuteWorkloadReconcile error = %v, want envelope.ErrMalformed containing L512", err)
+		if fb.applyExactCalls != 1 || fb.applyCalls != 0 || fb.pruneCalls != 0 {
+			t.Fatalf("write calls = (apply=%d prune=%d applyExact=%d), want (0, 0, 1)", fb.applyCalls, fb.pruneCalls, fb.applyExactCalls)
+		}
+		uDoc, err := tc.objects.Get(ctx, keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "topo-app-0"})
+		if err != nil {
+			t.Fatalf("Get unit: %v", err)
+		}
+		uItem, err := controller.DecodeUnitItem(uDoc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem: %v", err)
+		}
+		wlAfter, _ := tc.objects.Get(ctx, wlObj)
+		wlItem, _ := controller.DecodeWorkloadItem(wlAfter)
+		if !controller.TemplateEquivalent(wlItem.Spec.Template, uItem.Spec.UnitTemplate()) {
+			t.Fatalf("unit template did not converge: got %+v, want %+v", uItem.Spec.UnitTemplate(), wlItem.Spec.Template)
+		}
+		if r := controller.WorkloadSpecRank(controller.DesiredWorkload{Name: wlItem.Name, Generation: wlItem.Generation, Spec: wlItem.Spec}, []controller.UnitItem{uItem}); r != 0 {
+			t.Fatalf("WorkloadSpecRank after 1-step rename = %d, want 0", r)
 		}
 	})
 
-	t.Run("RenameReferencedContainerStopsWithL512", func(t *testing.T) {
+	t.Run("RenameReferencedContainerConvergesInOneApplyExact", func(t *testing.T) {
 		tc := newTestCluster(t, "acme", 9603)
+		fb := &faultBackend{Backend: tc.backend}
 		wlClient, err := controller.NewScopedClient(controller.ClientConfig{
 			Scope:     controller.WorkloadControllerScope("acme"),
 			Principal: pWorkload,
-			Backend:   tc.backend,
+			Backend:   fb,
 			Clock:     tc.clock,
 			Rand:      tc.rand,
 		})
@@ -769,7 +799,7 @@ nvlink { requests = ["gpu2", "gpu1"], relation = .same, level = .numa }
 			t.Fatalf("initial ExecuteWorkloadReconcile: %v", err)
 		}
 
-		// Rename referenced container main -> worker and update device request container ref.
+		// Rename referenced container main -> worker (reusing order=10) and update device request ref.
 		updatedSpec, err := work.EncodeWorkloadSpec(work.WorkloadSpec{
 			Replicas: 1,
 			Template: work.UnitTemplate{
@@ -791,12 +821,33 @@ nvlink { requests = ["gpu2", "gpu1"], relation = .same, level = .numa }
 			t.Fatalf("Update workload: %v", err)
 		}
 
-		err = controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "ctr-app")
-		if err == nil {
-			t.Fatalf("ExecuteWorkloadReconcile succeeded on pre-ApplyExact container rename, want L512 fail-closed error")
+		fb.applyCalls = 0
+		fb.pruneCalls = 0
+		fb.applyExactCalls = 0
+		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "ctr-app"); err != nil {
+			t.Fatalf("ExecuteWorkloadReconcile failed on ApplyExact container rename: %v", err)
 		}
-		if !errors.Is(err, envelope.ErrMalformed) || !strings.Contains(err.Error(), "L512") {
-			t.Fatalf("ExecuteWorkloadReconcile error = %v, want envelope.ErrMalformed containing L512", err)
+		if fb.applyExactCalls != 1 || fb.applyCalls != 0 || fb.pruneCalls != 0 {
+			t.Fatalf("write calls = (apply=%d prune=%d applyExact=%d), want (0, 0, 1)", fb.applyCalls, fb.pruneCalls, fb.applyExactCalls)
+		}
+		uDoc, err := tc.objects.Get(ctx, keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "ctr-app-0"})
+		if err != nil {
+			t.Fatalf("Get unit: %v", err)
+		}
+		uItem, err := controller.DecodeUnitItem(uDoc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem: %v", err)
+		}
+		if _, hasMain := uItem.Spec.Containers["main"]; hasMain {
+			t.Fatalf("retired container main still present: %+v", uItem.Spec.Containers)
+		}
+		if _, hasWorker := uItem.Spec.Containers["worker"]; !hasWorker {
+			t.Fatalf("new container worker missing: %+v", uItem.Spec.Containers)
+		}
+		wlAfter, _ := tc.objects.Get(ctx, wlObj)
+		wlItem, _ := controller.DecodeWorkloadItem(wlAfter)
+		if r := controller.WorkloadSpecRank(controller.DesiredWorkload{Name: wlItem.Name, Generation: wlItem.Generation, Spec: wlItem.Spec}, []controller.UnitItem{uItem}); r != 0 {
+			t.Fatalf("WorkloadSpecRank after 1-step container rename = %d, want 0", r)
 		}
 	})
 }
@@ -1579,12 +1630,12 @@ gpu1 { class = "gpu", count = 1, container = "sidecar" }
 				}
 				for idx, act := range acts {
 					beforeTotal := controller.PlacementRank(readyNodes, []controller.UnitItem{u})
-					beforeSpec := controller.PlacementSpecRank(readyNodes, []controller.UnitItem{u})
+					beforeSpec := controller.PlacementSpecMeasure(readyNodes, []controller.UnitItem{u})
 					u = applyActionToUnit(t, u, act)
 					afterTotal := controller.PlacementRank(readyNodes, []controller.UnitItem{u})
-					afterSpec := controller.PlacementSpecRank(readyNodes, []controller.UnitItem{u})
+					afterSpec := controller.PlacementSpecMeasure(readyNodes, []controller.UnitItem{u})
 					if act.Kind == controller.ActionPrune && afterSpec >= beforeSpec {
-						t.Fatalf("action[%d] (%s) did not strictly decrease PlacementSpecRank: %d -> %d", idx, act.Kind, beforeSpec, afterSpec)
+						t.Fatalf("action[%d] (%s) did not strictly decrease PlacementSpecMeasure: %d -> %d", idx, act.Kind, beforeSpec, afterSpec)
 					}
 					if afterTotal >= beforeTotal {
 						t.Fatalf("action[%d] (%s) did not strictly decrease PlacementRank: %d -> %d", idx, act.Kind, beforeTotal, afterTotal)

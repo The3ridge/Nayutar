@@ -94,27 +94,6 @@ func DecodeBundle(name string, src []byte) (PolicyBundle, error) {
 	return out, nil
 }
 
-// DecodeTenantPolicySpec completes defaults, validates against the compiled kind spec schema,
-// and decodes a networkpolicy spec record into a TenantPolicy, taking the tenant's CIDRs from
-// the caller because the kind does not carry them.
-func DecodeTenantPolicySpec(tenant string, spec lkal.Record, cidrs []Prefix) (TenantPolicy, error) {
-	wrapper := lkal.Record{Fields: []lkal.Field{{Key: "spec", Value: spec}}}
-	completed, err := compiledKindSchema.Schema().Complete(wrapper)
-	if err != nil {
-		return TenantPolicy{}, fmt.Errorf("complete spec: %w", err)
-	}
-	if err := compiledKindSchema.Schema().ValidateValue(completed); err != nil {
-		return TenantPolicy{}, fmt.Errorf("validate spec: %w", err)
-	}
-	completedSpec, _ := recordField(completed.(lkal.Record), "spec")
-	tp, err := decodeTenantPolicyBody(tenant, completedSpec)
-	if err != nil {
-		return TenantPolicy{}, err
-	}
-	tp.CIDRs = slices.Clone(cidrs)
-	return tp, nil
-}
-
 func decodeBundleTenant(tenant string, rec lkal.Record) (TenantPolicy, error) {
 	tp, err := decodeTenantPolicyBody(tenant, rec)
 	if err != nil {

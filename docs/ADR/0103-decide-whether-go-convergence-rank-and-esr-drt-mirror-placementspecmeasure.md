@@ -1,6 +1,6 @@
 ---
 title: Go の配置収束 rank・clustersim 監視ゲート・esr DRT に Lean 証明の placementSpecMeasure を反映する
-status: proposed
+status: accepted
 date: 2026-12-07
 depends-on: ["0054", "0066", "0096"]
 ---

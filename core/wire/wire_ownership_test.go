@@ -349,6 +349,7 @@ func TestWireOwnershipSecurityAndHygiene(t *testing.T) {
 			allow  string
 		}{
 			{"/apply", http.MethodPost, "PUT"},
+			{"/apply-exact", http.MethodPost, "PUT"},
 			{"/prune", http.MethodPut, "POST"},
 			{"/explain", http.MethodPost, "GET"},
 			{"/adopt", http.MethodGet, "POST"},
@@ -375,6 +376,9 @@ func TestWireOwnershipSecurityAndHygiene(t *testing.T) {
 			{http.MethodPut, base + "/apply?unknown=1"},
 			{http.MethodPut, base + "/apply?ownerRev=0"},
 			{http.MethodPut, base + "/apply?expect="},
+			{http.MethodPut, base + "/apply-exact?createOnly=true"},
+			{http.MethodPut, base + "/apply-exact?force=true"},
+			{http.MethodPut, base + "/apply-exact?unknown=1"},
 			{http.MethodPost, base + "/prune?bad=1"},
 			{http.MethodGet, base + "/explain?unknown=1"},
 			{http.MethodPost, base + "/adopt?extra=1"},
@@ -531,6 +535,7 @@ func TestWireOwnershipSanitizesK401K502AndRejectsCorruptOwn(t *testing.T) {
 		checkK502("Update", http.MethodPut, env503.baseURL+"/t/acme/o/core/workload/web", wire.MediaTypeResource, updDocBytes)
 		checkK502("Patch", http.MethodPatch, env503.baseURL+"/t/acme/o/core/workload/web", wire.MediaTypePatch, patchBytes)
 		checkK502("Apply", http.MethodPut, env503.baseURL+"/t/acme/o/core/workload/web/apply", wire.MediaTypeResource, updDocBytes)
+		checkK502("ApplyExact", http.MethodPut, env503.baseURL+"/t/acme/o/core/workload/web/apply-exact", wire.MediaTypeResource, updDocBytes)
 		checkK502("Adopt", http.MethodPost, env503.baseURL+"/t/acme/o/core/workload/web/adopt", wire.MediaTypeResource, adoptBytes)
 
 		// 3. Corrupted /own/ trie (w=true with children c) fails closed with sanitized HTTP 500.

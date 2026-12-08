@@ -15,7 +15,9 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/Nayutar/core/node"
+	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
 	"github.com/Kaikei-e/Nayutar/core/sim"
+	tasks "github.com/containerd/containerd/api/services/tasks/v1"
 	"github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
 	"github.com/containerd/containerd/v2/core/leases"
@@ -35,6 +37,12 @@ const (
 	DefaultNamespace = "nayutar"
 	// DefaultSnapshotter is the default containerd snapshotter.
 	DefaultSnapshotter = "overlayfs"
+	// LabelManagedBy identifies containers managed by the Nayutar node adapter.
+	LabelManagedBy = "nayutar.io/managed-by"
+	// ManagedByValue is the LabelManagedBy value written on every created container.
+	ManagedByValue = "nayutar-node"
+	// LabelUnitID stores the owning unit identifier across all containerd runtimes.
+	LabelUnitID = "nayutar.io/unit-id"
 
 	defaultCleanupTimeout = 30 * time.Second
 	defaultLeaseTTL       = 5 * time.Minute
@@ -43,14 +51,17 @@ const (
 
 // Config configures the containerd v2.3 Runtime adapter.
 type Config struct {
-	Address        string
-	Namespace      string
-	Snapshotter    string
-	Runtimes       map[string]string
-	CDISpecDirs    []string
-	CleanupTimeout time.Duration
-	IOCreator      cio.Creator
-	Clock          sim.Clock
+	Address                 string
+	Namespace               string
+	Snapshotter             string
+	Runtimes                map[string]string
+	CDISpecDirs             []string
+	CleanupTimeout          time.Duration
+	IOCreator               cio.Creator
+	Clock                   sim.Clock
+	DeleteTaskMaxRetries    int
+	DeleteTaskBackoffBaseMs int64
+	DeleteTaskBackoffMaxMs  int64
 }
 
 func (c Config) withDefaults() Config {
@@ -80,7 +91,40 @@ func (c Config) withDefaults() Config {
 	if c.IOCreator == nil {
 		c.IOCreator = cio.NullIO
 	}
+	if c.DeleteTaskMaxRetries == 0 {
+		c.DeleteTaskMaxRetries = lifecycle.DefaultDeleteTaskMaxRetries
+	}
+	if c.DeleteTaskBackoffBaseMs == 0 {
+		c.DeleteTaskBackoffBaseMs = lifecycle.DefaultDeleteTaskBackoffBaseMs
+	}
+	if c.DeleteTaskBackoffMaxMs == 0 {
+		c.DeleteTaskBackoffMaxMs = lifecycle.DefaultDeleteTaskBackoffMaxMs
+	}
 	return c
+}
+
+func validateDeleteTaskRetry(cfg Config) error {
+	if cfg.DeleteTaskMaxRetries < 0 {
+		return errors.New("containerd: delete task max retries must be >= 0")
+	}
+	if cfg.DeleteTaskBackoffBaseMs < 0 {
+		return errors.New("containerd: delete task backoff base ms must be >= 0")
+	}
+	if cfg.DeleteTaskBackoffMaxMs < 0 {
+		return errors.New("containerd: delete task backoff max ms must be >= 0")
+	}
+	base := cfg.DeleteTaskBackoffBaseMs
+	if base == 0 {
+		base = lifecycle.DefaultDeleteTaskBackoffBaseMs
+	}
+	maxMs := cfg.DeleteTaskBackoffMaxMs
+	if maxMs == 0 {
+		maxMs = lifecycle.DefaultDeleteTaskBackoffMaxMs
+	}
+	if maxMs < base {
+		return errors.New("containerd: delete task backoff max ms must be >= delete task backoff base ms")
+	}
+	return nil
 }
 
 func validateRuntimes(runtimes map[string]string) error {
@@ -122,10 +166,15 @@ type Adapter struct {
 	tasks             map[string]client.Task
 	snapSeq           atomic.Uint64
 	createContainerFn func(ctx context.Context, spec node.ContainerSpec, runtimeName string) error
+	loadContainerFn   func(ctx context.Context, id string) (client.Container, error)
+	listTaskIDsFn     func(ctx context.Context) ([]string, error)
 }
 
 // New dials containerd at cfg.Address and returns a ready Adapter.
 func New(cfg Config) (*Adapter, error) {
+	if err := validateDeleteTaskRetry(cfg); err != nil {
+		return nil, err
+	}
 	cfg = cfg.withDefaults()
 	if err := validateRuntimes(cfg.Runtimes); err != nil {
 		return nil, err
@@ -147,6 +196,9 @@ func New(cfg Config) (*Adapter, error) {
 
 // NewWithClient wraps an existing *client.Client with cfg.
 func NewWithClient(c *client.Client, cfg Config) (*Adapter, error) {
+	if err := validateDeleteTaskRetry(cfg); err != nil {
+		return nil, err
+	}
 	cfg = cfg.withDefaults()
 	if err := validateRuntimes(cfg.Runtimes); err != nil {
 		return nil, err
@@ -262,6 +314,17 @@ func (a *Adapter) EnsureImage(ctx context.Context, ref string) error {
 		return fmt.Errorf("containerd: pull %s: %w", ref, err)
 	}
 	return nil
+}
+
+// ContainerLabels returns the runtime-independent containerd metadata labels attached to spec.
+func ContainerLabels(spec node.ContainerSpec) map[string]string {
+	labels := map[string]string{
+		LabelManagedBy: ManagedByValue,
+	}
+	if spec.UnitID != "" {
+		labels[LabelUnitID] = spec.UnitID
+	}
+	return labels
 }
 
 // BuildSpecOpts constructs the OCI runtime spec options for spec against img and shimRuntime.
@@ -387,6 +450,7 @@ func (a *Adapter) createContainerInDaemon(ctx context.Context, spec node.Contain
 		client.WithSnapshotter(a.cfg.Snapshotter),
 		client.WithNewSnapshot(snapKey, img),
 		client.WithRuntime(runtimeName, nil),
+		client.WithAdditionalContainerLabels(ContainerLabels(spec)),
 		client.WithNewSpec(specOpts...),
 	)
 	if err != nil {
@@ -395,10 +459,39 @@ func (a *Adapter) createContainerInDaemon(ctx context.Context, spec node.Contain
 	return nil
 }
 
+func (a *Adapter) loadContainer(ctx context.Context, id string) (client.Container, error) {
+	if a.loadContainerFn != nil {
+		return a.loadContainerFn(ctx, id)
+	}
+	return a.client.LoadContainer(ctx, id)
+}
+
+func (a *Adapter) listTaskIDs(ctx context.Context) ([]string, error) {
+	if a.listTaskIDsFn != nil {
+		return a.listTaskIDsFn(ctx)
+	}
+	resp, err := a.client.TaskService().List(ctx, &tasks.ListTasksRequest{})
+	if err != nil {
+		return nil, err
+	}
+	ids := make([]string, 0, len(resp.GetTasks()))
+	for _, p := range resp.GetTasks() {
+		// containerd v2 local TaskService().List populates Process.ID while leaving ContainerID empty.
+		cid := p.GetContainerID()
+		if cid == "" {
+			cid = p.GetID()
+		}
+		if cid != "" {
+			ids = append(ids, cid)
+		}
+	}
+	return ids, nil
+}
+
 // StartTask creates a container task, arms task.Wait strictly BEFORE task.Start, and returns its exit channel.
 func (a *Adapter) StartTask(ctx context.Context, containerID string) (<-chan node.ExitResult, error) {
 	nsCtx := a.nsContext(ctx)
-	ctr, err := a.client.LoadContainer(nsCtx, containerID)
+	ctr, err := a.loadContainer(nsCtx, containerID)
 	if err != nil {
 		return nil, fmt.Errorf("containerd: load container %s: %w", containerID, err)
 	}
@@ -409,20 +502,30 @@ func (a *Adapter) StartTask(ctx context.Context, containerID string) (<-chan nod
 
 	// Arm Wait before Start so short-lived processes cannot exit before Wait subscribes.
 	waitCtx, waitCancel := context.WithCancel(a.nsContext(context.Background()))
-	cleanupTask := func() {
+	cleanupTask := func() error {
 		waitCancel()
 		cctx, cancel := a.cleanupContext(context.Background())
 		defer cancel()
-		_, _ = task.Delete(cctx, client.WithProcessKill)
+		if _, delErr := task.Delete(cctx, client.WithProcessKill); delErr != nil && !errdefs.IsNotFound(delErr) {
+			a.mu.Lock()
+			a.tasks[containerID] = task
+			a.mu.Unlock()
+			return fmt.Errorf("%w: %w", node.ErrTaskNotDeleted, delErr)
+		}
+		return nil
 	}
 
 	waitCh, err := task.Wait(waitCtx)
 	if err != nil {
-		cleanupTask()
+		if cerr := cleanupTask(); cerr != nil {
+			return nil, fmt.Errorf("containerd: wait task %s: %w (cleanup: %w)", containerID, err, cerr)
+		}
 		return nil, fmt.Errorf("containerd: wait task %s: %w", containerID, err)
 	}
 	if err := task.Start(nsCtx); err != nil {
-		cleanupTask()
+		if cerr := cleanupTask(); cerr != nil {
+			return nil, fmt.Errorf("containerd: start task %s: %w (cleanup: %w)", containerID, err, cerr)
+		}
 		return nil, fmt.Errorf("containerd: start task %s: %w", containerID, err)
 	}
 
@@ -445,17 +548,14 @@ func (a *Adapter) StartTask(ctx context.Context, containerID string) (<-chan nod
 	return outCh, nil
 }
 
-func (a *Adapter) lookupTask(ctx context.Context, containerID string, remove bool) (client.Task, error) {
+func (a *Adapter) lookupTask(ctx context.Context, containerID string) (client.Task, error) {
 	a.mu.Lock()
 	task, ok := a.tasks[containerID]
-	if ok && remove {
-		delete(a.tasks, containerID)
-	}
 	a.mu.Unlock()
 	if ok {
 		return task, nil
 	}
-	ctr, err := a.client.LoadContainer(ctx, containerID)
+	ctr, err := a.loadContainer(ctx, containerID)
 	if err != nil {
 		if errdefs.IsNotFound(err) {
 			return nil, nil
@@ -469,6 +569,15 @@ func (a *Adapter) lookupTask(ctx context.Context, containerID string, remove boo
 		}
 		return nil, err
 	}
+	if task != nil {
+		a.mu.Lock()
+		if existing, ok := a.tasks[containerID]; ok {
+			task = existing
+		} else {
+			a.tasks[containerID] = task
+		}
+		a.mu.Unlock()
+	}
 	return task, nil
 }
 
@@ -477,7 +586,7 @@ func (a *Adapter) SignalTask(ctx context.Context, containerID string, sig syscal
 	cctx, cancel := a.cleanupContext(ctx)
 	defer cancel()
 
-	task, err := a.lookupTask(cctx, containerID, false)
+	task, err := a.lookupTask(cctx, containerID)
 	if err != nil {
 		return fmt.Errorf("containerd: lookup task %s: %w", containerID, err)
 	}
@@ -491,20 +600,27 @@ func (a *Adapter) SignalTask(ctx context.Context, containerID string, sig syscal
 }
 
 // DeleteTask deletes the task for containerID with a bounded cleanup context and client.WithProcessKill.
+// Non-NotFound failures retain task tracking so retries reuse the handle without dropping ownership.
 func (a *Adapter) DeleteTask(ctx context.Context, containerID string) error {
 	cctx, cancel := a.cleanupContext(ctx)
 	defer cancel()
 
-	task, err := a.lookupTask(cctx, containerID, true)
+	task, err := a.lookupTask(cctx, containerID)
 	if err != nil {
 		return fmt.Errorf("containerd: lookup task %s: %w", containerID, err)
 	}
 	if task == nil {
+		a.mu.Lock()
+		delete(a.tasks, containerID)
+		a.mu.Unlock()
 		return nil
 	}
 	if _, err := task.Delete(cctx, client.WithProcessKill); err != nil && !errdefs.IsNotFound(err) {
 		return fmt.Errorf("containerd: delete task %s: %w", containerID, err)
 	}
+	a.mu.Lock()
+	delete(a.tasks, containerID)
+	a.mu.Unlock()
 	return nil
 }
 
@@ -513,7 +629,7 @@ func (a *Adapter) DeleteContainer(ctx context.Context, containerID string) error
 	cctx, cancel := a.cleanupContext(ctx)
 	defer cancel()
 
-	ctr, err := a.client.LoadContainer(cctx, containerID)
+	ctr, err := a.loadContainer(cctx, containerID)
 	if err != nil {
 		if errdefs.IsNotFound(err) {
 			return nil
@@ -524,4 +640,104 @@ func (a *Adapter) DeleteContainer(ctx context.Context, containerID string) error
 		return fmt.Errorf("containerd: delete container %s: %w", containerID, err)
 	}
 	return nil
+}
+
+// ReconcileUnit removes residual tasks and their containers belonging to unitID (matched by containerIDs
+// or the nayutar.io/unit-id label) before unit startup, failing closed on list, inspect, or delete errors.
+func (a *Adapter) ReconcileUnit(ctx context.Context, unitID string, containerIDs []string) error {
+	if unitID == "" {
+		return errors.New("containerd: reconcile unit ID must be non-empty")
+	}
+	if err := ctx.Err(); err != nil {
+		return fmt.Errorf("containerd: reconcile unit %s: %w", unitID, err)
+	}
+
+	knownIDs := make(map[string]struct{}, len(containerIDs))
+	for _, cid := range containerIDs {
+		if cid != "" {
+			knownIDs[cid] = struct{}{}
+		}
+	}
+
+	listCtx, cancelList := sim.WithTimeout(a.nsContext(ctx), a.cfg.Clock, a.cfg.CleanupTimeout)
+	rawIDs, err := a.listTaskIDs(listCtx)
+	cancelList()
+	if err != nil {
+		return fmt.Errorf("containerd: reconcile unit %s: list tasks: %w", unitID, err)
+	}
+
+	seen := make(map[string]struct{}, len(rawIDs))
+	uniqueIDs := make([]string, 0, len(rawIDs))
+	for _, cid := range rawIDs {
+		if cid == "" {
+			continue
+		}
+		if _, dup := seen[cid]; dup {
+			continue
+		}
+		seen[cid] = struct{}{}
+		uniqueIDs = append(uniqueIDs, cid)
+	}
+	slices.Sort(uniqueIDs)
+
+	var targets []string
+	for _, cid := range uniqueIDs {
+		if _, ok := knownIDs[cid]; ok {
+			targets = append(targets, cid)
+			continue
+		}
+		inspCtx, cancelInsp := sim.WithTimeout(a.nsContext(ctx), a.cfg.Clock, a.cfg.CleanupTimeout)
+		ctr, lerr := a.loadContainer(inspCtx, cid)
+		if lerr != nil {
+			cancelInsp()
+			if errdefs.IsNotFound(lerr) {
+				continue
+			}
+			return fmt.Errorf("containerd: reconcile unit %s: load container %s: %w", unitID, cid, lerr)
+		}
+		labels, labErr := ctr.Labels(inspCtx)
+		cancelInsp()
+		if labErr != nil {
+			if errdefs.IsNotFound(labErr) {
+				continue
+			}
+			return fmt.Errorf("containerd: reconcile unit %s: labels %s: %w", unitID, cid, labErr)
+		}
+		if labels[LabelUnitID] == unitID {
+			targets = append(targets, cid)
+		}
+	}
+
+	for _, cid := range targets {
+		if err := a.deleteTaskWithRetry(ctx, unitID, cid); err != nil {
+			return err
+		}
+		if err := a.DeleteContainer(ctx, cid); err != nil {
+			return fmt.Errorf("containerd: reconcile unit %s: delete container %s: %w", unitID, cid, err)
+		}
+	}
+	return nil
+}
+
+func (a *Adapter) deleteTaskWithRetry(ctx context.Context, unitID, cid string) error {
+	maxRetries := a.cfg.DeleteTaskMaxRetries
+	var lastErr error
+	for attempt := 0; attempt <= maxRetries; attempt++ {
+		if err := a.DeleteTask(ctx, cid); err == nil {
+			return nil
+		} else {
+			lastErr = err
+		}
+		if attempt == maxRetries {
+			break
+		}
+		delayMs := lifecycle.BackoffMs(a.cfg.DeleteTaskBackoffBaseMs, a.cfg.DeleteTaskBackoffMaxMs, attempt)
+		timer := a.cfg.Clock.After(time.Duration(delayMs) * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("containerd: reconcile unit %s: delete task %s: %w (last error: %w)", unitID, cid, ctx.Err(), lastErr)
+		case <-timer:
+		}
+	}
+	return fmt.Errorf("containerd: reconcile unit %s: delete task %s after %d attempts: %w", unitID, cid, maxRetries+1, lastErr)
 }

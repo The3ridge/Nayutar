@@ -25,6 +25,16 @@ func TestSpecValidate(t *testing.T) {
 			t.Fatalf("spec with containerCount=%d failed validation: %v", n, err)
 		}
 	}
+	goodOverrides := []Spec{
+		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1, DeleteTaskMaxRetries: 1, DeleteTaskBackoffBaseMs: 10, DeleteTaskBackoffMaxMs: 10},
+		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1, DeleteTaskBackoffBaseMs: 50},
+		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1, DeleteTaskBackoffMaxMs: 3200},
+	}
+	for i, sp := range goodOverrides {
+		if err := sp.Validate(); err != nil {
+			t.Fatalf("good override %d failed validation: %v", i, err)
+		}
+	}
 	bad := []Spec{
 		{RestartPolicy: RestartPolicy(99), BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1},
 		{RestartPolicy: RestartNever, StopGraceMs: -1, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1},
@@ -35,6 +45,12 @@ func TestSpecValidate(t *testing.T) {
 		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 0},
 		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: -1},
 		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: MaxContainers + 1},
+		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1, DeleteTaskMaxRetries: -1},
+		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1, DeleteTaskBackoffBaseMs: -1},
+		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1, DeleteTaskBackoffMaxMs: -1},
+		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1, DeleteTaskBackoffBaseMs: 500, DeleteTaskBackoffMaxMs: 200},
+		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1, DeleteTaskBackoffBaseMs: 2000},
+		{RestartPolicy: RestartNever, BackoffBaseMs: 1, BackoffMaxMs: 1, ContainerCount: 1, DeleteTaskBackoffMaxMs: 50},
 	}
 	for i, sp := range bad {
 		if err := sp.Validate(); err == nil {
@@ -1118,14 +1134,24 @@ func TestRandomEventSequencesPreserveInvariants(t *testing.T) {
 	for trial := range 400 {
 		n := 1 + rng.IntN(4)
 		base := int64(1 + rng.IntN(500))
+		var delMaxRetries int
+		var delBase, delMax int64
+		if rng.IntN(2) == 0 {
+			delMaxRetries = 1 + rng.IntN(4)
+			delBase = int64(10 + rng.IntN(100))
+			delMax = delBase + int64(rng.IntN(800))
+		}
 		sp := Spec{
-			RestartPolicy:  policies[rng.IntN(len(policies))],
-			StopGraceMs:    int64(rng.IntN(1000)),
-			BackoffBaseMs:  base,
-			BackoffMaxMs:   base + int64(rng.IntN(5000)),
-			BackoffResetMs: int64(rng.IntN(5000)),
-			CNICount:       rng.IntN(4),
-			ContainerCount: n,
+			RestartPolicy:           policies[rng.IntN(len(policies))],
+			StopGraceMs:             int64(rng.IntN(1000)),
+			BackoffBaseMs:           base,
+			BackoffMaxMs:            base + int64(rng.IntN(5000)),
+			BackoffResetMs:          int64(rng.IntN(5000)),
+			CNICount:                rng.IntN(4),
+			ContainerCount:          n,
+			DeleteTaskMaxRetries:    delMaxRetries,
+			DeleteTaskBackoffBaseMs: delBase,
+			DeleteTaskBackoffMaxMs:  delMax,
 		}
 		st := InitState(n)
 		now := int64(0)
@@ -1147,6 +1173,7 @@ func TestRandomEventSequencesPreserveInvariants(t *testing.T) {
 					ContainerIndex: rng.IntN(n + 1),
 					ExitCode:       uint32(rng.IntN(3)),
 					OK:             rng.IntN(2) == 0,
+					TaskCreated:    rng.IntN(2) == 0,
 				}
 			}
 
@@ -1159,6 +1186,17 @@ func TestRandomEventSequencesPreserveInvariants(t *testing.T) {
 			}
 			if next.Phase == PhaseStopped && !next.ResourcesEmpty() {
 				t.Fatalf("trial %d step %d: PhaseStopped leaked resources: %+v", trial, step, next)
+			}
+			if prev.Phase == PhaseTeardownFailed && changed {
+				t.Fatalf("trial %d step %d: PhaseTeardownFailed was not absorbing on ev=%+v", trial, step, ev)
+			}
+			if next.Phase == PhaseTeardownFailed {
+				if !next.Failed || next.DesiredRunning || next.ResourcesEmpty() {
+					t.Fatalf("trial %d step %d: invalid PhaseTeardownFailed state: %+v", trial, step, next)
+				}
+				if act := NextStep(sp, next, now); act.Kind != ActionNone {
+					t.Fatalf("trial %d step %d: PhaseTeardownFailed emitted %+v, want ActionNone", trial, step, act)
+				}
 			}
 
 			if changed {
@@ -1388,7 +1426,7 @@ func pickGuidedEvent(rng *rand.Rand, sp Spec, st State, nowMs int64) Event {
 			if act.ContainerIndex > 0 && rng.IntN(2) == 0 {
 				return Event{Kind: EvTaskExited, NowMs: nowMs, ContainerIndex: rng.IntN(act.ContainerIndex), ExitCode: uint32(rng.IntN(2))}
 			}
-			return Event{Kind: EvTaskStartFailed, NowMs: nowMs, ContainerIndex: act.ContainerIndex}
+			return Event{Kind: EvTaskStartFailed, NowMs: nowMs, ContainerIndex: act.ContainerIndex, TaskCreated: rng.IntN(2) == 0}
 		}
 		return Event{Kind: EvTaskStarted, NowMs: nowMs, ContainerIndex: act.ContainerIndex}
 	case ActionTermTask:
@@ -1626,4 +1664,173 @@ func assertWellFormed(t *testing.T, sp Spec, st State) {
 	if !WellFormed(sp, st) {
 		t.Fatalf("state violated WellFormed invariant: %+v", st)
 	}
+}
+
+func TestDeleteTaskRetryAndTeardownFailed(t *testing.T) {
+	t.Run("zero_spec_uses_defaults_and_recovers_on_final_retry", func(t *testing.T) {
+		sp := defaultSpec(1)
+		sp.RestartPolicy = RestartNever
+		st := runToRunning(t, sp, 0)
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskExited, NowMs: 100, ContainerIndex: 0, ExitCode: 0})
+
+		wantRetryAt := []int64{200, 400, 800, 1600}
+		now := int64(100)
+		for i, retryAt := range wantRetryAt {
+			expectAction(t, sp, st, now, Action{Kind: ActionDeleteTask, ContainerIndex: 0})
+			st = ApplyEvent(sp, st, Event{Kind: EvTaskDeleted, NowMs: now, ContainerIndex: 0, OK: false})
+			assertWellFormed(t, sp, st)
+			if st.Phase != PhaseStopping || st.Failed {
+				t.Fatalf("attempt %d: unexpected phase=%s failed=%v", i+1, st.Phase, st.Failed)
+			}
+			slot := st.Containers[0]
+			if !slot.TaskCreated || slot.TaskDeleteAttempts != i+1 || slot.TaskDeleteRetryAtMs != retryAt || st.CleanupErrors != i+1 {
+				t.Fatalf("attempt %d: slot=%+v cleanupErrors=%d want retryAt=%d", i+1, slot, st.CleanupErrors, retryAt)
+			}
+			expectAction(t, sp, st, retryAt-1, Action{Kind: ActionWait, WaitUntilMs: retryAt})
+			if got := ApplyEvent(sp, st, Event{Kind: EvContainerDeleted, NowMs: retryAt - 1, ContainerIndex: 0, OK: true}); !reflect.DeepEqual(got, st) {
+				t.Fatalf("attempt %d: premature EvContainerDeleted modified state while TaskCreated=true", i+1)
+			}
+			now = retryAt
+		}
+
+		// 5th attempt (4th retry) succeeds and clears retry tracking.
+		expectAction(t, sp, st, 1600, Action{Kind: ActionDeleteTask, ContainerIndex: 0})
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskDeleted, NowMs: 1600, ContainerIndex: 0, OK: true})
+		assertWellFormed(t, sp, st)
+		slot := st.Containers[0]
+		if slot.TaskCreated || slot.TaskDeleteAttempts != 0 || slot.TaskDeleteRetryAtMs != 0 {
+			t.Fatalf("after recovery: slot=%+v want cleared retry fields", slot)
+		}
+		expectAction(t, sp, st, 1600, Action{Kind: ActionDeleteContainer, ContainerIndex: 0})
+		st, _ = driveTeardown(t, sp, st, 1600, 0)
+		if st.Phase != PhaseStopped || !st.ResourcesEmpty() || st.Failed || st.CleanupErrors != 4 {
+			t.Fatalf("unexpected final state after recovery: %+v", st)
+		}
+	})
+
+	t.Run("zero_spec_exhaustion_enters_terminal_teardown_failed", func(t *testing.T) {
+		sp := defaultSpec(1)
+		sp.RestartPolicy = RestartNever
+		st := runToRunning(t, sp, 0)
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskExited, NowMs: 100, ContainerIndex: 0, ExitCode: 0})
+
+		times := []int64{100, 200, 400, 800, 1600}
+		for _, now := range times {
+			expectAction(t, sp, st, now, Action{Kind: ActionDeleteTask, ContainerIndex: 0})
+			st = ApplyEvent(sp, st, Event{Kind: EvTaskDeleted, NowMs: now, ContainerIndex: 0, OK: false})
+			assertWellFormed(t, sp, st)
+		}
+		if st.Phase != PhaseTeardownFailed || !st.Failed || st.DesiredRunning || st.CleanupErrors != 5 {
+			t.Fatalf("unexpected teardown_failed state: %+v", st)
+		}
+		if st.Phase.String() != "teardown_failed" {
+			t.Fatalf("PhaseTeardownFailed.String() = %q, want teardown_failed", st.Phase.String())
+		}
+		slot := st.Containers[0]
+		if !slot.TaskCreated || slot.TaskDeleteAttempts != 5 || slot.TaskDeleteRetryAtMs != 0 {
+			t.Fatalf("unexpected slot after exhaustion: %+v", slot)
+		}
+		expectAction(t, sp, st, 99999, Action{Kind: ActionNone})
+		for _, ev := range []Event{
+			{Kind: EvContainerDeleted, NowMs: 1700, ContainerIndex: 0, OK: true},
+			{Kind: EvCNIDeleted, NowMs: 1700, CNIIndex: 1, OK: true},
+			{Kind: EvNetnsRemoved, NowMs: 1700, OK: true},
+			{Kind: EvTaskDeleted, NowMs: 1700, ContainerIndex: 0, OK: true},
+			{Kind: EvStopRequested, NowMs: 1700},
+			{Kind: EvStartRequested, NowMs: 1700},
+		} {
+			if got := ApplyEvent(sp, st, ev); !reflect.DeepEqual(got, st) {
+				t.Fatalf("PhaseTeardownFailed accepted event %+v", ev)
+			}
+		}
+	})
+
+	t.Run("backoff_exhaustion_aborts_restart_and_recovery_resets_budget", func(t *testing.T) {
+		sp := defaultSpec(1)
+		sp.RestartPolicy = RestartOnFailure
+		sp.DeleteTaskMaxRetries = 1
+		sp.DeleteTaskBackoffBaseMs = 50
+		sp.DeleteTaskBackoffMaxMs = 200
+
+		// Recovery on cycle 1 resets retry budget for cycle 2.
+		st := runToRunning(t, sp, 0)
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskExited, NowMs: 100, ContainerIndex: 0, ExitCode: 1})
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskDeleted, NowMs: 100, ContainerIndex: 0, OK: false})
+		if st.Phase != PhaseBackoff || st.Containers[0].TaskDeleteAttempts != 1 || st.Containers[0].TaskDeleteRetryAtMs != 150 {
+			t.Fatalf("cycle 1 retry state: %+v", st)
+		}
+		expectAction(t, sp, st, 149, Action{Kind: ActionWait, WaitUntilMs: 150})
+		expectAction(t, sp, st, 150, Action{Kind: ActionDeleteTask, ContainerIndex: 0})
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskDeleted, NowMs: 150, ContainerIndex: 0, OK: true})
+		if st.Containers[0].TaskDeleteAttempts != 0 || st.Containers[0].TaskDeleteRetryAtMs != 0 {
+			t.Fatalf("cycle 1 retry budget not reset: %+v", st.Containers[0])
+		}
+		st = ApplyEvent(sp, st, Event{Kind: EvContainerDeleted, NowMs: 150, ContainerIndex: 0, OK: true})
+		st = ApplyEvent(sp, st, Event{Kind: EvContainerCreated, NowMs: 1100, ContainerIndex: 0})
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskStarted, NowMs: 1100, ContainerIndex: 0})
+
+		// Cycle 2 gets a fresh budget of 1 retry (2 failures -> PhaseTeardownFailed, aborting restart).
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskExited, NowMs: 1200, ContainerIndex: 0, ExitCode: 1})
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskDeleted, NowMs: 1200, ContainerIndex: 0, OK: false})
+		if st.Phase != PhaseBackoff || st.Containers[0].TaskDeleteAttempts != 1 {
+			t.Fatalf("cycle 2 first failure should retry, got %+v", st)
+		}
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskDeleted, NowMs: 1250, ContainerIndex: 0, OK: false})
+		assertWellFormed(t, sp, st)
+		if st.Phase != PhaseTeardownFailed || !st.Failed || st.DesiredRunning || !st.Containers[0].TaskCreated {
+			t.Fatalf("cycle 2 exhaustion should enter PhaseTeardownFailed: %+v", st)
+		}
+		expectAction(t, sp, st, 99999, Action{Kind: ActionNone})
+	})
+
+	t.Run("stop_during_backoff_delete_retry_preserves_retry_deadline", func(t *testing.T) {
+		sp := defaultSpec(1)
+		sp.RestartPolicy = RestartAlways
+		st := runToRunning(t, sp, 0)
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskExited, NowMs: 100, ContainerIndex: 0, ExitCode: 1})
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskDeleted, NowMs: 100, ContainerIndex: 0, OK: false})
+		st = ApplyEvent(sp, st, Event{Kind: EvStopRequested, NowMs: 150})
+		assertWellFormed(t, sp, st)
+		if st.Phase != PhaseStopping || st.Containers[0].TaskDeleteAttempts != 1 || st.Containers[0].TaskDeleteRetryAtMs != 200 {
+			t.Fatalf("unexpected state after stop during backoff retry: %+v", st)
+		}
+		expectAction(t, sp, st, 199, Action{Kind: ActionWait, WaitUntilMs: 200})
+		expectAction(t, sp, st, 200, Action{Kind: ActionDeleteTask, ContainerIndex: 0})
+	})
+
+	t.Run("task_start_failed_with_leaked_task_runs_delete_task_before_delete_container", func(t *testing.T) {
+		sp := defaultSpec(2)
+		st := ApplyEvent(sp, InitState(2), Event{Kind: EvStartRequested, NowMs: 0})
+		st = ApplyEvent(sp, st, Event{Kind: EvNetnsCreated, NowMs: 10})
+		st = ApplyEvent(sp, st, Event{Kind: EvCNIAdded, NowMs: 20, CNIIndex: 0})
+		st = ApplyEvent(sp, st, Event{Kind: EvCNIAdded, NowMs: 30, CNIIndex: 1})
+		st = ApplyEvent(sp, st, Event{Kind: EvImageReady, NowMs: 40, ContainerIndex: 0})
+		st = ApplyEvent(sp, st, Event{Kind: EvImageReady, NowMs: 50, ContainerIndex: 1})
+		st = ApplyEvent(sp, st, Event{Kind: EvContainerCreated, NowMs: 60, ContainerIndex: 0})
+		st = ApplyEvent(sp, st, Event{Kind: EvContainerCreated, NowMs: 70, ContainerIndex: 1})
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskStarted, NowMs: 80, ContainerIndex: 0})
+		st = ApplyEvent(sp, st, Event{Kind: EvTaskStartFailed, NowMs: 90, ContainerIndex: 1, TaskCreated: true})
+		assertWellFormed(t, sp, st)
+		if st.Phase != PhaseRollingBack || !st.Failed || !st.Containers[1].TaskCreated || st.Containers[1].TaskRunning {
+			t.Fatalf("unexpected rollback state after task start leak: %+v", st)
+		}
+
+		st, teardown := driveTeardown(t, sp, st, 100, 143)
+		want := []Action{
+			{Kind: ActionTermTask, ContainerIndex: 0},
+			{Kind: ActionDeleteTask, ContainerIndex: 1},
+			{Kind: ActionDeleteTask, ContainerIndex: 0},
+			{Kind: ActionDeleteContainer, ContainerIndex: 1},
+			{Kind: ActionDeleteContainer, ContainerIndex: 0},
+			{Kind: ActionDelCNI, CNIIndex: 1},
+			{Kind: ActionDelCNI, CNIIndex: 0},
+			{Kind: ActionRemoveNetns},
+		}
+		if !reflect.DeepEqual(teardown, want) {
+			t.Fatalf("teardown = %+v, want %+v", teardown, want)
+		}
+		if st.Phase != PhaseStopped || !st.ResourcesEmpty() {
+			t.Fatalf("unexpected final state: %+v", st)
+		}
+	})
 }

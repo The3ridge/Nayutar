@@ -57,7 +57,7 @@ func testScopeResolver(p identity.Principal, obj keyspace.Object) (ownership.Act
 		return "ServiceAccount:workload", ownership.RootScope(ownership.PermRegular), nil
 	case pPlacement:
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
-			return "ServiceAccount:unit-placement", work.PlacementUnitScope(), nil
+			return "controller:unit-placement", work.PlacementUnitScope(), nil
 		}
 		return "", ownership.Scope{}, errors.New("unit-placement only writes unit objects")
 	default:
@@ -469,19 +469,21 @@ func TestInScopeEnforcementAndDisjointness(t *testing.T) {
 // or non-retryable errors while counting exact backend write calls.
 type faultBackend struct {
 	controller.Backend
-	mu           sync.Mutex
-	getCalls     int
-	applyCalls   int
-	pruneCalls   int
-	deleteCalls  int
-	statusCalls  int
-	patchCalls   int
-	onGet        func(call int, ctx context.Context, tenantName string, obj keyspace.Object) (lkal.Record, bool, error)
-	onApply      func(call int, ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
-	onPrune      func(call int, ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
-	onDelete     func(call int, ctx context.Context, tenantName string, obj keyspace.Object, rev int64) error
-	onPatch      func(call int, ctx context.Context, tenantName string, obj keyspace.Object, ops []patch.Op) (lkal.Record, error)
-	onStatusCall func(call int, ctx context.Context, tenantName string, cand lkal.Record) (lkal.Record, error)
+	mu              sync.Mutex
+	getCalls        int
+	applyCalls      int
+	pruneCalls      int
+	applyExactCalls int
+	deleteCalls     int
+	statusCalls     int
+	patchCalls      int
+	onGet           func(call int, ctx context.Context, tenantName string, obj keyspace.Object) (lkal.Record, bool, error)
+	onApply         func(call int, ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
+	onPrune         func(call int, ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
+	onApplyExact    func(call int, ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
+	onDelete        func(call int, ctx context.Context, tenantName string, obj keyspace.Object, rev int64) error
+	onPatch         func(call int, ctx context.Context, tenantName string, obj keyspace.Object, ops []patch.Op) (lkal.Record, error)
+	onStatusCall    func(call int, ctx context.Context, tenantName string, cand lkal.Record) (lkal.Record, error)
 }
 
 func (f *faultBackend) Get(ctx context.Context, tenantName string, obj keyspace.Object) (lkal.Record, bool, error) {
@@ -518,6 +520,18 @@ func (f *faultBackend) Prune(ctx context.Context, tenantName string, p identity.
 		return fn(n, ctx, tenantName, p, decl, opts)
 	}
 	return f.Backend.Prune(ctx, tenantName, p, decl, opts)
+}
+
+func (f *faultBackend) ApplyExact(ctx context.Context, tenantName string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+	f.mu.Lock()
+	f.applyExactCalls++
+	n := f.applyExactCalls
+	fn := f.onApplyExact
+	f.mu.Unlock()
+	if fn != nil {
+		return fn(n, ctx, tenantName, p, decl, opts)
+	}
+	return f.Backend.ApplyExact(ctx, tenantName, p, decl, opts)
 }
 
 func (f *faultBackend) Delete(ctx context.Context, tenantName string, obj keyspace.Object, rev int64) error {
@@ -1590,7 +1604,7 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 		t.Fatalf("settled workload = (%+v, %v), want empty fixed point", wlActs, err)
 	}
 
-	// Verify retired env/ref triggers ActionPrune instead of ActionApply.
+	// Verify retired env/ref triggers ActionApplyExact.
 	pruneActs, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
 		Tenant: "acme",
 		Workload: controller.WorkloadItem{
@@ -1615,10 +1629,10 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 			},
 		},
 	})
-	if err != nil || len(pruneActs) == 0 || pruneActs[0].Kind != controller.ActionPrune {
-		t.Fatalf("retired env leaf = (%+v, %v), want ActionPrune first", pruneActs, err)
+	if err != nil || len(pruneActs) == 0 || pruneActs[0].Kind != controller.ActionApplyExact {
+		t.Fatalf("retired env leaf = (%+v, %v), want ActionApplyExact first", pruneActs, err)
 	}
-	if !slices.Contains([]controller.ActionKind{controller.ActionPrune}, pruneActs[0].Kind) {
+	if !slices.Contains([]controller.ActionKind{controller.ActionApplyExact}, pruneActs[0].Kind) {
 		t.Fatal("unreachable")
 	}
 }
@@ -2896,12 +2910,33 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 				return resource.ApplyResult{}, k502Err
 			}
 			cl, _ := controller.NewScopedClient(controller.ClientConfig{
-				Scope: controller.WorkloadControllerScope("acme"), Principal: pWorkload, Backend: fb, Clock: tc.clock, Rand: tc.rand,
+				Scope: controller.UnitPlacementControllerScope("acme"), Principal: pPlacement, Backend: fb, Clock: tc.clock, Rand: tc.rand,
 			})
 			out, err := cl.CheckThenPrune(ctx, "acme", uObj, nil, func(_ lkal.Record) (lkal.Record, bool, error) {
-				return uSpecV2, true, nil
+				return lkal.Record{}, true, nil
 			})
 			checkPreserved("CheckThenPrune", out.Attempts, err)
+		}
+
+		// 2b. CheckThenApplyExact
+		{
+			fb := &faultBackend{Backend: tc.backend}
+			fb.onGet = func(call int, callCtx context.Context, tn string, obj keyspace.Object) (lkal.Record, bool, error) {
+				if call == 2 {
+					return lkal.Record{}, false, readErr
+				}
+				return tc.backend.Get(callCtx, tn, obj)
+			}
+			fb.onApplyExact = func(_ int, _ context.Context, _ string, _ identity.Principal, _ lkal.Record, _ resource.ApplyOptions) (resource.ApplyResult, error) {
+				return resource.ApplyResult{}, k502Err
+			}
+			cl, _ := controller.NewScopedClient(controller.ClientConfig{
+				Scope: controller.WorkloadControllerScope("acme"), Principal: pWorkload, Backend: fb, Clock: tc.clock, Rand: tc.rand,
+			})
+			out, err := cl.CheckThenApplyExact(ctx, "acme", uObj, nil, func(_ lkal.Record) (lkal.Record, bool, error) {
+				return uSpecV2, true, nil
+			})
+			checkPreserved("CheckThenApplyExact", out.Attempts, err)
 		}
 
 		// 3. CheckThenUpdateStatus
@@ -3186,7 +3221,7 @@ func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
 
 	ownerRef := lkal.Ref{work.QualifiedWorkload, "web"}
 
-	t.Run("RemoveContainerTriggersActionPrune", func(t *testing.T) {
+	t.Run("RemoveContainerTriggersActionApplyExact", func(t *testing.T) {
 		acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
 			Tenant: "acme",
 			Workload: controller.WorkloadItem{
@@ -3217,15 +3252,15 @@ func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReconcileWorkload: %v", err)
 		}
-		if len(acts) == 0 || acts[0].Kind != controller.ActionPrune || acts[0].Object.Name != "web-0" {
-			t.Fatalf("actions = %+v, want ActionPrune on web-0 first", acts)
+		if len(acts) == 0 || acts[0].Kind != controller.ActionApplyExact || acts[0].Object.Name != "web-0" {
+			t.Fatalf("actions = %+v, want ActionApplyExact on web-0 first", acts)
 		}
 		if err := controller.InScope(controller.WorkloadControllerScope("acme"), acts[0].ToRequest()); err != nil {
-			t.Fatalf("ActionPrune out of scope: %v", err)
+			t.Fatalf("ActionApplyExact out of scope: %v", err)
 		}
 	})
 
-	t.Run("AddContainerTriggersActionApply", func(t *testing.T) {
+	t.Run("AddContainerTriggersActionApplyExact", func(t *testing.T) {
 		acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
 			Tenant: "acme",
 			Workload: controller.WorkloadItem{
@@ -3256,15 +3291,15 @@ func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReconcileWorkload: %v", err)
 		}
-		if len(acts) == 0 || acts[0].Kind != controller.ActionApply || acts[0].Object.Name != "web-0" {
-			t.Fatalf("actions = %+v, want ActionApply on web-0 first", acts)
+		if len(acts) == 0 || acts[0].Kind != controller.ActionApplyExact || acts[0].Object.Name != "web-0" {
+			t.Fatalf("actions = %+v, want ActionApplyExact on web-0 first", acts)
 		}
 		if err := controller.InScope(controller.WorkloadControllerScope("acme"), acts[0].ToRequest()); err != nil {
-			t.Fatalf("ActionApply out of scope: %v", err)
+			t.Fatalf("ActionApplyExact out of scope: %v", err)
 		}
 	})
 
-	t.Run("ChangeOnlyRuntimeClassTriggersActionApply", func(t *testing.T) {
+	t.Run("ChangeOnlyRuntimeClassTriggersActionApplyExact", func(t *testing.T) {
 		acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
 			Tenant: "acme",
 			Workload: controller.WorkloadItem{
@@ -3292,11 +3327,11 @@ func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
 		if err != nil {
 			t.Fatalf("ReconcileWorkload: %v", err)
 		}
-		if len(acts) == 0 || acts[0].Kind != controller.ActionApply || acts[0].Object.Name != "web-0" {
-			t.Fatalf("actions = %+v, want ActionApply on web-0 first", acts)
+		if len(acts) == 0 || acts[0].Kind != controller.ActionApplyExact || acts[0].Object.Name != "web-0" {
+			t.Fatalf("actions = %+v, want ActionApplyExact on web-0 first", acts)
 		}
 		if err := controller.InScope(controller.WorkloadControllerScope("acme"), acts[0].ToRequest()); err != nil {
-			t.Fatalf("ActionApply out of scope: %v", err)
+			t.Fatalf("ActionApplyExact out of scope: %v", err)
 		}
 	})
 }

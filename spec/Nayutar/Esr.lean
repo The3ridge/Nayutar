@@ -116,6 +116,7 @@ inductive Verb where
   | delete
   | updateStatus
   | patchStatus
+  | applyExact
   deriving Repr, DecidableEq
 
 def Verb.isRead : Verb → Bool
@@ -123,7 +124,7 @@ def Verb.isRead : Verb → Bool
   | _ => false
 
 def Verb.isWrite : Verb → Bool
-  | .apply | .prune | .delete | .updateStatus | .patchStatus => true
+  | .apply | .prune | .applyExact | .delete | .updateStatus | .patchStatus => true
   | _ => false
 
 inductive Entrance where
@@ -138,6 +139,7 @@ inductive ActionKind where
   | delete
   | updateStatus
   | patchStatus
+  | applyExact
   deriving Repr, DecidableEq
 
 inductive RetryDisposition where
@@ -226,6 +228,7 @@ structure Request where
   verb         : Verb
   leafPaths    : List (List String)
   statusPaths  : List (List String)
+  testPaths    : List (List String) := []
   refProof     : Option RefProof
   identityHash : String
   deriving Repr, DecidableEq
@@ -277,6 +280,25 @@ def isEntranceSpecPath : List String → Bool
   | ["meta", "labels", k] => validSeg k
   | _ => false
 
+/-- Returns `true` iff `seg` is a valid segment for `patchStatus` paths. -/
+def validTestSeg (seg : String) : Bool :=
+  validSeg seg && seg != "." && seg != ".." && !seg.toList.any (fun c => c == '/')
+
+/-- Returns `true` iff `p` is a valid read-only `OpTest` path under `meta`, `spec`, or `status`,
+    matching `controller.isValidTestPath`. -/
+def isValidTestPath : List String → Bool
+  | root :: seg :: rest =>
+    (root == "meta" || root == "spec" || root == "status") &&
+    decide (rest.length + 2 ≤ maxPathDepth + 1) &&
+    (seg :: rest).all validTestSeg
+  | _ => false
+
+/-- Returns `true` iff `p` is a valid `patchStatus` mutation path (`status/*`),
+    matching `controller.isValidStatusMutationPath`. -/
+def isValidStatusMutationPath : List String → Bool
+  | "status" :: seg :: rest => isValidTestPath ("status" :: seg :: rest)
+  | _ => false
+
 def ruleAllowsPath (r : ScopeRule) (p : List String) (needDelete : Bool) : Bool :=
   if !validScopeRule r || !isEntranceSpecPath p then false
   else if needDelete && !r.allowDelete then false
@@ -306,7 +328,9 @@ def matchesAnyPrefix (p : List String) (prefixes : List (List String)) : Bool :=
 
 /-- Request-centric rely-guarantee scope predicate, matching `controller.InScope(scope, req) == nil`. -/
 def inScope (scope : ControllerScope) (req : Request) : Bool :=
-  if req.sysResource != "" then
+  if !req.testPaths.isEmpty && req.verb != .patchStatus then
+    false
+  else if req.sysResource != "" then
     req.tenant == "" &&
     req.object == emptyObjRef &&
     req.entrance == .none &&
@@ -342,7 +366,7 @@ def inScope (scope : ControllerScope) (req : Request) : Bool :=
       if !isSubdomain req.object.name then false
       else
         let entranceOK := match req.verb with
-          | .apply | .prune | .delete => req.entrance == .spec
+          | .apply | .prune | .applyExact | .delete => req.entrance == .spec
           | .updateStatus | .patchStatus => req.entrance == .status
           | _ => false
         let perm : WritePerm := {
@@ -352,20 +376,31 @@ def inScope (scope : ControllerScope) (req : Request) : Bool :=
           verb := req.verb
         }
         if !entranceOK || !scope.writes.any (fun w => w == perm) then false
-        else if req.entrance == .spec && (req.verb == .apply || req.verb == .prune) then
+        else if req.entrance == .spec &&
+            (req.verb == .apply || req.verb == .prune || req.verb == .applyExact) then
           match lookupOwnershipRules scope.ownershipScopes gk with
           | none => false
           | some rules =>
             let rulesValid := rules.all validScopeRule
-            let isPrune := req.verb == .prune
-            let deleteOK := !isPrune || rules.any (fun r => r.allowDelete)
-            let nonEmptyOK := req.verb != .apply || !req.leafPaths.isEmpty
+            let needDeleteRule := req.verb == .prune || req.verb == .applyExact
+            let needDeletePerPath := req.verb == .prune
+            let deleteOK := !needDeleteRule || rules.any (fun r => r.allowDelete)
+            let nonEmptyOK := (req.verb != .apply && req.verb != .applyExact) || !req.leafPaths.isEmpty
             rulesValid && deleteOK && nonEmptyOK &&
-              req.leafPaths.all (fun p => scopeAllowsPath rules p isPrune)
+              req.leafPaths.all (fun p => scopeAllowsPath rules p needDeletePerPath)
         else if req.entrance == .status then
+          let patchOK :=
+            if req.verb == .patchStatus then
+              !req.statusPaths.isEmpty &&
+              req.statusPaths.all isValidStatusMutationPath &&
+              (req.testPaths.isEmpty || scope.primaryKinds.any (fun k => k == gk)) &&
+              req.testPaths.all isValidTestPath
+            else true
           let pfxs := lookupStatusPrefixes scope.statusPrefixes gk
-          if pfxs.isEmpty then true
-          else !req.statusPaths.isEmpty && req.statusPaths.all (fun sp => matchesAnyPrefix sp pfxs)
+          let pfxOK :=
+            if pfxs.isEmpty then true
+            else !req.statusPaths.isEmpty && req.statusPaths.all (fun sp => matchesAnyPrefix sp pfxs)
+          patchOK && pfxOK
         else
           true
 
@@ -418,7 +453,7 @@ def workloadControllerScope (tenants : List String) : ControllerScope :=
       { group := groupWork, kind := kindWorkload, entrance := .status, verb := .updateStatus },
       { group := groupWork, kind := kindWorkload, entrance := .status, verb := .patchStatus },
       { group := groupWork, kind := kindUnit, entrance := .spec, verb := .apply },
-      { group := groupWork, kind := kindUnit, entrance := .spec, verb := .prune },
+      { group := groupWork, kind := kindUnit, entrance := .spec, verb := .applyExact },
       { group := groupWork, kind := kindUnit, entrance := .spec, verb := .delete }
     ]
     ownershipScopes := [
@@ -451,6 +486,7 @@ def unitPlacementControllerScope (tenants : List String) : ControllerScope :=
     writes := [
       { group := groupWork, kind := kindUnit, entrance := .spec, verb := .apply },
       { group := groupWork, kind := kindUnit, entrance := .spec, verb := .prune },
+      { group := groupWork, kind := kindUnit, entrance := .spec, verb := .applyExact },
       { group := groupWork, kind := kindUnit, entrance := .status, verb := .patchStatus }
     ]
     ownershipScopes := [
@@ -462,6 +498,33 @@ def unitPlacementControllerScope (tenants : List String) : ControllerScope :=
       (uGK, [
         ["status", "condition", "Scheduled"],
         ["status", "condition", "Evicted"]
+      ])
+    ]
+  }
+
+/-- Canonical scope of the node-agent status writer on `nodeName`,
+    matching `controller.NodeUnitStatusScope`. -/
+def nodeUnitStatusScope (nodeName : String) (tenants : List String) : ControllerScope :=
+  let uGK : GroupKind := { group := groupWork, kind := kindUnit }
+  {
+    name := "node:" ++ nodeName
+    tenants := tenants
+    readOnlySys := []
+    primaryKinds := [uGK]
+    refSourceKinds := []
+    writes := [
+      { group := groupWork, kind := kindUnit, entrance := .status, verb := .patchStatus }
+    ]
+    ownershipScopes := []
+    statusPrefixes := [
+      (uGK, [
+        ["status", "observedGeneration"],
+        ["status", "phase"],
+        ["status", "assignedNode"],
+        ["status", "restartCount"],
+        ["status", "lastExitCode"],
+        ["status", "containers"],
+        ["status", "condition", "Ready"]
       ])
     ]
   }
@@ -631,17 +694,22 @@ def Action.toRequest (a : Action) : Request :=
   | .apply => {
       tenant := a.tenant, sysResource := "", object := a.object,
       entrance := .spec, verb := .apply, leafPaths := a.specLeafPaths,
-      statusPaths := [], refProof := none, identityHash := ""
+      statusPaths := [], testPaths := [], refProof := none, identityHash := ""
     }
   | .prune => {
       tenant := a.tenant, sysResource := "", object := a.object,
       entrance := .spec, verb := .prune, leafPaths := a.specLeafPaths,
-      statusPaths := [], refProof := none, identityHash := ""
+      statusPaths := [], testPaths := [], refProof := none, identityHash := ""
+    }
+  | .applyExact => {
+      tenant := a.tenant, sysResource := "", object := a.object,
+      entrance := .spec, verb := .applyExact, leafPaths := a.specLeafPaths,
+      statusPaths := [], testPaths := [], refProof := none, identityHash := ""
     }
   | .delete => {
       tenant := a.tenant, sysResource := "", object := a.object,
       entrance := .spec, verb := .delete, leafPaths := [],
-      statusPaths := [], refProof := none, identityHash := ""
+      statusPaths := [], testPaths := [], refProof := none, identityHash := ""
     }
   | .updateStatus =>
     let statusPaths : List (List String) :=
@@ -662,14 +730,14 @@ def Action.toRequest (a : Action) : Request :=
     {
       tenant := a.tenant, sysResource := "", object := a.object,
       entrance := .status, verb := .updateStatus, leafPaths := [],
-      statusPaths := statusPaths,
+      statusPaths := statusPaths, testPaths := [],
       refProof := none, identityHash := ""
     }
   | .patchStatus => {
       tenant := a.tenant, sysResource := "", object := a.object,
       entrance := .status, verb := .patchStatus, leafPaths := [],
       statusPaths := a.statusOps.map (fun (c, _) => ["status", "condition", c]),
-      refProof := none, identityHash := ""
+      testPaths := [], refProof := none, identityHash := ""
     }
 
 /-! ### Map, Template, and Node Helpers -/
@@ -884,30 +952,6 @@ def unitOwnedSpecMatches (desired current : UnitSpec) : Bool :=
   refMapEqual desired.refs current.refs &&
   templateEquivalent desired.unitTemplate current.unitTemplate
 
-def hasRetiredContainerFields (desired current : ContainerSpec) : Bool :=
-  let retiredEnv := current.env.any (fun (k, _) => (assocLast k desired.env).isNone)
-  let retiredMount := (dedupLast current.mounts).any fun (k, cm) =>
-    match assocLast k desired.mounts with
-    | none => true
-    | some dm => !cm.options.isEmpty && dm.options.isEmpty
-  let retiredCmd := !current.command.isEmpty && desired.command.isEmpty
-  let retiredArgs := !current.args.isEmpty && desired.args.isEmpty
-  let retiredWd := current.workingDir != "" && desired.workingDir == ""
-  retiredEnv || retiredMount || retiredCmd || retiredArgs || retiredWd
-
-def hasRetiredOpaqueLeaves (desired current : List (List String × String)) : Bool :=
-  current.any (fun (p, _) => (assocLastPath p desired).isNone)
-
-def hasRetiredUnitOwnedFields (desired current : UnitSpec) : Bool :=
-  let retiredRef := current.refs.any (fun (k, _) => (assocLast k desired.refs).isNone)
-  let retiredContainer := (dedupLast current.containers).any fun (name, cc) =>
-    match assocLast name desired.containers with
-    | none => true
-    | some dc => hasRetiredContainerFields dc cc
-  let retiredDevices := hasRetiredOpaqueLeaves desired.devices current.devices
-  let retiredDeviceTopology := hasRetiredOpaqueLeaves desired.deviceTopology current.deviceTopology
-  retiredRef || retiredContainer || retiredDevices || retiredDeviceTopology
-
 def conditionMatches (conds : List (String × Condition)) (name : String) (want : Condition) : Bool :=
   match assocLast name conds with
   | none => false
@@ -1036,9 +1080,8 @@ def wlUnitAction (tenant : String) (wlName : String) (desiredSpec : UnitSpec)
     }
   | some existing =>
     if !unitOwnedSpecMatches desiredSpec existing.spec then
-      let kind := if hasRetiredUnitOwnedFields desiredSpec existing.spec then ActionKind.prune else ActionKind.apply
       some {
-        kind := kind, tenant := tenant, object := uObj, expectedRev := existing.revision,
+        kind := .applyExact, tenant := tenant, object := uObj, expectedRev := existing.revision,
         specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
         workloadStatus := none, statusOps := []
       }
@@ -1400,124 +1443,15 @@ def applyCondOps (conds : List (String × Condition)) :
   | [] => conds
   | (k, c) :: rest => applyCondOps (setCond conds k c) rest
 
-def applyEnv (cur ds : List (String × String)) : List (String × String) :=
-  (dedupLast cur).filter (fun (k, _) => (assocLast k ds).isNone) ++ dedupLast ds
-
-def applyRefs (cur ds : List (String × (String × String))) : List (String × (String × String)) :=
-  (dedupLast cur).filter (fun (k, _) => (assocLast k ds).isNone) ++ dedupLast ds
-
-def applyMount (cur : List (String × Mount)) (k : String) (dm : Mount) : Mount :=
-  let opts : List String :=
-    if dm.options.isEmpty then
-      match assocLast k cur with
-      | some cm => cm.options
-      | none => []
-    else dm.options
-  { source := dm.source
-    destination := dm.destination
-    mountType := dm.mountType
-    options := opts }
-
-def applyMounts (cur ds : List (String × Mount)) : List (String × Mount) :=
-  (dedupLast cur).filter (fun (k, _) => (assocLast k ds).isNone) ++
-    (dedupLast ds).map (fun (k, dm) => (k, applyMount cur k dm))
-
-def applyContainer (cur : List (String × ContainerSpec)) (name : String) (dc : ContainerSpec) :
-    ContainerSpec :=
-  match assocLast name cur with
-  | none => dc
-  | some cc =>
-    {
-      order := dc.order
-      image := dc.image
-      command := if dc.command.isEmpty then cc.command else dc.command
-      args := if dc.args.isEmpty then cc.args else dc.args
-      env := applyEnv cc.env dc.env
-      mounts := applyMounts cc.mounts dc.mounts
-      workingDir := if dc.workingDir == "" then cc.workingDir else dc.workingDir
-    }
-
-def applyContainers (cur ds : List (String × ContainerSpec)) : List (String × ContainerSpec) :=
-  (dedupLast cur).filter (fun (k, _) => (assocLast k ds).isNone) ++
-    (dedupLast ds).map (fun (k, dc) => (k, applyContainer cur k dc))
-
-def applyOpaqueLeaves (cur ds : List (List String × String)) : List (List String × String) :=
-  (dedupLastPath cur).filter (fun (p, _) => (assocLastPath p ds).isNone) ++ dedupLastPath ds
-
-/-- `Objects.Apply` (`ownership.ModeApply`) semantics on workload-owned fields:
-    sets declared leaves to their desired values without deleting retired leaves,
-    and preserves sibling-owned `placement`. -/
-def applyUnitOwnedSpec (cur ds : UnitSpec) : UnitSpec :=
-  {
-    owner := if ds.owner.isEmpty then cur.owner else ds.owner
-    containers := applyContainers cur.containers ds.containers
-    runtimeClass := ds.runtimeClass
-    restart := ds.restart
-    stopGraceMs := ds.stopGraceMs
-    backoffBaseMs := ds.backoffBaseMs
-    backoffMaxMs := ds.backoffMaxMs
-    backoffResetMs := ds.backoffResetMs
-    devices := applyOpaqueLeaves cur.devices ds.devices
-    deviceTopology := applyOpaqueLeaves cur.deviceTopology ds.deviceTopology
-    refs := applyRefs cur.refs ds.refs
-    placement := cur.placement
-  }
-
-def pruneEnv (cur ds : List (String × String)) : List (String × String) :=
-  (dedupLast cur).filter (fun (k, _) => (assocLast k ds).isSome)
-
-def pruneRefs (cur ds : List (String × (String × String))) : List (String × (String × String)) :=
-  (dedupLast cur).filter (fun (k, _) => (assocLast k ds).isSome)
-
-def pruneMounts (cur ds : List (String × Mount)) : List (String × Mount) :=
-  (dedupLast cur).filterMap fun (k, cm) =>
-    match assocLast k ds with
-    | none => none
-    | some dm =>
-      some (k, { cm with options := if dm.options.isEmpty then [] else cm.options })
-
-def pruneContainer (cc dc : ContainerSpec) : ContainerSpec :=
-  {
-    order := cc.order
-    image := cc.image
-    command := if dc.command.isEmpty then [] else cc.command
-    args := if dc.args.isEmpty then [] else cc.args
-    env := pruneEnv cc.env dc.env
-    mounts := pruneMounts cc.mounts dc.mounts
-    workingDir := if dc.workingDir == "" then "" else cc.workingDir
-  }
-
-def pruneContainers (cur ds : List (String × ContainerSpec)) : List (String × ContainerSpec) :=
-  (dedupLast cur).filterMap fun (name, cc) =>
-    match assocLast name ds with
-    | none => none
-    | some dc => some (name, pruneContainer cc dc)
-
-def pruneOpaqueLeaves (cur ds : List (List String × String)) : List (List String × String) :=
-  (dedupLastPath cur).filter (fun (p, _) => (assocLastPath p ds).isSome)
-
-/-- `Objects.Prune` (`ownership.ModePrune`) semantics on workload-owned fields:
-    deletes retired workload-owned leaves only, defers declared/modified leaves,
-    and preserves sibling-owned `placement`. -/
-def pruneUnitOwnedSpec (cur ds : UnitSpec) : UnitSpec :=
-  {
-    owner := cur.owner
-    containers := pruneContainers cur.containers ds.containers
-    runtimeClass := cur.runtimeClass
-    restart := cur.restart
-    stopGraceMs := cur.stopGraceMs
-    backoffBaseMs := cur.backoffBaseMs
-    backoffMaxMs := cur.backoffMaxMs
-    backoffResetMs := cur.backoffResetMs
-    devices := pruneOpaqueLeaves cur.devices ds.devices
-    deviceTopology := pruneOpaqueLeaves cur.deviceTopology ds.deviceTopology
-    refs := pruneRefs cur.refs ds.refs
-    placement := cur.placement
-  }
+/-- `Objects.ApplyExact` (`ownership.ModeApplyExact`) semantics on workload-owned fields
+    in the closed two-layer model: replaces all parent-owned fields with the desired spec
+    in a single step while preserving sibling-owned `placement`. -/
+def applyExactUnitOwnedSpec (cur ds : UnitSpec) : UnitSpec :=
+  { ds with placement := cur.placement }
 
 /-- Applies one workload controller action to the linearizable store with strict store-wide
-    monotonic `rev` CAS and kisage `ModeApply`/`ModePrune` semantics. Returns `none` on CAS
-    revision conflict or missing target. -/
+    monotonic `rev` CAS (`apply` create-only for absent units, `applyExact` for existing units).
+    Returns `none` on CAS revision conflict, missing target, or unsupported action kind. -/
 def applyWorkloadAction (s : ClusterState) (act : Action) : Option ClusterState :=
   match act.kind with
   | .apply =>
@@ -1539,22 +1473,8 @@ def applyWorkloadAction (s : ClusterState) (act : Action) : Option ClusterState 
           }
           some (commitStore s s.workload (s.units ++ [newUnit]) s.nodes
             (some .workload) (some act.toRequest))
-      else
-        match findUnit s.units act.object.name with
-        | none => none
-        | some cur =>
-          if cur.revision != act.expectedRev then none
-          else
-            let newRev := s.rev + 1
-            let units' := updateUnitByName act.object.name (fun u => {
-              u with
-              generation := u.generation + 1
-              revision := newRev
-              spec := applyUnitOwnedSpec u.spec ds
-            }) s.units
-            some (commitStore s s.workload units' s.nodes
-              (some .workload) (some act.toRequest))
-  | .prune =>
+      else none
+  | .applyExact =>
     match act.unitSpec with
     | none => none
     | some ds =>
@@ -1570,10 +1490,11 @@ def applyWorkloadAction (s : ClusterState) (act : Action) : Option ClusterState 
               u with
               generation := u.generation + 1
               revision := newRev
-              spec := pruneUnitOwnedSpec u.spec ds
+              spec := applyExactUnitOwnedSpec u.spec ds
             }) s.units
             some (commitStore s s.workload units' s.nodes
               (some .workload) (some act.toRequest))
+  | .prune => none
   | .delete =>
     match findUnit s.units act.object.name with
     | none => none
@@ -1702,16 +1623,126 @@ def unitMatchesDesired (d : DesiredWorkload) (units : List UnitItem) (uName : St
 def badDesiredCount (d : DesiredWorkload) (units : List UnitItem) : Nat :=
   ((List.range d.spec.replicas).filter (fun i => !unitMatchesDesired d units (unitName d.name i))).length
 
-def unitHasRetiredDesired (d : DesiredWorkload) (units : List UnitItem) (uName : String) : Bool :=
-  match findUnit units uName with
-  | none => false
-  | some u =>
-    !(u.spec.owner == [qualifiedWorkload, d.name] &&
-      unitOwnedSpecMatches (desiredUnitSpecOf d) u.spec) &&
-    hasRetiredUnitOwnedFields (desiredUnitSpecOf d) u.spec
+def natSum : List Nat → Nat
+  | [] => 0
+  | x :: xs => x + natSum xs
 
-def retiredDesiredCount (d : DesiredWorkload) (units : List UnitItem) : Nat :=
-  ((List.range d.spec.replicas).filter (fun i => unitHasRetiredDesired d units (unitName d.name i))).length
+def desiredMountLeafCount (m : Mount) : Nat :=
+  3 + (if m.options.isEmpty then 0 else 1)
+
+def extraMountLeafCount (m : Mount) : Nat :=
+  2 +
+  (if effMountType m.mountType != defaultMountType then 1 else 0) +
+  (if m.options.isEmpty then 0 else 1)
+
+def mountLeafDiff (dm cm : Mount) : Nat :=
+  (if dm.source != cm.source then 1 else 0) +
+  (if dm.destination != cm.destination then 1 else 0) +
+  (if effMountType dm.mountType != effMountType cm.mountType then 1 else 0) +
+  (if dm.options != cm.options then 1 else 0)
+
+def mountMapLeafDiff (desired current : List (String × Mount)) : Nat :=
+  let desDiff := natSum ((dedupLast desired).map fun (k, dm) =>
+    match assocLast k current with
+    | none => desiredMountLeafCount dm
+    | some cm => mountLeafDiff dm cm)
+  let extraDiff := natSum ((dedupLast current).map fun (k, cm) =>
+    match assocLast k desired with
+    | none => extraMountLeafCount cm
+    | some _ => 0)
+  desDiff + extraDiff
+
+def stringMapLeafDiff (desired current : List (String × String)) : Nat :=
+  let desDiff := ((dedupLast desired).filter fun (k, dv) =>
+    match assocLast k current with
+    | none => true
+    | some cv => cv != dv).length
+  let extraDiff := ((dedupLast current).filter fun (k, _) =>
+    (assocLast k desired).isNone).length
+  desDiff + extraDiff
+
+def refMapLeafDiff (desired current : List (String × (String × String))) : Nat :=
+  let desDiff := ((dedupLast desired).filter fun (k, dv) =>
+    match assocLast k current with
+    | none => true
+    | some cv => cv != dv).length
+  let extraDiff := ((dedupLast current).filter fun (k, _) =>
+    (assocLast k desired).isNone).length
+  desDiff + extraDiff
+
+def opaqueRecordLeafDiff (desired current : List (List String × String)) : Nat :=
+  let desDiff := ((dedupLastPath desired).filter fun (p, dv) =>
+    match assocLastPath p current with
+    | none => true
+    | some cv => cv != dv).length
+  let extraDiff := ((dedupLastPath current).filter fun (p, _) =>
+    (assocLastPath p desired).isNone).length
+  desDiff + extraDiff
+
+def desiredContainerLeafCount (c : ContainerSpec) : Nat :=
+  2 +
+  (if c.command.isEmpty then 0 else 1) +
+  (if c.args.isEmpty then 0 else 1) +
+  (dedupLast c.env).length +
+  natSum ((dedupLast c.mounts).map fun (_, m) => desiredMountLeafCount m) +
+  (if c.workingDir != "" then 1 else 0)
+
+def extraContainerLeafCount (c : ContainerSpec) : Nat :=
+  2 +
+  (if c.command.isEmpty then 0 else 1) +
+  (if c.args.isEmpty then 0 else 1) +
+  (dedupLast c.env).length +
+  natSum ((dedupLast c.mounts).map fun (_, m) => extraMountLeafCount m) +
+  (if c.workingDir != "" then 1 else 0)
+
+def containerLeafDiff (desired current : ContainerSpec) : Nat :=
+  (if desired.order != current.order then 1 else 0) +
+  (if desired.image != current.image then 1 else 0) +
+  (if desired.command != current.command then 1 else 0) +
+  (if desired.args != current.args then 1 else 0) +
+  stringMapLeafDiff desired.env current.env +
+  mountMapLeafDiff desired.mounts current.mounts +
+  (if desired.workingDir != current.workingDir then 1 else 0)
+
+def containerMapLeafDiff (desired current : List (String × ContainerSpec)) : Nat :=
+  let desDiff := natSum ((dedupLast desired).map fun (name, dc) =>
+    match assocLast name current with
+    | none => desiredContainerLeafCount dc
+    | some cc => containerLeafDiff dc cc)
+  let extraDiff := natSum ((dedupLast current).map fun (name, cc) =>
+    match assocLast name desired with
+    | none => extraContainerLeafCount cc
+    | some _ => 0)
+  desDiff + extraDiff
+
+/-- Leaf-granularity diff count over the 11 parent-owned unit spec subtrees,
+    matching `controller.leafDiffCount`. -/
+def leafDiffCount (desired current : UnitSpec) : Nat :=
+  (if desired.owner != current.owner then 1 else 0) +
+  (if effRuntimeClass desired.runtimeClass != effRuntimeClass current.runtimeClass then 1 else 0) +
+  (if effRestart desired.restart != effRestart current.restart then 1 else 0) +
+  (if effNat desired.stopGraceMs defaultStopGraceMs != effNat current.stopGraceMs defaultStopGraceMs then 1 else 0) +
+  (if effNat desired.backoffBaseMs defaultBackoffBaseMs != effNat current.backoffBaseMs defaultBackoffBaseMs then 1 else 0) +
+  (if effNat desired.backoffMaxMs defaultBackoffMaxMs != effNat current.backoffMaxMs defaultBackoffMaxMs then 1 else 0) +
+  (if effNat desired.backoffResetMs defaultBackoffResetMs != effNat current.backoffResetMs defaultBackoffResetMs then 1 else 0) +
+  containerMapLeafDiff desired.containers current.containers +
+  opaqueRecordLeafDiff desired.devices current.devices +
+  opaqueRecordLeafDiff desired.deviceTopology current.deviceTopology +
+  refMapLeafDiff desired.refs current.refs
+
+def unitAbsentDesired (units : List UnitItem) (uName : String) : Bool :=
+  (findUnit units uName).isNone
+
+def absentDesiredCount (d : DesiredWorkload) (units : List UnitItem) : Nat :=
+  ((List.range d.spec.replicas).filter (fun i => unitAbsentDesired units (unitName d.name i))).length
+
+def desiredUnitLeafDiff (d : DesiredWorkload) (units : List UnitItem) (uName : String) : Nat :=
+  match findUnit units uName with
+  | none => 0
+  | some u => leafDiffCount (desiredUnitSpecOf d) u.spec
+
+def desiredUnitsLeafDiffSum (d : DesiredWorkload) (units : List UnitItem) : Nat :=
+  natSum ((List.range d.spec.replicas).map (fun i => desiredUnitLeafDiff d units (unitName d.name i)))
 
 def isSurplusUnit (d : DesiredWorkload) (u : UnitItem) : Bool :=
   u.spec.owner == [qualifiedWorkload, d.name] &&
@@ -1729,10 +1760,11 @@ def workloadStatusSettled (s : ClusterState) : Bool :=
 def wlStatusBad (s : ClusterState) : Nat :=
   if workloadStatusSettled s then 0 else 1
 
-/-- Single canonical workload spec-only rank excluding `wlStatusBad`.
-    Every state-changing `Apply` (create/update), `Prune`, or `Delete` drops this rank by at least 2. -/
+/-- Single canonical workload spec-only rank excluding `wlStatusBad`, matching
+    `controller.WorkloadSpecRank`. Every state-changing `Apply` (create), `ApplyExact`
+    (update/retire), or `Delete` drops this rank by at least 2. -/
 def workloadSpecRank (d : DesiredWorkload) (units : List UnitItem) : Nat :=
-  2 * (badDesiredCount d units + retiredDesiredCount d units + surplusCount d units)
+  2 * (absentDesiredCount d units + desiredUnitsLeafDiffSum d units + surplusCount d units)
 
 /-- Weighted convergence rank for the workload controller (`0 ↔ workloadMatched`). -/
 def workloadRank (d : DesiredWorkload) (s : ClusterState) : Nat :=
@@ -1764,6 +1796,19 @@ def unitPlacementStatusBad (nodes : List NodeCandidate) (u : UnitItem) : Bool :=
 /-- Placement spec-only rank excluding `unitPlacementStatusBad`. -/
 def placementSpecRank (nodes : List NodeCandidate) (units : List UnitItem) : Nat :=
   2 * (units.filter (unitPlacementSpecBad nodes)).length
+
+/-- Returns `true` iff `u` is placed on an evictable node with non-empty placement
+    device allocations, matching `controller.unitPlacementEvictDevices`. -/
+def unitPlacementEvictDevices (nodes : List NodeCandidate) (u : UnitItem) : Bool :=
+  match u.spec.placement with
+  | some p => shouldEvictPlacement p.node nodes && !p.devices.isEmpty
+  | none => false
+
+/-- Canonical placement spec convergence measure refined for two-step eviction of
+    non-device units carrying stale `placement.devices`, matching
+    `controller.PlacementSpecMeasure`. -/
+def placementSpecMeasure (nodes : List NodeCandidate) (units : List UnitItem) : Nat :=
+  placementSpecRank nodes units + (units.filter (unitPlacementEvictDevices nodes)).length
 
 /-- Placement status-only rank. -/
 def placementStatusRank (nodes : List NodeCandidate) (units : List UnitItem) : Nat :=
@@ -1851,25 +1896,18 @@ def wlRecomputeAction (tenant : String) (wl : WorkloadItem) (act : Action) (s : 
         specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
         workloadStatus := none, statusOps := []
       }
-    | some cur =>
-      if unitOwnedSpecMatches desiredSpec cur.spec ||
-         hasRetiredUnitOwnedFields desiredSpec cur.spec then none
-      else some {
-        kind := .apply, tenant := tenant, object := act.object, expectedRev := cur.revision,
-        specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
-        workloadStatus := none, statusOps := []
-      }
-  | .prune =>
+    | some _ => none
+  | .applyExact =>
     match findUnit s.units act.object.name with
     | none => none
     | some cur =>
-      if unitOwnedSpecMatches desiredSpec cur.spec ||
-         !hasRetiredUnitOwnedFields desiredSpec cur.spec then none
+      if unitOwnedSpecMatches desiredSpec cur.spec then none
       else some {
-        kind := .prune, tenant := tenant, object := act.object, expectedRev := cur.revision,
+        kind := .applyExact, tenant := tenant, object := act.object, expectedRev := cur.revision,
         specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
         workloadStatus := none, statusOps := []
       }
+  | .prune => none
   | .delete =>
     match findUnit s.units act.object.name with
     | none => none
@@ -1998,7 +2036,7 @@ def wlReadStep (cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
   wlReadUnitsStep cfg s s' ∨ wlRereadStep cfg s s'
 
 /-- Workload write execution step. Missing-target Delete is treated as already satisfied;
-    missing-target versioned Apply/Prune joins `.casConflict` per ADR 0052 D2. -/
+    missing-target versioned ApplyExact joins `.casConflict` per ADR 0052 D2. -/
 def wlWriteStep (_cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
   s.wlCrashed = false ∧
   ∃ wl act rest retries, s.wlPc = .exec wl act rest retries false ∧

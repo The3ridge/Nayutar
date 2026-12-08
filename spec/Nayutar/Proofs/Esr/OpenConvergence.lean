@@ -110,27 +110,38 @@ private theorem applyWorkloadAction_isSome_of_units_eq {s1 s2 : ClusterState} {a
     (hSome : (applyWorkloadAction s1 act).isSome = true) :
     (applyWorkloadAction s2 act).isSome = true := by
   unfold applyWorkloadAction at hSome ⊢
-  cases hk : act.kind <;> simp only [hk] at hSome ⊢
-  · cases hds : act.unitSpec with
+  cases hk : act.kind with
+  | apply =>
+    simp only [hk] at hSome ⊢
+    cases hds : act.unitSpec with
     | none => simp only [hds] at hSome; cases hSome
     | some ds =>
       simp only [hds] at hSome ⊢
       cases h0 : (act.expectedRev == 0)
       · simp only [h0, Bool.false_eq_true, ite_false] at hSome ⊢
-        rw [hUnits]
-        cases hf : findUnit s1.units act.object.name with
-        | none => simp only [hf] at hSome; cases hSome
-        | some cur =>
-          simp only [hf] at hSome ⊢
-          cases hRev : (cur.revision != act.expectedRev)
-          · simp only [Bool.false_eq_true, ite_false, Option.isSome]
-          · simp only [hRev, ite_true] at hSome; cases hSome
+        exact hSome
       · simp only [h0, ite_true] at hSome ⊢
         rw [hUnits]
         cases hf : findUnit s1.units act.object.name with
         | some _ => simp only [hf] at hSome; cases hSome
         | none => simp only [Option.isSome]
-  · cases hds : act.unitSpec with
+  | prune =>
+    simp only [hk] at hSome ⊢; cases hSome
+  | delete =>
+    simp only [hk] at hSome ⊢
+    rw [hUnits]
+    cases hf : findUnit s1.units act.object.name with
+    | none => simp only [hf] at hSome; cases hSome
+    | some cur =>
+      simp only [hf] at hSome ⊢
+      cases hRev : (cur.revision != act.expectedRev)
+      · simp only [Bool.false_eq_true, ite_false, Option.isSome]
+      · simp only [hRev, ite_true] at hSome; cases hSome
+  | updateStatus => exact False.elim (hKind hk)
+  | patchStatus => simp only [hk] at hSome ⊢; cases hSome
+  | applyExact =>
+    simp only [hk] at hSome ⊢
+    cases hds : act.unitSpec with
     | none => simp only [hds] at hSome; cases hSome
     | some ds =>
       simp only [hds] at hSome ⊢
@@ -146,16 +157,6 @@ private theorem applyWorkloadAction_isSome_of_units_eq {s1 s2 : ClusterState} {a
           · simp only [hRev, ite_true] at hSome; cases hSome
       · simp only [h0, ite_true] at hSome ⊢
         exact hSome
-  · rw [hUnits]
-    cases hf : findUnit s1.units act.object.name with
-    | none => simp only [hf] at hSome; cases hSome
-    | some cur =>
-      simp only [hf] at hSome ⊢
-      cases hRev : (cur.revision != act.expectedRev)
-      · simp only [Bool.false_eq_true, ite_false, Option.isSome]
-      · simp only [hRev, ite_true] at hSome; cases hSome
-  · exact False.elim (hKind hk)
-  · cases hSome
 
 private theorem reconcileWorkload_specRank_pos {cfg : ClusterConfig} {d : DesiredWorkload}
     {s : ClusterState} {wl : WorkloadItem}
@@ -212,7 +213,7 @@ private theorem reconcileWorkload_specRank_pos {cfg : ClusterConfig} {d : Desire
         simp only [hF] at hiAct
         split at hiAct
         · cases hiAct
-          split <;> (intro h; cases h)
+          intro h; cases h
         · cases hiAct
     · unfold wlUnitAction at hiAct
       dsimp only at hiAct
@@ -231,17 +232,9 @@ private theorem reconcileWorkload_specRank_pos {cfg : ClusterConfig} {d : Desire
             (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
               wl.spec.refs none) existing.spec
         · simp only [hM, Bool.not_false, ite_true] at hiAct
-          cases hRet : hasRetiredUnitOwnedFields
-              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-                wl.spec.refs none) existing.spec
-          · simp only [hRet, Bool.false_eq_true, ite_false] at hiAct
-            cases hiAct
-            unfold applyWorkloadAction
-            simp only [hExNe0, Bool.false_eq_true, ite_false, hF, hExEq, Option.isSome]
-          · simp only [hRet, ite_true] at hiAct
-            cases hiAct
-            unfold applyWorkloadAction
-            simp only [hExNe0, Bool.false_eq_true, ite_false, hF, hExEq, Option.isSome]
+          cases hiAct
+          unfold applyWorkloadAction
+          simp only [hExNe0, Bool.false_eq_true, ite_false, hF, hExEq, Option.isSome]
         · simp only [hM, Bool.not_true, Bool.false_eq_true, ite_false] at hiAct
           cases hiAct
   | nil =>
@@ -274,10 +267,8 @@ private theorem reconcileWorkload_specRank_pos {cfg : ClusterConfig} {d : Desire
         cases huAct
     | nil =>
       exfalso
-      have hPos : 0 < badDesiredCount d s.units ∨ 0 < surplusCount d s.units := by
-        have hRetLe := retiredDesiredCount_le_badDesiredCount d s.units
-        unfold workloadSpecRank at hRank
-        omega
+      have hPos : 0 < badDesiredCount d s.units ∨ 0 < surplusCount d s.units :=
+        (workloadSpecRank_pos_iff d s.units).mp hRank
       rcases hPos with hBadPos | hSurPos
       · obtain ⟨i, hiRange, hiBad⟩ := exists_of_filter_length_pos (List.range d.spec.replicas) _ hBadPos
         have hiRangeWl : i ∈ List.range wl.spec.replicas := by rw [hWlSpec]; exact hiRange
@@ -352,8 +343,7 @@ private theorem reconcileWorkload_specRank_zero {cfg : ClusterConfig} {d : Desir
     rw [hWlName, hDName]
     exact (hUnitsWf u hu).2.2.1
   have hp := collectOwnedUnits_props wl.name s.units hnd hOwn
-  have hBad0 : badDesiredCount d s.units = 0 := by unfold workloadSpecRank at hRank0; omega
-  have hSur0 : surplusCount d s.units = 0 := by unfold workloadSpecRank at hRank0; omega
+  obtain ⟨hBad0, hSur0⟩ := (workloadSpecRank_eq_zero_iff d s.units).mp hRank0
   have hUActs : wlUnitActs s.tenant wl (collectOwnedUnits wl.name s.units) = [] := by
     unfold wlUnitActs
     dsimp only
@@ -446,29 +436,26 @@ private theorem wlRecomputeAction_preserves_statusTarget {tenant : String} {wl :
     act'.kind = .updateStatus → act'.workloadStatus = some st0 := by
   unfold wlRecomputeAction at hRec
   dsimp only at hRec
-  cases hk : act.kind <;> simp only [hk] at hRec
-  · cases hF : findUnit s.units act.object.name with
+  cases hk : act.kind with
+  | apply =>
+    simp only [hk] at hRec
+    cases hF : findUnit s.units act.object.name with
     | none => simp only [hF] at hRec; cases hRec; intro h; cases h
-    | some cur =>
-      simp only [hF] at hRec
-      split at hRec
-      · cases hRec
-      · cases hRec; intro h; cases h
-  · cases hF : findUnit s.units act.object.name with
-    | none => simp only [hF] at hRec; cases hRec
-    | some cur =>
-      simp only [hF] at hRec
-      split at hRec
-      · cases hRec
-      · cases hRec; intro h; cases h
-  · cases hF : findUnit s.units act.object.name with
+    | some _ => simp only [hF] at hRec; cases hRec
+  | prune =>
+    simp only [hk] at hRec; cases hRec
+  | delete =>
+    simp only [hk] at hRec
+    cases hF : findUnit s.units act.object.name with
     | none => simp only [hF] at hRec; cases hRec
     | some cur =>
       simp only [hF] at hRec
       split at hRec
       · cases hRec; intro h; cases h
       · cases hRec
-  · split at hRec
+  | updateStatus =>
+    simp only [hk] at hRec
+    split at hRec
     · cases hRec
     · cases hSt : act.workloadStatus with
       | none => simp only [hSt] at hRec; cases hRec
@@ -481,7 +468,17 @@ private theorem wlRecomputeAction_preserves_statusTarget {tenant : String} {wl :
           change some st = some st0
           rw [← hSt]
           exact hAct hk
-  · cases hRec
+  | patchStatus =>
+    simp only [hk] at hRec; cases hRec
+  | applyExact =>
+    simp only [hk] at hRec
+    cases hF : findUnit s.units act.object.name with
+    | none => simp only [hF] at hRec; cases hRec
+    | some cur =>
+      simp only [hF] at hRec
+      split at hRec
+      · cases hRec
+      · cases hRec; intro h; cases h
 
 /-! ### Section 3: Open Workload Convergence (`workload_core_esr_proof`) -/
 
@@ -1673,14 +1670,17 @@ private theorem applyPlacementAction_isSome_of_units_eq {s1 s2 : ClusterState} {
     simp only [hf] at hSome ⊢
     cases hRev : (cur.revision != act.expectedRev)
     · simp only [hRev, Bool.false_eq_true, ite_false] at hSome ⊢
-      cases hk : act.kind <;> simp only [hk] at hSome ⊢
-      · cases hpl : act.placement with
+      cases hk : act.kind with
+      | apply =>
+        simp only [hk] at hSome ⊢
+        cases hpl : act.placement with
         | none => simp only [hpl] at hSome; cases hSome
         | some _ => rfl
-      · rfl
-      · cases hSome
-      · cases hSome
-      · rfl
+      | prune => simp only [hk] at hSome ⊢; rfl
+      | delete => simp only [hk] at hSome ⊢; cases hSome
+      | updateStatus => simp only [hk] at hSome ⊢; cases hSome
+      | patchStatus => simp only [hk] at hSome ⊢; rfl
+      | applyExact => simp only [hk] at hSome ⊢; cases hSome
     · simp only [hRev, ite_true] at hSome; cases hSome
 
 private theorem applyPlacementAction_isSome_of_reconcile {cfg : ClusterConfig}

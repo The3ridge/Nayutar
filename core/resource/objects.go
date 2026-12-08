@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"slices"
 	"strings"
 	"time"
 
@@ -49,38 +48,32 @@ type ScopeResolver func(principal identity.Principal, obj keyspace.Object) (owne
 // SpecValidator validates kind-specific semantic invariants on a completed candidate spec record.
 type SpecValidator func(spec lkal.Record) error
 
-// SpecValidators maps qualified kinds ("<kind>" for core, "<kind>.<group>" otherwise)
-// to their semantic spec validator hooks.
-type SpecValidators map[string]SpecValidator
-
-// Config configures clock, randomness, tenant identity, per-kind LKAL v0.3 schemas,
-// per-kind semantic spec validators, reference authorization, and leaf-path ownership
-// scope resolution for an Objects handle.
-// Rand is read from every goroutine that calls Create or Apply and must be safe for concurrent use.
+// Config configures clock, randomness, tenant identity, per-kind LKAL v0.3 schemas
+// (including any bound semantic spec validators), reference authorization, and leaf-path
+// ownership scope resolution for an Objects handle.
+// Rand is read from every goroutine that calls Create, Apply, or ApplyExact and must be safe for concurrent use.
 type Config struct {
-	Now            func() time.Time // defaults to sim.RealClock().Now
-	Rand           io.Reader        // defaults to sim.RandReader(sim.CryptoRand())
-	Tenant         string
-	TrustDomain    identity.TrustDomain
-	Schemas        Schemas
-	SpecValidators SpecValidators
-	Authorizer     refs.Authorizer
-	ScopeResolver  ScopeResolver
+	Now           func() time.Time // defaults to sim.RealClock().Now
+	Rand          io.Reader        // defaults to sim.RandReader(sim.CryptoRand())
+	Tenant        string
+	TrustDomain   identity.TrustDomain
+	Schemas       Schemas
+	Authorizer    refs.Authorizer
+	ScopeResolver ScopeResolver
 }
 
 // Objects reads and writes envelopes and leaf-path ownership records under one tenant view.
 type Objects struct {
-	st             tenant.Store
-	now            func() time.Time
-	rand           io.Reader
-	tenant         string
-	trustDomain    identity.TrustDomain
-	schemas        Schemas
-	specValidators SpecValidators
-	references     refs.Schema
-	schemaErr      error
-	authorizer     refs.Authorizer
-	scopeResolver  ScopeResolver
+	st            tenant.Store
+	now           func() time.Time
+	rand          io.Reader
+	tenant        string
+	trustDomain   identity.TrustDomain
+	schemas       Schemas
+	references    refs.Schema
+	schemaErr     error
+	authorizer    refs.Authorizer
+	scopeResolver ScopeResolver
 }
 
 // NewObjects binds a tenant-scoped store (a tenant view or a registry view; keys are tenant-relative).
@@ -94,72 +87,23 @@ func NewObjects(st tenant.Store, cfg Config) *Objects {
 		randReader = sim.RandReader(sim.CryptoRand())
 	}
 	clonedSchemas := maps.Clone(cfg.Schemas)
-	clonedValidators := maps.Clone(cfg.SpecValidators)
 	derivedRefs, schemaErr := validateSchemasMap(clonedSchemas)
-	if schemaErr == nil {
-		schemaErr = validateSpecValidatorsMap(clonedValidators)
-	}
 	return &Objects{
-		st:             st,
-		now:            nowFn,
-		rand:           randReader,
-		tenant:         cfg.Tenant,
-		trustDomain:    cfg.TrustDomain,
-		schemas:        clonedSchemas,
-		specValidators: clonedValidators,
-		references:     derivedRefs,
-		schemaErr:      schemaErr,
-		authorizer:     cfg.Authorizer,
-		scopeResolver:  cfg.ScopeResolver,
+		st:            st,
+		now:           nowFn,
+		rand:          randReader,
+		tenant:        cfg.Tenant,
+		trustDomain:   cfg.TrustDomain,
+		schemas:       clonedSchemas,
+		references:    derivedRefs,
+		schemaErr:     schemaErr,
+		authorizer:    cfg.Authorizer,
+		scopeResolver: cfg.ScopeResolver,
 	}
-}
-
-func validateSpecValidatorsMap(v SpecValidators) error {
-	if len(v) == 0 {
-		return nil
-	}
-	keys := make([]string, 0, len(v))
-	for k := range v {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	for _, qkind := range keys {
-		if _, _, err := keyspace.ParseQualifiedKind(qkind); err != nil {
-			return fmt.Errorf("resource: invalid spec validator kind %q: %w", qkind, err)
-		}
-		if v[qkind] == nil {
-			return fmt.Errorf("resource: invalid spec validator for kind %q: nil validator", qkind)
-		}
-	}
-	return nil
 }
 
 type specValidationPath interface {
 	ValidationPath() string
-}
-
-func (o *Objects) runSpecValidator(obj keyspace.Object, doc lkal.Record) error {
-	if len(o.specValidators) == 0 {
-		return nil
-	}
-	qkind, err := keyspace.QualifiedKind(obj.Group, obj.Kind)
-	if err != nil {
-		return &envelope.Error{Kind: envelope.ErrMalformed, Path: "meta/kind", Detail: err.Error()}
-	}
-	validator := o.specValidators[qkind]
-	if validator == nil {
-		return nil
-	}
-	var specRec lkal.Record
-	if specVal, ok := findValue(doc, "spec"); ok {
-		if rec, ok := specVal.(lkal.Record); ok {
-			specRec = rec
-		}
-	}
-	if err := validator(specRec); err != nil {
-		return mapSpecValidatorErr(err)
-	}
-	return nil
 }
 
 func mapSpecValidatorErr(err error) error {
@@ -674,7 +618,7 @@ func (o *Objects) Create(ctx context.Context, principal identity.Principal, cand
 	if err := ks.validateSpec(doc); err != nil {
 		return lkal.Record{}, err
 	}
-	if err := o.runSpecValidator(obj, doc); err != nil {
+	if err := ks.validateSpecSemantics(doc); err != nil {
 		return lkal.Record{}, err
 	}
 	delta, infos, err := o.checkRefs(ctx, obj, principal, lkal.Record{}, false, doc)
@@ -854,7 +798,7 @@ func (o *Objects) Update(ctx context.Context, principal identity.Principal, cand
 	if err := ks.validateSpec(next); err != nil {
 		return lkal.Record{}, err
 	}
-	if err := o.runSpecValidator(obj, next); err != nil {
+	if err := ks.validateSpecSemantics(next); err != nil {
 		return lkal.Record{}, err
 	}
 	checkedOwn, err := ownership.CheckUpdate(actor, sc, old, oldOwn, stripped)
@@ -1024,7 +968,7 @@ func (o *Objects) Patch(ctx context.Context, principal identity.Principal, obj k
 	if err := ks.validateSpec(next); err != nil {
 		return lkal.Record{}, err
 	}
-	if err := o.runSpecValidator(obj, next); err != nil {
+	if err := ks.validateSpecSemantics(next); err != nil {
 		return lkal.Record{}, err
 	}
 	checkedOwn, err := ownership.CheckPatch(actor, sc, old, oldOwn, stripped)
@@ -1143,7 +1087,7 @@ func (o *Objects) PatchStatus(ctx context.Context, obj keyspace.Object, ops []pa
 	return envelope.WithRevision(next, int64(newRev)), nil
 }
 
-// ApplyOptions carries optional preconditions for Apply and Prune.
+// ApplyOptions carries optional preconditions for Apply, Prune, and ApplyExact.
 type ApplyOptions struct {
 	Expect           string
 	ExpectedOwnerRev store.Rev
@@ -1242,7 +1186,7 @@ func (o *Objects) Apply(ctx context.Context, principal identity.Principal, decla
 					Detail: "object does not exist for requested revision",
 				}
 			}
-			return o.applyCreate(ctx, principal, obj, key, ownKey, ks, actor, sc, canonical, opts)
+			return o.applyCreate(ctx, principal, obj, key, ownKey, ks, actor, sc, canonical, opts, ownership.ModeApply)
 		}
 		return ApplyResult{}, err
 	}
@@ -1311,6 +1255,65 @@ func (o *Objects) Prune(ctx context.Context, principal identity.Principal, decla
 	return o.applyExisting(ctx, principal, obj, key, ownKey, ks, actor, sc, old, oModRev, snapRev, canonical, opts, ownership.ModePrune)
 }
 
+// ApplyExact declaratively creates an absent object or atomically sets declared leaves
+// and deletes the caller's retired Origin=Created leaves under EntranceSpec.
+func (o *Objects) ApplyExact(ctx context.Context, principal identity.Principal, declaration lkal.Record, opts ApplyOptions) (ApplyResult, error) {
+	if opts.CreateOnly {
+		return ApplyResult{}, &ownership.Error{
+			Code:   ownership.CodeInvalidInput,
+			Path:   "createOnly",
+			Detail: "createOnly is not supported on applyExact",
+		}
+	}
+	if opts.ExpectedOwnerRev < 0 {
+		return ApplyResult{}, &ownership.Error{
+			Code:   ownership.CodeInvalidInput,
+			Path:   "ownerRevision",
+			Detail: "ownerRevision must be >= 0",
+		}
+	}
+	obj, err := envelope.Object(declaration)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	key, err := objectKey(obj)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	ownKey, err := ownershipKey(obj)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	canonical, err := canonicalize(declaration)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	ks, err := o.lookupKindSchema(obj)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+	actor, sc, err := o.resolveOwnership(principal, obj)
+	if err != nil {
+		return ApplyResult{}, err
+	}
+
+	old, oModRev, snapRev, err := o.readStored(ctx, obj, key, 0)
+	if err != nil {
+		if errors.Is(err, ErrNotFound) {
+			if hasMetaRevision(canonical) {
+				return ApplyResult{}, &envelope.Error{
+					Kind:   envelope.ErrConflict,
+					Path:   RevisionPath,
+					Detail: "object does not exist for requested revision",
+				}
+			}
+			return o.applyCreate(ctx, principal, obj, key, ownKey, ks, actor, sc, canonical, opts, ownership.ModeApplyExact)
+		}
+		return ApplyResult{}, err
+	}
+	return o.applyExisting(ctx, principal, obj, key, ownKey, ks, actor, sc, old, oModRev, snapRev, canonical, opts, ownership.ModeApplyExact)
+}
+
 func (o *Objects) applyCreate(
 	ctx context.Context,
 	principal identity.Principal,
@@ -1321,6 +1324,7 @@ func (o *Objects) applyCreate(
 	sc ownership.Scope,
 	canonical lkal.Record,
 	opts ApplyOptions,
+	mode ownership.Mode,
 ) (ApplyResult, error) {
 	if opts.ExpectedOwnerRev != 0 {
 		return ApplyResult{}, &ownership.Error{
@@ -1369,7 +1373,7 @@ func (o *Objects) applyCreate(
 	if err := ks.validateSpec(doc); err != nil {
 		return ApplyResult{}, err
 	}
-	if err := o.runSpecValidator(obj, doc); err != nil {
+	if err := ks.validateSpecSemantics(doc); err != nil {
 		return ApplyResult{}, err
 	}
 	delta, infos, err := o.checkRefs(ctx, obj, principal, lkal.Record{}, false, doc)
@@ -1391,11 +1395,11 @@ func (o *Objects) applyCreate(
 		return ApplyResult{}, err
 	}
 	if err := ctx.Err(); err != nil {
-		return ApplyResult{}, fmt.Errorf("%w: apply %s: %w", ErrReadFailed, key, err)
+		return ApplyResult{}, fmt.Errorf("%w: %s %s: %w", ErrReadFailed, mode.String(), key, err)
 	}
 	ok, rev, err := o.st.Txn(ctx, cmps, ops)
 	if err != nil {
-		return ApplyResult{}, mapTxnErr("apply "+key, err)
+		return ApplyResult{}, mapTxnErr(mode.String()+" "+key, err)
 	}
 	if !ok {
 		return ApplyResult{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
@@ -1445,10 +1449,18 @@ func (o *Objects) applyExisting(
 		ExpectedOwnerRev: int64(opts.ExpectedOwnerRev),
 	}
 	var planRes ownership.PlanResult
-	if mode == ownership.ModeApply {
+	switch mode {
+	case ownership.ModeApply:
 		planRes, err = ownership.PlanApply(planIn)
-	} else {
+	case ownership.ModePrune:
 		planRes, err = ownership.PlanPrune(planIn)
+	case ownership.ModeApplyExact:
+		planRes, err = ownership.PlanApplyExact(planIn)
+	default:
+		return ApplyResult{}, &ownership.Error{
+			Code:   ownership.CodeInvalidInput,
+			Detail: fmt.Sprintf("unsupported ownership plan mode %d", mode),
+		}
 	}
 	if err != nil {
 		return ApplyResult{}, err
@@ -1470,7 +1482,7 @@ func (o *Objects) applyExisting(
 	if err := ks.validateSpec(next); err != nil {
 		return ApplyResult{}, err
 	}
-	if err := o.runSpecValidator(obj, next); err != nil {
+	if err := ks.validateSpecSemantics(next); err != nil {
 		return ApplyResult{}, err
 	}
 	nextOwn := ownership.MarkCompletedDefaults(planRes.NextState, stripped, next)

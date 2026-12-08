@@ -419,6 +419,10 @@ func TestObjectsUnitPrincipalBoundary(t *testing.T) {
 					_, err := objs.Apply(ctx, tc.principal, workloadCand("fresh-apply", 1), resource.ApplyOptions{})
 					return err
 				}},
+				{"ApplyExact", func() error {
+					_, err := objs.ApplyExact(ctx, tc.principal, workloadCand("fresh-apply-exact", 1), resource.ApplyOptions{})
+					return err
+				}},
 				{"Prune", func() error {
 					_, err := objs.Prune(ctx, tc.principal, workloadCand("svc", 2), resource.ApplyOptions{})
 					return err
@@ -487,6 +491,9 @@ func TestObjectsUnitPrincipalBoundary(t *testing.T) {
 		}
 		if _, err := objs.Apply(ctx, unitBeta.Principal(), workloadCand("svc", 6), resource.ApplyOptions{}); err != nil {
 			t.Fatalf("Apply: %v", err)
+		}
+		if _, err := objs.ApplyExact(ctx, unitBeta.Principal(), workloadCand("svc", 6), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("ApplyExact: %v", err)
 		}
 		if _, err := objs.Prune(ctx, unitBeta.Principal(), workloadCand("svc", 6), resource.ApplyOptions{}); err != nil {
 			t.Fatalf("Prune: %v", err)
@@ -611,6 +618,10 @@ func TestObjectsSpiffeActorIDReservation(t *testing.T) {
 			}},
 			{"Apply", func() error {
 				_, err := objs.Apply(ctx, p, workloadCand("svc", 9), resource.ApplyOptions{})
+				return err
+			}},
+			{"ApplyExact", func() error {
+				_, err := objs.ApplyExact(ctx, p, workloadCand("svc", 9), resource.ApplyOptions{})
 				return err
 			}},
 			{"Prune", func() error {
@@ -752,6 +763,10 @@ func TestObjectsRejectsReservedNayutarPrincipals(t *testing.T) {
 				}},
 				{"Apply", func() error {
 					_, err := objs.Apply(ctx, p, workloadCand("fresh-apply", 1), resource.ApplyOptions{})
+					return err
+				}},
+				{"ApplyExact", func() error {
+					_, err := objs.ApplyExact(ctx, p, workloadCand("fresh-apply-exact", 1), resource.ApplyOptions{})
 					return err
 				}},
 				{"Prune", func() error {

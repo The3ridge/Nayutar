@@ -5,6 +5,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"hash"
+	"maps"
 	"slices"
 	"strings"
 
@@ -815,6 +816,11 @@ func (v BoundViolation) Error() string {
 // are recomputed: false->true increments MaxCreates, true->false increments MaxDeletes, and an admin
 // AdminApplyUnit targeting a currently undesired unit increments MaxDeletes by 1.
 func ComputeScriptBounds(script []AdminWrite) map[keyspace.Object]ObjectOpBound {
+	bounds, _ := computeScriptBoundsAndTransitions(script)
+	return bounds
+}
+
+func computeScriptBoundsAndTransitions(script []AdminWrite) (map[keyspace.Object]ObjectOpBound, map[keyspace.Object]bool) {
 	ordered := slices.Clone(script)
 	slices.SortStableFunc(ordered, func(a, b AdminWrite) int {
 		if a.AtMs < b.AtMs {
@@ -829,6 +835,7 @@ func ComputeScriptBounds(script []AdminWrite) map[keyspace.Object]ObjectOpBound 
 	workloads := make(map[string]int64)
 	desired := make(map[keyspace.Object]bool)
 	bounds := make(map[keyspace.Object]ObjectOpBound)
+	desiredToUndesired := make(map[keyspace.Object]bool)
 
 	for _, w := range ordered {
 		switch w.Kind {
@@ -862,6 +869,7 @@ func ComputeScriptBounds(script []AdminWrite) map[keyspace.Object]ObjectOpBound 
 				b := bounds[obj]
 				b.MaxDeletes++
 				bounds[obj] = b
+				desiredToUndesired[obj] = true
 			}
 		}
 		desired = nextDesired
@@ -880,7 +888,71 @@ func ComputeScriptBounds(script []AdminWrite) map[keyspace.Object]ObjectOpBound 
 		}
 	}
 
-	return bounds
+	return bounds, desiredToUndesired
+}
+
+// EffectiveJitterFreeBounds returns a copy of base with the narrow ADR 0105 +1/+1 zombie
+// create/delete allowance applied only when plan is a PerturbationUnobserved plan pausing
+// a RoleWorkload controller's work.nayutar/unit watch in a tenant with at least two
+// concurrent RoleWorkload controllers, and only for work.nayutar/unit objects that undergo
+// at least one desired -> undesired transition in script (with MaxCreates >= 1 and MaxDeletes >= 1).
+func EffectiveJitterFreeBounds(
+	base map[keyspace.Object]ObjectOpBound,
+	script []AdminWrite,
+	controllers []ControllerSpec,
+	defaultTenant string,
+	plan *PerturbationPlan,
+) map[keyspace.Object]ObjectOpBound {
+	out := maps.Clone(base)
+	if !leaderlessUnobservedUnitSlack(controllers, defaultTenant, plan) {
+		return out
+	}
+	_, d2u := computeScriptBoundsAndTransitions(script)
+	for obj, b := range out {
+		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit && b.MaxCreates >= 1 && b.MaxDeletes >= 1 && d2u[obj] {
+			b.MaxCreates++
+			b.MaxDeletes++
+			out[obj] = b
+		}
+	}
+	return out
+}
+
+func leaderlessUnobservedUnitSlack(controllers []ControllerSpec, defaultTenant string, plan *PerturbationPlan) bool {
+	if plan == nil || plan.Family != PerturbationUnobserved {
+		return false
+	}
+	if plan.Kind.Group != work.GroupWork || plan.Kind.Kind != work.KindUnit {
+		return false
+	}
+	wlCounts := make(map[string]int)
+	var targetTenant string
+	foundTarget := false
+	for _, sp := range controllers {
+		if sp.Role != RoleWorkload {
+			continue
+		}
+		ten := sp.Tenant
+		if ten == "" {
+			ten = defaultTenant
+		}
+		if ten == "" {
+			continue
+		}
+		name := sp.Name
+		if name == "" {
+			name = ControllerWorkload
+		}
+		if name == plan.Controller {
+			if plan.Kind.Tenant != "" && plan.Kind.Tenant != ten {
+				return false
+			}
+			targetTenant = ten
+			foundTarget = true
+		}
+		wlCounts[ten]++
+	}
+	return foundTarget && wlCounts[targetTenant] >= 2
 }
 
 // CheckJitterFreeBounds checks every observed object count against bounds in deterministic object order.
