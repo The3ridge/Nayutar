@@ -43,6 +43,69 @@ const (
 // signaling the controller runner to requeue the key rather than starving peer controllers.
 var ErrConflictBudgetExhausted = errors.New("controller: CAS conflict retry budget exhausted")
 
+// ErrUncompletedDocument is returned fail-closed when a decoded workload or parent-owned unit
+// template omits a schema-defaulted field required to be materialized at write time.
+var ErrUncompletedDocument = errors.New("controller: uncompleted document missing schema default")
+
+// CheckUnitTemplateCompleted verifies that all schema-defaulted fields of def "unit-template"
+// (runtimeClass, restart, stopGraceMs, backoffBaseMs, backoffMaxMs, backoffResetMs,
+// containers/*/mounts/*/type, devices/*/count) are materialized in t.
+func CheckUnitTemplateCompleted(t work.UnitTemplate) error {
+	if t.RuntimeClass == "" {
+		return fmt.Errorf("%w: missing runtimeClass", ErrUncompletedDocument)
+	}
+	if t.Restart == "" {
+		return fmt.Errorf("%w: missing restart", ErrUncompletedDocument)
+	}
+	if t.StopGraceMs == nil {
+		return fmt.Errorf("%w: missing stopGraceMs", ErrUncompletedDocument)
+	}
+	if t.BackoffBaseMs == nil {
+		return fmt.Errorf("%w: missing backoffBaseMs", ErrUncompletedDocument)
+	}
+	if t.BackoffMaxMs == nil {
+		return fmt.Errorf("%w: missing backoffMaxMs", ErrUncompletedDocument)
+	}
+	if t.BackoffResetMs == nil {
+		return fmt.Errorf("%w: missing backoffResetMs", ErrUncompletedDocument)
+	}
+	for cName, c := range t.Containers {
+		for mName, m := range c.Mounts {
+			if m.Type == "" {
+				return fmt.Errorf("%w: missing containers/%s/mounts/%s/type", ErrUncompletedDocument, cName, mName)
+			}
+		}
+	}
+	for _, df := range t.Devices.Fields {
+		reqRec, ok := df.Value.(lkal.Record)
+		if !ok {
+			return fmt.Errorf("%w: devices/%s is not a record", ErrUncompletedDocument, df.Key)
+		}
+		hasCount := false
+		for _, rf := range reqRec.Fields {
+			if rf.Key == "count" {
+				_, hasCount = rf.Value.(lkal.Int)
+			}
+		}
+		if !hasCount {
+			return fmt.Errorf("%w: missing devices/%s/count", ErrUncompletedDocument, df.Key)
+		}
+	}
+	return nil
+}
+
+func checkWorkloadSnapshotCompleted(wl WorkloadItem, units []UnitItem) error {
+	if err := CheckUnitTemplateCompleted(wl.Spec.Template); err != nil {
+		return fmt.Errorf("workload %s: %w", wl.Name, err)
+	}
+	for _, u := range CollectOwnedUnits(wl.Name, units) {
+		if err := CheckUnitTemplateCompleted(u.Spec.UnitTemplate()); err != nil {
+			return fmt.Errorf("unit %s: %w", u.Name, err)
+		}
+	}
+	return nil
+}
+
 // ClassifyWriteError determines whether err is a transient CAS conflict, an indeterminate
 // outcome requiring step-1 re-read and idempotency evaluation (K502), or a fail-closed error.
 // Read failures (ErrReadFailed / wire 503 without code) are classified separately via IsReadFailure
@@ -128,6 +191,7 @@ func isDirectNonReadFailure(err error) bool {
 func hasReadFailureExclusion(err error) bool {
 	if isIndeterminateOutcome(err) ||
 		errors.Is(err, ErrConflictBudgetExhausted) ||
+		errors.Is(err, ErrUncompletedDocument) ||
 		errors.Is(err, ErrOutOfScope) ||
 		errors.Is(err, resource.ErrNotFound) ||
 		errors.Is(err, store.ErrNotFound) ||
@@ -261,6 +325,9 @@ func failureReasonToken(err error) string {
 	if errors.Is(err, ErrOutOfScope) {
 		return "OutOfScope"
 	}
+	if errors.Is(err, ErrUncompletedDocument) {
+		return "UncompletedDocument"
+	}
 	var oe *ownership.Error
 	if errors.As(err, &oe) {
 		if tok := ownershipCodeReasonToken(oe.Code); tok != "" {
@@ -349,6 +416,7 @@ type Backend interface {
 	ListNodeHealth(ctx context.Context, atRev store.Rev) ([]nodehealth.Record, error)
 	Apply(ctx context.Context, tenantName string, principal identity.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
 	Prune(ctx context.Context, tenantName string, principal identity.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
+	ApplyExact(ctx context.Context, tenantName string, principal identity.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error)
 	Delete(ctx context.Context, tenantName string, obj keyspace.Object, rev int64) error
 	UpdateStatus(ctx context.Context, tenantName string, candidate lkal.Record) (lkal.Record, error)
 	PatchStatus(ctx context.Context, tenantName string, obj keyspace.Object, ops []patch.Op) (lkal.Record, error)
@@ -462,6 +530,14 @@ func (b *ObjectsBackend) Prune(ctx context.Context, tenantName string, principal
 		return resource.ApplyResult{}, err
 	}
 	return h.Objects.Prune(ctx, principal, declaration, opts)
+}
+
+func (b *ObjectsBackend) ApplyExact(ctx context.Context, tenantName string, principal identity.Principal, declaration lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+	h, err := b.tenantHandle(tenantName)
+	if err != nil {
+		return resource.ApplyResult{}, err
+	}
+	return h.Objects.ApplyExact(ctx, principal, declaration, opts)
 }
 
 func (b *ObjectsBackend) Delete(ctx context.Context, tenantName string, obj keyspace.Object, rev int64) error {
@@ -725,7 +801,7 @@ func (c *ScopedClient) ListNodeHealth(ctx context.Context, atRev store.Rev) ([]n
 	return recs, nil
 }
 
-// ApplyOutcome reports the result of a CheckThenApply or CheckThenPrune transaction.
+// ApplyOutcome reports the result of a CheckThenApply, CheckThenPrune, or CheckThenApplyExact transaction.
 type ApplyOutcome struct {
 	Object   lkal.Record
 	Result   resource.ApplyResult
@@ -907,6 +983,83 @@ func (c *ScopedClient) checkThenPrune(
 	}
 }
 
+// CheckThenApplyExact executes the RoC transaction for EntranceSpec ApplyExact on an existing object,
+// attaching meta/revision = latest.ModRev with ApplyOptions{ExpectedOwnerRev: 0, Expect: ""}.
+func (c *ScopedClient) CheckThenApplyExact(
+	ctx context.Context,
+	tenantName string,
+	obj keyspace.Object,
+	initial *lkal.Record,
+	compute func(latest lkal.Record) (spec lkal.Record, apply bool, err error),
+) (ApplyOutcome, error) {
+	return c.checkThenApplyExact(ctx, tenantName, obj, initial, func(_ int, latest lkal.Record) (lkal.Record, bool, error) {
+		return compute(latest)
+	})
+}
+
+func (c *ScopedClient) checkThenApplyExact(
+	ctx context.Context,
+	tenantName string,
+	obj keyspace.Object,
+	initial *lkal.Record,
+	compute func(attempt int, latest lkal.Record) (spec lkal.Record, apply bool, err error),
+) (ApplyOutcome, error) {
+	var pendingIndeterminate error
+	for attempt := 0; ; attempt++ {
+		var latest lkal.Record
+		if attempt == 0 && initial != nil {
+			latest = *initial
+		} else {
+			doc, exists, err := c.Get(ctx, tenantName, obj)
+			if err != nil {
+				if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
+					return ApplyOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
+				}
+				return ApplyOutcome{Attempts: attempt}, err
+			}
+			if !exists {
+				return ApplyOutcome{Applied: false, Attempts: attempt}, nil
+			}
+			latest = doc
+		}
+
+		spec, ok, err := compute(attempt, latest)
+		if err != nil {
+			if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
+				return ApplyOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
+			}
+			return ApplyOutcome{Attempts: attempt}, err
+		}
+		pendingIndeterminate = nil
+		if !ok {
+			return ApplyOutcome{Object: latest, Applied: false, Attempts: attempt}, nil
+		}
+
+		rev := EnvelopeRevision(latest)
+		decl := BuildSpecEnvelope(obj, rev, spec)
+		if err := c.checkScope(Request{
+			Tenant:      tenantName,
+			Object:      obj,
+			Entrance:    EntranceSpec,
+			Verb:        VerbApplyExact,
+			Declaration: &decl,
+		}); err != nil {
+			return ApplyOutcome{Attempts: attempt}, err
+		}
+
+		res, err := c.backend.ApplyExact(ctx, tenantName, c.principal, decl, resource.ApplyOptions{})
+		if err == nil {
+			return ApplyOutcome{Object: res.Object, Result: res, Applied: true, Attempts: attempt + 1}, nil
+		}
+		if ClassifyWriteError(err) == DispositionReReadOnIndeterminate {
+			pendingIndeterminate = err
+		}
+		if err := c.handleWriteError(ctx, attempt, err); err != nil {
+			return ApplyOutcome{Attempts: attempt + 1}, err
+		}
+	}
+}
+
 // CheckThenUpdateStatus executes the RoC transaction for EntranceStatus UpdateStatus.
 func (c *ScopedClient) CheckThenUpdateStatus(
 	ctx context.Context,
@@ -1035,12 +1188,14 @@ func (c *ScopedClient) checkThenPatchStatus(
 			return StatusOutcome{Object: latest, Updated: false, Attempts: attempt}, nil
 		}
 
+		statusPaths, testPaths := extractPatchOpPaths(ops)
 		if err := c.checkScope(Request{
 			Tenant:      tenantName,
 			Object:      obj,
 			Entrance:    EntranceStatus,
 			Verb:        VerbPatchStatus,
-			StatusPaths: extractPatchOpPaths(ops),
+			StatusPaths: statusPaths,
+			TestPaths:   testPaths,
 		}); err != nil {
 			return StatusOutcome{Attempts: attempt}, err
 		}
@@ -1300,6 +1455,9 @@ func ExecuteWorkloadReconcile(ctx context.Context, client *ScopedClient, tenantN
 	if err != nil {
 		return err
 	}
+	if err := checkWorkloadSnapshotCompleted(wlItem, units); err != nil {
+		return err
+	}
 
 	actions, err := ReconcileWorkload(WorkloadSnapshot{
 		Tenant:   tenantName,
@@ -1351,6 +1509,9 @@ func ExecuteWorkloadReconcile(ctx context.Context, client *ScopedClient, tenantN
 				return Action{}, false, decErr
 			}
 			freshUnits = upsertUnitItem(freshUnits, curUnit)
+		}
+		if cerr := checkWorkloadSnapshotCompleted(freshWl, freshUnits); cerr != nil {
+			return Action{}, false, cerr
 		}
 		recomputed, rerr := ReconcileWorkload(WorkloadSnapshot{
 			Tenant:   tenantName,
@@ -1411,7 +1572,7 @@ func ExecuteWorkloadReconcile(ctx context.Context, client *ScopedClient, tenantN
 					liveUnits = removeUnitItem(liveUnits, act.Object.Name)
 				}
 			}
-		case ActionPrune:
+		case ActionApplyExact:
 			if act.Spec == nil {
 				continue
 			}
@@ -1420,12 +1581,12 @@ func ExecuteWorkloadReconcile(ctx context.Context, client *ScopedClient, tenantN
 			if doc, ok := unitDocs[act.Object.Name]; ok {
 				initial = &doc
 			}
-			out, err := client.checkThenPrune(ctx, tenantName, act.Object, initial, func(attempt int, latest lkal.Record) (lkal.Record, bool, error) {
+			out, err := client.checkThenApplyExact(ctx, tenantName, act.Object, initial, func(attempt int, latest lkal.Record) (lkal.Record, bool, error) {
 				if attempt == 0 {
 					return initialSpec, true, nil
 				}
 				l := latest
-				match, ok, rerr := recomputeForUnit(act.Object, &l, ActionPrune)
+				match, ok, rerr := recomputeForUnit(act.Object, &l, ActionApplyExact)
 				if rerr != nil || !ok || match.Spec == nil {
 					return lkal.Record{}, false, rerr
 				}
@@ -1471,7 +1632,7 @@ func ExecuteWorkloadReconcile(ctx context.Context, client *ScopedClient, tenantN
 		}
 
 		if opErr != nil {
-			if ShouldRequeueError(opErr) {
+			if ShouldRequeueError(opErr) || errors.Is(opErr, ErrUncompletedDocument) {
 				return joinErrors(append(failClosedErrs, opErr))
 			}
 			failedTargets[act.Object] = true
@@ -1519,6 +1680,9 @@ func ExecuteWorkloadReconcile(ctx context.Context, client *ScopedClient, tenantN
 			if uerr != nil {
 				return lkal.Record{}, false, uerr
 			}
+			if cerr := checkWorkloadSnapshotCompleted(curWl, freshUnits); cerr != nil {
+				return lkal.Record{}, false, cerr
+			}
 			baseActs, rerr := ReconcileWorkload(WorkloadSnapshot{
 				Tenant:   tenantName,
 				Workload: curWl,
@@ -1532,7 +1696,7 @@ func ExecuteWorkloadReconcile(ctx context.Context, client *ScopedClient, tenantN
 				var pendingReasons []string
 				for _, a := range baseActs {
 					switch a.Kind {
-					case ActionApply, ActionPrune, ActionDelete:
+					case ActionApply, ActionApplyExact, ActionDelete:
 						if rs := failedTargetReasons[a.Object]; len(rs) > 0 {
 							pendingReasons = append(pendingReasons, rs...)
 						}
@@ -1789,7 +1953,7 @@ func ExecutePlacementReconcile(ctx context.Context, client *ScopedClient, tenant
 		}
 
 		if opErr != nil {
-			if ShouldRequeueError(opErr) {
+			if ShouldRequeueError(opErr) || errors.Is(opErr, ErrUncompletedDocument) {
 				return joinErrors(append(failClosedErrs, opErr))
 			}
 			failedTargets[act.Object] = true
@@ -1925,7 +2089,7 @@ func ExecutePlacementReconcile(ctx context.Context, client *ScopedClient, tenant
 func hasSpecAction(actions []Action) bool {
 	for _, a := range actions {
 		switch a.Kind {
-		case ActionApply, ActionPrune, ActionDelete:
+		case ActionApply, ActionPrune, ActionApplyExact, ActionDelete:
 			return true
 		}
 	}
@@ -1938,7 +2102,7 @@ func hasSpecActionFor(actions []Action, target keyspace.Object) bool {
 			continue
 		}
 		switch a.Kind {
-		case ActionApply, ActionPrune, ActionDelete:
+		case ActionApply, ActionPrune, ActionApplyExact, ActionDelete:
 			return true
 		}
 	}

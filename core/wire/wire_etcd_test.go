@@ -198,6 +198,37 @@ func TestEtcdWireHTTP2(t *testing.T) {
 				t.Fatal("Prune(etcd) did not delete retired created leaf")
 			}
 
+			exactObj := keyspace.Object{Group: keyspace.CoreGroup, Kind: "workload", Name: "exact"}
+			exactCreated, err := env.client.ApplyExact(ctx, "acme", exactObj, rec(
+				fld("meta", rec(fld("kind", lkal.String("workload")), fld("name", lkal.String("exact")))),
+				fld("spec", rec(fld("steps", rec(
+					fld("a", rec(fld("order", lkal.Int(10)), fld("cmd", lkal.String("/a")))),
+				)))),
+			), resource.ApplyOptions{})
+			if err != nil || !exactCreated.Created || exactCreated.OwnerRevision < 1 {
+				t.Fatalf("ApplyExact create(etcd): res=%+v err=%v", exactCreated, err)
+			}
+			exactSwapped, err := env.client.ApplyExact(ctx, "acme", exactObj, rec(
+				fld("meta", rec(fld("kind", lkal.String("workload")), fld("name", lkal.String("exact")))),
+				fld("spec", rec(fld("steps", rec(
+					fld("c", rec(fld("order", lkal.Int(10)), fld("cmd", lkal.String("/c")))),
+				)))),
+			), resource.ApplyOptions{ExpectedOwnerRev: exactCreated.OwnerRevision})
+			if err != nil || exactSwapped.Created {
+				t.Fatalf("ApplyExact swap(etcd): res=%+v err=%v", exactSwapped, err)
+			}
+			exactSpec, _ := getRecord(exactSwapped.Object, "spec")
+			exactSteps, _ := getRecord(exactSpec, "steps")
+			if _, hasA := getField(exactSteps, "a"); hasA {
+				t.Fatal("ApplyExact(etcd) did not retire step a")
+			}
+			if _, hasC := getField(exactSteps, "c"); !hasC {
+				t.Fatal("ApplyExact(etcd) missing step c")
+			}
+			if err := env.client.Delete(ctx, "acme", exactObj, 0); err != nil {
+				t.Fatalf("Delete(exact): %v", err)
+			}
+
 			if err := env.client.Delete(ctx, "acme", ownObj, 0); err != nil {
 				t.Fatalf("Delete(owned): %v", err)
 			}

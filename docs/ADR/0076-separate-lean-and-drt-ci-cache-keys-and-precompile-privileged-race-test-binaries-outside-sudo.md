@@ -1,6 +1,6 @@
 ---
 title: lean と drt の CI キャッシュキーを分離し、特権 -race テストバイナリを sudo 外で事前コンパイルする
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0043", "0044"]
 ---

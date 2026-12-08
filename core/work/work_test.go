@@ -74,7 +74,7 @@ func twoControllerScopeResolver(p identity.Principal, obj keyspace.Object) (owne
 		return "ServiceAccount:workload", ownership.RootScope(ownership.PermRegular), nil
 	case actorPlacement:
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
-			return "ServiceAccount:unit-placement", work.PlacementUnitScope(), nil
+			return "controller:unit-placement", work.PlacementUnitScope(), nil
 		}
 		return "", ownership.Scope{}, errors.New("unit-placement only writes unit objects")
 	default:

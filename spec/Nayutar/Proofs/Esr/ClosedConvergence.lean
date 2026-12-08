@@ -625,8 +625,10 @@ private theorem applyWorkloadAction_some_of_units_eq {s s' : ClusterState} {act 
   obtain ⟨sApp, hApp⟩ := hSome
   unfold applyWorkloadAction at hApp ⊢
   rw [hU]
-  cases hk : act.kind <;> simp only [hk] at hApp ⊢
-  · cases hds : act.unitSpec with
+  cases hk : act.kind with
+  | apply =>
+    simp only [hk] at hApp ⊢
+    cases hds : act.unitSpec with
     | none => simp only [hds] at hApp; cases hApp
     | some ds =>
       simp only [hds] at hApp ⊢
@@ -636,16 +638,23 @@ private theorem applyWorkloadAction_some_of_units_eq {s s' : ClusterState} {act 
         cases hf : findUnit s.units act.object.name with
         | some _ => simp only [hf] at hApp; cases hApp
         | none => exact ⟨_, rfl⟩
-      · rename_i h0
-        simp only [h0]
-        cases hf : findUnit s.units act.object.name with
-        | none => simp only [hf] at hApp; cases hApp
-        | some cur =>
-          simp only [hf] at hApp ⊢
-          split at hApp
-          · cases hApp
-          · rename_i hRev; simp only [hRev]; exact ⟨_, rfl⟩
-  · cases hds : act.unitSpec with
+      · cases hApp
+  | prune =>
+    simp only [hk] at hApp ⊢; cases hApp
+  | delete =>
+    simp only [hk] at hApp ⊢
+    cases hf : findUnit s.units act.object.name with
+    | none => simp only [hf] at hApp; cases hApp
+    | some cur =>
+      simp only [hf] at hApp ⊢
+      split at hApp
+      · cases hApp
+      · rename_i hRev; simp only [hRev]; exact ⟨_, rfl⟩
+  | updateStatus => exact False.elim (hNe hk)
+  | patchStatus => simp only [hk] at hApp ⊢; cases hApp
+  | applyExact =>
+    simp only [hk] at hApp ⊢
+    cases hds : act.unitSpec with
     | none => simp only [hds] at hApp; cases hApp
     | some ds =>
       simp only [hds] at hApp ⊢
@@ -660,15 +669,6 @@ private theorem applyWorkloadAction_some_of_units_eq {s s' : ClusterState} {act 
           split at hApp
           · cases hApp
           · rename_i hRev; simp only [hRev]; exact ⟨_, rfl⟩
-  · cases hf : findUnit s.units act.object.name with
-    | none => simp only [hf] at hApp; cases hApp
-    | some cur =>
-      simp only [hf] at hApp ⊢
-      split at hApp
-      · cases hApp
-      · rename_i hRev; simp only [hRev]; exact ⟨_, rfl⟩
-  · exact False.elim (hNe hk)
-  · cases hApp
 
 private theorem applyPlacementAction_some_of_units_eq {s s' : ClusterState} {act : Action}
     (hU : s'.units = s.units)
@@ -685,14 +685,17 @@ private theorem applyPlacementAction_some_of_units_eq {s s' : ClusterState} {act
     · cases hApp
     · rename_i hRev
       simp only [hRev]
-      cases hk : act.kind <;> simp only [hk] at hApp ⊢
-      · cases hpl : act.placement with
+      cases hk : act.kind with
+      | apply =>
+        simp only [hk] at hApp ⊢
+        cases hpl : act.placement with
         | none => simp only [hpl] at hApp; cases hApp
         | some _ => exact ⟨_, rfl⟩
-      · exact ⟨_, rfl⟩
-      · cases hApp
-      · cases hApp
-      · exact ⟨_, rfl⟩
+      | prune => simp only [hk] at hApp ⊢; exact ⟨_, rfl⟩
+      | delete => simp only [hk] at hApp ⊢; cases hApp
+      | updateStatus => simp only [hk] at hApp ⊢; cases hApp
+      | patchStatus => simp only [hk] at hApp ⊢; exact ⟨_, rfl⟩
+      | applyExact => simp only [hk] at hApp ⊢; cases hApp
 
 private theorem reconcileWorkload_head_spec_succeeds {cfg : ClusterConfig} {d : DesiredWorkload}
     {s : ClusterState} {wl : WorkloadItem}
@@ -735,10 +738,7 @@ private theorem reconcileWorkload_head_spec_succeeds {cfg : ClusterConfig} {d : 
         simp only [hFind] at hiAct
         split at hiAct
         · cases hiAct
-          cases hasRetiredUnitOwnedFields
-              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-                wl.spec.refs none) existing.spec <;>
-            (intro h; cases h)
+          intro h; cases h
         · cases hiAct
     · obtain ⟨i, _, hiAct⟩ := filterMap_cons_head _ _ act rest1 hU
       unfold wlUnitAction at hiAct
@@ -757,15 +757,9 @@ private theorem reconcileWorkload_head_spec_succeeds {cfg : ClusterConfig} {d : 
         have hBneSelf : (existing.revision != existing.revision) = false := nat_bne_self existing.revision
         split at hiAct
         · cases hiAct
-          cases hasRetiredUnitOwnedFields
-              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-                wl.spec.refs none) existing.spec
-          · unfold applyWorkloadAction
-            simp only [hBeq0, Bool.false_eq_true, ite_false, hFind, hBneSelf]
-            exact ⟨_, rfl⟩
-          · unfold applyWorkloadAction
-            simp only [hBeq0, Bool.false_eq_true, ite_false, hFind, hBneSelf]
-            exact ⟨_, rfl⟩
+          unfold applyWorkloadAction
+          simp only [hBeq0, Bool.false_eq_true, ite_false, hFind, hBneSelf]
+          exact ⟨_, rfl⟩
         · cases hiAct
   | nil =>
     have hBad0 : badDesiredCount d s.units = 0 := by
@@ -792,8 +786,8 @@ private theorem reconcileWorkload_head_spec_succeeds {cfg : ClusterConfig} {d : 
           · rw [hWlSpec] at hM; exact hM
         simp only [unitMatchesDesired, hFind, hExOwn, beq_self_eq_true, hMatch, Bool.and_true, Bool.not_true]
     have hSurPos : 0 < surplusCount d s.units := by
-      have hRetLe := retiredDesiredCount_le_badDesiredCount d s.units
-      unfold workloadSpecRank at hRankPos; omega
+      have hPos := (workloadSpecRank_pos_iff d s.units).mp hRankPos
+      omega
     obtain ⟨u0, hu0Mem, hu0Sur⟩ := exists_of_filter_length_pos s.units (isSurplusUnit d) hSurPos
     cases hD : wlDeleteActs s.tenant wl (collectOwnedUnits wl.name s.units) with
     | nil =>
@@ -985,8 +979,7 @@ private theorem reconcileWorkload_of_specRank_zero {cfg : ClusterConfig} {d : De
           else []) := by
   have hLab : isLabel s.tenant = true := by rw [hWf.1]; exact cfg.validTenant
   have hSub : isSubdomain wl.name = true := by rw [hWlName, hDName]; exact cfg.validName
-  have hBad0 : badDesiredCount d s.units = 0 := by unfold workloadSpecRank at hRank0; omega
-  have hSur0 : surplusCount d s.units = 0 := by unfold workloadSpecRank at hRank0; omega
+  obtain ⟨hBad0, hSur0⟩ := (workloadSpecRank_eq_zero_iff d s.units).mp hRank0
   have hU := wlUnitActs_nil_of_badDesiredCount_zero (tenant := s.tenant) hWf hDName hWlName hWlSpec hBad0
   have hD := wlDeleteActs_nil_of_surplusCount_zero (tenant := s.tenant) hWf hDName hWlName hWlSpec hSur0
   have hDes := wlDesiredStatus_eq_targetWlStatus d s.units wl hWlName hWlGen hWlSpec
@@ -1001,8 +994,7 @@ private theorem workloadStatusSettled_of_specRank_zero {cfg : ClusterConfig} {d 
     workloadStatusSettled s =
       (s.workload.hasStatus && workloadStatusMatches (targetWlStatus d s.units) s.workload.status) := by
   have hWf := hDes.1
-  have hBad0 : badDesiredCount d s.units = 0 := by unfold workloadSpecRank at hRank0; omega
-  have hSur0 : surplusCount d s.units = 0 := by unfold workloadSpecRank at hRank0; omega
+  obtain ⟨hBad0, hSur0⟩ := (workloadSpecRank_eq_zero_iff d s.units).mp hRank0
   have hU := wlUnitActs_nil_of_badDesiredCount_zero (tenant := s.tenant) hWf hDes.2.2.2.2 hDes.2.1 hDes.2.2.2.1 hBad0
   have hD := wlDeleteActs_nil_of_surplusCount_zero (tenant := s.tenant) hWf hDes.2.2.2.2 hDes.2.1 hDes.2.2.2.1 hSur0
   have hSt := wlDesiredStatus_eq_targetWlStatus d s.units s.workload hDes.2.1 hDes.2.2.1 hDes.2.2.2.1

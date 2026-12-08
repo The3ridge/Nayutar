@@ -27,11 +27,13 @@ import (
 
 type gapHookBackend struct {
 	controller.Backend
-	beforeApply  func(ctx context.Context, decl lkal.Record)
-	afterApply   func(decl lkal.Record, opts resource.ApplyOptions, err error)
-	beforePrune  func(ctx context.Context, decl lkal.Record)
-	afterPrune   func(decl lkal.Record, err error)
-	beforeDelete func(ctx context.Context, obj keyspace.Object, rev int64)
+	beforeApply      func(ctx context.Context, decl lkal.Record)
+	afterApply       func(decl lkal.Record, opts resource.ApplyOptions, err error)
+	beforePrune      func(ctx context.Context, decl lkal.Record)
+	afterPrune       func(decl lkal.Record, err error)
+	beforeApplyExact func(ctx context.Context, decl lkal.Record)
+	afterApplyExact  func(decl lkal.Record, err error)
+	beforeDelete     func(ctx context.Context, obj keyspace.Object, rev int64)
 }
 
 func (b *gapHookBackend) Apply(ctx context.Context, t string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
@@ -52,6 +54,17 @@ func (b *gapHookBackend) Prune(ctx context.Context, t string, p identity.Princip
 	res, err := b.Backend.Prune(ctx, t, p, decl, opts)
 	if b.afterPrune != nil {
 		b.afterPrune(decl, err)
+	}
+	return res, err
+}
+
+func (b *gapHookBackend) ApplyExact(ctx context.Context, t string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+	if b.beforeApplyExact != nil {
+		b.beforeApplyExact(ctx, decl)
+	}
+	res, err := b.Backend.ApplyExact(ctx, t, p, decl, opts)
+	if b.afterApplyExact != nil {
+		b.afterApplyExact(decl, err)
 	}
 	return res, err
 }
@@ -412,16 +425,16 @@ func TestPruneAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 		var pruneWriteErr error
 		hbPrune := &gapHookBackend{
 			Backend: base,
-			beforePrune: func(ctx context.Context, decl lkal.Record) {
+			beforeApplyExact: func(ctx context.Context, decl lkal.Record) {
 				pruneCalls++
 				if !pruneRaced {
 					pruneRaced = true
 					if delErr := objs.Delete(ctx, u0Obj, controller.EnvelopeRevision(u0Doc)); delErr != nil {
-						t.Errorf("concurrent delete web-0 before prune: %v", delErr)
+						t.Errorf("concurrent delete web-0 before applyExact: %v", delErr)
 					}
 				}
 			},
-			afterPrune: func(_ lkal.Record, perr error) {
+			afterApplyExact: func(_ lkal.Record, perr error) {
 				if pruneCalls == 1 {
 					pruneWriteErr = perr
 				}

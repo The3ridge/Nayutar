@@ -1,6 +1,6 @@
 ---
 title: 本番呼び出し元の無い netpol.DecodeTenantPolicySpec を廃止し、kind 検証は KindSchema、ノード復号は DecodeBundle に一本化する
-status: proposed
+status: accepted
 date: 2026-12-07
 depends-on: ["0033"]
 ---

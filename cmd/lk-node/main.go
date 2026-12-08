@@ -9,24 +9,39 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/node/cgroup"
 	"github.com/Kaikei-e/Nayutar/core/node/cni"
 	ctrd "github.com/Kaikei-e/Nayutar/core/node/containerd"
+	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
 	"github.com/Kaikei-e/Nayutar/core/node/netns"
 	"github.com/Kaikei-e/Nayutar/core/sim"
+	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 )
 
+type unitReconciler interface {
+	ReconcileUnit(ctx context.Context, unitID string, containerIDs []string) error
+}
+
+var _ unitReconciler = (*ctrd.Adapter)(nil)
+
 type runtimeDeps struct {
-	checkCgroupV2 func() error
-	signalContext func(context.Context) (context.Context, context.CancelFunc)
-	buildAdapters func(node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error)
-	buildNetpol   func(node.NetpolConfig) (netpol.NftRunner, error)
-	clock         node.Clock
-	disk          sim.Disk
-	sysctl        sim.Disk
+	checkCgroupV2      func() error
+	signalContext      func(context.Context) (context.Context, context.CancelFunc)
+	buildAdapters      func(node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error)
+	buildNetpol        func(node.NetpolConfig) (netpol.NftRunner, error)
+	buildStatusClient  func(endpoint string) (unitStatusAPI, func(), error)
+	clock              node.Clock
+	rand               sim.Rand
+	net                sim.Net
+	disk               sim.Disk
+	sysctl             sim.Disk
+	statusCoalesce     time.Duration
+	statusFlushTimeout time.Duration
+	statusLimiter      *statusTokenBucket
 }
 
 func defaultDeps() runtimeDeps {
@@ -42,6 +57,7 @@ func defaultDeps() runtimeDeps {
 			return netpol.NewExecNftRunner(cfg.NftBin)
 		},
 		clock: node.RealClock(),
+		rand:  sim.CryptoRand(),
 		disk:  sim.OSDisk(),
 	}
 }
@@ -91,6 +107,7 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer, d run
 	fs := flag.NewFlagSet("lk-node", flag.ContinueOnError)
 	fs.SetOutput(stderr)
 	configPath := fs.String("config", "", "path to LKAL unit configuration file")
+	rawStatusCfg := registerStatusWriterFlags(fs)
 	if err := fs.Parse(args); err != nil {
 		return 2
 	}
@@ -102,8 +119,13 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer, d run
 		_, _ = fmt.Fprintf(stderr, "lk-node: unexpected positional arguments: %v\n", fs.Args())
 		return 2
 	}
+	statusCfg, err := resolveStatusWriterFlags(fs, rawStatusCfg)
+	if err != nil {
+		_, _ = fmt.Fprintf(stderr, "lk-node: %v\n", err)
+		return 2
+	}
 
-	code, err := runFile(ctx, *configPath, stdout, stderr, d)
+	code, err := runFile(ctx, *configPath, statusCfg, stdout, stderr, d)
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "lk-node: %v\n", err)
 		if code == 0 {
@@ -113,7 +135,7 @@ func runMain(ctx context.Context, args []string, stdout, stderr io.Writer, d run
 	return code
 }
 
-func runFile(ctx context.Context, configPath string, stdout, stderr io.Writer, d runtimeDeps) (int, error) {
+func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI, stdout, stderr io.Writer, d runtimeDeps) (int, error) {
 	checkCgroupV2 := d.checkCgroupV2
 	if checkCgroupV2 == nil {
 		checkCgroupV2 = func() error {
@@ -139,6 +161,71 @@ func runFile(ctx context.Context, configPath string, stdout, stderr io.Writer, d
 
 	sigCtx, stopSig := d.signalContext(ctx)
 	defer stopSig()
+
+	clk := d.clock
+	if clk == nil {
+		clk = node.RealClock()
+	}
+
+	runCtx, cancelRun := context.WithCancel(sigCtx)
+	defer cancelRun()
+
+	var statusWriter *nodeStatusWriter
+	if statusCfg != nil {
+		stderr = &syncWriter{w: stderr}
+		if cfg.Unit.Tenant == "" {
+			return 1, errors.New("status writer requires unit.tenant in config")
+		}
+		if err := keyspace.ValidateTenant(cfg.Unit.Tenant); err != nil {
+			return 1, fmt.Errorf("status writer invalid unit.tenant %q: %w", cfg.Unit.Tenant, err)
+		}
+		if err := keyspace.ValidateName(cfg.Unit.ID); err != nil {
+			return 1, fmt.Errorf("status writer invalid unit.id %q: %w", cfg.Unit.ID, err)
+		}
+		buildClient := d.buildStatusClient
+		if buildClient == nil {
+			netImpl := d.net
+			buildClient = func(endpoint string) (unitStatusAPI, func(), error) {
+				return buildDefaultStatusClient(endpoint, netImpl)
+			}
+		}
+		apiClient, closeClient, err := buildClient(statusCfg.Endpoint)
+		if err != nil {
+			return 1, fmt.Errorf("build status client: %w", err)
+		}
+		if closeClient != nil {
+			defer closeClient()
+		}
+		orderedNames := make([]string, len(cfg.Unit.Containers))
+		for i, c := range cfg.Unit.Containers {
+			orderedNames[i] = c.Name
+		}
+		statusWriter, err = newNodeStatusWriter(statusWriterConfig{
+			Client:         apiClient,
+			Tenant:         cfg.Unit.Tenant,
+			UnitName:       cfg.Unit.ID,
+			Fence:          statusCfg.Fence,
+			OrderedNames:   orderedNames,
+			RunnerSeq:      1,
+			Clock:          clk,
+			Rand:           d.rand,
+			CoalesceWindow: d.statusCoalesce,
+			RateLimiter:    d.statusLimiter,
+			OnTeardown: func(terr error) {
+				_, _ = fmt.Fprintf(stderr, "lk-node: placement fence lost, tearing down unit: %v\n", terr)
+				cancelRun()
+			},
+			OnError: func(serr error) {
+				_, _ = fmt.Fprintf(stderr, "lk-node: status writer: %v\n", serr)
+			},
+		})
+		if err != nil {
+			return 1, err
+		}
+		if err := statusWriter.VerifyInitialFence(sigCtx); err != nil {
+			return 1, fmt.Errorf("verify unit placement %s: %w", cfg.Unit.ID, err)
+		}
+	}
 
 	if cfg.Netpol != nil {
 		npSrc, err := disk.ReadFile(cfg.Netpol.PolicyFile)
@@ -204,21 +291,55 @@ func runFile(ctx context.Context, configPath string, stdout, stderr io.Writer, d
 		}()
 	}
 
+	if rec, ok := rt.(unitReconciler); ok {
+		cids := make([]string, len(cfg.Unit.Containers))
+		for i, c := range cfg.Unit.Containers {
+			cids[i] = node.ContainerID(cfg.Unit.ID, c.Name)
+		}
+		if err := rec.ReconcileUnit(sigCtx, cfg.Unit.ID, cids); err != nil {
+			return 1, fmt.Errorf("reconcile unit %s: %w", cfg.Unit.ID, err)
+		}
+	}
+
+	var onTransition func(lifecycle.State)
+	if statusWriter != nil {
+		statusWriter.Start()
+		onTransition = statusWriter.OnTransition
+	}
+
 	runner, err := node.NewRunner(node.RunnerConfig{
-		Unit:    cfg.Unit,
-		Runtime: rt,
-		Netns:   nsMgr,
-		CNI:     cniRunner,
-		Clock:   d.clock,
+		Unit:         cfg.Unit,
+		Runtime:      rt,
+		Netns:        nsMgr,
+		CNI:          cniRunner,
+		Clock:        clk,
+		OnTransition: onTransition,
 		OnError: func(e error) {
 			_, _ = fmt.Fprintf(stderr, "lk-node: %v\n", e)
 		},
 	})
 	if err != nil {
+		if statusWriter != nil {
+			flushCtx, cancelFlush := sim.WithTimeout(context.WithoutCancel(ctx), clk, effectiveFlushTimeout(d.statusFlushTimeout))
+			_ = statusWriter.Close(flushCtx)
+			cancelFlush()
+		}
 		return 1, err
 	}
 
-	st, runErr := runner.Run(sigCtx)
+	st, runErr := runner.Run(runCtx)
+	var statusErr error
+	if statusWriter != nil {
+		statusWriter.OnTransition(st)
+		flushCtx, cancelFlush := sim.WithTimeout(context.WithoutCancel(ctx), clk, effectiveFlushTimeout(d.statusFlushTimeout))
+		flushErr := statusWriter.Close(flushCtx)
+		cancelFlush()
+		if triggered, terr := statusWriter.TeardownTriggered(); triggered {
+			statusErr = fmt.Errorf("placement fence lost: %w", terr)
+		} else if flushErr != nil {
+			statusErr = fmt.Errorf("status writer: %w", flushErr)
+		}
+	}
 	_, _ = fmt.Fprintf(stdout, "unit=%s phase=%s restarts=%d exited=%t exitCode=%d\n",
 		cfg.Unit.ID, st.Phase, st.RestartCount, st.HasExited, st.LastExitCode)
 	for i, c := range cfg.Unit.Containers {
@@ -231,6 +352,9 @@ func runFile(ctx context.Context, configPath string, stdout, stderr io.Writer, d
 		_, _ = fmt.Fprintf(stdout, "container=%s exited=%t exitCode=%d\n", c.Name, exited, code)
 	}
 
+	if statusErr != nil {
+		return 1, errors.Join(runErr, statusErr)
+	}
 	if runErr != nil || st.Failed {
 		if runErr == nil {
 			runErr = errors.New("unit lifecycle failed")
@@ -244,4 +368,11 @@ func runFile(ctx context.Context, configPath string, stdout, stderr io.Writer, d
 		return int(st.LastExitCode), nil
 	}
 	return 0, nil
+}
+
+func effectiveFlushTimeout(d time.Duration) time.Duration {
+	if d > 0 {
+		return d
+	}
+	return defaultStatusFlushTimeout
 }

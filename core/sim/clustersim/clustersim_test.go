@@ -275,7 +275,6 @@ func TestInvariantsCatchSabotage(t *testing.T) {
 		{"do not heal faults", clustersim.Mutations{SkipHealFaults: true}, false},
 		{"do not resume the upstream", clustersim.Mutations{SkipResumeUpstream: true}, true},
 		{"discard events while down", clustersim.Mutations{DiscardEventsWhileDown: true}, false},
-		{"do not start units on restart", clustersim.Mutations{SkipStartUnitsOnRestart: true}, false},
 		{"never revive stopped units", clustersim.Mutations{NeverReviveStoppedUnits: true}, false},
 		{"stale store revision under the cache", clustersim.Mutations{StaleCurrentRev: true}, true},
 		{"stale store fallback read", clustersim.Mutations{StaleStoreFallback: true}, true},
@@ -292,6 +291,50 @@ func TestInvariantsCatchSabotage(t *testing.T) {
 			})
 		})
 	}
+	t.Run("do not start units on restart", func(t *testing.T) {
+		runRestart := func(skipStart bool) (clustersim.Stats, error) {
+			var (
+				st  clustersim.Stats
+				err error
+			)
+			synctest.Test(t, func(t *testing.T) {
+				cfg := testConfig(7)
+				cfg.WorkloadStepMs = 1_000
+				cfg.FaultIntervalMs = 1_000_000
+				cfg.EvictionGraceMs = 10_000
+				cfg.BuggifyPermille = 0
+				cfg.Mutations.SkipStartUnitsOnRestart = skipStart
+				s, newErr := clustersim.New(cfg)
+				if newErr != nil {
+					t.Fatalf("New: %v", newErr)
+				}
+				defer s.Close()
+				if err = s.RunUntil(15_200); err != nil {
+					t.Fatalf("warmup: %v", err)
+				}
+				s.StopNode("node-0")
+				// Finish teardown between workload steps and before liveness eviction so only restart revives units.
+				if err = s.RunUntil(15_800); err != nil {
+					t.Fatalf("post-stop teardown: %v", err)
+				}
+				err = s.VerifyConvergence(convergenceMs)
+				st = s.Stats()
+			})
+			return st, err
+		}
+		cleanStats, cleanErr := runRestart(false)
+		if cleanErr != nil {
+			t.Fatalf("clean restart violated invariant: %v", cleanErr)
+		}
+		if cleanStats.LivenessEvictions != 0 || cleanStats.UnitsStoppedByFault == 0 || cleanStats.UnitsRevived == 0 {
+			t.Fatalf("restart test did not exercise non-evicted restart revival: %+v", cleanStats)
+		}
+		sabStats, sabErr := runRestart(true)
+		if sabErr == nil {
+			t.Fatalf("no invariant noticed SkipStartUnitsOnRestart (stats=%+v)", sabStats)
+		}
+		t.Logf("caught deterministically: %v", sabErr)
+	})
 	t.Run("no mutation", func(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			for _, stall := range []bool{false, true} {

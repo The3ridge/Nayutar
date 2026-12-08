@@ -165,8 +165,10 @@ theorem applyWorkloadAction_props {s s' : ClusterState} {act : Action}
       st.lastRequest = some act.toRequest :=
     fun _ _ => ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
   unfold applyWorkloadAction at hApp
-  cases hk : act.kind <;> simp only [hk] at hApp
-  · cases hds : act.unitSpec with
+  cases hk : act.kind with
+  | apply =>
+    simp only [hk] at hApp
+    cases hds : act.unitSpec with
     | none => simp only [hds] at hApp; cases hApp
     | some ds =>
       simp only [hds] at hApp
@@ -174,14 +176,32 @@ theorem applyWorkloadAction_props {s s' : ClusterState} {act : Action}
       · cases hf : findUnit s.units act.object.name with
         | some _ => simp only [hf] at hApp; cases hApp
         | none => simp only [hf] at hApp; cases hApp; exact hCommit _ _
-      · cases hf : findUnit s.units act.object.name with
-        | none => simp only [hf] at hApp; cases hApp
-        | some cur =>
-          simp only [hf] at hApp
-          split at hApp
-          · cases hApp
-          · cases hApp; exact hCommit _ _
-  · cases hds : act.unitSpec with
+      · cases hApp
+  | prune =>
+    simp only [hk] at hApp; cases hApp
+  | delete =>
+    simp only [hk] at hApp
+    cases hf : findUnit s.units act.object.name with
+    | none => simp only [hf] at hApp; cases hApp
+    | some cur =>
+      simp only [hf] at hApp
+      split at hApp
+      · cases hApp
+      · cases hApp; exact hCommit _ _
+  | updateStatus =>
+    simp only [hk] at hApp
+    cases hst : act.workloadStatus with
+    | none => simp only [hst] at hApp; cases hApp
+    | some st =>
+      simp only [hst] at hApp
+      split at hApp
+      · cases hApp
+      · cases hApp; exact hCommit _ _
+  | patchStatus =>
+    simp only [hk] at hApp; cases hApp
+  | applyExact =>
+    simp only [hk] at hApp
+    cases hds : act.unitSpec with
     | none => simp only [hds] at hApp; cases hApp
     | some ds =>
       simp only [hds] at hApp
@@ -194,21 +214,6 @@ theorem applyWorkloadAction_props {s s' : ClusterState} {act : Action}
           split at hApp
           · cases hApp
           · cases hApp; exact hCommit _ _
-  · cases hf : findUnit s.units act.object.name with
-    | none => simp only [hf] at hApp; cases hApp
-    | some cur =>
-      simp only [hf] at hApp
-      split at hApp
-      · cases hApp
-      · cases hApp; exact hCommit _ _
-  · cases hst : act.workloadStatus with
-    | none => simp only [hst] at hApp; cases hApp
-    | some st =>
-      simp only [hst] at hApp
-      split at hApp
-      · cases hApp
-      · cases hApp; exact hCommit _ _
-  · cases hApp
 
 theorem applyPlacementAction_props {s s' : ClusterState} {act : Action}
     (hApp : applyPlacementAction s act = some s') :
@@ -256,14 +261,17 @@ theorem applyPlacementAction_props {s s' : ClusterState} {act : Action}
     simp only [hf] at hApp
     split at hApp
     · cases hApp
-    · cases hk : act.kind <;> simp only [hk] at hApp
-      · cases hpl : act.placement with
+    · cases hk : act.kind with
+      | apply =>
+        simp only [hk] at hApp
+        cases hpl : act.placement with
         | none => simp only [hpl] at hApp; cases hApp
         | some _ => simp only [hpl] at hApp; cases hApp; exact hCommit _
-      · cases hApp; exact hCommit _
-      · cases hApp
-      · cases hApp
-      · cases hApp; exact hCommit _
+      | prune => simp only [hk] at hApp; cases hApp; exact hCommit _
+      | delete => simp only [hk] at hApp; cases hApp
+      | updateStatus => simp only [hk] at hApp; cases hApp
+      | patchStatus => simp only [hk] at hApp; cases hApp; exact hCommit _
+      | applyExact => simp only [hk] at hApp; cases hApp
 
 theorem applyWorkloadAction_units_eq_of_updateStatus {s s' : ClusterState} {act : Action}
     (hk : act.kind = .updateStatus) (hApp : applyWorkloadAction s act = some s') :
@@ -282,20 +290,30 @@ theorem applyWorkloadAction_workload_eq_of_ne_updateStatus {s s' : ClusterState}
     (hk : act.kind ≠ .updateStatus) (hApp : applyWorkloadAction s act = some s') :
     s'.workload = s.workload := by
   unfold applyWorkloadAction at hApp
-  cases hkind : act.kind <;> simp only [hkind] at hApp
-  · cases hds : act.unitSpec with
+  cases hkind : act.kind with
+  | apply =>
+    simp only [hkind] at hApp
+    cases hds : act.unitSpec with
     | none => simp only [hds] at hApp; cases hApp
     | some _ =>
       simp only [hds] at hApp
       split at hApp
       · cases hf : findUnit s.units act.object.name <;> simp only [hf] at hApp <;> cases hApp; rfl
-      · cases hf : findUnit s.units act.object.name with
-        | none => simp only [hf] at hApp; cases hApp
-        | some _ =>
-          simp only [hf] at hApp
-          split at hApp <;> cases hApp
-          rfl
-  · cases hds : act.unitSpec with
+      · cases hApp
+  | prune => simp only [hkind] at hApp; cases hApp
+  | delete =>
+    simp only [hkind] at hApp
+    cases hf : findUnit s.units act.object.name with
+    | none => simp only [hf] at hApp; cases hApp
+    | some _ =>
+      simp only [hf] at hApp
+      split at hApp <;> cases hApp
+      rfl
+  | updateStatus => exact False.elim (hk hkind)
+  | patchStatus => simp only [hkind] at hApp; cases hApp
+  | applyExact =>
+    simp only [hkind] at hApp
+    cases hds : act.unitSpec with
     | none => simp only [hds] at hApp; cases hApp
     | some _ =>
       simp only [hds] at hApp
@@ -307,14 +325,6 @@ theorem applyWorkloadAction_workload_eq_of_ne_updateStatus {s s' : ClusterState}
           simp only [hf] at hApp
           split at hApp <;> cases hApp
           rfl
-  · cases hf : findUnit s.units act.object.name with
-    | none => simp only [hf] at hApp; cases hApp
-    | some _ =>
-      simp only [hf] at hApp
-      split at hApp <;> cases hApp
-      rfl
-  · exact False.elim (hk hkind)
-  · cases hApp
 
 theorem updateUnitByName_preserves_unitsPlacementSame (us : List UnitItem) (name : String)
     (f : UnitItem → UnitItem) (hf : ∀ u, unitPlacementSame u (f u)) :
@@ -588,24 +598,8 @@ def WlActionWellFormed (cfg : ClusterConfig) (s : ClusterState) (wl : WorkloadIt
     (∃ i, i < wl.spec.replicas ∧ a.object.name = unitName wl.name i) ∧
     a.unitSpec = some (desiredUnitSpec wl) ∧
     a.specLeafPaths = desiredUnitLeafPaths (desiredUnitSpec wl) ∧
-    (a.expectedRev = 0 ∨
-      ∃ r uSnap, baseRev s ≤ r ∧ r ≤ s.rev ∧
-        findUnit (snapAt s r).units a.object.name = some uSnap ∧
-        uSnap.revision = a.expectedRev ∧
-        unitOwnedSpecMatches (desiredUnitSpec wl) uSnap.spec = false ∧
-        hasRetiredUnitOwnedFields (desiredUnitSpec wl) uSnap.spec = false)
-  | .prune =>
-    a.object.group = groupWork ∧
-    a.object.kind = kindUnit ∧
-    (∃ i, i < wl.spec.replicas ∧ a.object.name = unitName wl.name i) ∧
-    a.unitSpec = some (desiredUnitSpec wl) ∧
-    a.specLeafPaths = desiredUnitLeafPaths (desiredUnitSpec wl) ∧
-    a.expectedRev ≠ 0 ∧
-    (∃ r uSnap, baseRev s ≤ r ∧ r ≤ s.rev ∧
-      findUnit (snapAt s r).units a.object.name = some uSnap ∧
-      uSnap.revision = a.expectedRev ∧
-      unitOwnedSpecMatches (desiredUnitSpec wl) uSnap.spec = false ∧
-      hasRetiredUnitOwnedFields (desiredUnitSpec wl) uSnap.spec = true)
+    a.expectedRev = 0
+  | .prune => False
   | .delete =>
     a.object.group = groupWork ∧
     a.object.kind = kindUnit ∧
@@ -615,6 +609,17 @@ def WlActionWellFormed (cfg : ClusterConfig) (s : ClusterState) (wl : WorkloadIt
     a.object = { group := groupWork, kind := kindWorkload, name := wl.name } ∧
     a.workloadStatus.isSome = true
   | .patchStatus => False
+  | .applyExact =>
+    a.object.group = groupWork ∧
+    a.object.kind = kindUnit ∧
+    (∃ i, i < wl.spec.replicas ∧ a.object.name = unitName wl.name i) ∧
+    a.unitSpec = some (desiredUnitSpec wl) ∧
+    a.specLeafPaths = desiredUnitLeafPaths (desiredUnitSpec wl) ∧
+    a.expectedRev ≠ 0 ∧
+    (∃ r uSnap, baseRev s ≤ r ∧ r ≤ s.rev ∧
+      findUnit (snapAt s r).units a.object.name = some uSnap ∧
+      uSnap.revision = a.expectedRev ∧
+      unitOwnedSpecMatches (desiredUnitSpec wl) uSnap.spec = false)
 
 def WlPcWellFormed (cfg : ClusterConfig) (s : ClusterState) : Prop :=
   match s.wlPc with
@@ -666,21 +671,27 @@ theorem historyExtends_preserves_wlActionWellFormed {cfg : ClusterConfig} {s s' 
   obtain ⟨hRevLe, hBaseEq, hSnapEq⟩ := hExt
   obtain ⟨hTen, hBody⟩ := hAct
   refine ⟨hTen, ?_⟩
-  cases hk : a.kind <;> simp only [hk] at hBody ⊢
-  · obtain ⟨hg, hkd, hi, hus, hlp, hRevOr⟩ := hBody
-    refine ⟨hg, hkd, hi, hus, hlp, ?_⟩
-    rcases hRevOr with h0 | ⟨r, uSnap, hLo, hHi, hFind, hRev, hMis, hRet⟩
-    · exact Or.inl h0
-    · refine Or.inr ⟨r, uSnap, by rw [hBaseEq]; exact hLo, Nat.le_trans hHi hRevLe, ?_, hRev, hMis, hRet⟩
-      rw [hSnapEq r hLo hHi]
-      exact hFind
-  · obtain ⟨hg, hkd, hi, hus, hlp, hNe0, r, uSnap, hLo, hHi, hFind, hRev, hMis, hRet⟩ := hBody
+  cases hk : a.kind with
+  | apply =>
+    simp only [hk] at hBody ⊢
+    exact hBody
+  | prune =>
+    simp only [hk] at hBody ⊢
+  | delete =>
+    simp only [hk] at hBody ⊢
+    exact hBody
+  | updateStatus =>
+    simp only [hk] at hBody ⊢
+    exact hBody
+  | patchStatus =>
+    simp only [hk] at hBody ⊢
+  | applyExact =>
+    simp only [hk] at hBody ⊢
+    obtain ⟨hg, hkd, hi, hus, hlp, hNe0, r, uSnap, hLo, hHi, hFind, hRev, hMis⟩ := hBody
     refine ⟨hg, hkd, hi, hus, hlp, hNe0, r, uSnap, by rw [hBaseEq]; exact hLo,
-      Nat.le_trans hHi hRevLe, ?_, hRev, hMis, hRet⟩
+      Nat.le_trans hHi hRevLe, ?_, hRev, hMis⟩
     rw [hSnapEq r hLo hHi]
     exact hFind
-  · exact hBody
-  · exact hBody
 
 theorem historyExtends_preserves_wlPcWellFormed {cfg : ClusterConfig} {s s' : ClusterState}
     (hExt : HistoryExtends s s') (hPcEq : s'.wlPc = s.wlPc) (hPc : WlPcWellFormed cfg s) :
@@ -742,8 +753,10 @@ theorem wlActionWellFormed_inScope {cfg : ClusterConfig} {s : ClusterState}
   have hTenAny : ([cfg.tenant] : List String).any (fun t => t == cfg.tenant) = true := by
     simp only [List.any_cons, beq_self_eq_true, Bool.true_or]
   obtain ⟨hTen, hBody⟩ := hAct
-  cases hk : a.kind <;> simp only [hk] at hBody
-  · obtain ⟨hg, hkd, ⟨i, hiLt, hiNm⟩, _, hlp, _⟩ := hBody
+  cases hk : a.kind with
+  | apply =>
+    simp only [hk] at hBody
+    obtain ⟨hg, hkd, ⟨i, hiLt, hiNm⟩, _, hlp, _⟩ := hBody
     have hSub : isSubdomain a.object.name = true := by
       rw [hiNm, hWlName]
       exact unitName_isSubdomain cfg.validName cfg.validNameLen (by have := hWlSpec.1; omega)
@@ -756,7 +769,31 @@ theorem wlActionWellFormed_inScope {cfg : ClusterConfig} {s : ClusterState}
     simp only [hk, hTen, hlp]
     rw [hObjEq]
     exact inScope_wl_unit_apply cfg.validTenant hTenAny hSub rfl hWlSpec.2.2
-  · obtain ⟨hg, hkd, ⟨i, hiLt, hiNm⟩, _, hlp, _, _⟩ := hBody
+  | prune =>
+    simp only [hk] at hBody
+  | delete =>
+    simp only [hk] at hBody
+    obtain ⟨hg, hkd, hSub, _⟩ := hBody
+    have hObjEq : a.object = { group := groupWork, kind := kindUnit, name := a.object.name } := by
+      cases ho : a.object with
+      | mk g k n =>
+        simp only [ho] at hg hkd
+        subst hg; subst hkd; rfl
+    unfold Action.toRequest
+    simp only [hk, hTen]
+    rw [hObjEq]
+    exact inScope_wl_unit_delete cfg.validTenant hTenAny hSub
+  | updateStatus =>
+    simp only [hk] at hBody
+    obtain ⟨hObj, _⟩ := hBody
+    unfold Action.toRequest
+    simp only [hk, hTen, hObj, hWlName]
+    exact inScope_wl_updateStatus cfg.validTenant hTenAny cfg.validName
+  | patchStatus =>
+    simp only [hk] at hBody
+  | applyExact =>
+    simp only [hk] at hBody
+    obtain ⟨hg, hkd, ⟨i, hiLt, hiNm⟩, _, hlp, _, _⟩ := hBody
     have hSub : isSubdomain a.object.name = true := by
       rw [hiNm, hWlName]
       exact unitName_isSubdomain cfg.validName cfg.validNameLen (by have := hWlSpec.1; omega)
@@ -768,21 +805,7 @@ theorem wlActionWellFormed_inScope {cfg : ClusterConfig} {s : ClusterState}
     unfold Action.toRequest
     simp only [hk, hTen, hlp]
     rw [hObjEq]
-    exact inScope_wl_unit_prune cfg.validTenant hTenAny hSub hWlSpec.2.2
-  · obtain ⟨hg, hkd, hSub, _⟩ := hBody
-    have hObjEq : a.object = { group := groupWork, kind := kindUnit, name := a.object.name } := by
-      cases ho : a.object with
-      | mk g k n =>
-        simp only [ho] at hg hkd
-        subst hg; subst hkd; rfl
-    unfold Action.toRequest
-    simp only [hk, hTen]
-    rw [hObjEq]
-    exact inScope_wl_unit_delete cfg.validTenant hTenAny hSub
-  · obtain ⟨hObj, _⟩ := hBody
-    unfold Action.toRequest
-    simp only [hk, hTen, hObj, hWlName]
-    exact inScope_wl_updateStatus cfg.validTenant hTenAny cfg.validName
+    exact inScope_wl_unit_applyExact cfg.validTenant hTenAny hSub rfl hWlSpec.2.2
 
 theorem wlActionWellFormed_validWlAction {cfg : ClusterConfig} {s : ClusterState}
     {wl : WorkloadItem} {a : Action}
@@ -863,7 +886,7 @@ theorem reconcileWorkload_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterS
           cases hFind : findUnit (snapAt s rU).units (unitName wl.name i) with
           | none =>
             simp only [hFind] at hiAct; cases hiAct
-            exact ⟨rfl, rfl, rfl, ⟨i, hiLt, rfl⟩, rfl, rfl, Or.inl rfl⟩
+            exact ⟨rfl, rfl, rfl, ⟨i, hiLt, rfl⟩, rfl, rfl, rfl⟩
           | some existing =>
             simp only [hFind] at hiAct
             have hExMem := (findUnit_mem hFind).1
@@ -878,20 +901,9 @@ theorem reconcileWorkload_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterS
               have hM : unitOwnedSpecMatches
                   (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
                     wl.spec.refs none) existing.spec = false := hMatch
-              simp only [hM, Bool.not_false, ite_true] at hiAct
-              cases hRet : hasRetiredUnitOwnedFields (desiredUnitSpec wl) existing.spec
-              · have hR : hasRetiredUnitOwnedFields
-                    (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-                      wl.spec.refs none) existing.spec = false := hRet
-                simp only [hR, Bool.false_eq_true, ite_false] at hiAct; cases hiAct
-                exact ⟨rfl, rfl, rfl, ⟨i, hiLt, rfl⟩, rfl, rfl,
-                  Or.inr ⟨rU, existing, hLoU, hHiU, hFind, rfl, hMatch, hRet⟩⟩
-              · have hR : hasRetiredUnitOwnedFields
-                    (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-                      wl.spec.refs none) existing.spec = true := hRet
-                simp only [hR, ite_true] at hiAct; cases hiAct
-                exact ⟨rfl, rfl, rfl, ⟨i, hiLt, rfl⟩, rfl, rfl, by dsimp only; omega,
-                  ⟨rU, existing, hLoU, hHiU, hFind, rfl, hMatch, hRet⟩⟩
+              simp only [hM, Bool.not_false, ite_true] at hiAct; cases hiAct
+              exact ⟨rfl, rfl, rfl, ⟨i, hiLt, rfl⟩, rfl, rfl, by dsimp only; omega,
+                ⟨rU, existing, hLoU, hHiU, hFind, rfl, hMatch⟩⟩
         · obtain ⟨u, huOwn, huAct⟩ := (mem_filterMap_iff _ _ _).mp hD
           have huMem : u ∈ (snapAt s rU).units := (hpU.2.1 u).mp huOwn
           have huSub : isSubdomain u.name = true := (hWfU.2.2.2.2.2 u huMem).2.2.2.2
@@ -918,39 +930,45 @@ theorem wlRecomputeAction_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterS
   obtain ⟨hTen, hBody⟩ := hAct
   unfold wlRecomputeAction at hRecomp
   dsimp only at hRecomp
-  cases hk : act.kind <;> simp only [hk] at hBody hRecomp
-  · obtain ⟨hg, hkd, hi, _, _, _⟩ := hBody
+  cases hk : act.kind with
+  | apply =>
+    simp only [hk] at hBody hRecomp
+    obtain ⟨hg, hkd, hi, _, _, _⟩ := hBody
     cases hFind : findUnit s.units act.object.name with
     | none =>
       simp only [hFind] at hRecomp; cases hRecomp
-      exact ⟨rfl, hg, hkd, hi, rfl, rfl, Or.inl rfl⟩
+      exact ⟨rfl, hg, hkd, hi, rfl, rfl, rfl⟩
+    | some _ =>
+      simp only [hFind] at hRecomp; cases hRecomp
+  | prune =>
+    simp only [hk] at hBody hRecomp
+  | delete =>
+    simp only [hk] at hBody hRecomp
+    cases hFind : findUnit s.units act.object.name with
+    | none => simp only [hFind] at hRecomp; cases hRecomp
     | some cur =>
       simp only [hFind] at hRecomp
-      cases hM : unitOwnedSpecMatches (desiredUnitSpec wl) cur.spec with
-      | true =>
-        have hM' : unitOwnedSpecMatches
-            (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-              wl.spec.refs none) cur.spec = true := hM
-        simp only [hM', Bool.true_or, ite_true] at hRecomp; cases hRecomp
-      | false =>
-        have hM' : unitOwnedSpecMatches
-            (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-              wl.spec.refs none) cur.spec = false := hM
-        cases hRet : hasRetiredUnitOwnedFields (desiredUnitSpec wl) cur.spec with
-        | true =>
-          have hR' : hasRetiredUnitOwnedFields
-              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-                wl.spec.refs none) cur.spec = true := hRet
-          simp only [hM', hR', Bool.false_or, ite_true] at hRecomp; cases hRecomp
-        | false =>
-          have hR' : hasRetiredUnitOwnedFields
-              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-                wl.spec.refs none) cur.spec = false := hRet
-          simp only [hM', hR', Bool.false_or, Bool.false_eq_true, ite_false] at hRecomp; cases hRecomp
-          refine ⟨rfl, hg, hkd, hi, rfl, rfl,
-            Or.inr ⟨s.rev, cur, hBaseLe, Nat.le_refl _, ?_, rfl, hM, hRet⟩⟩
-          rw [snapAt_rev hHist]; exact hFind
-  · obtain ⟨hg, hkd, hi, _, _, _, _⟩ := hBody
+      split at hRecomp
+      · cases hRecomp
+        exact ⟨hTen, by dsimp only; exact hBody⟩
+      · cases hRecomp
+  | updateStatus =>
+    simp only [hk] at hBody hRecomp
+    split at hRecomp
+    · cases hRecomp
+    · cases hSt : act.workloadStatus with
+      | none => simp only [hSt] at hRecomp; cases hRecomp
+      | some st =>
+        simp only [hSt] at hRecomp
+        split at hRecomp
+        · cases hRecomp
+        · cases hRecomp
+          exact ⟨hTen, by dsimp only; exact ⟨hBody.1, rfl⟩⟩
+  | patchStatus =>
+    simp only [hk] at hBody hRecomp
+  | applyExact =>
+    simp only [hk] at hBody hRecomp
+    obtain ⟨hg, hkd, hi, _, _, _, _⟩ := hBody
     cases hFind : findUnit s.units act.object.name with
     | none => simp only [hFind] at hRecomp; cases hRecomp
     | some cur =>
@@ -961,43 +979,15 @@ theorem wlRecomputeAction_wlActionWellFormed {cfg : ClusterConfig} {s : ClusterS
         have hM' : unitOwnedSpecMatches
             (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
               wl.spec.refs none) cur.spec = true := hM
-        simp only [hM', Bool.true_or, ite_true] at hRecomp; cases hRecomp
+        simp only [hM', ite_true] at hRecomp; cases hRecomp
       | false =>
         have hM' : unitOwnedSpecMatches
             (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
               wl.spec.refs none) cur.spec = false := hM
-        cases hRet : hasRetiredUnitOwnedFields (desiredUnitSpec wl) cur.spec with
-        | false =>
-          have hR' : hasRetiredUnitOwnedFields
-              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-                wl.spec.refs none) cur.spec = false := hRet
-          simp only [hM', hR', Bool.not_false, Bool.false_or, ite_true] at hRecomp; cases hRecomp
-        | true =>
-          have hR' : hasRetiredUnitOwnedFields
-              (unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template
-                wl.spec.refs none) cur.spec = true := hRet
-          simp only [hM', hR', Bool.not_true, Bool.false_or, Bool.false_eq_true, ite_false] at hRecomp; cases hRecomp
-          refine ⟨rfl, hg, hkd, hi, rfl, rfl, by dsimp only; omega,
-            ⟨s.rev, cur, hBaseLe, Nat.le_refl _, ?_, rfl, hM, hRet⟩⟩
-          rw [snapAt_rev hHist]; exact hFind
-  · cases hFind : findUnit s.units act.object.name with
-    | none => simp only [hFind] at hRecomp; cases hRecomp
-    | some cur =>
-      simp only [hFind] at hRecomp
-      split at hRecomp
-      · cases hRecomp
-        exact ⟨hTen, by dsimp only; exact hBody⟩
-      · cases hRecomp
-  · split at hRecomp
-    · cases hRecomp
-    · cases hSt : act.workloadStatus with
-      | none => simp only [hSt] at hRecomp; cases hRecomp
-      | some st =>
-        simp only [hSt] at hRecomp
-        split at hRecomp
-        · cases hRecomp
-        · cases hRecomp
-          exact ⟨hTen, by dsimp only; exact ⟨hBody.1, rfl⟩⟩
+        simp only [hM', Bool.false_eq_true, ite_false] at hRecomp; cases hRecomp
+        refine ⟨rfl, hg, hkd, hi, rfl, rfl, by dsimp only; omega,
+          ⟨s.rev, cur, hBaseLe, Nat.le_refl _, ?_, rfl, hM⟩⟩
+        rw [snapAt_rev hHist]; exact hFind
 
 theorem wlNextExec_wlPcWellFormed {cfg : ClusterConfig} {s : ClusterState}
     {wl : WorkloadItem} {acts : List Action}
@@ -1648,10 +1638,9 @@ theorem next_step_workload_guarantee {cfg : ClusterConfig} {s s' : ClusterState}
     obtain ⟨hWfM, hNameD, _, hSpecD, hRank0⟩ := hMatch
     have hWlNameD : wl.name = d.name := hWlNameS.trans hNameD
     have hWlSpecD : wl.spec = d.spec := hWlSpecS.trans hSpecD
-    have hBad0 : badDesiredCount d s.units = 0 := by
-      unfold workloadRank workloadSpecRank at hRank0; omega
-    have hSur0 : surplusCount d s.units = 0 := by
-      unfold workloadRank workloadSpecRank at hRank0; omega
+    have hSpec0 : workloadSpecRank d s.units = 0 := by
+      unfold workloadRank at hRank0; omega
+    obtain ⟨hBad0, hSur0⟩ := (workloadSpecRank_eq_zero_iff d s.units).mp hSpec0
     have hActWf : WlActionWellFormed cfg s wl act := hWlPc.2.2.1
     cases hApp : applyWorkloadAction s act with
     | none =>
@@ -1662,8 +1651,10 @@ theorem next_step_workload_guarantee {cfg : ClusterConfig} {s s' : ClusterState}
       subst hBody
       obtain ⟨_, hActBody⟩ := hActWf
       unfold applyWorkloadAction at hApp
-      cases hk : act.kind <;> simp only [hk] at hActBody hApp
-      · obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, _, _, _⟩ := hActBody
+      cases hk : act.kind with
+      | apply =>
+        simp only [hk] at hActBody hApp
+        obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, _, _, _⟩ := hActBody
         cases hds : act.unitSpec with
         | none => simp only [hds] at hApp; cases hApp
         | some ds =>
@@ -1680,16 +1671,40 @@ theorem next_step_workload_guarantee {cfg : ClusterConfig} {s s' : ClusterState}
               rw [hNmEq] at hf
               simp only [unitMatchesDesired, hf, Bool.not_false] at hBadI
               cases hBadI
-          · cases hf : findUnit s.units act.object.name with
-            | none => simp only [hf] at hApp; cases hApp
-            | some cur =>
-              simp only [hf] at hApp
-              split at hApp
-              · cases hApp
-              · cases hApp
-                refine ⟨rfl, updateUnitByName_preserves_unitsPlacementSame s.units act.object.name _ ?_⟩
-                intro u; exact ⟨rfl, rfl, rfl, rfl⟩
-      · obtain ⟨_, _, _, _, _, hNe0, _⟩ := hActBody
+          · cases hApp
+      | prune =>
+        simp only [hk] at hActBody hApp
+      | delete =>
+        simp only [hk] at hActBody hApp
+        obtain ⟨_, _, _, hNotInDes⟩ := hActBody
+        cases hf : findUnit s.units act.object.name with
+        | none => simp only [hf] at hApp; cases hApp
+        | some cur =>
+          exfalso
+          obtain ⟨hCurMem, hCurNm⟩ := findUnit_mem hf
+          have hCurOwn : cur.spec.owner = [qualifiedWorkload, d.name] := by
+            rw [← hNameD, show s.workload.name = cfg.workloadName from hWfM.2.1]
+            exact (hWfM.2.2.2.2.2.2 cur hCurMem).2.2.1
+          have hSurCur := (filter_length_zero_iff _ _).mp hSur0 cur hCurMem
+          unfold isSurplusUnit desiredUnitNames at hSurCur
+          rw [hCurOwn, hCurNm, ← hWlNameD, ← hWlSpecD] at hSurCur
+          simp only [beq_self_eq_true, hNotInDes, Bool.not_false, Bool.and_true] at hSurCur
+          cases hSurCur
+      | updateStatus =>
+        simp only [hk] at hActBody hApp
+        cases hst : act.workloadStatus with
+        | none => simp only [hst] at hApp; cases hApp
+        | some st =>
+          simp only [hst] at hApp
+          split at hApp
+          · cases hApp
+          · cases hApp
+            exact placementPreserved_refl s
+      | patchStatus =>
+        simp only [hk] at hActBody hApp
+      | applyExact =>
+        simp only [hk] at hActBody hApp
+        obtain ⟨_, _, _, _, _, hNe0, _⟩ := hActBody
         cases hds : act.unitSpec with
         | none => simp only [hds] at hApp; cases hApp
         | some ds =>
@@ -1708,28 +1723,6 @@ theorem next_step_workload_guarantee {cfg : ClusterConfig} {s s' : ClusterState}
             · cases hApp
               refine ⟨rfl, updateUnitByName_preserves_unitsPlacementSame s.units act.object.name _ ?_⟩
               intro u; exact ⟨rfl, rfl, rfl, rfl⟩
-      · obtain ⟨_, _, _, hNotInDes⟩ := hActBody
-        cases hf : findUnit s.units act.object.name with
-        | none => simp only [hf] at hApp; cases hApp
-        | some cur =>
-          exfalso
-          obtain ⟨hCurMem, hCurNm⟩ := findUnit_mem hf
-          have hCurOwn : cur.spec.owner = [qualifiedWorkload, d.name] := by
-            rw [← hNameD, show s.workload.name = cfg.workloadName from hWfM.2.1]
-            exact (hWfM.2.2.2.2.2.2 cur hCurMem).2.2.1
-          have hSurCur := (filter_length_zero_iff _ _).mp hSur0 cur hCurMem
-          unfold isSurplusUnit desiredUnitNames at hSurCur
-          rw [hCurOwn, hCurNm, ← hWlNameD, ← hWlSpecD] at hSurCur
-          simp only [beq_self_eq_true, hNotInDes, Bool.not_false, Bool.and_true] at hSurCur
-          cases hSurCur
-      · cases hst : act.workloadStatus with
-        | none => simp only [hst] at hApp; cases hApp
-        | some st =>
-          simp only [hst] at hApp
-          split at hApp
-          · cases hApp
-          · cases hApp
-            exact placementPreserved_refl s
   · have h1 := hFail.1; rw [hFaults] at h1; cases h1
   · obtain ⟨_, _, rfl⟩ := hPRest; cases hAct
   · obtain ⟨_, _, _, _, rfl⟩ := hPSyncU; cases hAct
@@ -1826,12 +1819,6 @@ theorem entails_plGuarantee_wlRely (cfg : ClusterConfig) :
 
 /-! ### Section 6: ADR 0054 `specRank` Monotonicity and ADR 0055 Lemma (iii) -/
 
-private theorem unitOwnedSpecMatches_desired (d : DesiredWorkload) (pl : Option Placement) :
-    unitOwnedSpecMatches (desiredUnitSpecOf d)
-      (unitSpecFromTemplate [qualifiedWorkload, d.name] d.spec.template d.spec.refs pl) = true := by
-  simp only [desiredUnitSpecOf, unitSpecFromTemplate, UnitSpec.unitTemplate, unitOwnedSpecMatches,
-    beq_self_eq_true, refMapEqual_refl, templateEquivalent_refl, Bool.and_self]
-
 theorem applyWorkloadAction_specRank_le {cfg : ClusterConfig} {d : DesiredWorkload}
     {s s' : ClusterState} {wl : WorkloadItem} {act : Action}
     (_hWf : CoreStoreWF cfg s)
@@ -1841,16 +1828,18 @@ theorem applyWorkloadAction_specRank_le {cfg : ClusterConfig} {d : DesiredWorklo
     workloadSpecRank d s'.units ≤ workloadSpecRank d s.units := by
   have hDesiredEq : desiredUnitSpec wl = desiredUnitSpecOf d := by
     unfold desiredUnitSpec desiredUnitSpecOf; rw [hWlName, hWlSpec]
-  have hDsOwnNe : (desiredUnitSpecOf d).owner.isEmpty = false := rfl
   obtain ⟨_, hBody⟩ := hAct
   unfold applyWorkloadAction at hApp
-  cases hk : act.kind <;> simp only [hk] at hBody hApp
-  · obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, hus, _, _⟩ := hBody
+  cases hk : act.kind with
+  | apply =>
+    simp only [hk] at hBody hApp
+    obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, hus, _, _⟩ := hBody
     rw [hus] at hApp
     have hiRange : i ∈ List.range d.spec.replicas := List.mem_range.mpr (by rw [← hWlSpec]; exact hiLt)
     have hNmEq : act.object.name = unitName d.name i := by rw [hiNm, hWlName]
     have huInDes : (desiredUnitNames d).any (fun n => n == act.object.name) = true :=
-      List.any_eq_true.mpr ⟨unitName d.name i, List.mem_map.mpr ⟨i, hiRange, rfl⟩, by rw [hNmEq]; exact beq_self_eq_true _⟩
+      List.any_eq_true.mpr ⟨unitName d.name i, List.mem_map.mpr ⟨i, hiRange, rfl⟩,
+        by rw [hNmEq]; exact beq_self_eq_true _⟩
     dsimp only at hApp
     split at hApp
     · cases hf : findUnit s.units act.object.name with
@@ -1869,106 +1858,100 @@ theorem applyWorkloadAction_specRank_le {cfg : ClusterConfig} {d : DesiredWorklo
           }]) s.nodes (some .workload) (some act.toRequest)).units = s.units ++ [newU] := by
           simp only [commitStore, newU, hDesiredEq, desiredUnitSpecOf, unitSpecFromTemplate]
         rw [hUnitsEq]
-        have hBadLe : badDesiredCount d (s.units ++ [newU]) ≤ badDesiredCount d s.units := by
-          unfold badDesiredCount
+        have hAbsLe : absentDesiredCount d (s.units ++ [newU]) ≤ absentDesiredCount d s.units := by
+          unfold absentDesiredCount
           refine filter_length_le_of_imp (List.range d.spec.replicas) _ _ (fun j hj => ?_)
-          unfold unitMatchesDesired at hj ⊢
+          unfold unitAbsentDesired at hj ⊢
           rw [findUnit_append_none (uNew := newU) (unitName d.name j) hf] at hj
           cases hjn : (newU.name == unitName d.name j)
           · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-          · simp only [hjn, ite_true, newU, unitOwnedSpecMatches_desired] at hj
-            simp only [unitSpecFromTemplate, beq_self_eq_true, Bool.true_and, Bool.not_true] at hj
-            cases hj
-        have hRetLe : retiredDesiredCount d (s.units ++ [newU]) ≤ retiredDesiredCount d s.units := by
-          unfold retiredDesiredCount
-          refine filter_length_le_of_imp (List.range d.spec.replicas) _ _ (fun j hj => ?_)
-          unfold unitHasRetiredDesired at hj ⊢
-          rw [findUnit_append_none (uNew := newU) (unitName d.name j) hf] at hj
+          · simp only [hjn, ite_true, Option.isNone] at hj; cases hj
+        have hDiffEq : desiredUnitsLeafDiffSum d (s.units ++ [newU]) =
+            desiredUnitsLeafDiffSum d s.units := by
+          unfold desiredUnitsLeafDiffSum
+          apply natSum_map_congr
+          intro j _
+          unfold desiredUnitLeafDiff
+          rw [findUnit_append_none (uNew := newU) (unitName d.name j) hf]
           cases hjn : (newU.name == unitName d.name j)
-          · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-          · simp only [hjn, ite_true, newU, unitOwnedSpecMatches_desired] at hj
-            simp only [unitSpecFromTemplate, beq_self_eq_true, Bool.true_and, Bool.not_true, Bool.false_and] at hj
-            cases hj
+          · simp only [Bool.false_eq_true, ite_false]
+          · simp only [ite_true]
+            have hjeq : unitName d.name j = act.object.name := (beq_iff_eq.mp hjn).symm
+            rw [hjeq, hf]
+            exact leafDiffCount_self (desiredUnitSpecOf d)
         have hSurEq : surplusCount d (s.units ++ [newU]) = surplusCount d s.units := by
           unfold surplusCount
           exact filter_length_append_false s.units newU (isSurplusUnit d)
             (by simp only [isSurplusUnit, newU, huInDes, Bool.not_true, Bool.and_false])
         unfold workloadSpecRank; omega
-    · cases hf : findUnit s.units act.object.name with
-      | none => simp only [hf] at hApp; cases hApp
-      | some cur =>
-        simp only [hf] at hApp
-        split at hApp
-        · cases hApp
-        · cases hApp
-          let fUpd : UnitItem → UnitItem := fun u => {
-            u with
-            generation := u.generation + 1
-            revision := s.rev + 1
-            spec := applyUnitOwnedSpec u.spec (desiredUnitSpecOf d)
-          }
-          have hUnitsEq : (commitStore s s.workload (updateUnitByName act.object.name (fun u => {
-              u with
-              generation := u.generation + 1
-              revision := s.rev + 1
-              spec := applyUnitOwnedSpec u.spec (desiredUnitSpec wl)
-            }) s.units) s.nodes (some .workload) (some act.toRequest)).units =
-              updateUnitByName act.object.name fUpd s.units := by
-            simp only [commitStore, fUpd, hDesiredEq]
-          rw [hUnitsEq]
-          have hBadLe : badDesiredCount d (updateUnitByName act.object.name fUpd s.units) ≤
-              badDesiredCount d s.units := by
-            unfold badDesiredCount
-            refine filter_length_le_of_imp (List.range d.spec.replicas) _ _ (fun j hj => ?_)
-            unfold unitMatchesDesired at hj ⊢
-            rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)] at hj
-            cases hjn : (act.object.name == unitName d.name j)
-            · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-            · simp only [hjn, ite_true] at hj
-              rw [← beq_iff_eq.mp hjn, hf] at hj ⊢
-              simp only [Option.map, fUpd] at hj
-              cases hOwn : (cur.spec.owner == [qualifiedWorkload, d.name])
-              · simp [hOwn]
-              · cases hMat : unitOwnedSpecMatches (desiredUnitSpecOf d) cur.spec
-                · simp [hMat]
-                · exfalso
-                  have hMat' := applyUnitOwnedSpec_preserves_matches (desiredUnitSpecOf d) cur.spec hDsOwnNe hMat
-                  have hOwn' : (applyUnitOwnedSpec cur.spec (desiredUnitSpecOf d)).owner = [qualifiedWorkload, d.name] := rfl
-                  simp only [hOwn', beq_self_eq_true, hMat', Bool.and_self, Bool.not_true] at hj
-                  cases hj
-          have hRetLe : retiredDesiredCount d (updateUnitByName act.object.name fUpd s.units) ≤
-              retiredDesiredCount d s.units := by
-            unfold retiredDesiredCount
-            refine filter_length_le_of_imp (List.range d.spec.replicas) _ _ (fun j hj => ?_)
-            unfold unitHasRetiredDesired at hj ⊢
-            rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)] at hj
-            cases hjn : (act.object.name == unitName d.name j)
-            · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-            · simp only [hjn, ite_true] at hj
-              rw [← beq_iff_eq.mp hjn, hf] at hj ⊢
-              simp only [Option.map, fUpd, Bool.and_eq_true, hasRetiredUnitOwnedFields_applyUnitOwnedSpec] at hj
-              have hRetCur : hasRetiredUnitOwnedFields (desiredUnitSpecOf d) cur.spec = true := hj.2
-              have hMisCur : unitOwnedSpecMatches (desiredUnitSpecOf d) cur.spec = false := by
-                cases hM : unitOwnedSpecMatches (desiredUnitSpecOf d) cur.spec
-                · rfl
-                · have hNo := unitOwnedSpecMatches_not_hasRetired (desiredUnitSpecOf d) cur.spec hM
-                  rw [hNo] at hRetCur; cases hRetCur
-              simp only [hMisCur, Bool.and_false, Bool.not_false, hRetCur, Bool.and_self]
-          have hSurLe : surplusCount d (updateUnitByName act.object.name fUpd s.units) ≤
-              surplusCount d s.units := by
-            unfold surplusCount
-            refine updateUnitByName_filter_le act.object.name fUpd (isSurplusUnit d) s.units ?_
-            intro u _ huNm hSurF
-            exfalso
-            simp only [isSurplusUnit, fUpd, huNm, huInDes, Bool.not_true, Bool.and_false] at hSurF
-            cases hSurF
-          unfold workloadSpecRank; omega
-  · obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, hus, _, _, _⟩ := hBody
+    · cases hApp
+  | prune =>
+    simp only [hk] at hBody hApp
+  | delete =>
+    simp only [hk] at hBody hApp
+    obtain ⟨_, _, _, hNotInDes⟩ := hBody
+    cases hf : findUnit s.units act.object.name with
+    | none => simp only [hf] at hApp; cases hApp
+    | some cur =>
+      simp only [hf] at hApp
+      split at hApp
+      · cases hApp
+      · cases hApp
+        have hNeDesired : ∀ j, j ∈ List.range d.spec.replicas →
+            (act.object.name == unitName d.name j) = false := by
+          intro j hj
+          cases heq : (act.object.name == unitName d.name j)
+          · rfl
+          · have h1 : unitName d.name j = act.object.name := (beq_iff_eq.mp heq).symm
+            have h2 : act.object.name ∈ (List.range wl.spec.replicas).map (unitName wl.name) := by
+              rw [hWlName, hWlSpec, ← h1]
+              exact List.mem_map.mpr ⟨j, hj, rfl⟩
+            have h3 : ((List.range wl.spec.replicas).map (unitName wl.name)).any
+                (fun n => n == act.object.name) = true :=
+              List.any_eq_true.mpr ⟨act.object.name, h2, beq_self_eq_true _⟩
+            rw [h3] at hNotInDes; cases hNotInDes
+        have hAbsEq : absentDesiredCount d (removeUnitByName act.object.name s.units) =
+            absentDesiredCount d s.units := by
+          unfold absentDesiredCount
+          apply filter_length_eq_of_eq
+          intro j hj
+          simp only [unitAbsentDesired, findUnit_removeUnitByName act.object.name (unitName d.name j),
+            hNeDesired j hj, Bool.false_eq_true, ite_false]
+        have hDiffEq : desiredUnitsLeafDiffSum d (removeUnitByName act.object.name s.units) =
+            desiredUnitsLeafDiffSum d s.units := by
+          unfold desiredUnitsLeafDiffSum
+          apply natSum_map_congr
+          intro j hj
+          simp only [desiredUnitLeafDiff, findUnit_removeUnitByName act.object.name (unitName d.name j),
+            hNeDesired j hj, Bool.false_eq_true, ite_false]
+        have hSurLe : surplusCount d (removeUnitByName act.object.name s.units) ≤
+            surplusCount d s.units :=
+          removeUnitByName_filter_le act.object.name (isSurplusUnit d) s.units
+        unfold workloadSpecRank
+        dsimp only [commitStore]
+        rw [hAbsEq, hDiffEq]
+        omega
+  | updateStatus =>
+    simp only [hk] at hBody hApp
+    cases hst : act.workloadStatus with
+    | none => simp only [hst] at hApp; cases hApp
+    | some st =>
+      simp only [hst] at hApp
+      split at hApp
+      · cases hApp
+      · cases hApp
+        exact Nat.le_refl _
+  | patchStatus =>
+    simp only [hk] at hBody hApp
+  | applyExact =>
+    simp only [hk] at hBody hApp
+    obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, hus, _, _, _⟩ := hBody
     rw [hus] at hApp
     have hiRange : i ∈ List.range d.spec.replicas := List.mem_range.mpr (by rw [← hWlSpec]; exact hiLt)
     have hNmEq : act.object.name = unitName d.name i := by rw [hiNm, hWlName]
     have huInDes : (desiredUnitNames d).any (fun n => n == act.object.name) = true :=
-      List.any_eq_true.mpr ⟨unitName d.name i, List.mem_map.mpr ⟨i, hiRange, rfl⟩, by rw [hNmEq]; exact beq_self_eq_true _⟩
+      List.any_eq_true.mpr ⟨unitName d.name i, List.mem_map.mpr ⟨i, hiRange, rfl⟩,
+        by rw [hNmEq]; exact beq_self_eq_true _⟩
     dsimp only at hApp
     split at hApp
     · cases hApp
@@ -1983,49 +1966,43 @@ theorem applyWorkloadAction_specRank_le {cfg : ClusterConfig} {d : DesiredWorklo
             u with
             generation := u.generation + 1
             revision := s.rev + 1
-            spec := pruneUnitOwnedSpec u.spec (desiredUnitSpecOf d)
+            spec := applyExactUnitOwnedSpec u.spec (desiredUnitSpecOf d)
           }
           have hUnitsEq : (commitStore s s.workload (updateUnitByName act.object.name (fun u => {
               u with
               generation := u.generation + 1
               revision := s.rev + 1
-              spec := pruneUnitOwnedSpec u.spec (desiredUnitSpec wl)
+              spec := applyExactUnitOwnedSpec u.spec (desiredUnitSpec wl)
             }) s.units) s.nodes (some .workload) (some act.toRequest)).units =
               updateUnitByName act.object.name fUpd s.units := by
             simp only [commitStore, fUpd, hDesiredEq]
           rw [hUnitsEq]
-          have hBadLe : badDesiredCount d (updateUnitByName act.object.name fUpd s.units) ≤
-              badDesiredCount d s.units := by
-            unfold badDesiredCount
-            refine filter_length_le_of_imp (List.range d.spec.replicas) _ _ (fun j hj => ?_)
-            unfold unitMatchesDesired at hj ⊢
-            rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)] at hj
-            cases hjn : (act.object.name == unitName d.name j)
-            · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-            · simp only [hjn, ite_true] at hj
-              rw [← beq_iff_eq.mp hjn, hf] at hj ⊢
-              simp only [Option.map, fUpd] at hj
-              cases hOwn : (cur.spec.owner == [qualifiedWorkload, d.name])
-              · simp [hOwn]
-              · cases hMat : unitOwnedSpecMatches (desiredUnitSpecOf d) cur.spec
-                · simp [hMat]
-                · exfalso
-                  have hMat' := pruneUnitOwnedSpec_preserves_matches (desiredUnitSpecOf d) cur.spec hMat
-                  have hOwn' : (pruneUnitOwnedSpec cur.spec (desiredUnitSpecOf d)).owner = cur.spec.owner := rfl
-                  simp only [hOwn', hOwn, hMat', Bool.and_self, Bool.not_true] at hj
-                  cases hj
-          have hRetLe : retiredDesiredCount d (updateUnitByName act.object.name fUpd s.units) ≤
-              retiredDesiredCount d s.units := by
-            unfold retiredDesiredCount
-            refine filter_length_le_of_imp (List.range d.spec.replicas) _ _ (fun j hj => ?_)
-            unfold unitHasRetiredDesired at hj ⊢
-            rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)] at hj
-            cases hjn : (act.object.name == unitName d.name j)
-            · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-            · simp only [hjn, ite_true] at hj
-              rw [← beq_iff_eq.mp hjn, hf] at hj
-              simp only [Option.map, fUpd, hasRetiredUnitOwnedFields_pruneUnitOwnedSpec, Bool.and_false] at hj
-              cases hj
+          have hAbsEq : absentDesiredCount d (updateUnitByName act.object.name fUpd s.units) =
+              absentDesiredCount d s.units := by
+            unfold absentDesiredCount
+            apply filter_length_eq_of_eq
+            intro j _
+            unfold unitAbsentDesired
+            rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)]
+            cases (act.object.name == unitName d.name j)
+            · simp only [Bool.false_eq_true, ite_false]
+            · simp only [ite_true]
+              cases findUnit s.units (unitName d.name j) <;> rfl
+          have hDiffLe : desiredUnitsLeafDiffSum d (updateUnitByName act.object.name fUpd s.units) ≤
+              desiredUnitsLeafDiffSum d s.units := by
+            unfold desiredUnitsLeafDiffSum
+            apply natSum_map_le
+            intro j _
+            unfold desiredUnitLeafDiff
+            rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)]
+            cases (act.object.name == unitName d.name j)
+            · simp only [Bool.false_eq_true, ite_false]; exact Nat.le_refl _
+            · simp only [ite_true]
+              cases findUnit s.units (unitName d.name j) with
+              | none => exact Nat.le_refl 0
+              | some u =>
+                simp only [Option.map, fUpd, leafDiffCount_applyExact]
+                exact Nat.zero_le _
           have hSurLe : surplusCount d (updateUnitByName act.object.name fUpd s.units) ≤
               surplusCount d s.units := by
             unfold surplusCount
@@ -2035,54 +2012,6 @@ theorem applyWorkloadAction_specRank_le {cfg : ClusterConfig} {d : DesiredWorklo
             simp only [isSurplusUnit, fUpd, huNm, huInDes, Bool.not_true, Bool.and_false] at hSurF
             cases hSurF
           unfold workloadSpecRank; omega
-  · obtain ⟨_, _, _, hNotInDes⟩ := hBody
-    cases hf : findUnit s.units act.object.name with
-    | none => simp only [hf] at hApp; cases hApp
-    | some cur =>
-      simp only [hf] at hApp
-      split at hApp
-      · cases hApp
-      · cases hApp
-        have hNeDesired : ∀ j, j ∈ List.range d.spec.replicas → (act.object.name == unitName d.name j) = false := by
-          intro j hj
-          cases heq : (act.object.name == unitName d.name j)
-          · rfl
-          · have h1 : unitName d.name j = act.object.name := (beq_iff_eq.mp heq).symm
-            have h2 : act.object.name ∈ (List.range wl.spec.replicas).map (unitName wl.name) := by
-              rw [hWlName, hWlSpec, ← h1]
-              exact List.mem_map.mpr ⟨j, hj, rfl⟩
-            have h3 : ((List.range wl.spec.replicas).map (unitName wl.name)).any (fun n => n == act.object.name) = true :=
-              List.any_eq_true.mpr ⟨act.object.name, h2, beq_self_eq_true _⟩
-            rw [h3] at hNotInDes; cases hNotInDes
-        have hBadEq : badDesiredCount d (removeUnitByName act.object.name s.units) =
-            badDesiredCount d s.units := by
-          unfold badDesiredCount
-          apply filter_length_eq_of_eq
-          intro j hj
-          simp only [unitMatchesDesired, findUnit_removeUnitByName act.object.name (unitName d.name j),
-            hNeDesired j hj, Bool.false_eq_true, ite_false]
-        have hRetEq : retiredDesiredCount d (removeUnitByName act.object.name s.units) =
-            retiredDesiredCount d s.units := by
-          unfold retiredDesiredCount
-          apply filter_length_eq_of_eq
-          intro j hj
-          simp only [unitHasRetiredDesired, findUnit_removeUnitByName act.object.name (unitName d.name j),
-            hNeDesired j hj, Bool.false_eq_true, ite_false]
-        have hSurLe : surplusCount d (removeUnitByName act.object.name s.units) ≤
-            surplusCount d s.units :=
-          removeUnitByName_filter_le act.object.name (isSurplusUnit d) s.units
-        unfold workloadSpecRank
-        dsimp only [commitStore]
-        rw [hBadEq, hRetEq]
-        omega
-  · cases hst : act.workloadStatus with
-    | none => simp only [hst] at hApp; cases hApp
-    | some st =>
-      simp only [hst] at hApp
-      split at hApp
-      · cases hApp
-      · cases hApp
-        exact Nat.le_refl _
 
 theorem applyWorkloadAction_specRank_lt {cfg : ClusterConfig} {d : DesiredWorkload}
     {s s' : ClusterState} {wl : WorkloadItem} {act : Action}
@@ -2097,16 +2026,18 @@ theorem applyWorkloadAction_specRank_lt {cfg : ClusterConfig} {d : DesiredWorklo
     workloadSpecRank d s'.units < workloadSpecRank d s.units := by
   have hDesiredEq : desiredUnitSpec wl = desiredUnitSpecOf d := by
     unfold desiredUnitSpec desiredUnitSpecOf; rw [hWlName, hWlSpec]
-  have hDsOwnNe : (desiredUnitSpecOf d).owner.isEmpty = false := rfl
   obtain ⟨_, hBody⟩ := hAct
   unfold applyWorkloadAction at hApp
-  cases hk : act.kind <;> simp only [hk] at hBody hApp
-  · obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, hus, _, hRevOr⟩ := hBody
+  cases hk : act.kind with
+  | apply =>
+    simp only [hk] at hBody hApp
+    obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, hus, _, _⟩ := hBody
     rw [hus] at hApp
     have hiRange : i ∈ List.range d.spec.replicas := List.mem_range.mpr (by rw [← hWlSpec]; exact hiLt)
     have hNmEq : act.object.name = unitName d.name i := by rw [hiNm, hWlName]
     have huInDes : (desiredUnitNames d).any (fun n => n == act.object.name) = true :=
-      List.any_eq_true.mpr ⟨unitName d.name i, List.mem_map.mpr ⟨i, hiRange, rfl⟩, by rw [hNmEq]; exact beq_self_eq_true _⟩
+      List.any_eq_true.mpr ⟨unitName d.name i, List.mem_map.mpr ⟨i, hiRange, rfl⟩,
+        by rw [hNmEq]; exact beq_self_eq_true _⟩
     dsimp only at hApp
     split at hApp
     · cases hf : findUnit s.units act.object.name with
@@ -2125,137 +2056,105 @@ theorem applyWorkloadAction_specRank_lt {cfg : ClusterConfig} {d : DesiredWorklo
           }]) s.nodes (some .workload) (some act.toRequest)).units = s.units ++ [newU] := by
           simp only [commitStore, newU, hDesiredEq, desiredUnitSpecOf, unitSpecFromTemplate]
         rw [hUnitsEq]
-        have hBadLt : badDesiredCount d (s.units ++ [newU]) < badDesiredCount d s.units := by
-          unfold badDesiredCount
+        have hAbsLt : absentDesiredCount d (s.units ++ [newU]) < absentDesiredCount d s.units := by
+          unfold absentDesiredCount
           refine filter_length_lt_of_imp (List.range d.spec.replicas) _ _ ?_ i hiRange ?_ ?_
           · intro j hj
-            unfold unitMatchesDesired at hj ⊢
+            unfold unitAbsentDesired at hj ⊢
             rw [findUnit_append_none (uNew := newU) (unitName d.name j) hf] at hj
             cases hjn : (newU.name == unitName d.name j)
             · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-            · simp only [hjn, ite_true, newU, unitOwnedSpecMatches_desired] at hj
-              simp only [unitSpecFromTemplate, beq_self_eq_true, Bool.true_and, Bool.not_true] at hj
-              cases hj
-          · simp only [unitMatchesDesired, ← hNmEq, hf, Bool.not_false]
-          · unfold unitMatchesDesired
+            · simp only [hjn, ite_true, Option.isNone] at hj; cases hj
+          · simp only [unitAbsentDesired, ← hNmEq, hf, Option.isNone]
+          · unfold unitAbsentDesired
             rw [← hNmEq, findUnit_append_none (uNew := newU) act.object.name hf]
-            simp only [newU, beq_self_eq_true, ite_true, unitOwnedSpecMatches_desired]
-            simp only [unitSpecFromTemplate, beq_self_eq_true, Bool.true_and, Bool.not_true]
-        have hRetLe : retiredDesiredCount d (s.units ++ [newU]) ≤ retiredDesiredCount d s.units := by
-          unfold retiredDesiredCount
-          refine filter_length_le_of_imp (List.range d.spec.replicas) _ _ (fun j hj => ?_)
-          unfold unitHasRetiredDesired at hj ⊢
-          rw [findUnit_append_none (uNew := newU) (unitName d.name j) hf] at hj
+            simp only [newU, beq_self_eq_true, ite_true, Option.isNone]
+        have hDiffEq : desiredUnitsLeafDiffSum d (s.units ++ [newU]) =
+            desiredUnitsLeafDiffSum d s.units := by
+          unfold desiredUnitsLeafDiffSum
+          apply natSum_map_congr
+          intro j _
+          unfold desiredUnitLeafDiff
+          rw [findUnit_append_none (uNew := newU) (unitName d.name j) hf]
           cases hjn : (newU.name == unitName d.name j)
-          · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-          · simp only [hjn, ite_true, newU, unitOwnedSpecMatches_desired] at hj
-            simp only [unitSpecFromTemplate, beq_self_eq_true, Bool.true_and, Bool.not_true, Bool.false_and] at hj
-            cases hj
+          · simp only [Bool.false_eq_true, ite_false]
+          · simp only [ite_true]
+            have hjeq : unitName d.name j = act.object.name := (beq_iff_eq.mp hjn).symm
+            rw [hjeq, hf]
+            exact leafDiffCount_self (desiredUnitSpecOf d)
         have hSurEq : surplusCount d (s.units ++ [newU]) = surplusCount d s.units := by
           unfold surplusCount
           exact filter_length_append_false s.units newU (isSurplusUnit d)
             (by simp only [isSurplusUnit, newU, huInDes, Bool.not_true, Bool.and_false])
         unfold workloadSpecRank; omega
-    · rename_i hNe0B
-      have hNe0 : act.expectedRev ≠ 0 := fun h0 => hNe0B (by simp [h0])
-      rcases hRevOr with h0 | ⟨r, uSnap, hLo, hHi, hSnapFind, hSnapRev, hSnapMis, hSnapNotRet⟩
-      · exact False.elim (hNe0 h0)
-      · cases hf : findUnit s.units act.object.name with
-        | none => simp only [hf] at hApp; cases hApp
-        | some cur =>
-          simp only [hf] at hApp
-          cases hRevNe : (cur.revision != act.expectedRev)
-          · simp only [hRevNe, Bool.false_eq_true, ite_false] at hApp; cases hApp
-            have hRevEq : uSnap.revision = cur.revision := by
-              have hCurEq : cur.revision = act.expectedRev := by
-                unfold bne at hRevNe
-                cases hb : (cur.revision == act.expectedRev)
-                · simp only [hb, Bool.not_false] at hRevNe; cases hRevNe
-                · exact beq_iff_eq.mp hb
-              exact hSnapRev.trans hCurEq.symm
-            have hEqLive : uSnap = cur :=
-              revStableInterval_unit_eq_live hHist hRSI hLo hHi hSnapFind hf hRevEq
-            have hCurMis : unitOwnedSpecMatches (desiredUnitSpecOf d) cur.spec = false := by
-              rw [← hEqLive, ← hDesiredEq]; exact hSnapMis
-            have hCurNotRet : hasRetiredUnitOwnedFields (desiredUnitSpecOf d) cur.spec = false := by
-              rw [← hEqLive, ← hDesiredEq]; exact hSnapNotRet
-            let fUpd : UnitItem → UnitItem := fun u => {
-              u with
-              generation := u.generation + 1
-              revision := s.rev + 1
-              spec := applyUnitOwnedSpec u.spec (desiredUnitSpecOf d)
-            }
-            have hUnitsEq : (commitStore s s.workload (updateUnitByName act.object.name (fun u => {
-                u with
-                generation := u.generation + 1
-                revision := s.rev + 1
-                spec := applyUnitOwnedSpec u.spec (desiredUnitSpec wl)
-              }) s.units) s.nodes (some .workload) (some act.toRequest)).units =
-                updateUnitByName act.object.name fUpd s.units := by
-              simp only [commitStore, fUpd, hDesiredEq]
-            rw [hUnitsEq]
-            have hBadLt : badDesiredCount d (updateUnitByName act.object.name fUpd s.units) <
-                badDesiredCount d s.units := by
-              unfold badDesiredCount
-              refine filter_length_lt_of_imp (List.range d.spec.replicas) _ _ ?_ i hiRange ?_ ?_
-              · intro j hj
-                unfold unitMatchesDesired at hj ⊢
-                rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)] at hj
-                cases hjn : (act.object.name == unitName d.name j)
-                · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-                · simp only [hjn, ite_true] at hj
-                  rw [← beq_iff_eq.mp hjn, hf] at hj ⊢
-                  simp only [Option.map, fUpd] at hj
-                  cases hOwn : (cur.spec.owner == [qualifiedWorkload, d.name])
-                  · simp [hOwn]
-                  · cases hMat : unitOwnedSpecMatches (desiredUnitSpecOf d) cur.spec
-                    · simp [hMat]
-                    · exfalso
-                      have hMat' := applyUnitOwnedSpec_preserves_matches (desiredUnitSpecOf d) cur.spec hDsOwnNe hMat
-                      have hOwn' : (applyUnitOwnedSpec cur.spec (desiredUnitSpecOf d)).owner = [qualifiedWorkload, d.name] := rfl
-                      simp only [hOwn', beq_self_eq_true, hMat', Bool.and_self, Bool.not_true] at hj
-                      cases hj
-              · simp only [unitMatchesDesired, ← hNmEq, hf, hCurMis, Bool.and_false, Bool.not_false]
-              · unfold unitMatchesDesired
-                rw [← hNmEq, findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) act.object.name]
-                have hMat' := applyUnitOwnedSpec_matches_of_not_retired (desiredUnitSpecOf d) cur.spec hDsOwnNe hCurNotRet
-                have hOwn' : (applyUnitOwnedSpec cur.spec (desiredUnitSpecOf d)).owner = [qualifiedWorkload, d.name] := rfl
-                simp only [beq_self_eq_true, ite_true, hf, Option.map, fUpd, hOwn', hMat',
-                  Bool.and_self, Bool.not_true]
-            have hRetLe : retiredDesiredCount d (updateUnitByName act.object.name fUpd s.units) ≤
-                retiredDesiredCount d s.units := by
-              unfold retiredDesiredCount
-              refine filter_length_le_of_imp (List.range d.spec.replicas) _ _ (fun j hj => ?_)
-              unfold unitHasRetiredDesired at hj ⊢
-              rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)] at hj
-              cases hjn : (act.object.name == unitName d.name j)
-              · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-              · simp only [hjn, ite_true] at hj
-                rw [← beq_iff_eq.mp hjn, hf] at hj ⊢
-                simp only [Option.map, fUpd, Bool.and_eq_true, hasRetiredUnitOwnedFields_applyUnitOwnedSpec] at hj
-                have hRetCur : hasRetiredUnitOwnedFields (desiredUnitSpecOf d) cur.spec = true := hj.2
-                have hMisCur : unitOwnedSpecMatches (desiredUnitSpecOf d) cur.spec = false := by
-                  cases hM : unitOwnedSpecMatches (desiredUnitSpecOf d) cur.spec
-                  · rfl
-                  · have hNo := unitOwnedSpecMatches_not_hasRetired (desiredUnitSpecOf d) cur.spec hM
-                    rw [hNo] at hRetCur; cases hRetCur
-                simp only [hMisCur, Bool.and_false, Bool.not_false, hRetCur, Bool.and_self]
-            have hSurLe : surplusCount d (updateUnitByName act.object.name fUpd s.units) ≤
-                surplusCount d s.units := by
-              unfold surplusCount
-              refine updateUnitByName_filter_le act.object.name fUpd (isSurplusUnit d) s.units ?_
-              intro u _ huNm hSurF
-              exfalso
-              simp only [isSurplusUnit, fUpd, huNm, huInDes, Bool.not_true, Bool.and_false] at hSurF
-              cases hSurF
-            unfold workloadSpecRank; omega
-          · simp only [hRevNe, ite_true] at hApp; cases hApp
-  · obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, hus, _, _, r, uSnap, hLo, hHi, hSnapFind, hSnapRev, hSnapMis, hSnapRet⟩ := hBody
+    · cases hApp
+  | prune =>
+    simp only [hk] at hBody hApp
+  | delete =>
+    simp only [hk] at hBody hApp
+    obtain ⟨_, _, _, hNotInDes⟩ := hBody
+    cases hf : findUnit s.units act.object.name with
+    | none => simp only [hf] at hApp; cases hApp
+    | some cur =>
+      simp only [hf] at hApp
+      split at hApp
+      · cases hApp
+      · cases hApp
+        obtain ⟨hCurMem, hCurNm⟩ := findUnit_mem hf
+        have hCurOwn : cur.spec.owner = [qualifiedWorkload, d.name] := by
+          rw [hDName]
+          exact (hWf.2.2.2.2.2.2 cur hCurMem).2.2.1
+        have hNeDesired : ∀ j, j ∈ List.range d.spec.replicas →
+            (act.object.name == unitName d.name j) = false := by
+          intro j hj
+          cases heq : (act.object.name == unitName d.name j)
+          · rfl
+          · have h1 : unitName d.name j = act.object.name := (beq_iff_eq.mp heq).symm
+            have h2 : act.object.name ∈ (List.range wl.spec.replicas).map (unitName wl.name) := by
+              rw [hWlName, hWlSpec, ← h1]
+              exact List.mem_map.mpr ⟨j, hj, rfl⟩
+            have h3 : ((List.range wl.spec.replicas).map (unitName wl.name)).any
+                (fun n => n == act.object.name) = true :=
+              List.any_eq_true.mpr ⟨act.object.name, h2, beq_self_eq_true _⟩
+            rw [h3] at hNotInDes; cases hNotInDes
+        have hAbsEq : absentDesiredCount d (removeUnitByName act.object.name s.units) =
+            absentDesiredCount d s.units := by
+          unfold absentDesiredCount
+          apply filter_length_eq_of_eq
+          intro j hj
+          simp only [unitAbsentDesired, findUnit_removeUnitByName act.object.name (unitName d.name j),
+            hNeDesired j hj, Bool.false_eq_true, ite_false]
+        have hDiffEq : desiredUnitsLeafDiffSum d (removeUnitByName act.object.name s.units) =
+            desiredUnitsLeafDiffSum d s.units := by
+          unfold desiredUnitsLeafDiffSum
+          apply natSum_map_congr
+          intro j hj
+          simp only [desiredUnitLeafDiff, findUnit_removeUnitByName act.object.name (unitName d.name j),
+            hNeDesired j hj, Bool.false_eq_true, ite_false]
+        have hCurSur : isSurplusUnit d cur = true := by
+          unfold isSurplusUnit desiredUnitNames
+          rw [hCurOwn, hCurNm, ← hWlName, ← hWlSpec]
+          simp only [beq_self_eq_true, hNotInDes, Bool.not_false, Bool.and_true]
+        have hSurLt : surplusCount d (removeUnitByName act.object.name s.units) <
+            surplusCount d s.units :=
+          removeUnitByName_filter_lt act.object.name (isSurplusUnit d) hCurMem hCurNm hCurSur
+        unfold workloadSpecRank
+        dsimp only [commitStore]
+        rw [hAbsEq, hDiffEq]
+        omega
+  | updateStatus =>
+    exact False.elim (hSpecOp hk)
+  | patchStatus =>
+    simp only [hk] at hBody hApp
+  | applyExact =>
+    simp only [hk] at hBody hApp
+    obtain ⟨_, _, ⟨i, hiLt, hiNm⟩, hus, _, _, r, uSnap, hLo, hHi, hSnapFind, hSnapRev, hSnapMis⟩ := hBody
     rw [hus] at hApp
     have hiRange : i ∈ List.range d.spec.replicas := List.mem_range.mpr (by rw [← hWlSpec]; exact hiLt)
     have hNmEq : act.object.name = unitName d.name i := by rw [hiNm, hWlName]
     have huInDes : (desiredUnitNames d).any (fun n => n == act.object.name) = true :=
-      List.any_eq_true.mpr ⟨unitName d.name i, List.mem_map.mpr ⟨i, hiRange, rfl⟩, by rw [hNmEq]; exact beq_self_eq_true _⟩
+      List.any_eq_true.mpr ⟨unitName d.name i, List.mem_map.mpr ⟨i, hiRange, rfl⟩,
+        by rw [hNmEq]; exact beq_self_eq_true _⟩
     dsimp only at hApp
     split at hApp
     · cases hApp
@@ -2276,62 +2175,51 @@ theorem applyWorkloadAction_specRank_lt {cfg : ClusterConfig} {d : DesiredWorklo
             revStableInterval_unit_eq_live hHist hRSI hLo hHi hSnapFind hf hRevEq
           have hCurMis : unitOwnedSpecMatches (desiredUnitSpecOf d) cur.spec = false := by
             rw [← hEqLive, ← hDesiredEq]; exact hSnapMis
-          have hCurRet : hasRetiredUnitOwnedFields (desiredUnitSpecOf d) cur.spec = true := by
-            rw [← hEqLive, ← hDesiredEq]; exact hSnapRet
           let fUpd : UnitItem → UnitItem := fun u => {
             u with
             generation := u.generation + 1
             revision := s.rev + 1
-            spec := pruneUnitOwnedSpec u.spec (desiredUnitSpecOf d)
+            spec := applyExactUnitOwnedSpec u.spec (desiredUnitSpecOf d)
           }
           have hUnitsEq : (commitStore s s.workload (updateUnitByName act.object.name (fun u => {
               u with
               generation := u.generation + 1
               revision := s.rev + 1
-              spec := pruneUnitOwnedSpec u.spec (desiredUnitSpec wl)
+              spec := applyExactUnitOwnedSpec u.spec (desiredUnitSpec wl)
             }) s.units) s.nodes (some .workload) (some act.toRequest)).units =
               updateUnitByName act.object.name fUpd s.units := by
             simp only [commitStore, fUpd, hDesiredEq]
           rw [hUnitsEq]
-          have hBadLe : badDesiredCount d (updateUnitByName act.object.name fUpd s.units) ≤
-              badDesiredCount d s.units := by
-            unfold badDesiredCount
-            refine filter_length_le_of_imp (List.range d.spec.replicas) _ _ (fun j hj => ?_)
-            unfold unitMatchesDesired at hj ⊢
-            rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)] at hj
-            cases hjn : (act.object.name == unitName d.name j)
-            · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-            · simp only [hjn, ite_true] at hj
-              rw [← beq_iff_eq.mp hjn, hf] at hj ⊢
-              simp only [Option.map, fUpd] at hj
-              cases hOwn : (cur.spec.owner == [qualifiedWorkload, d.name])
-              · simp [hOwn]
-              · cases hMat : unitOwnedSpecMatches (desiredUnitSpecOf d) cur.spec
-                · simp [hMat]
-                · exfalso
-                  have hMat' := pruneUnitOwnedSpec_preserves_matches (desiredUnitSpecOf d) cur.spec hMat
-                  have hOwn' : (pruneUnitOwnedSpec cur.spec (desiredUnitSpecOf d)).owner = cur.spec.owner := rfl
-                  simp only [hOwn', hOwn, hMat', Bool.and_self, Bool.not_true] at hj
-                  cases hj
-          have hRetLt : retiredDesiredCount d (updateUnitByName act.object.name fUpd s.units) <
-              retiredDesiredCount d s.units := by
-            unfold retiredDesiredCount
-            refine filter_length_lt_of_imp (List.range d.spec.replicas) _ _ ?_ i hiRange ?_ ?_
-            · intro j hj
-              unfold unitHasRetiredDesired at hj ⊢
-              rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)] at hj
-              cases hjn : (act.object.name == unitName d.name j)
-              · simp only [hjn, Bool.false_eq_true, ite_false] at hj; exact hj
-              · simp only [hjn, ite_true] at hj
-                rw [← beq_iff_eq.mp hjn, hf] at hj
-                simp only [Option.map, fUpd, hasRetiredUnitOwnedFields_pruneUnitOwnedSpec, Bool.and_false] at hj
-                cases hj
-            · simp only [unitHasRetiredDesired, ← hNmEq, hf, hCurMis, hCurRet,
-                Bool.and_false, Bool.not_false, Bool.and_self]
-            · unfold unitHasRetiredDesired
+          have hAbsEq : absentDesiredCount d (updateUnitByName act.object.name fUpd s.units) =
+              absentDesiredCount d s.units := by
+            unfold absentDesiredCount
+            apply filter_length_eq_of_eq
+            intro j _
+            unfold unitAbsentDesired
+            rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)]
+            cases (act.object.name == unitName d.name j)
+            · simp only [Bool.false_eq_true, ite_false]
+            · simp only [ite_true]
+              cases findUnit s.units (unitName d.name j) <;> rfl
+          have hDiffLt : desiredUnitsLeafDiffSum d (updateUnitByName act.object.name fUpd s.units) <
+              desiredUnitsLeafDiffSum d s.units := by
+            unfold desiredUnitsLeafDiffSum
+            refine natSum_map_lt (List.range d.spec.replicas) _ _ ?_ i hiRange ?_
+            · intro j _
+              unfold desiredUnitLeafDiff
+              rw [findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) (unitName d.name j)]
+              cases (act.object.name == unitName d.name j)
+              · simp only [Bool.false_eq_true, ite_false]; exact Nat.le_refl _
+              · simp only [ite_true]
+                cases findUnit s.units (unitName d.name j) with
+                | none => exact Nat.le_refl 0
+                | some u =>
+                  simp only [Option.map, fUpd, leafDiffCount_applyExact]
+                  exact Nat.zero_le _
+            · unfold desiredUnitLeafDiff
               rw [← hNmEq, findUnit_updateUnitByName act.object.name fUpd (fun _ => rfl) act.object.name]
-              simp only [beq_self_eq_true, ite_true, hf, Option.map, fUpd,
-                hasRetiredUnitOwnedFields_pruneUnitOwnedSpec, Bool.and_false]
+              simp only [beq_self_eq_true, ite_true, hf, Option.map, fUpd, leafDiffCount_applyExact]
+              exact leafDiffCount_pos_of_not_matches hCurMis
           have hSurLe : surplusCount d (updateUnitByName act.object.name fUpd s.units) ≤
               surplusCount d s.units := by
             unfold surplusCount
@@ -2342,63 +2230,6 @@ theorem applyWorkloadAction_specRank_lt {cfg : ClusterConfig} {d : DesiredWorklo
             cases hSurF
           unfold workloadSpecRank; omega
         · simp only [hRevNe, ite_true] at hApp; cases hApp
-  · obtain ⟨_, _, _, hNotInDes⟩ := hBody
-    cases hf : findUnit s.units act.object.name with
-    | none => simp only [hf] at hApp; cases hApp
-    | some cur =>
-      simp only [hf] at hApp
-      split at hApp
-      · cases hApp
-      · cases hApp
-        obtain ⟨hCurMem, hCurNm⟩ := findUnit_mem hf
-        have hCurOwn : cur.spec.owner = [qualifiedWorkload, d.name] := by
-          rw [hDName]
-          exact (hWf.2.2.2.2.2.2 cur hCurMem).2.2.1
-        have hNeDesired : ∀ j, j ∈ List.range d.spec.replicas → (act.object.name == unitName d.name j) = false := by
-          intro j hj
-          cases heq : (act.object.name == unitName d.name j)
-          · rfl
-          · have h1 : unitName d.name j = act.object.name := (beq_iff_eq.mp heq).symm
-            have h2 : act.object.name ∈ (List.range wl.spec.replicas).map (unitName wl.name) := by
-              rw [hWlName, hWlSpec, ← h1]
-              exact List.mem_map.mpr ⟨j, hj, rfl⟩
-            have h3 : ((List.range wl.spec.replicas).map (unitName wl.name)).any (fun n => n == act.object.name) = true :=
-              List.any_eq_true.mpr ⟨act.object.name, h2, beq_self_eq_true _⟩
-            rw [h3] at hNotInDes; cases hNotInDes
-        have hBadEq : badDesiredCount d (removeUnitByName act.object.name s.units) =
-            badDesiredCount d s.units := by
-          unfold badDesiredCount
-          apply filter_length_eq_of_eq
-          intro j hj
-          simp only [unitMatchesDesired, findUnit_removeUnitByName act.object.name (unitName d.name j),
-            hNeDesired j hj, Bool.false_eq_true, ite_false]
-        have hRetEq : retiredDesiredCount d (removeUnitByName act.object.name s.units) =
-            retiredDesiredCount d s.units := by
-          unfold retiredDesiredCount
-          apply filter_length_eq_of_eq
-          intro j hj
-          simp only [unitHasRetiredDesired, findUnit_removeUnitByName act.object.name (unitName d.name j),
-            hNeDesired j hj, Bool.false_eq_true, ite_false]
-        have hCurSur : isSurplusUnit d cur = true := by
-          unfold isSurplusUnit desiredUnitNames
-          rw [hCurOwn, hCurNm, ← hWlName, ← hWlSpec]
-          simp only [beq_self_eq_true, hNotInDes, Bool.not_false, Bool.and_true]
-        have hSurLt : surplusCount d (removeUnitByName act.object.name s.units) <
-            surplusCount d s.units :=
-          removeUnitByName_filter_lt act.object.name (isSurplusUnit d) hCurMem hCurNm hCurSur
-        unfold workloadSpecRank
-        dsimp only [commitStore]
-        rw [hBadEq, hRetEq]
-        omega
-  · exact False.elim (hSpecOp hk)
-
-def unitPlacementEvictDevices (nodes : List NodeCandidate) (u : UnitItem) : Bool :=
-  match u.spec.placement with
-  | some p => shouldEvictPlacement p.node nodes && !p.devices.isEmpty
-  | none => false
-
-def placementSpecMeasure (nodes : List NodeCandidate) (units : List UnitItem) : Nat :=
-  placementSpecRank nodes units + (units.filter (unitPlacementEvictDevices nodes)).length
 
 theorem placementSpecMeasure_eq_zero_iff (nodes : List NodeCandidate) (units : List UnitItem) :
     placementSpecMeasure nodes units = 0 ↔ placementSpecRank nodes units = 0 := by

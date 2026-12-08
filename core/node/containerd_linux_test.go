@@ -31,6 +31,7 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
 	"github.com/Kaikei-e/Nayutar/core/node/netns"
 	"github.com/Kaikei-e/Nayutar/core/work"
+	"github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/errdefs"
@@ -1135,4 +1136,323 @@ func TestHostCgroupV2UnifiedHierarchy(t *testing.T) {
 		t.Fatalf("ReadControllers(%s) failed after CheckCgroupV2 passed: %v", controllersPath, err)
 	}
 	t.Logf("host %s cgroup v2 controllers=%q", node.DefaultCgroupMount, strings.TrimSpace(string(controllers)))
+}
+
+type transientDeleteTaskRuntime struct {
+	inner     node.Runtime
+	targetCID string
+	failLeft  int
+	injectErr error
+
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *transientDeleteTaskRuntime) EnsureImage(ctx context.Context, image string) error {
+	return r.inner.EnsureImage(ctx, image)
+}
+
+func (r *transientDeleteTaskRuntime) CreateContainer(ctx context.Context, spec node.ContainerSpec) error {
+	return r.inner.CreateContainer(ctx, spec)
+}
+
+func (r *transientDeleteTaskRuntime) StartTask(ctx context.Context, containerID string) (<-chan node.ExitResult, error) {
+	return r.inner.StartTask(ctx, containerID)
+}
+
+func (r *transientDeleteTaskRuntime) SignalTask(ctx context.Context, containerID string, sig syscall.Signal) error {
+	return r.inner.SignalTask(ctx, containerID, sig)
+}
+
+func (r *transientDeleteTaskRuntime) DeleteTask(ctx context.Context, containerID string) error {
+	r.mu.Lock()
+	if containerID == r.targetCID && r.failLeft > 0 {
+		r.failLeft--
+		r.events = append(r.events, "delete-task-fail:"+containerID)
+		r.mu.Unlock()
+		return r.injectErr
+	}
+	r.mu.Unlock()
+	err := r.inner.DeleteTask(ctx, containerID)
+	r.mu.Lock()
+	if err == nil {
+		r.events = append(r.events, "delete-task-ok:"+containerID)
+	} else {
+		r.events = append(r.events, "delete-task-err:"+containerID)
+	}
+	r.mu.Unlock()
+	return err
+}
+
+func (r *transientDeleteTaskRuntime) DeleteContainer(ctx context.Context, containerID string) error {
+	r.mu.Lock()
+	r.events = append(r.events, "delete-container:"+containerID)
+	r.mu.Unlock()
+	return r.inner.DeleteContainer(ctx, containerID)
+}
+
+func (r *transientDeleteTaskRuntime) snapshotEvents() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	return slices.Clone(r.events)
+}
+
+func TestContainerdTaskDeletionReliability(t *testing.T) {
+	sockPath, cniBinDir := requireContainerdEnv(t)
+
+	nsName := fmt.Sprintf("nayutar-del-%d-%d", os.Getpid(), time.Now().UnixNano())
+	bridgeName := fmt.Sprintf("nayd%d", os.Getpid()%100000)
+	netName := bridgeName
+	subnet := netip.MustParsePrefix("10.204.0.0/24")
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	adapter, imageRef := setupContainerdWithProbeImage(t, ctx, sockPath, nsName, nil)
+	t.Cleanup(func() {
+		_ = exec.Command("ip", "link", "del", bridgeName).Run()
+	})
+
+	netnsDir := filepath.Join(t.TempDir(), "netns")
+	ipamDataDir := filepath.Join(t.TempDir(), "ipam")
+	nsMgr, err := netns.NewManager(netnsDir)
+	if err != nil {
+		t.Fatalf("netns.NewManager: %v", err)
+	}
+	cniChain, err := cni.NewBridgeChain(cni.BridgeConfig{
+		BinDir:      cniBinDir,
+		NetworkName: netName,
+		Bridge:      bridgeName,
+		DataDir:     ipamDataDir,
+		Ranges: []cni.IPRange{
+			{Subnet: subnet.String(), Gateway: "10.204.0.1"},
+		},
+	})
+	if err != nil {
+		t.Fatalf("cni.NewBridgeChain: %v", err)
+	}
+	ipamNetDir := filepath.Join(ipamDataDir, netName)
+
+	t.Run("transient_delete_task_failure_recovers_and_cleans_up", func(t *testing.T) {
+		unitID := "probe-del-retry"
+		cid := node.ContainerID(unitID, "main")
+		outDir := t.TempDir()
+		injectedErr := errors.New("transient delete task fault")
+		wrapped := &transientDeleteTaskRuntime{
+			inner:     adapter,
+			targetCID: cid,
+			failLeft:  2,
+			injectErr: injectedErr,
+		}
+
+		runner, err := node.NewRunner(node.RunnerConfig{
+			Unit: node.UnitSpec{
+				ID:           unitID,
+				RuntimeClass: node.DefaultRuntimeClass,
+				Containers: []node.UnitContainerSpec{
+					{
+						Name:  "main",
+						Order: 10,
+						Image: imageRef,
+						Env:   []string{"PROBE_NAME=main", "PROBE_MODE=exit0"},
+						Mounts: []node.Mount{
+							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+						},
+					},
+				},
+				Lifecycle: lifecycle.Spec{
+					RestartPolicy:  lifecycle.RestartNever,
+					StopGraceMs:    3000,
+					BackoffBaseMs:  200,
+					BackoffMaxMs:   1000,
+					BackoffResetMs: 5000,
+					CNICount:       2,
+					ContainerCount: 1,
+				},
+			},
+			Runtime: wrapped,
+			Netns:   nsMgr,
+			CNI:     cniChain,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		st, runErr := runner.Run(ctx)
+		if !errors.Is(runErr, injectedErr) {
+			t.Fatalf("Runner.Run err = %v, want wrapped injectedErr", runErr)
+		}
+		if st.Phase != lifecycle.PhaseStopped || st.Failed || !st.ResourcesEmpty() || st.CleanupErrors != 2 {
+			t.Fatalf("unexpected state: %+v", st)
+		}
+		wantEvents := []string{
+			"delete-task-fail:" + cid,
+			"delete-task-fail:" + cid,
+			"delete-task-ok:" + cid,
+			"delete-container:" + cid,
+		}
+		if got := wrapped.snapshotEvents(); !reflect.DeepEqual(got, wantEvents) {
+			t.Fatalf("events = %v, want %v", got, wantEvents)
+		}
+		assertFullHostCleanup(t, adapter, nsName, unitID, []string{"main"}, netnsDir, ipamNetDir)
+	})
+
+	t.Run("double_delete_task_not_found_idempotent", func(t *testing.T) {
+		unitID := "probe-del-idem"
+		cid := node.ContainerID(unitID, "main")
+		outDir := t.TempDir()
+		nsCtx := namespaces.WithNamespace(ctx, nsName)
+		t.Cleanup(func() {
+			_ = adapter.DeleteTask(context.Background(), cid)
+			_ = adapter.DeleteContainer(context.Background(), cid)
+		})
+
+		if err := adapter.CreateContainer(ctx, node.ContainerSpec{
+			ID:           cid,
+			UnitID:       unitID,
+			Name:         "main",
+			RuntimeClass: node.DefaultRuntimeClass,
+			Image:        imageRef,
+			Env:          []string{"PROBE_NAME=main", "PROBE_MODE=exit0"},
+			Mounts: []node.Mount{
+				{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+			},
+		}); err != nil {
+			t.Fatalf("CreateContainer: %v", err)
+		}
+		exitCh, err := adapter.StartTask(ctx, cid)
+		if err != nil {
+			t.Fatalf("StartTask: %v", err)
+		}
+		select {
+		case res := <-exitCh:
+			if res.Err != nil || res.ExitCode != 0 {
+				t.Fatalf("unexpected exit result: %+v", res)
+			}
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for exit: %v", ctx.Err())
+		}
+
+		if err := adapter.DeleteTask(ctx, cid); err != nil {
+			t.Fatalf("first DeleteTask: %v", err)
+		}
+		if err := adapter.DeleteTask(ctx, cid); err != nil {
+			t.Fatalf("second DeleteTask (task NotFound): %v", err)
+		}
+		if err := adapter.DeleteContainer(ctx, cid); err != nil {
+			t.Fatalf("DeleteContainer: %v", err)
+		}
+		if err := adapter.DeleteTask(ctx, cid); err != nil {
+			t.Fatalf("third DeleteTask (container NotFound): %v", err)
+		}
+		assertContainerAndSnapshotsAbsent(t, nsCtx, adapter, cid)
+	})
+
+	t.Run("reconcile_unit_cleans_only_target_unit_preserving_bystander", func(t *testing.T) {
+		nsCtx := namespaces.WithNamespace(ctx, nsName)
+		outDir := t.TempDir()
+		targetUnit := "probe-rec-target"
+		bystanderUnit := "probe-rec-other"
+		targetByID := node.ContainerID(targetUnit, "app")
+		targetByLabel := node.ContainerID(targetUnit, "renamed")
+		bystanderID := node.ContainerID(bystanderUnit, "svc")
+
+		t.Cleanup(func() {
+			for _, id := range []string{targetByID, targetByLabel, bystanderID} {
+				_ = adapter.DeleteTask(context.Background(), id)
+				_ = adapter.DeleteContainer(context.Background(), id)
+			}
+		})
+
+		startServer := func(unitID, name, cid string) <-chan node.ExitResult {
+			t.Helper()
+			if err := adapter.CreateContainer(ctx, node.ContainerSpec{
+				ID:           cid,
+				UnitID:       unitID,
+				Name:         name,
+				RuntimeClass: node.DefaultRuntimeClass,
+				Image:        imageRef,
+				Env: []string{
+					"PROBE_NAME=" + name,
+					"PROBE_MODE=tcp-server",
+					"PROBE_ADDR=127.0.0.1:0",
+				},
+				Mounts: []node.Mount{
+					{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+				},
+			}); err != nil {
+				t.Fatalf("CreateContainer(%s): %v", cid, err)
+			}
+			ctr, err := adapter.Client().LoadContainer(nsCtx, cid)
+			if err != nil {
+				t.Fatalf("LoadContainer(%s): %v", cid, err)
+			}
+			labels, err := ctr.Labels(nsCtx)
+			if err != nil {
+				t.Fatalf("Labels(%s): %v", cid, err)
+			}
+			if labels[ctrd.LabelManagedBy] != ctrd.ManagedByValue || labels[ctrd.LabelUnitID] != unitID {
+				t.Fatalf("container %s labels = %v, want managed-by=%s unit-id=%s", cid, labels, ctrd.ManagedByValue, unitID)
+			}
+			ch, err := adapter.StartTask(ctx, cid)
+			if err != nil {
+				t.Fatalf("StartTask(%s): %v", cid, err)
+			}
+			return ch
+		}
+
+		_ = startServer(targetUnit, "app", targetByID)
+		_ = startServer(targetUnit, "renamed", targetByLabel)
+		bystanderExit := startServer(bystanderUnit, "svc", bystanderID)
+
+		freshAdapter, err := ctrd.New(ctrd.Config{
+			Address:     sockPath,
+			Namespace:   nsName,
+			Snapshotter: ctrd.DefaultSnapshotter,
+		})
+		if err != nil {
+			t.Fatalf("fresh ctrd.New: %v", err)
+		}
+		defer func() { _ = freshAdapter.Close() }()
+
+		if err := freshAdapter.ReconcileUnit(ctx, targetUnit, []string{targetByID}); err != nil {
+			t.Fatalf("ReconcileUnit(%s): %v", targetUnit, err)
+		}
+
+		assertContainerAndSnapshotsAbsent(t, nsCtx, adapter, targetByID)
+		assertContainerAndSnapshotsAbsent(t, nsCtx, adapter, targetByLabel)
+
+		bCtr, err := adapter.Client().LoadContainer(nsCtx, bystanderID)
+		if err != nil {
+			t.Fatalf("bystander container missing after reconciling target unit: %v", err)
+		}
+		bTask, err := bCtr.Task(nsCtx, nil)
+		if err != nil {
+			t.Fatalf("bystander task missing after reconciling target unit: %v", err)
+		}
+		bStatus, err := bTask.Status(nsCtx)
+		if err != nil || bStatus.Status != client.Running {
+			t.Fatalf("bystander task status = %+v (err=%v), want Running", bStatus, err)
+		}
+		select {
+		case res := <-bystanderExit:
+			t.Fatalf("bystander task exited unexpectedly during target ReconcileUnit: %+v", res)
+		default:
+		}
+
+		if err := adapter.SignalTask(ctx, bystanderID, syscall.SIGTERM); err != nil {
+			t.Fatalf("SignalTask bystander: %v", err)
+		}
+		select {
+		case <-bystanderExit:
+		case <-ctx.Done():
+			t.Fatalf("timed out waiting for bystander shutdown: %v", ctx.Err())
+		}
+		if err := adapter.DeleteTask(ctx, bystanderID); err != nil {
+			t.Fatalf("DeleteTask bystander: %v", err)
+		}
+		if err := adapter.DeleteContainer(ctx, bystanderID); err != nil {
+			t.Fatalf("DeleteContainer bystander: %v", err)
+		}
+		assertContainerAndSnapshotsAbsent(t, nsCtx, adapter, bystanderID)
+	})
 }

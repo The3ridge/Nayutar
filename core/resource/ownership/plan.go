@@ -8,12 +8,13 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 )
 
-// Mode selects declarative Apply vs conservative Prune planning.
+// Mode selects declarative Apply, conservative Prune, or atomic ApplyExact planning.
 type Mode uint8
 
 const (
-	ModeApply Mode = 1
-	ModePrune Mode = 2
+	ModeApply      Mode = 1
+	ModePrune      Mode = 2
+	ModeApplyExact Mode = 3
 )
 
 func (m Mode) String() string {
@@ -22,6 +23,8 @@ func (m Mode) String() string {
 		return "apply"
 	case ModePrune:
 		return "prune"
+	case ModeApplyExact:
+		return "applyExact"
 	default:
 		return "invalid"
 	}
@@ -444,6 +447,12 @@ func classifyRetired(in PathInput, diags []Diagnostic) PathPlan {
 func SelectModeForPath(pp PathPlan, mode Mode) PathPlan {
 	out := pp
 	out.Diagnostics = slices.Clone(pp.Diagnostics)
+	if mode != ModeApply && mode != ModePrune && mode != ModeApplyExact {
+		out.Selection = SelectBlocker
+		out.Action = ActionNone
+		out.RequiredPerms = PermNone
+		return out
+	}
 
 	switch pp.StateClass {
 	case ClassOutsideDomain, ClassConverged:
@@ -453,7 +462,7 @@ func SelectModeForPath(pp PathPlan, mode Mode) PathPlan {
 
 	case ClassDeclaredSet:
 		out.Action = ActionSet
-		if mode == ModeApply {
+		if mode == ModeApply || mode == ModeApplyExact {
 			out.Selection = SelectCandidate
 			out.RequiredPerms = RequiredPerms(ActionSet)
 		} else {
@@ -463,7 +472,7 @@ func SelectModeForPath(pp PathPlan, mode Mode) PathPlan {
 
 	case ClassDeclaredAdoptModified:
 		out.Action = ActionAdoptModified
-		if mode == ModeApply {
+		if mode == ModeApply || mode == ModeApplyExact {
 			out.Selection = SelectCandidate
 			out.RequiredPerms = RequiredPerms(ActionAdoptModified)
 		} else {
@@ -474,7 +483,7 @@ func SelectModeForPath(pp PathPlan, mode Mode) PathPlan {
 	case ClassDeclaredConflict:
 		out.Action = ActionNone
 		out.RequiredPerms = PermNone
-		if mode == ModeApply {
+		if mode == ModeApply || mode == ModeApplyExact {
 			out.Selection = SelectBlocker
 		} else {
 			out.Selection = SelectDeferred
@@ -487,7 +496,7 @@ func SelectModeForPath(pp PathPlan, mode Mode) PathPlan {
 
 	case ClassRetiredModifiedKnown:
 		out.Action = ActionUnmanage
-		if mode == ModeApply {
+		if mode == ModeApply || mode == ModeApplyExact {
 			out.Selection = SelectCandidate
 			out.RequiredPerms = RequiredPerms(ActionUnmanage)
 		} else {
@@ -498,7 +507,7 @@ func SelectModeForPath(pp PathPlan, mode Mode) PathPlan {
 	case ClassRetiredModifiedUnknown:
 		out.Action = ActionNone
 		out.RequiredPerms = PermNone
-		if mode == ModeApply {
+		if mode == ModeApply || mode == ModeApplyExact {
 			out.Selection = SelectBlocker
 		} else {
 			out.Selection = SelectDeferred
@@ -604,7 +613,7 @@ func GateBatch(plans []PathPlan) GateOutcome {
 	return out
 }
 
-// PlanInput holds all inputs to pure PlanApply and PlanPrune.
+// PlanInput holds all inputs to pure PlanApply, PlanPrune, and PlanApplyExact.
 type PlanInput struct {
 	Object           keyspace.Object
 	Actor            ActorID
@@ -617,7 +626,7 @@ type PlanInput struct {
 	ExpectedOwnerRev int64
 }
 
-// PlanResult holds the outcome of PlanApply or PlanPrune.
+// PlanResult holds the outcome of PlanApply, PlanPrune, or PlanApplyExact.
 type PlanResult struct {
 	Mode        Mode
 	Blocked     bool
@@ -715,6 +724,12 @@ func PlanApply(in PlanInput) (PlanResult, error) {
 // PlanPrune runs the pure CAS Prune planner against CurrentDoc and CurrentState.
 func PlanPrune(in PlanInput) (PlanResult, error) {
 	return runPlan(in, ModePrune)
+}
+
+// PlanApplyExact runs the pure CAS ApplyExact planner against CurrentDoc and CurrentState,
+// applying declared leaves and deleting retired self-created leaves in one batch.
+func PlanApplyExact(in PlanInput) (PlanResult, error) {
+	return runPlan(in, ModeApplyExact)
 }
 
 func runPlan(in PlanInput, mode Mode) (PlanResult, error) {
@@ -838,6 +853,7 @@ func runPlan(in PlanInput, mode Mode) (PlanResult, error) {
 
 	nextDoc := cloneRecord(in.CurrentDoc)
 	nextState := in.CurrentState.Clone()
+	// Apply sets and adoptions before deletions so shared parent records remain populated.
 	for _, pp := range gate.Paths {
 		if pp.Decision != DecisionAuthorized {
 			continue
@@ -850,12 +866,19 @@ func runPlan(in PlanInput, mode Mode) (PlanResult, error) {
 			}
 			nextDoc = updated
 			nextState.Set(pp.Path, *pp.After)
+		case ActionAdoptModified:
+			nextState.Set(pp.Path, *pp.After)
+		}
+	}
+	for _, pp := range gate.Paths {
+		if pp.Decision != DecisionAuthorized {
+			continue
+		}
+		switch pp.Action {
 		case ActionDelete:
 			nextState.Delete(pp.Path)
 			updated, _ := deleteLeafPruneInDoc(nextDoc, pp.Path, &nextState)
 			nextDoc = updated
-		case ActionAdoptModified:
-			nextState.Set(pp.Path, *pp.After)
 		case ActionUnmanage:
 			if pp.After == nil {
 				nextState.Delete(pp.Path)

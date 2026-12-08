@@ -57,6 +57,18 @@ func (b *focusedBackend) Apply(ctx context.Context, t string, p identity.Princip
 	return res, err
 }
 
+func (b *focusedBackend) ApplyExact(ctx context.Context, t string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+	obj, _ := envelope.Object(decl)
+	if b.onApply != nil {
+		b.onApply(ctx, t, obj, decl)
+	}
+	res, err := b.Backend.ApplyExact(ctx, t, p, decl, opts)
+	if b.afterApply != nil {
+		b.afterApply(obj, err)
+	}
+	return res, err
+}
+
 func (b *focusedBackend) Delete(ctx context.Context, t string, obj keyspace.Object, rev int64) error {
 	if b.onDelete != nil {
 		b.onDelete(ctx, t, obj, rev)

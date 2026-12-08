@@ -116,9 +116,17 @@ func init() {
 	if err != nil {
 		panic("work: embedded workload.schema.lkal failed to compile: " + err.Error())
 	}
+	compiledWorkloadSchema, err = compiledWorkloadSchema.WithSpecValidator(ValidateWorkloadSpec)
+	if err != nil {
+		panic("work: failed to bind workload spec validator: " + err.Error())
+	}
 	compiledUnitSchema, err = resource.CompileKindSchema("unit.schema.lkal", unitSchemaBytes)
 	if err != nil {
 		panic("work: embedded unit.schema.lkal failed to compile: " + err.Error())
+	}
+	compiledUnitSchema, err = compiledUnitSchema.WithSpecValidator(ValidateUnitSpec)
+	if err != nil {
+		panic("work: failed to bind unit spec validator: " + err.Error())
 	}
 	compiledSecretSchema, err = resource.CompileKindSchema("secret.schema.lkal", secretSchemaBytes)
 	if err != nil {
@@ -234,6 +242,16 @@ func ConfigMapSchema() *resource.KindSchema {
 // UnitTemplateSchema returns the compiled LKAL v0.3 subschema for def "unit-template".
 func UnitTemplateSchema() *schema.Schema {
 	return compiledUnitTemplateSchema
+}
+
+// WorkloadSchemaBytes returns a defensive copy of the embedded workload.schema.lkal source.
+func WorkloadSchemaBytes() []byte {
+	return slices.Clone(workloadSchemaBytes)
+}
+
+// UnitSchemaBytes returns a defensive copy of the embedded unit.schema.lkal source.
+func UnitSchemaBytes() []byte {
+	return slices.Clone(unitSchemaBytes)
 }
 
 // RegisterSchemas inserts workload, unit, secret, and configmap KindSchemas into dst.
@@ -512,6 +530,7 @@ func EncodeContainerSpec(c ContainerSpec) (lkal.Record, error) {
 }
 
 // DecodeContainerSpec decodes a single def "container-spec" LKAL record (including order).
+// It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeContainerSpec(rec lkal.Record) (ContainerSpec, error) {
 	var (
 		hasOrder bool
@@ -625,6 +644,7 @@ func EncodeContainers(containers map[string]ContainerSpec) (lkal.Record, error) 
 }
 
 // DecodeContainers decodes a spec/containers ordered record set using core/resource/orderedset.
+// It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeContainers(rec lkal.Record) (map[string]ContainerSpec, error) {
 	entries, err := orderedset.Entries(rec)
 	if err != nil {
@@ -700,6 +720,7 @@ func encodeUnitTemplateFields(t UnitTemplate) ([]lkal.Field, error) {
 }
 
 // DecodeUnitTemplate decodes a def "unit-template" LKAL record into UnitTemplate.
+// It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeUnitTemplate(rec lkal.Record) (UnitTemplate, error) {
 	var (
 		out           UnitTemplate
@@ -930,6 +951,7 @@ func encodePlacementDevices(devs map[string]DeviceAllocation) (lkal.Record, erro
 }
 
 // DecodePlacement decodes a work.nayutar/unit spec/placement record.
+// It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodePlacement(rec lkal.Record) (Placement, error) {
 	var (
 		out            Placement
@@ -1105,6 +1127,7 @@ func EncodeWorkloadSpec(s WorkloadSpec) (lkal.Record, error) {
 }
 
 // DecodeWorkloadSpec decodes a work.nayutar/workload spec record.
+// It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeWorkloadSpec(rec lkal.Record) (WorkloadSpec, error) {
 	var (
 		out         WorkloadSpec
@@ -1178,6 +1201,7 @@ func EncodeWorkloadStatus(s WorkloadStatus) (lkal.Record, error) {
 }
 
 // DecodeWorkloadStatus decodes a work.nayutar/workload status record.
+// It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeWorkloadStatus(rec lkal.Record) (WorkloadStatus, error) {
 	var out WorkloadStatus
 	for _, fld := range rec.Fields {
@@ -1249,6 +1273,7 @@ func EncodeUnitSpec(s UnitSpec) (lkal.Record, error) {
 }
 
 // DecodeUnitSpec decodes a work.nayutar/unit spec record.
+// It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeUnitSpec(rec lkal.Record) (UnitSpec, error) {
 	var (
 		owner         lkal.Ref
@@ -1345,6 +1370,7 @@ func EncodeUnitStatus(s UnitStatus) (lkal.Record, error) {
 }
 
 // DecodeUnitStatus decodes a work.nayutar/unit status record.
+// It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeUnitStatus(rec lkal.Record) (UnitStatus, error) {
 	var out UnitStatus
 	for _, fld := range rec.Fields {
@@ -1485,6 +1511,7 @@ func EncodeSecretSpec(s SecretSpec) (lkal.Record, error) {
 }
 
 // DecodeSecretSpec decodes a core/secret spec record.
+// It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeSecretSpec(rec lkal.Record) (SecretSpec, error) {
 	data, err := decodeDataSpec("secret", rec)
 	if err != nil {
@@ -1499,6 +1526,7 @@ func EncodeConfigMapSpec(s ConfigMapSpec) (lkal.Record, error) {
 }
 
 // DecodeConfigMapSpec decodes a core/configmap spec record.
+// It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeConfigMapSpec(rec lkal.Record) (ConfigMapSpec, error) {
 	data, err := decodeDataSpec("configmap", rec)
 	if err != nil {

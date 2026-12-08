@@ -40,7 +40,6 @@ type Config struct {
 	Caches           *watchcache.Manager
 	TrustDomain      identity.TrustDomain
 	Schemas          resource.Schemas
-	SpecValidators   resource.SpecValidators
 	Authorizer       refs.Authorizer
 	ScopeResolver    resource.ScopeResolver
 	Authenticate     func(*http.Request) (identity.Principal, error)
@@ -57,7 +56,6 @@ type Handler struct {
 	caches           *watchcache.Manager
 	trustDomain      identity.TrustDomain
 	schemas          resource.Schemas
-	specValidators   resource.SpecValidators
 	authorizer       refs.Authorizer
 	scopeResolver    resource.ScopeResolver
 	authenticate     func(*http.Request) (identity.Principal, error)
@@ -91,15 +89,6 @@ func New(cfg Config) (*Handler, error) {
 			return nil, fmt.Errorf("wire: nil schema for kind %q", qkind)
 		}
 	}
-	clonedValidators := maps.Clone(cfg.SpecValidators)
-	for qkind, fn := range clonedValidators {
-		if _, _, err := keyspace.ParseQualifiedKind(qkind); err != nil {
-			return nil, fmt.Errorf("wire: invalid spec validator kind %q: %w", qkind, err)
-		}
-		if fn == nil {
-			return nil, fmt.Errorf("wire: nil spec validator for kind %q", qkind)
-		}
-	}
 	maxBody := cfg.MaxBodyBytes
 	if maxBody == 0 {
 		maxBody = DefaultMaxBodyBytes
@@ -121,7 +110,6 @@ func New(cfg Config) (*Handler, error) {
 		caches:           cfg.Caches,
 		trustDomain:      cfg.TrustDomain,
 		schemas:          clonedSchemas,
-		specValidators:   clonedValidators,
 		authorizer:       cfg.Authorizer,
 		scopeResolver:    cfg.ScopeResolver,
 		authenticate:     cfg.Authenticate,
@@ -140,6 +128,7 @@ const (
 	routeObject
 	routeStatus
 	routeApply
+	routeApplyExact
 	routePrune
 	routeExplain
 	routeAdopt
@@ -178,6 +167,8 @@ func parseRoute(escapedPath string) (parsedRoute, bool) {
 			rk = routeStatus
 		case "apply":
 			rk = routeApply
+		case "apply-exact":
+			rk = routeApplyExact
 		case "prune":
 			rk = routePrune
 		case "explain":
@@ -203,7 +194,7 @@ func allowHeader(rk routeKind) string {
 		return "GET, PUT, PATCH, DELETE"
 	case routeStatus:
 		return "PUT, PATCH"
-	case routeApply:
+	case routeApply, routeApplyExact:
 		return "PUT"
 	case routePrune, routeAdopt, routeRelease:
 		return "POST"
@@ -222,7 +213,7 @@ func methodAllowed(rk routeKind, method string) bool {
 		return method == http.MethodGet || method == http.MethodPut || method == http.MethodPatch || method == http.MethodDelete
 	case routeStatus:
 		return method == http.MethodPut || method == http.MethodPatch
-	case routeApply:
+	case routeApply, routeApplyExact:
 		return method == http.MethodPut
 	case routePrune, routeAdopt, routeRelease:
 		return method == http.MethodPost
@@ -331,9 +322,11 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			h.handlePatchStatus(w, r, route, query)
 		}
 	case routeApply:
-		h.handleApplyOrPrune(w, r, route, query, principal, true)
+		h.handleApplyOrPrune(w, r, route, query, principal, ownership.ModeApply)
+	case routeApplyExact:
+		h.handleApplyOrPrune(w, r, route, query, principal, ownership.ModeApplyExact)
 	case routePrune:
-		h.handleApplyOrPrune(w, r, route, query, principal, false)
+		h.handleApplyOrPrune(w, r, route, query, principal, ownership.ModePrune)
 	case routeExplain:
 		h.handleExplain(w, r, route, query)
 	case routeAdopt:
@@ -647,14 +640,13 @@ func (h *Handler) openWriteObjects(ctx context.Context, tenantName string) (*res
 		return nil, mapBackendError(wrapWriteTenantReadErr(err))
 	}
 	return resource.NewObjects(view, resource.Config{
-		Now:            h.now,
-		Rand:           h.rand,
-		Tenant:         tenantName,
-		TrustDomain:    h.trustDomain,
-		Schemas:        h.schemas,
-		SpecValidators: h.specValidators,
-		Authorizer:     h.authorizer,
-		ScopeResolver:  h.scopeResolver,
+		Now:           h.now,
+		Rand:          h.rand,
+		Tenant:        tenantName,
+		TrustDomain:   h.trustDomain,
+		Schemas:       h.schemas,
+		Authorizer:    h.authorizer,
+		ScopeResolver: h.scopeResolver,
 	}), nil
 }
 
@@ -1240,14 +1232,21 @@ func (h *Handler) handleApplyOrPrune(
 	route parsedRoute,
 	query map[string]string,
 	principal identity.Principal,
-	isApply bool,
+	mode ownership.Mode,
 ) {
-	if isApply {
+	switch mode {
+	case ownership.ModeApply:
 		if err := rejectUnknownParams(query, "expect", "ownerRev", "createOnly"); err != nil {
 			h.writeError(w, err)
 			return
 		}
-	} else {
+	case ownership.ModeApplyExact:
+		if err := rejectUnknownParams(query, "expect", "ownerRev"); err != nil {
+			err.Code = ownership.CodeInvalidInput
+			h.writeError(w, err)
+			return
+		}
+	default:
 		if err := rejectUnknownParams(query, "expect", "ownerRev"); err != nil {
 			h.writeError(w, err)
 			return
@@ -1266,6 +1265,9 @@ func (h *Handler) handleApplyOrPrune(
 	}
 	ownerRevVal, hasOwnerRev, werr := parseNonNegInt64Param(query, "ownerRev")
 	if werr != nil {
+		if mode == ownership.ModeApplyExact {
+			werr.Code = ownership.CodeInvalidInput
+		}
 		h.writeError(w, werr)
 		return
 	}
@@ -1280,7 +1282,7 @@ func (h *Handler) handleApplyOrPrune(
 		return
 	}
 	var createOnly bool
-	if isApply {
+	if mode == ownership.ModeApply {
 		createOnly, _, werr = parseBoolParam(query, "createOnly")
 		if werr != nil {
 			h.writeError(w, werr)
@@ -1341,10 +1343,16 @@ func (h *Handler) handleApplyOrPrune(
 		CreateOnly:       createOnly,
 	}
 	var res resource.ApplyResult
-	if isApply {
+	switch mode {
+	case ownership.ModeApply:
 		res, err = objects.Apply(r.Context(), principal, cand, opts)
-	} else {
+	case ownership.ModeApplyExact:
+		res, err = objects.ApplyExact(r.Context(), principal, cand, opts)
+	case ownership.ModePrune:
 		res, err = objects.Prune(r.Context(), principal, cand, opts)
+	default:
+		h.writeError(w, internalWireError())
+		return
 	}
 	if err != nil {
 		h.writeError(w, mapBackendError(err))
@@ -1357,7 +1365,7 @@ func (h *Handler) handleApplyOrPrune(
 	}
 	w.Header().Set(HeaderOwnerRevision, strconv.FormatInt(int64(res.OwnerRevision), 10))
 	status := http.StatusOK
-	if isApply && res.Created {
+	if (mode == ownership.ModeApply || mode == ownership.ModeApplyExact) && res.Created {
 		status = http.StatusCreated
 	}
 	h.writeJSON(w, status, encoded)

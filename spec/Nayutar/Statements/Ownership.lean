@@ -6,10 +6,10 @@ namespace Nayutar.Ownership
 
 open Nayutar.Envelope (Value Fields)
 open Nayutar.Store (Store Rev)
-open Kisage (Origin PermSet Mode permDeleteOwn permOwnResolve)
+open Kisage (Origin PermSet permDeleteOwn permOwnResolve)
 
 theorem plan_scope_and_frame
-    (inp : LeafInput) (mode : Mode)
+    (inp : LeafInput) (mode : PlanMode)
     (hWork : (planLeaf inp mode).docOp.isSome = true ∨
              (planLeaf inp mode).ownerOp.isSome = true) :
     (planLeaf inp mode).decision = .authorized ∧
@@ -18,15 +18,15 @@ theorem plan_scope_and_frame
   sorry
 
 theorem plan_no_structure_destruction
-    (inp : LeafInput) (mode : Mode)
+    (inp : LeafInput) (mode : PlanMode)
     (hProt : isProtectedStructure inp.obs inp.anc = true) :
     (planLeaf inp mode).docOp = none := by
   sorry
 
 theorem prune_conservative_deletion
-    (inp : LeafInput) (mode : Mode) (p : Path)
+    (inp : LeafInput) (mode : PlanMode) (p : Path)
     (hDel : (planLeaf inp mode).docOp = some (.delete p)) :
-    mode = .prune ∧
+    (mode = .prune ∨ mode = .applyExact) ∧
     inp.declared = none ∧
     PermSet.allows inp.granted permDeleteOwn = true ∧
     inp.status = some (.owned inp.actor .created) ∧
@@ -36,7 +36,7 @@ theorem prune_conservative_deletion
       (∀ la, inp.lastApplied = some la → Value.eqv actual la = true) := by
   sorry
 
-theorem plan_no_silent_overwrite (inp : LeafInput) (mode : Mode) :
+theorem plan_no_silent_overwrite (inp : LeafInput) (mode : PlanMode) :
     ((∃ m o, inp.status = some (.owned m o) ∧ m ≠ inp.actor) ∨
      (inp.declared.isSome = true ∧ inp.hasForeignOverlap = true) →
        (planLeaf inp mode).docOp = none ∧ (planLeaf inp mode).ownerOp = none) ∧
@@ -56,7 +56,7 @@ theorem plan_no_silent_overwrite (inp : LeafInput) (mode : Mode) :
 
 theorem apply_fixed_point
     (path : Path) (actor : ActorID) (val actual : Value) (orig : Origin)
-    (granted : PermSet) (mode : Mode)
+    (granted : PermSet) (mode : PlanMode)
     (hEq : Value.eqv actual val = true) :
     let inp : LeafInput := {
       path := path
@@ -77,7 +77,7 @@ theorem apply_fixed_point
 
 theorem plan_deterministic
     (doc₁ doc₂ decl₁ decl₂ : Value) (ow₁ ow₂ : OwnerState)
-    (a₁ a₂ : ActorID) (s₁ s₂ : Scope) (m₁ m₂ : Mode)
+    (a₁ a₂ : ActorID) (s₁ s₂ : Scope) (m₁ m₂ : PlanMode)
     (e₁ e₂ r₁ r₂ : Bool)
     (hDoc : doc₁ = doc₂) (hOw : ow₁ = ow₂) (hDecl : decl₁ = decl₂)
     (hA : a₁ = a₂) (hS : s₁ = s₂) (hM : m₁ = m₂) (hE : e₁ = e₂) (hR : r₁ = r₂) :
@@ -111,7 +111,7 @@ theorem apply_never_deletes_leaves (inp : LeafInput) (p : Path) :
 
 theorem planMulti_foreign_frame
     (doc declDoc : Value) (ow : OwnerState) (actor : ActorID) (scope : Scope)
-    (mode : Mode) (expectMatch ownerRevMatch : Bool) (out : PlanOutput)
+    (mode : PlanMode) (expectMatch ownerRevMatch : Bool) (out : PlanOutput)
     (hPlan : planMulti doc ow declDoc actor scope mode expectMatch ownerRevMatch = .ok out)
     (p : Path) (m : ActorID) (orig : Origin)
     (hForeign : ow.get p = some (.owned m orig)) (hNe : m ≠ actor) :

@@ -267,4 +267,127 @@ theorem multi_container_lifecycle_witness :
       (∀ c ∈ sEnd.containers, c.taskRunning = true)) := by
   sorry
 
+theorem task_delete_failure_retains_task_created (spec : Spec) (s : State) (ev : Event) (c : ContainerSlot)
+    (hph : isTeardownOrBackoff s.phase = true)
+    (hnr : ∀ x ∈ s.containers, x.taskRunning = false)
+    (hlast : findLastIdx s.containers (fun x => x.taskCreated) = some ev.containerIndex)
+    (hslot : s.containers[ev.containerIndex]? = some c)
+    (hev : ev.kind = .taskDeleted)
+    (hfail : ev.ok = false) :
+    let s' := applyEvent spec s ev
+    let attempts := c.taskDeleteAttempts + 1
+    s'.cleanupErrors = s.cleanupErrors + 1 ∧
+    (∃ c', s'.containers[ev.containerIndex]? = some c' ∧
+      c'.taskCreated = true ∧ c'.taskDeleteAttempts = attempts) ∧
+    (attempts ≤ spec.effectiveDeleteTaskMaxRetries →
+      let retryAt := ev.nowMs +
+        backoffMs spec.effectiveDeleteTaskBackoffBaseMs
+          spec.effectiveDeleteTaskBackoffMaxMs c.taskDeleteAttempts
+      s'.phase = s.phase ∧
+      (∃ c', s'.containers[ev.containerIndex]? = some c' ∧
+        c'.taskCreated = true ∧ c'.taskDeleteRetryAtMs = retryAt) ∧
+      (∀ t, t < retryAt → nextStep spec s' t = .wait retryAt) ∧
+      (∀ t, retryAt ≤ t → nextStep spec s' t = .deleteTask ev.containerIndex)) ∧
+    (spec.effectiveDeleteTaskMaxRetries < attempts →
+      s'.phase = .teardownFailed ∧
+      s'.failed = true ∧
+      s'.desiredRunning = false ∧
+      (∃ c', s'.containers[ev.containerIndex]? = some c' ∧
+        c'.taskCreated = true ∧ c'.taskDeleteRetryAtMs = 0)) := by
+  sorry
+
+theorem teardown_failed_preserves_lifo (spec : Spec) (s : State) (hph : s.phase = .teardownFailed) :
+    (∀ nowMs, nextStep spec s nowMs = .none) ∧
+    (∀ ev, applyEvent spec s ev = s) ∧
+    (WellFormed spec s →
+      s.failed = true ∧
+      s.desiredRunning = false ∧
+      s.netnsCreated = true ∧
+      resourcesEmpty s = false ∧
+      (∀ c ∈ s.containers, c.taskRunning = false) ∧
+      (∃ c ∈ s.containers, c.taskCreated = true ∧ c.containerCreated = true ∧ c.imageReady = true)) := by
+  sorry
+
+theorem task_delete_retry_witness :
+    (∃ (spec : Spec) (evsPre evsPost : List Event) (evFail evPremCtr evOk : Event),
+      spec.deleteTaskMaxRetries = 0 ∧
+      spec.deleteTaskBackoffBaseMs = 0 ∧
+      spec.deleteTaskBackoffMaxMs = 0 ∧
+      evFail.kind = .taskDeleted ∧ evFail.ok = false ∧
+      evPremCtr.kind = .containerDeleted ∧
+      evOk.kind = .taskDeleted ∧ evOk.ok = true ∧
+      let sPre := run spec evsPre
+      let sRetry := applyEvent spec sPre evFail
+      let sOk := applyEvent spec sRetry evOk
+      let sEnd := evsPost.foldl (applyEvent spec) sOk
+      sRetry.phase = .stopping ∧
+      sRetry.failed = false ∧
+      sRetry.cleanupErrors = 1 ∧
+      (∃ c, sRetry.containers[0]? = some c ∧
+        c.taskCreated = true ∧ c.taskDeleteAttempts = 1 ∧ c.taskDeleteRetryAtMs = 200) ∧
+      nextStep spec sRetry 199 = .wait 200 ∧
+      nextStep spec sRetry 200 = .deleteTask 0 ∧
+      applyEvent spec sRetry evPremCtr = sRetry ∧
+      (∃ c, sOk.containers[0]? = some c ∧
+        c.taskCreated = false ∧ c.taskDeleteAttempts = 0 ∧ c.taskDeleteRetryAtMs = 0) ∧
+      nextStep spec sOk 200 = .deleteContainer 0 ∧
+      sEnd.phase = .stopped ∧
+      resourcesEmpty sEnd = true ∧
+      sEnd.cleanupErrors = 1) ∧
+    (∃ (spec : Spec) (evsPre evsFourFails : List Event) (evFifthFail evPremCtr : Event),
+      spec.deleteTaskMaxRetries = 0 ∧
+      evFifthFail.kind = .taskDeleted ∧ evFifthFail.ok = false ∧
+      evPremCtr.kind = .containerDeleted ∧
+      let sPre := run spec evsPre
+      let s4 := evsFourFails.foldl (applyEvent spec) sPre
+      let sFail := applyEvent spec s4 evFifthFail
+      s4.phase = .stopping ∧
+      s4.cleanupErrors = 4 ∧
+      nextStep spec s4 1599 = .wait 1600 ∧
+      nextStep spec s4 1600 = .deleteTask 0 ∧
+      sFail.phase = .teardownFailed ∧
+      sFail.failed = true ∧
+      sFail.desiredRunning = false ∧
+      sFail.cleanupErrors = 5 ∧
+      resourcesEmpty sFail = false ∧
+      wellFormed spec sFail = true ∧
+      nextStep spec sFail 2000 = .none ∧
+      applyEvent spec sFail evPremCtr = sFail ∧
+      (∃ c, sFail.containers[0]? = some c ∧
+        c.taskCreated = true ∧ c.taskDeleteAttempts = 5 ∧ c.taskDeleteRetryAtMs = 0)) ∧
+    (∃ (spec : Spec) (evsPre : List Event) (evFail1 evFail2 : Event),
+      spec.restartPolicy = .onFailure ∧
+      spec.deleteTaskMaxRetries = 1 ∧
+      evFail1.kind = .taskDeleted ∧ evFail1.ok = false ∧
+      evFail2.kind = .taskDeleted ∧ evFail2.ok = false ∧
+      let sBo := run spec evsPre
+      let s1 := applyEvent spec sBo evFail1
+      let sFail := applyEvent spec s1 evFail2
+      sBo.phase = .backoff ∧
+      s1.phase = .backoff ∧
+      nextStep spec s1 149 = .wait 150 ∧
+      nextStep spec s1 150 = .deleteTask 0 ∧
+      sFail.phase = .teardownFailed ∧
+      sFail.failed = true ∧
+      sFail.desiredRunning = false ∧
+      nextStep spec sFail 2000 = .none) ∧
+    (∃ (spec : Spec) (evsPre : List Event) (evLeak : Event)
+        (evsTerm0 evsDel1 evsDel0 evsRest : List Event),
+      spec.containerCount = 2 ∧
+      evLeak.kind = .taskStartFailed ∧ evLeak.containerIndex = 1 ∧ evLeak.taskCreated = true ∧
+      let sRb := applyEvent spec (run spec evsPre) evLeak
+      let s1 := evsTerm0.foldl (applyEvent spec) sRb
+      let s2 := evsDel1.foldl (applyEvent spec) s1
+      let s3 := evsDel0.foldl (applyEvent spec) s2
+      let sEnd := evsRest.foldl (applyEvent spec) s3
+      sRb.phase = .rollingBack ∧
+      sRb.failed = true ∧
+      nextStep spec sRb 100 = .termTask 0 ∧
+      nextStep spec s1 120 = .deleteTask 1 ∧
+      nextStep spec s2 130 = .deleteTask 0 ∧
+      nextStep spec s3 140 = .deleteContainer 1 ∧
+      sEnd.phase = .stopped ∧
+      resourcesEmpty sEnd = true) := by
+  sorry
+
 end Nayutar.Node

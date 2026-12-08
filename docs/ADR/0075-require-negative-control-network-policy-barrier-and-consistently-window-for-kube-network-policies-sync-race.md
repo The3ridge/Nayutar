@@ -1,6 +1,6 @@
 ---
 title: kube-network-policies の起動同期レース対策として陰性対照バリア・Consistently 安定窓・プローブ基盤障害の即失敗を必須とする
-status: proposed
+status: accepted
 date: 2026-11-30
 depends-on: ["0041", "0048"]
 ---

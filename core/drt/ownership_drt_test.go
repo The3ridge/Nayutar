@@ -191,7 +191,7 @@ func (c ownershipCase) MarshalJSON() ([]byte, error) {
 			Path  []string           `json:"path"`
 			Req   ownPermWire        `json:"req"`
 		}{c.ID, c.Op, toOwnScopeWires(c.ScopeRules), pathSlice, toOwnPermWire(c.Req)})
-	case "planApply", "planPrune":
+	case "planApply", "planPrune", "planApplyExact":
 		return json.Marshal(struct {
 			ID            int                `json:"id"`
 			Op            string             `json:"op"`
@@ -292,6 +292,17 @@ var (
 		"planPrune/err-K102",
 		"planPrune/err-K201",
 		"planPrune/err-K203",
+		"planApplyExact/ok",
+		"planApplyExact/blocked-K201",
+		"planApplyExact/blocked-K202",
+		"planApplyExact/blocked-K203",
+		"planApplyExact/blocked-K204",
+		"planApplyExact/blocked-K206",
+		"planApplyExact/blocked-K401",
+		"planApplyExact/err-K101",
+		"planApplyExact/err-K102",
+		"planApplyExact/err-K201",
+		"planApplyExact/err-K203",
 		"adopt/ok",
 		"adopt/K101",
 		"adopt/K201",
@@ -682,6 +693,265 @@ func genOwnershipBucketCase(rng *rand.Rand, id int, bucket string) ownershipCase
 			c.Decl = envRec(envField("spec", envRec()))
 		}
 
+	case "planApplyExact":
+		c.Doc = baseOwnDoc(rng)
+		c.State = baseOwnState("user:alice")
+		c.ScopeRules = ownRootRules(ownership.PermRegular)
+		switch sub {
+		case "ok":
+			okIdx := rng.IntN(8)
+			if id < 8*len(ownRequiredBuckets) {
+				okIdx = (id / len(ownRequiredBuckets)) % 8
+			}
+			switch okIdx {
+			case 0:
+				// Simultaneous replacement with reused order in both lexicographic directions.
+				if chance(rng, 50) {
+					c.Decl = envRec(
+						envField("meta", envRec(envField("labels", envRec(envField("env", lkal.String("staging")))))),
+						envField("spec", envRec(
+							envField("image", lkal.String("nginx:1.26")),
+							envField("plugins", envRec(envField("flannel", envRec(
+								envField("order", lkal.Int(10)),
+								envField("mode", lkal.String("vxlan")),
+							)))),
+						)),
+					)
+				} else {
+					c.Doc = envRec(
+						envField("meta", envRec(
+							envField("group", lkal.String(ownTestObj.Group)),
+							envField("kind", lkal.String(ownTestObj.Kind)),
+							envField("name", lkal.String(ownTestObj.Name)),
+						)),
+						envField("spec", envRec(
+							envField("replicas", lkal.Int(3)),
+							envField("plugins", envRec(envField("flannel", envRec(
+								envField("order", lkal.Int(10)),
+								envField("mode", lkal.String("vxlan")),
+							)))),
+						)),
+					)
+					c.State = ownStateInput{
+						Creator: "user:alice",
+						Entries: []ownEntryInput{
+							{Path: ownership.Path{"spec", "replicas"}, Entry: ownership.Entry{State: ownership.StateOwned, Owner: "controller:hpa", Origin: ownership.OriginModified}},
+							{Path: ownership.Path{"spec", "plugins", "flannel", "order"}, Entry: ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginCreated}},
+							{Path: ownership.Path{"spec", "plugins", "flannel", "mode"}, Entry: ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginCreated}},
+						},
+					}
+					c.Decl = envRec(envField("spec", envRec(
+						envField("plugins", envRec(envField("bridge", envRec(
+							envField("order", lkal.Int(10)),
+							envField("mode", lkal.String("l2")),
+						)))),
+					)))
+				}
+			case 1:
+				// Two-pass ordering: set z/order before deleting a/order preserves sibling .defaulted under spec/plugins.
+				c.Doc = envRec(
+					envField("meta", envRec(
+						envField("group", lkal.String(ownTestObj.Group)),
+						envField("kind", lkal.String(ownTestObj.Kind)),
+						envField("name", lkal.String(ownTestObj.Name)),
+					)),
+					envField("spec", envRec(
+						envField("plugins", envRec(
+							envField("a", envRec(envField("order", lkal.Int(10)))),
+							envField("def", envRec(envField("enabled", lkal.Bool(true)))),
+						)),
+					)),
+				)
+				c.State = ownStateInput{
+					Creator: "user:alice",
+					Entries: []ownEntryInput{
+						{Path: ownership.Path{"spec", "plugins", "a", "order"}, Entry: ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginCreated}},
+						{Path: ownership.Path{"spec", "plugins", "def", "enabled"}, Entry: ownership.Entry{State: ownership.StateDefaulted}},
+					},
+				}
+				c.Decl = envRec(envField("spec", envRec(
+					envField("plugins", envRec(
+						envField("z", envRec(envField("order", lkal.Int(10)))),
+					)),
+				)))
+			case 2:
+				// Surviving container with foreign-owned leaf: self leaf updates, foreign leaf preserved.
+				c.Doc = envRec(
+					envField("meta", envRec(
+						envField("group", lkal.String(ownTestObj.Group)),
+						envField("kind", lkal.String(ownTestObj.Kind)),
+						envField("name", lkal.String(ownTestObj.Name)),
+					)),
+					envField("spec", envRec(
+						envField("containers", envRec(
+							envField("a", envRec(
+								envField("order", lkal.Int(10)),
+								envField("image", lkal.String("img:v1")),
+								envField("env", envRec(envField("X", lkal.String("keep")))),
+							)),
+						)),
+					)),
+				)
+				c.State = ownStateInput{
+					Creator: "user:alice",
+					Entries: []ownEntryInput{
+						{Path: ownership.Path{"spec", "containers", "a", "order"}, Entry: ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginCreated}},
+						{Path: ownership.Path{"spec", "containers", "a", "image"}, Entry: ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginCreated}},
+						{Path: ownership.Path{"spec", "containers", "a", "env", "X"}, Entry: ownership.Entry{State: ownership.StateOwned, Owner: "user:admin", Origin: ownership.OriginCreated}},
+					},
+				}
+				c.Decl = envRec(envField("spec", envRec(
+					envField("containers", envRec(
+						envField("a", envRec(
+							envField("order", lkal.Int(10)),
+							envField("image", lkal.String("img:v2")),
+						)),
+					)),
+				)))
+			case 3:
+				// Retiring container with foreign-owned leaf: self .created leaves deleted, foreign leaf retained.
+				c.Doc = envRec(
+					envField("meta", envRec(
+						envField("group", lkal.String(ownTestObj.Group)),
+						envField("kind", lkal.String(ownTestObj.Kind)),
+						envField("name", lkal.String(ownTestObj.Name)),
+					)),
+					envField("spec", envRec(
+						envField("containers", envRec(
+							envField("a", envRec(
+								envField("order", lkal.Int(10)),
+								envField("image", lkal.String("img:v1")),
+								envField("env", envRec(envField("X", lkal.String("keep")))),
+							)),
+						)),
+					)),
+				)
+				c.State = ownStateInput{
+					Creator: "user:alice",
+					Entries: []ownEntryInput{
+						{Path: ownership.Path{"spec", "containers", "a", "order"}, Entry: ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginCreated}},
+						{Path: ownership.Path{"spec", "containers", "a", "image"}, Entry: ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginCreated}},
+						{Path: ownership.Path{"spec", "containers", "a", "env", "X"}, Entry: ownership.Entry{State: ownership.StateOwned, Owner: "user:admin", Origin: ownership.OriginCreated}},
+					},
+				}
+				c.Decl = envRec(envField("spec", envRec(
+					envField("containers", envRec(
+						envField("c", envRec(
+							envField("order", lkal.Int(10)),
+							envField("image", lkal.String("img:v2")),
+						)),
+					)),
+				)))
+			case 4:
+				// Claim .defaulted with equal value while pruning defaulted-only retired intermediate record.
+				c.State = ownSetEntry(c.State, ownership.Path{"spec", "plugins", "bridge", "mode"}, ownership.Entry{State: ownership.StateDefaulted})
+				c.Decl = envRec(envField("spec", envRec(
+					envField("image", lkal.String("nginx:1.25")),
+					envField("defVal", lkal.Int(1)),
+				)))
+			case 5:
+				// Adopt matching unowned, unmanage present retired modified (not deleted), clear absent created, defer K603.
+				c.State = ownSetEntry(c.State, ownership.Path{"spec", "image"}, ownership.Entry{State: ownership.StateUnowned})
+				c.State = ownSetEntry(c.State, ownership.Path{"spec", "replicas"}, ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginModified})
+				c.State = ownSetEntry(c.State, ownership.Path{"spec", "ghost"}, ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginCreated})
+				c.State = ownSetEntry(c.State, ownership.Path{"spec", "legacy"}, ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginModified})
+				c.Decl = envRec(envField("spec", envRec(
+					envField("image", lkal.String("nginx:1.25")),
+					envField("legacy", envRec(envField("sub", lkal.Int(1)))),
+				)))
+			case 6:
+				// Empty declaration deletes all alice created leaves and removes emptied meta/labels; foreign untouched.
+				c.Decl = envRec(
+					envField("meta", envRec(envField("labels", envRec()))),
+					envField("spec", envRec()),
+				)
+			default:
+				// Converged no-op.
+				c.Decl = envRec(
+					envField("meta", envRec(envField("labels", envRec(
+						envField("env", lkal.String("prod")),
+						envField("app.example.com/tier", lkal.String("web")),
+					)))),
+					envField("spec", envRec(
+						envField("image", lkal.String("nginx:1.25")),
+						envField("plugins", envRec(envField("bridge", envRec(
+							envField("order", lkal.Int(10)),
+							envField("mode", lkal.String("l2")),
+						)))),
+					)),
+				)
+			}
+		case "blocked-K201":
+			switch rng.IntN(3) {
+			case 0:
+				// Same-path foreign conflict even with equal value suppresses set and delete.
+				c.Decl = envRec(envField("spec", envRec(envField("replicas", lkal.Int(3)), envField("extra", lkal.Int(1)))))
+			case 1:
+				// Proper ancestor overlap with foreign-owned descendants.
+				c.Decl = envRec(envField("spec", envRec(envField("container", lkal.String("flat")))))
+			default:
+				// Proper descendant overlap under foreign-owned leaf.
+				c.Decl = envRec(envField("spec", envRec(envField("replicas", envRec(envField("min", lkal.Int(1)))))))
+			}
+		case "blocked-K202":
+			k202Idx := rng.IntN(3)
+			if id < 3*len(ownRequiredBuckets) {
+				k202Idx = (id / len(ownRequiredBuckets)) % 3
+			}
+			switch k202Idx {
+			case 0:
+				c.State = ownStateInput{Creator: "user:alice"}
+				c.Decl = envRec(envField("spec", envRec(envField("container", lkal.String("oops")))))
+			case 1:
+				c.State = ownStateInput{Creator: "user:alice"}
+				c.Decl = envRec(envField("spec", envRec(envField("image", envRec(envField("tag", lkal.String("v1")))))))
+			default:
+				// Retired created record anomaly blocks ApplyExact.
+				c.State = ownSetEntry(c.State, ownership.Path{"spec", "container"}, ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginCreated})
+				c.Decl = envRec(envField("spec", envRec(envField("image", lkal.String("nginx:1.25")))))
+			}
+		case "blocked-K203":
+			c.State = ownSetEntry(c.State, ownership.Path{"spec", "missing"}, ownership.Entry{State: ownership.StateOwned, Owner: "user:alice", Origin: ownership.OriginCreated})
+			c.Decl = envRec(envField("spec", envRec(envField("missing", lkal.Int(5)))))
+		case "blocked-K204":
+			c.Decl = envRec(envField("spec", envRec(envField("plugins", lkal.String("none")))))
+		case "blocked-K206":
+			c.State = ownSetEntry(c.State, ownership.Path{"spec", "image"}, ownership.Entry{State: ownership.StateUnowned})
+			c.Decl = envRec(envField("spec", envRec(envField("image", lkal.String("busybox:1")))))
+		case "blocked-K401":
+			k401Idx := rng.IntN(3)
+			if id < 3*len(ownRequiredBuckets) {
+				k401Idx = (id / len(ownRequiredBuckets)) % 3
+			}
+			switch k401Idx {
+			case 0:
+				// Missing PermDelete.
+				c.ScopeRules = []ownership.Rule{{Match: ownership.MatchRoot, Perms: ownership.PermSet | ownership.PermOwn}}
+			case 1:
+				// Missing PermSet.
+				c.ScopeRules = []ownership.Rule{{Match: ownership.MatchRoot, Perms: ownership.PermDelete | ownership.PermOwn}}
+			default:
+				// Missing PermOwn.
+				c.ScopeRules = []ownership.Rule{{Match: ownership.MatchRoot, Perms: ownership.PermSet | ownership.PermDelete}}
+			}
+			c.Decl = envRec(envField("spec", envRec(envField("image", lkal.String("nginx:1.26")))))
+		case "err-K101":
+			if chance(rng, 50) {
+				c.Actor = "   "
+			} else {
+				c.ScopeRules = []ownership.Rule{{Match: ownership.MatchRoot, Prefix: ownership.Path{"spec"}, Perms: ownership.PermOwn}}
+			}
+			c.Decl = envRec(envField("spec", envRec(envField("image", lkal.String("nginx:1.25")))))
+		case "err-K102":
+			c.Decl = envRec(envField("spec", envRec(envField("bad", envRec()))))
+		case "err-K201":
+			c.OwnerRevMatch = false
+			c.Decl = envRec(envField("spec", envRec(envField("image", lkal.String("nginx:1.25")))))
+		case "err-K203":
+			c.ExpectMatch = false
+			c.Decl = envRec(envField("spec", envRec(envField("image", lkal.String("nginx:1.25")))))
+		}
+
 	case "adopt":
 		c.Doc = baseOwnDoc(rng)
 		c.State = baseOwnState("user:alice")
@@ -935,22 +1205,29 @@ func encodeOwnershipCases(t *testing.T, cases []ownershipCase) [][]byte {
 }
 
 type ownershipHooks struct {
-	projectAllowNestedEmpty    bool
-	scopeResolveImplied        bool
-	scopeRawStringPrefix       bool
-	applyAllowForeignOverwrite bool
-	applyDeleteRetiredCreated  bool
-	applyDefaultedHitsK206     bool
-	applySkipAllOrNothing      bool
-	pruneKeepEmptyIntermediate bool
-	pruneDeleteRetiredModified bool
-	adoptSetsOriginCreated     bool
-	adoptSkipsResolvePerm      bool
-	adoptMutatesDoc            bool
-	releaseAllowsForeign       bool
-	checkUpdateAllowsForeign   bool
-	trieEscalateCreatorMod     bool
-	trieFallbackUnowned        bool
+	projectAllowNestedEmpty         bool
+	scopeResolveImplied             bool
+	scopeRawStringPrefix            bool
+	applyAllowForeignOverwrite      bool
+	applyDeleteRetiredCreated       bool
+	applyDefaultedHitsK206          bool
+	applySkipAllOrNothing           bool
+	pruneKeepEmptyIntermediate      bool
+	pruneDeleteRetiredModified      bool
+	applyExactDeferDelete           bool
+	applyExactDeleteForeign         bool
+	applyExactDeleteBeforeSet       bool
+	applyExactEmitK604              bool
+	applyExactSkipDeletePerm        bool
+	applyExactSkipSetPerm           bool
+	applyExactDeleteRetiredModified bool
+	adoptSetsOriginCreated          bool
+	adoptSkipsResolvePerm           bool
+	adoptMutatesDoc                 bool
+	releaseAllowsForeign            bool
+	checkUpdateAllowsForeign        bool
+	trieEscalateCreatorMod          bool
+	trieFallbackUnowned             bool
 }
 
 func ownershipErrCode(err error) (string, error) {
@@ -1036,7 +1313,7 @@ func runOwnershipCase(tc ownershipCase, hooks ownershipHooks) (ownershipResult, 
 		res.Allows = allows
 		return res, nil
 
-	case "planApply", "planPrune":
+	case "planApply", "planPrune", "planApplyExact":
 		sc, err := ownership.NewScope(tc.ScopeRules...)
 		if err != nil {
 			code, mapErr := ownershipErrCode(err)
@@ -1080,6 +1357,22 @@ func runOwnershipCase(tc ownershipCase, hooks ownershipHooks) (ownershipResult, 
 				}
 			}
 		}
+		if hooks.applyExactSkipDeletePerm && tc.Op == "planApplyExact" {
+			var rules []ownership.Rule
+			for _, r := range sc.Rules() {
+				r.Perms |= ownership.PermDelete
+				rules = append(rules, r)
+			}
+			sc = ownership.MustNewScope(rules...)
+		}
+		if hooks.applyExactSkipSetPerm && tc.Op == "planApplyExact" {
+			var rules []ownership.Rule
+			for _, r := range sc.Rules() {
+				r.Perms |= ownership.PermSet
+				rules = append(rules, r)
+			}
+			sc = ownership.MustNewScope(rules...)
+		}
 		in := ownership.PlanInput{
 			Object:           ownTestObj,
 			Actor:            tc.Actor,
@@ -1092,10 +1385,17 @@ func runOwnershipCase(tc ownershipCase, hooks ownershipHooks) (ownershipResult, 
 			ExpectedOwnerRev: expRev,
 		}
 		var pr ownership.PlanResult
-		if tc.Op == "planApply" {
+		switch tc.Op {
+		case "planApply":
 			pr, err = ownership.PlanApply(in)
-		} else {
+		case "planPrune":
 			pr, err = ownership.PlanPrune(in)
+		case "planApplyExact":
+			if hooks.applyExactDeferDelete {
+				pr, err = ownership.PlanApply(in)
+			} else {
+				pr, err = ownership.PlanApplyExact(in)
+			}
 		}
 		if err != nil {
 			code, mapErr := ownershipErrCode(err)
@@ -1125,6 +1425,37 @@ func runOwnershipCase(tc ownershipCase, hooks ownershipHooks) (ownershipResult, 
 			for _, p := range st.SortedPaths() {
 				if e, ok := st.Get(p); ok && e.State == ownership.StateOwned && e.Owner == tc.Actor && e.Origin == ownership.OriginModified {
 					pr.NextState.Delete(p)
+				}
+			}
+		}
+		if hooks.applyExactDeleteForeign && tc.Op == "planApplyExact" && !pr.Blocked {
+			for _, p := range st.SortedPaths() {
+				if e, ok := st.Get(p); ok && e.State == ownership.StateOwned && e.Owner != tc.Actor {
+					pr.NextState.Delete(p)
+				}
+			}
+		}
+		if hooks.applyExactDeleteBeforeSet && tc.Op == "planApplyExact" && !pr.Blocked {
+			if pr1, err1 := ownership.PlanPrune(in); err1 == nil && !pr1.Blocked {
+				in2 := in
+				in2.CurrentDoc = pr1.NextDoc
+				in2.CurrentState = pr1.NextState
+				in2.Expect = ""
+				if pr2, err2 := ownership.PlanApply(in2); err2 == nil && !pr2.Blocked {
+					pr.NextDoc = pr2.NextDoc
+					pr.NextState = pr2.NextState
+				}
+			}
+		}
+		if hooks.applyExactEmitK604 && tc.Op == "planApplyExact" && !pr.Blocked {
+			pr.Diagnostics = append(pr.Diagnostics, ownership.Diagnostic{Code: ownership.CodePruneRequired, Path: ownership.Path{"spec", "image"}})
+		}
+		if hooks.applyExactDeleteRetiredModified && tc.Op == "planApplyExact" && !pr.Blocked {
+			for _, p := range st.SortedPaths() {
+				if e, ok := st.Get(p); ok && e.State == ownership.StateOwned && e.Owner == tc.Actor && e.Origin == ownership.OriginModified {
+					if after, ok2 := pr.NextState.Get(p); ok2 && after.State == ownership.StateUnowned {
+						pr.NextState.Delete(p)
+					}
 				}
 			}
 		}
@@ -1520,7 +1851,7 @@ func decodeOwnershipResult(op string, line []byte) (ownershipResult, error) {
 		}
 		res.Perms = perms
 		res.Allows = allows
-	case "planApply", "planPrune":
+	case "planApply", "planPrune", "planApplyExact":
 		if len(top) != 7 {
 			return ownershipResult{}, fmt.Errorf("%s ok=true must have exact 7 keys: %s", op, rawTop)
 		}
@@ -1679,7 +2010,7 @@ func compareOwnershipResult(want, got ownershipResult) string {
 		if want.Allows != got.Allows {
 			return fmt.Sprintf("allows mismatch: lean=%v go=%v", want.Allows, got.Allows)
 		}
-	case "planApply", "planPrune":
+	case "planApply", "planPrune", "planApplyExact":
 		if want.Blocked != got.Blocked {
 			return fmt.Sprintf("blocked mismatch: lean=%v go=%v", want.Blocked, got.Blocked)
 		}
@@ -1727,7 +2058,7 @@ func ownershipBucketOf(tc ownershipCase, res ownershipResult) string {
 			return "scope/ok-allow"
 		}
 		return "scope/ok-deny"
-	case "planApply", "planPrune":
+	case "planApply", "planPrune", "planApplyExact":
 		if !res.OK {
 			return tc.Op + "/err-" + res.Code
 		}
@@ -1818,6 +2149,16 @@ func TestOwnershipCasesReachEveryOutcome(t *testing.T) {
 				}
 			}
 		}
+		if res.OK && tc.Op == "planApplyExact" && !res.Blocked {
+			for _, d := range res.Diags {
+				if d.Code == "K603" {
+					seen["planApplyExact/notice-K603"]++
+				}
+				if d.Code == "K604" {
+					t.Fatalf("case %d (planApplyExact) unexpectedly emitted K604: %+v", tc.ID, res.Diags)
+				}
+			}
+		}
 		if res.OK && (tc.Op == "adopt" || tc.Op == "release") {
 			for _, d := range res.Diags {
 				if d.Code == "K602" {
@@ -1837,6 +2178,7 @@ func TestOwnershipCasesReachEveryOutcome(t *testing.T) {
 	expected := append(slices.Clone(ownRequiredBuckets),
 		"planApply/notice-K603",
 		"planApply/notice-K604",
+		"planApplyExact/notice-K603",
 		"adopt/notice-K602",
 		"release/notice-K602",
 		"trie/single-actor",
@@ -1928,7 +2270,7 @@ func TestOwnershipComparisonDetectsEveryFieldMutation(t *testing.T) {
 		case "scope":
 			assertDetects("perms-resolve", orig, func(r *ownershipResult) { r.Perms.Resolve = !r.Perms.Resolve })
 			assertDetects("allows-flip", orig, func(r *ownershipResult) { r.Allows = !r.Allows })
-		case "planApply", "planPrune":
+		case "planApply", "planPrune", "planApplyExact":
 			assertDetects("blocked-flip", orig, func(r *ownershipResult) { r.Blocked = !r.Blocked })
 			assertDetects("primaryCode-changed", orig, func(r *ownershipResult) { r.PrimaryCode += "x" })
 			assertDetects("doc-changed", orig, func(r *ownershipResult) { r.Doc = envSetField(r.Doc, "mut", lkal.Bool(true)) })
@@ -1974,6 +2316,7 @@ func TestOwnershipComparisonDetectsEveryFieldMutation(t *testing.T) {
 		{"extra field on err", "project", `{"id":0,"ok":false,"code":"K101","extra":1}`},
 		{"scope missing allows", "scope", `{"id":0,"ok":true,"perms":{"set":false,"delete":false,"own":false,"resolve":false}}`},
 		{"planApply unknown primaryCode", "planApply", `{"id":0,"ok":true,"blocked":true,"primaryCode":"K999","doc":{"o":[]},"state":{"creator":"u","entries":[]},"diags":[]}`},
+		{"planApplyExact unknown primaryCode", "planApplyExact", `{"id":0,"ok":true,"blocked":true,"primaryCode":"K999","doc":{"o":[]},"state":{"creator":"u","entries":[]},"diags":[]}`},
 		{"trie missing actors", "trie", `{"id":0,"ok":true,"state":{"creator":"u","entries":[]}}`},
 		{"owned entry missing origin", "checkUpdate", `{"id":0,"ok":true,"state":{"creator":"u","entries":[{"path":["spec","a"],"state":"owned","owner":"u"}]}}`},
 		{"trailing object", "project", `{"id":0,"ok":true,"leaves":[]}{"id":1,"ok":true,"leaves":[]}`},
@@ -1985,33 +2328,40 @@ func TestOwnershipComparisonDetectsEveryFieldMutation(t *testing.T) {
 	}
 }
 
+var ownBrokenVariants = []struct {
+	name  string
+	hooks ownershipHooks
+}{
+	{"project allows nested empty record", ownershipHooks{projectAllowNestedEmpty: true}},
+	{"scope implies Resolve from Regular", ownershipHooks{scopeResolveImplied: true}},
+	{"scope uses raw string prefix match", ownershipHooks{scopeRawStringPrefix: true}},
+	{"apply allows foreign overwrite", ownershipHooks{applyAllowForeignOverwrite: true}},
+	{"apply deletes retired created leaves", ownershipHooks{applyDeleteRetiredCreated: true}},
+	{"apply treats defaulted leaf as K206", ownershipHooks{applyDefaultedHitsK206: true}},
+	{"apply bypasses all-or-nothing gate", ownershipHooks{applySkipAllOrNothing: true}},
+	{"prune retains emptied intermediate record", ownershipHooks{pruneKeepEmptyIntermediate: true}},
+	{"prune removes retired modified entry", ownershipHooks{pruneDeleteRetiredModified: true}},
+	{"applyExact defers retired created deletions", ownershipHooks{applyExactDeferDelete: true}},
+	{"applyExact deletes foreign-owned entry", ownershipHooks{applyExactDeleteForeign: true}},
+	{"applyExact deletes before setting", ownershipHooks{applyExactDeleteBeforeSet: true}},
+	{"applyExact emits spurious K604", ownershipHooks{applyExactEmitK604: true}},
+	{"applyExact skips Delete permission check", ownershipHooks{applyExactSkipDeletePerm: true}},
+	{"applyExact skips Set permission check", ownershipHooks{applyExactSkipSetPerm: true}},
+	{"applyExact drops retired modified entry", ownershipHooks{applyExactDeleteRetiredModified: true}},
+	{"adopt sets OriginCreated instead of Modified", ownershipHooks{adoptSetsOriginCreated: true}},
+	{"adopt skips Resolve permission check", ownershipHooks{adoptSkipsResolvePerm: true}},
+	{"adopt emits spurious notice", ownershipHooks{adoptMutatesDoc: true}},
+	{"release allows foreign actor", ownershipHooks{releaseAllowsForeign: true}},
+	{"checkUpdate allows foreign overwrite", ownershipHooks{checkUpdateAllowsForeign: true}},
+	{"trie escalates creator Modified to Created", ownershipHooks{trieEscalateCreatorMod: true}},
+	{"trie falls back unowned leaf to creator", ownershipHooks{trieFallbackUnowned: true}},
+}
+
 func TestOwnershipDRTCatchesBrokenImplementations(t *testing.T) {
-	cases := generateOwnershipCases(1, 500)
+	cases := generateOwnershipCases(1, 700)
 	_, _, leanResults := leanOwnershipResults(t, cases)
 
-	variants := []struct {
-		name  string
-		hooks ownershipHooks
-	}{
-		{"project allows nested empty record", ownershipHooks{projectAllowNestedEmpty: true}},
-		{"scope implies Resolve from Regular", ownershipHooks{scopeResolveImplied: true}},
-		{"scope uses raw string prefix match", ownershipHooks{scopeRawStringPrefix: true}},
-		{"apply allows foreign overwrite", ownershipHooks{applyAllowForeignOverwrite: true}},
-		{"apply deletes retired created leaves", ownershipHooks{applyDeleteRetiredCreated: true}},
-		{"apply treats defaulted leaf as K206", ownershipHooks{applyDefaultedHitsK206: true}},
-		{"apply bypasses all-or-nothing gate", ownershipHooks{applySkipAllOrNothing: true}},
-		{"prune retains emptied intermediate record", ownershipHooks{pruneKeepEmptyIntermediate: true}},
-		{"prune removes retired modified entry", ownershipHooks{pruneDeleteRetiredModified: true}},
-		{"adopt sets OriginCreated instead of Modified", ownershipHooks{adoptSetsOriginCreated: true}},
-		{"adopt skips Resolve permission check", ownershipHooks{adoptSkipsResolvePerm: true}},
-		{"adopt emits spurious notice", ownershipHooks{adoptMutatesDoc: true}},
-		{"release allows foreign actor", ownershipHooks{releaseAllowsForeign: true}},
-		{"checkUpdate allows foreign overwrite", ownershipHooks{checkUpdateAllowsForeign: true}},
-		{"trie escalates creator Modified to Created", ownershipHooks{trieEscalateCreatorMod: true}},
-		{"trie falls back unowned leaf to creator", ownershipHooks{trieFallbackUnowned: true}},
-	}
-
-	for _, v := range variants {
+	for _, v := range ownBrokenVariants {
 		t.Run(v.name, func(t *testing.T) {
 			mismatches := 0
 			for i, tc := range cases {
@@ -2028,6 +2378,96 @@ func TestOwnershipDRTCatchesBrokenImplementations(t *testing.T) {
 			}
 			t.Logf("%d of %d cases differ", mismatches, len(cases))
 		})
+	}
+}
+
+func TestOwnershipApplyExactGeneratorCoverageAndHooks(t *testing.T) {
+	cases := generateOwnershipCases(1, 1000)
+	seen := map[string]int{}
+	baseRes := make([]ownershipResult, len(cases))
+	for i, tc := range cases {
+		res, err := runOwnershipCase(tc, ownershipHooks{})
+		if err != nil {
+			t.Fatalf("id=%d (%s): unexpected error: %v", tc.ID, tc.Op, err)
+		}
+		baseRes[i] = res
+		seen[ownershipBucketOf(tc, res)]++
+		if res.OK && tc.Op == "planApply" && !res.Blocked {
+			for _, d := range res.Diags {
+				if d.Code == "K603" {
+					seen["planApply/notice-K603"]++
+				}
+				if d.Code == "K604" {
+					seen["planApply/notice-K604"]++
+				}
+			}
+		}
+		if res.OK && tc.Op == "planApplyExact" && !res.Blocked {
+			for _, d := range res.Diags {
+				if d.Code == "K603" {
+					seen["planApplyExact/notice-K603"]++
+				}
+				if d.Code == "K604" {
+					t.Fatalf("id=%d (planApplyExact) emitted K604: %+v", tc.ID, res.Diags)
+				}
+			}
+		}
+		if res.OK && (tc.Op == "adopt" || tc.Op == "release") {
+			for _, d := range res.Diags {
+				if d.Code == "K602" {
+					seen[tc.Op+"/notice-K602"]++
+				}
+			}
+		}
+		if res.OK && tc.Op == "trie" {
+			if len(res.Actors) == 1 {
+				seen["trie/single-actor"]++
+			} else {
+				seen["trie/multi-actor"]++
+			}
+		}
+	}
+	expected := append(slices.Clone(ownRequiredBuckets),
+		"planApply/notice-K603",
+		"planApply/notice-K604",
+		"planApplyExact/notice-K603",
+		"adopt/notice-K602",
+		"release/notice-K602",
+		"trie/single-actor",
+		"trie/multi-actor",
+	)
+	for _, b := range expected {
+		if seen[b] == 0 {
+			t.Errorf("seed=1 count=1000 missed bucket %q", b)
+		}
+	}
+	for _, b := range ownRequiredBuckets {
+		hit := false
+		for i := range 100 {
+			if ownershipBucketOf(cases[i], baseRes[i]) == b {
+				hit = true
+				break
+			}
+		}
+		if !hit {
+			t.Errorf("seed=1 count=100 missed required bucket %q", b)
+		}
+	}
+
+	for _, v := range ownBrokenVariants {
+		diffs := 0
+		for i := range 700 {
+			mut, err := runOwnershipCase(cases[i], v.hooks)
+			if err != nil {
+				t.Fatalf("%s id=%d error: %v", v.name, cases[i].ID, err)
+			}
+			if compareOwnershipResult(baseRes[i], mut) != "" {
+				diffs++
+			}
+		}
+		if diffs == 0 {
+			t.Errorf("hook %q produced 0 mismatches in first 700 cases", v.name)
+		}
 	}
 }
 

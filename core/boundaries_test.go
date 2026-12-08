@@ -1522,3 +1522,664 @@ func TestControllerPureCoreBoundaryClassifiesSnippets(t *testing.T) {
 		}
 	})
 }
+
+const (
+	resourcePackage                 = "github.com/Kaikei-e/Nayutar/core/resource"
+	unsafeWithoutSpecValidatorIdent = "UnsafeWithoutSpecValidatorForTest"
+	unsafeWithoutSpecValidatorFile  = "core/resource/schema.go"
+)
+
+type objectsConstructionSite struct {
+	rel  string
+	fn   string
+	kind string
+}
+
+func (s objectsConstructionSite) String() string {
+	return s.rel + " (" + s.fn + ", " + s.kind + ")"
+}
+
+var allowedObjectsConstructions = map[objectsConstructionSite]string{
+	{"core/resource/objects.go", "NewObjects", "Objects{}"}:                       "canonical resource.Objects constructor",
+	{"core/wire/handler.go", "openWriteObjects", "NewObjects"}:                    "HTTP/2 wire write entrance passes Handler.schemas",
+	{"core/sim/clustersim/ctrl_harness.go", "NewControllerHarness", "NewObjects"}: "controller simulation harness passes work.Schemas()",
+	{"core/sim/clustersim/sim.go", "New", "NewObjects"}:                           "cluster simulation harness passes compileClusterSchemas()",
+}
+
+func unwrapParens(e ast.Expr) ast.Expr {
+	for {
+		p, ok := e.(*ast.ParenExpr)
+		if !ok {
+			return e
+		}
+		e = p.X
+	}
+}
+
+func enclosingFuncName(stack []ast.Node) string {
+	for i := len(stack) - 1; i >= 0; i-- {
+		if fd, ok := stack[i].(*ast.FuncDecl); ok {
+			return fd.Name.Name
+		}
+	}
+	return "<top>"
+}
+
+func isCallFun(stack []ast.Node, target ast.Expr) bool {
+	for i := len(stack) - 2; i >= 0; i-- {
+		switch p := stack[i].(type) {
+		case *ast.ParenExpr:
+			continue
+		case *ast.CallExpr:
+			return unwrapParens(p.Fun) == target
+		default:
+			return false
+		}
+	}
+	return false
+}
+
+func isKindSchemaPointerRecv(fd *ast.FuncDecl) bool {
+	if fd.Recv == nil || len(fd.Recv.List) != 1 {
+		return false
+	}
+	star, ok := fd.Recv.List[0].Type.(*ast.StarExpr)
+	if !ok {
+		return false
+	}
+	id, ok := star.X.(*ast.Ident)
+	return ok && id.Name == "KindSchema"
+}
+
+func unsafeSpecValidatorBypassViolations(rel string, fset *token.FileSet, file *ast.File) ([]effectFinding, bool) {
+	var out []effectFinding
+	sawDecl := false
+	var stack []ast.Node
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		var parent ast.Node
+		if len(stack) > 0 {
+			parent = stack[len(stack)-1]
+		}
+		stack = append(stack, n)
+		id, ok := n.(*ast.Ident)
+		if !ok || id.Name != unsafeWithoutSpecValidatorIdent {
+			return true
+		}
+		if fd, ok := parent.(*ast.FuncDecl); ok && fd.Name == id && rel == unsafeWithoutSpecValidatorFile && isKindSchemaPointerRecv(fd) {
+			sawDecl = true
+			return true
+		}
+		out = append(out, effectFinding{
+			line: fset.Position(id.Pos()).Line,
+			key:  "unsafe-bypass:" + unsafeWithoutSpecValidatorIdent,
+			msg:  "references test-only " + unsafeWithoutSpecValidatorIdent + " outside *_test.go",
+		})
+		return true
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].line < out[j].line })
+	return out, sawDecl
+}
+
+func isEmptySchemasExpr(e ast.Expr, isResourceMember func(ast.Expr, string) bool) bool {
+	e = unwrapParens(e)
+	if isNilIdent(e) {
+		return true
+	}
+	switch x := e.(type) {
+	case *ast.CompositeLit:
+		return len(x.Elts) == 0
+	case *ast.CallExpr:
+		fun := unwrapParens(x.Fun)
+		if id, ok := fun.(*ast.Ident); ok && id.Name == "make" && id.Obj == nil && len(x.Args) >= 1 {
+			return true
+		}
+		if len(x.Args) == 1 {
+			_, isMap := fun.(*ast.MapType)
+			if isResourceMember(fun, "Schemas") || isMap {
+				return isEmptySchemasExpr(x.Args[0], isResourceMember)
+			}
+		}
+	}
+	return false
+}
+
+func hasLiveSchemasField(lit *ast.CompositeLit, isResourceMember func(ast.Expr, string) bool) bool {
+	for _, e := range lit.Elts {
+		kv, ok := e.(*ast.KeyValueExpr)
+		if !ok {
+			continue
+		}
+		id, ok := kv.Key.(*ast.Ident)
+		if !ok || id.Name != "Schemas" {
+			continue
+		}
+		return !isEmptySchemasExpr(kv.Value, isResourceMember)
+	}
+	return false
+}
+
+func containsObjectsByValue(e ast.Expr, isResourceMember func(ast.Expr, string) bool) bool {
+	for {
+		e = unwrapParens(e)
+		if isResourceMember(e, "Objects") {
+			return true
+		}
+		at, ok := e.(*ast.ArrayType)
+		if !ok || at.Len == nil {
+			return false
+		}
+		e = at.Elt
+	}
+}
+
+func allocatesObjectsByValue(e ast.Expr, isResourceMember func(ast.Expr, string) bool) bool {
+	switch x := unwrapParens(e).(type) {
+	case *ast.ArrayType:
+		return x.Len == nil && containsObjectsByValue(x.Elt, isResourceMember)
+	case *ast.MapType:
+		return containsObjectsByValue(x.Value, isResourceMember)
+	case *ast.ChanType:
+		return containsObjectsByValue(x.Value, isResourceMember)
+	default:
+		return false
+	}
+}
+
+func hasElidedObjectsElement(typ ast.Expr, lit *ast.CompositeLit, isResourceMember func(ast.Expr, string) bool) bool {
+	switch t := unwrapParens(typ).(type) {
+	case *ast.ArrayType:
+		for _, elt := range lit.Elts {
+			if kv, ok := elt.(*ast.KeyValueExpr); ok {
+				elt = kv.Value
+			}
+			if elidedObjectsLit(t.Elt, elt, isResourceMember) {
+				return true
+			}
+		}
+	case *ast.MapType:
+		for _, elt := range lit.Elts {
+			kv, ok := elt.(*ast.KeyValueExpr)
+			if !ok {
+				continue
+			}
+			if elidedObjectsLit(t.Key, kv.Key, isResourceMember) || elidedObjectsLit(t.Value, kv.Value, isResourceMember) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func elidedObjectsLit(typ, expr ast.Expr, isResourceMember func(ast.Expr, string) bool) bool {
+	cl, ok := unwrapParens(expr).(*ast.CompositeLit)
+	if !ok || cl.Type != nil {
+		return false
+	}
+	typ = unwrapParens(typ)
+	if star, ok := typ.(*ast.StarExpr); ok {
+		typ = unwrapParens(star.X)
+	}
+	if containsObjectsByValue(typ, isResourceMember) {
+		return true
+	}
+	return hasElidedObjectsElement(typ, cl, isResourceMember)
+}
+
+func referencesResourceTypeDirectly(e ast.Expr, isResourceMember func(ast.Expr, string) bool) (string, bool) {
+	for {
+		e = unwrapParens(e)
+		if isResourceMember(e, "Objects") {
+			return "Objects", true
+		}
+		if isResourceMember(e, "Config") {
+			return "Config", true
+		}
+		switch x := e.(type) {
+		case *ast.StarExpr:
+			e = x.X
+		case *ast.ArrayType:
+			e = x.Elt
+		case *ast.ChanType:
+			e = x.Value
+		case *ast.MapType:
+			if name, ok := referencesResourceTypeDirectly(x.Key, isResourceMember); ok {
+				return name, true
+			}
+			e = x.Value
+		case *ast.IndexExpr:
+			if name, ok := referencesResourceTypeDirectly(x.Index, isResourceMember); ok {
+				return name, true
+			}
+			e = x.X
+		case *ast.IndexListExpr:
+			for _, idx := range x.Indices {
+				if name, ok := referencesResourceTypeDirectly(idx, isResourceMember); ok {
+					return name, true
+				}
+			}
+			e = x.X
+		default:
+			return "", false
+		}
+	}
+}
+
+func objectsConstructionViolations(rel string, fset *token.FileSet, file *ast.File) ([]objectsConstructionSite, []effectFinding) {
+	var sites []objectsConstructionSite
+	var out []effectFinding
+	inResourcePkg := gopath.Dir(rel) == "core/resource" && file.Name.Name == "resource"
+	aliases := importAliases(file)
+	for _, imp := range file.Imports {
+		impPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		if impPath == resourcePackage && imp.Name != nil && imp.Name.Name == "." {
+			out = append(out, effectFinding{
+				line: fset.Position(imp.Pos()).Line,
+				key:  "dotimport:core/resource",
+				msg:  "dot-imports " + strconv.Quote(resourcePackage),
+			})
+		}
+	}
+	isResourceMember := func(e ast.Expr, member string) bool {
+		e = unwrapParens(e)
+		if path, name, ok := packageSelector(aliases, e); ok {
+			return path == resourcePackage && name == member
+		}
+		if inResourcePkg {
+			id, ok := e.(*ast.Ident)
+			return ok && id.Name == member && (id.Obj == nil || id.Obj.Kind == ast.Typ || id.Obj.Kind == ast.Fun)
+		}
+		return false
+	}
+
+	var stack []ast.Node
+	ast.Inspect(file, func(n ast.Node) bool {
+		if n == nil {
+			stack = stack[:len(stack)-1]
+			return true
+		}
+		var parent ast.Node
+		if len(stack) > 0 {
+			parent = stack[len(stack)-1]
+		}
+		stack = append(stack, n)
+		switch x := n.(type) {
+		case *ast.CallExpr:
+			line := fset.Position(x.Pos()).Line
+			if isResourceMember(x.Fun, "NewObjects") {
+				site := objectsConstructionSite{rel: rel, fn: enclosingFuncName(stack), kind: "NewObjects"}
+				sites = append(sites, site)
+				if _, ok := allowedObjectsConstructions[site]; !ok {
+					out = append(out, effectFinding{
+						line: line,
+						key:  "unallowlisted:NewObjects",
+						msg:  "unallowlisted resource.NewObjects call in " + site.fn,
+					})
+				}
+				if len(x.Args) != 2 {
+					out = append(out, effectFinding{
+						line: line,
+						key:  "missing-schemas",
+						msg:  "resource.NewObjects call must pass a Config literal with Schemas",
+					})
+				} else if lit, ok := unwrapParens(x.Args[1]).(*ast.CompositeLit); ok && isResourceMember(lit.Type, "Config") {
+					if !hasLiveSchemasField(lit, isResourceMember) {
+						out = append(out, effectFinding{
+							line: line,
+							key:  "missing-schemas",
+							msg:  "resource.NewObjects Config literal omits or zeroes Schemas",
+						})
+					}
+				} else {
+					out = append(out, effectFinding{
+						line: line,
+						key:  "non-literal-config",
+						msg:  "resource.NewObjects must pass an inline Config literal setting Schemas",
+					})
+				}
+			} else if id, ok := unwrapParens(x.Fun).(*ast.Ident); ok && id.Name == "new" && id.Obj == nil && len(x.Args) == 1 && containsObjectsByValue(x.Args[0], isResourceMember) {
+				out = append(out, effectFinding{
+					line: line,
+					key:  "unallowlisted:Objects{}",
+					msg:  "unallowlisted new(resource.Objects) in " + enclosingFuncName(stack),
+				})
+			} else if id, ok := unwrapParens(x.Fun).(*ast.Ident); ok && id.Name == "make" && id.Obj == nil && len(x.Args) >= 1 && allocatesObjectsByValue(x.Args[0], isResourceMember) {
+				out = append(out, effectFinding{
+					line: line,
+					key:  "unallowlisted:Objects{}",
+					msg:  "unallowlisted make allocating resource.Objects by value in " + enclosingFuncName(stack),
+				})
+			}
+		case *ast.CompositeLit:
+			if x.Type == nil {
+				return true
+			}
+			if isResourceMember(x.Type, "Objects") {
+				site := objectsConstructionSite{rel: rel, fn: enclosingFuncName(stack), kind: "Objects{}"}
+				sites = append(sites, site)
+				if _, ok := allowedObjectsConstructions[site]; !ok {
+					out = append(out, effectFinding{
+						line: fset.Position(x.Pos()).Line,
+						key:  "unallowlisted:Objects{}",
+						msg:  "unallowlisted resource.Objects literal in " + site.fn,
+					})
+				}
+			} else if containsObjectsByValue(x.Type, isResourceMember) {
+				out = append(out, effectFinding{
+					line: fset.Position(x.Pos()).Line,
+					key:  "unallowlisted:Objects{}",
+					msg:  "unallowlisted resource.Objects value-array literal in " + enclosingFuncName(stack),
+				})
+			} else if hasElidedObjectsElement(x.Type, x, isResourceMember) {
+				out = append(out, effectFinding{
+					line: fset.Position(x.Pos()).Line,
+					key:  "unallowlisted:Objects{}",
+					msg:  "unallowlisted elided resource.Objects literal in " + enclosingFuncName(stack),
+				})
+			}
+		case *ast.TypeSpec:
+			if name, ok := referencesResourceTypeDirectly(x.Type, isResourceMember); ok {
+				out = append(out, effectFinding{
+					line: fset.Position(x.Pos()).Line,
+					key:  "type-alias:" + name,
+					msg:  "type declaration aliases or wraps resource." + name,
+				})
+			}
+		case *ast.IndexExpr:
+			if name, ok := referencesResourceTypeDirectly(x.Index, isResourceMember); ok {
+				out = append(out, effectFinding{
+					line: fset.Position(x.Pos()).Line,
+					key:  "generic-type-arg:" + name,
+					msg:  "generic type argument references resource." + name,
+				})
+			}
+		case *ast.IndexListExpr:
+			for _, idx := range x.Indices {
+				if name, ok := referencesResourceTypeDirectly(idx, isResourceMember); ok {
+					out = append(out, effectFinding{
+						line: fset.Position(x.Pos()).Line,
+						key:  "generic-type-arg:" + name,
+						msg:  "generic type argument references resource." + name,
+					})
+				}
+			}
+		case *ast.ValueSpec:
+			if x.Type != nil && containsObjectsByValue(x.Type, isResourceMember) {
+				out = append(out, effectFinding{
+					line: fset.Position(x.Pos()).Line,
+					key:  "unallowlisted:Objects{}",
+					msg:  "zero-value resource.Objects bypasses NewObjects",
+				})
+			}
+		case *ast.Field:
+			if containsObjectsByValue(x.Type, isResourceMember) {
+				out = append(out, effectFinding{
+					line: fset.Position(x.Pos()).Line,
+					key:  "unallowlisted:Objects{}",
+					msg:  "resource.Objects held by value bypasses NewObjects",
+				})
+			}
+		case *ast.SelectorExpr:
+			if path, name, ok := packageSelector(aliases, x); ok && path == resourcePackage && name == "NewObjects" && !isCallFun(stack, x) {
+				out = append(out, effectFinding{
+					line: fset.Position(x.Pos()).Line,
+					key:  "newobjects-value",
+					msg:  "references resource.NewObjects outside a direct call",
+				})
+			}
+		case *ast.Ident:
+			if !inResourcePkg || x.Name != "NewObjects" || (x.Obj != nil && x.Obj.Kind != ast.Fun) {
+				return true
+			}
+			if fd, ok := parent.(*ast.FuncDecl); ok && fd.Name == x {
+				return true
+			}
+			if sel, ok := parent.(*ast.SelectorExpr); ok && sel.Sel == x {
+				return true
+			}
+			if !isCallFun(stack, x) {
+				out = append(out, effectFinding{
+					line: fset.Position(x.Pos()).Line,
+					key:  "newobjects-value",
+					msg:  "references NewObjects outside a direct call",
+				})
+			}
+		}
+		return true
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].line < out[j].line })
+	return sites, out
+}
+
+func TestNonTestCodeForbidsUnsafeSpecValidatorBypass(t *testing.T) {
+	root := repoRoot(t)
+	fset := token.NewFileSet()
+	checked := 0
+	sawDecl := false
+	walkGoFiles(t, root, func(gf goFile) {
+		if strings.HasSuffix(gf.rel, "_test.go") || !strings.HasSuffix(gf.rel, ".go") {
+			return
+		}
+		checked++
+		file, err := parser.ParseFile(fset, gf.path, nil, parser.ParseComments)
+		if err != nil {
+			t.Errorf("parse %s: %v", gf.rel, err)
+			return
+		}
+		findings, decl := unsafeSpecValidatorBypassViolations(gf.rel, fset, file)
+		if decl {
+			sawDecl = true
+		}
+		for _, f := range findings {
+			t.Errorf("%s:%d %s", gf.rel, f.line, f.msg)
+		}
+	})
+	if checked == 0 {
+		t.Fatal("checked zero Go files")
+	}
+	if !sawDecl {
+		t.Fatalf("did not find %s declaration in %s", unsafeWithoutSpecValidatorIdent, unsafeWithoutSpecValidatorFile)
+	}
+}
+
+func TestNonTestObjectsConstructionsAllowlisted(t *testing.T) {
+	root := repoRoot(t)
+	fset := token.NewFileSet()
+	checked := 0
+	counts := make(map[objectsConstructionSite]int, len(allowedObjectsConstructions))
+	walkGoFiles(t, root, func(gf goFile) {
+		if strings.HasSuffix(gf.rel, "_test.go") || !strings.HasSuffix(gf.rel, ".go") {
+			return
+		}
+		checked++
+		file, err := parser.ParseFile(fset, gf.path, nil, parser.ParseComments)
+		if err != nil {
+			t.Errorf("parse %s: %v", gf.rel, err)
+			return
+		}
+		sites, findings := objectsConstructionViolations(gf.rel, fset, file)
+		for _, s := range sites {
+			counts[s]++
+		}
+		for _, f := range findings {
+			t.Errorf("%s:%d %s", gf.rel, f.line, f.msg)
+		}
+	})
+	if checked == 0 {
+		t.Fatal("checked zero Go files")
+	}
+	allowed := make([]objectsConstructionSite, 0, len(allowedObjectsConstructions))
+	for s := range allowedObjectsConstructions {
+		allowed = append(allowed, s)
+	}
+	sort.Slice(allowed, func(i, j int) bool { return allowed[i].String() < allowed[j].String() })
+	for _, s := range allowed {
+		if allowedObjectsConstructions[s] == "" {
+			t.Errorf("objects construction allowlist entry %s needs a reason", s)
+		}
+		switch c := counts[s]; c {
+		case 0:
+			t.Errorf("objects construction allowlist entry %s matched nothing; remove it", s)
+		case 1:
+		default:
+			t.Errorf("objects construction allowlist entry %s matched %d times, want 1", s, c)
+		}
+	}
+}
+
+func TestSpecValidatorAndObjectsBoundaryClassifiesSnippets(t *testing.T) {
+	const resImp = "import \"github.com/Kaikei-e/Nayutar/core/resource\"\n"
+
+	bypassBad := []struct {
+		name string
+		rel  string
+		src  string
+	}{
+		{"method call outside resource", "core/wire/handler.go", "package wire\n" + resImp + "func f(k *resource.KindSchema) { _ = k.UnsafeWithoutSpecValidatorForTest() }"},
+		{"method call inside schema.go", "core/resource/schema.go", "package resource\nfunc f(k *KindSchema) { _ = k.UnsafeWithoutSpecValidatorForTest() }"},
+		{"method expression", "core/work/schemas.go", "package work\n" + resImp + "var _ = (*resource.KindSchema).UnsafeWithoutSpecValidatorForTest"},
+		{"method value", "core/work/schemas.go", "package work\n" + resImp + "func f(k *resource.KindSchema) any { return k.UnsafeWithoutSpecValidatorForTest }"},
+		{"interface method declaration", "core/foo/foo.go", "package foo\ntype x interface { UnsafeWithoutSpecValidatorForTest() any }"},
+		{"redeclaration in other file", "core/foo/foo.go", "package foo\ntype KindSchema struct{}\nfunc (k *KindSchema) UnsafeWithoutSpecValidatorForTest() *KindSchema { return k }"},
+	}
+	for _, tc := range bypassBad {
+		t.Run("bypass/"+tc.name, func(t *testing.T) {
+			fset, file := parseSnippet(t, tc.src)
+			got, _ := unsafeSpecValidatorBypassViolations(tc.rel, fset, file)
+			if len(got) == 0 {
+				t.Fatalf("expected violation for %s, got none", tc.name)
+			}
+		})
+	}
+	t.Run("bypass/clean declaration in schema.go", func(t *testing.T) {
+		fset, file := parseSnippet(t, "package resource\n// UnsafeWithoutSpecValidatorForTest clears validator.\nfunc (k *KindSchema) UnsafeWithoutSpecValidatorForTest() *KindSchema { return k }")
+		got, sawDecl := unsafeSpecValidatorBypassViolations("core/resource/schema.go", fset, file)
+		if len(got) != 0 || !sawDecl {
+			t.Fatalf("got findings=%v sawDecl=%v, want empty and true", got, sawDecl)
+		}
+	})
+	t.Run("bypass/clean comment mention", func(t *testing.T) {
+		fset, file := parseSnippet(t, "package foo\n// UnsafeWithoutSpecValidatorForTest is test-only.\nvar _ = 1")
+		got, _ := unsafeSpecValidatorBypassViolations("core/foo/foo.go", fset, file)
+		if len(got) != 0 {
+			t.Fatalf("unexpected findings for comment: %v", got)
+		}
+	})
+
+	objBad := []struct {
+		name string
+		rel  string
+		src  string
+		want string
+	}{
+		{"unallowlisted NewObjects call", "core/foo/foo.go", "package foo\n" + resImp + "func f(st any, s resource.Schemas) { _ = resource.NewObjects(st, resource.Config{Schemas: s}) }", "unallowlisted:NewObjects"},
+		{"aliased unallowlisted NewObjects call", "core/foo/foo.go", "package foo\nimport r \"github.com/Kaikei-e/Nayutar/core/resource\"\nfunc f(st any, s r.Schemas) { _ = r.NewObjects(st, r.Config{Schemas: s}) }", "unallowlisted:NewObjects"},
+		{"same-package NewObjects call", "core/resource/other.go", "package resource\nfunc f(st any, s Schemas) { _ = NewObjects(st, Config{Schemas: s}) }", "unallowlisted:NewObjects"},
+		{"dot import core/resource", "core/foo/foo.go", "package foo\nimport . \"github.com/Kaikei-e/Nayutar/core/resource\"\nvar _ = 1", "dotimport:core/resource"},
+		{"NewObjects function value", "core/foo/foo.go", "package foo\n" + resImp + "var fn = resource.NewObjects", "newobjects-value"},
+		{"same-package NewObjects value", "core/resource/other.go", "package resource\nvar fn = NewObjects", "newobjects-value"},
+		{"allowlisted NewObjects omitting Schemas", "core/wire/handler.go", "package wire\n" + resImp + "func (h *Handler) openWriteObjects(st any) { _ = resource.NewObjects(st, resource.Config{Tenant: \"a\"}) }", "missing-schemas"},
+		{"allowlisted NewObjects nil Schemas", "core/wire/handler.go", "package wire\n" + resImp + "func (h *Handler) openWriteObjects(st any) { _ = resource.NewObjects(st, resource.Config{Schemas: nil}) }", "missing-schemas"},
+		{"allowlisted NewObjects empty Schemas literal", "core/wire/handler.go", "package wire\n" + resImp + "func (h *Handler) openWriteObjects(st any) { _ = resource.NewObjects(st, resource.Config{Schemas: resource.Schemas{}}) }", "missing-schemas"},
+		{"allowlisted NewObjects empty make(resource.Schemas)", "core/wire/handler.go", "package wire\n" + resImp + "func (h *Handler) openWriteObjects(st any) { _ = resource.NewObjects(st, resource.Config{Schemas: make(resource.Schemas)}) }", "missing-schemas"},
+		{"allowlisted NewObjects empty make(resource.Schemas, 4)", "core/wire/handler.go", "package wire\n" + resImp + "func (h *Handler) openWriteObjects(st any) { _ = resource.NewObjects(st, resource.Config{Schemas: make(resource.Schemas, 4)}) }", "missing-schemas"},
+		{"allowlisted NewObjects empty make(map)", "core/wire/handler.go", "package wire\n" + resImp + "func (h *Handler) openWriteObjects(st any) { _ = resource.NewObjects(st, resource.Config{Schemas: make(map[string]*resource.KindSchema)}) }", "missing-schemas"},
+		{"allowlisted NewObjects converted make(map)", "core/wire/handler.go", "package wire\n" + resImp + "func (h *Handler) openWriteObjects(st any) { _ = resource.NewObjects(st, resource.Config{Schemas: resource.Schemas(make(map[string]*resource.KindSchema, 4))}) }", "missing-schemas"},
+		{"allowlisted NewObjects non-literal Config", "core/wire/handler.go", "package wire\n" + resImp + "func (h *Handler) openWriteObjects(st any, cfg resource.Config) { _ = resource.NewObjects(st, cfg) }", "non-literal-config"},
+		{"external resource.Objects literal", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = &resource.Objects{} }", "unallowlisted:Objects{}"},
+		{"same-package Objects literal outside NewObjects", "core/resource/objects.go", "package resource\nfunc other() *Objects { return &Objects{} }", "unallowlisted:Objects{}"},
+		{"elided slice of *resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = []*resource.Objects{{}}[0] }", "unallowlisted:Objects{}"},
+		{"elided slice of resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = []resource.Objects{{}} }", "unallowlisted:Objects{}"},
+		{"elided array of resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = [1]resource.Objects{{}} }", "unallowlisted:Objects{}"},
+		{"elided array of *resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = [1]*resource.Objects{{}} }", "unallowlisted:Objects{}"},
+		{"elided map value *resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = map[int]*resource.Objects{0: {}} }", "unallowlisted:Objects{}"},
+		{"elided map key *resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = map[*resource.Objects]int{{}: 1} }", "unallowlisted:Objects{}"},
+		{"nested elided slice of *resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = [][]*resource.Objects{{{}}} }", "unallowlisted:Objects{}"},
+		{"nested elided array-by-value element", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = [][1]resource.Objects{{}} }", "unallowlisted:Objects{}"},
+		{"keyed elided slice element", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = []*resource.Objects{0: {}} }", "unallowlisted:Objects{}"},
+		{"empty array-by-value composite literal", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = [1]resource.Objects{} }", "unallowlisted:Objects{}"},
+		{"type alias resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "type objAlias = resource.Objects", "type-alias:Objects"},
+		{"defined type resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "type myObj resource.Objects", "type-alias:Objects"},
+		{"pointer alias *resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "type objPtr = *resource.Objects", "type-alias:Objects"},
+		{"slice alias []*resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "type objSlice = []*resource.Objects", "type-alias:Objects"},
+		{"type alias resource.Config", "core/foo/foo.go", "package foo\n" + resImp + "type cfgAlias = resource.Config", "type-alias:Config"},
+		{"defined type resource.Config", "core/foo/foo.go", "package foo\n" + resImp + "type myCfg resource.Config", "type-alias:Config"},
+		{"same-package type alias Objects", "core/resource/other.go", "package resource\ntype objAlias = Objects", "type-alias:Objects"},
+		{"new(resource.Objects)", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = new(resource.Objects) }", "unallowlisted:Objects{}"},
+		{"new([1]resource.Objects)", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = new([1]resource.Objects) }", "unallowlisted:Objects{}"},
+		{"new(([2][1](resource.Objects)))", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = new(([2][1](resource.Objects))) }", "unallowlisted:Objects{}"},
+		{"make([]resource.Objects, 1)", "core/foo/foo.go", "package foo\n" + resImp + "func f() { _ = make([]resource.Objects, 1) }", "unallowlisted:Objects{}"},
+		{"zero-value resource.Objects var", "core/foo/foo.go", "package foo\n" + resImp + "func f() { var o resource.Objects; _ = o }", "unallowlisted:Objects{}"},
+		{"zero-value [1]resource.Objects var", "core/foo/foo.go", "package foo\n" + resImp + "func f() { var a [1]resource.Objects; _ = a }", "unallowlisted:Objects{}"},
+		{"zero-value parenthesized [1]resource.Objects var", "core/foo/foo.go", "package foo\n" + resImp + "func f() { var a ([1](resource.Objects)); _ = a }", "unallowlisted:Objects{}"},
+		{"value field resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "type wrap struct { o resource.Objects }", "unallowlisted:Objects{}"},
+		{"array value field [1]resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "type wrap struct { a [1]resource.Objects }", "unallowlisted:Objects{}"},
+		{"generic func type arg resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "func alloc[T any]() *T { return new(T) }\nfunc f() { _ = alloc[resource.Objects]() }", "generic-type-arg:Objects"},
+		{"generic pointer type arg *resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "func derefNew[P ~*E, E any]() P { var e E; return &e }\nfunc f() { _ = derefNew[*resource.Objects]() }", "generic-type-arg:Objects"},
+		{"multi-param generic type arg resource.Objects", "core/foo/foo.go", "package foo\n" + resImp + "func alloc2[A, B any]() *B { return new(B) }\nfunc f() { _ = alloc2[int, resource.Objects]() }", "generic-type-arg:Objects"},
+		{"generic struct composite literal box[resource.Objects]", "core/foo/foo.go", "package foo\n" + resImp + "type box[T any] struct { v T }\nfunc f() { _ = box[resource.Objects]{} }", "generic-type-arg:Objects"},
+		{"generic type alias box[resource.Objects]", "core/foo/foo.go", "package foo\n" + resImp + "type box[T any] struct { v T }\ntype objBox = box[resource.Objects]", "type-alias:Objects"},
+		{"multi-param generic type alias box2[int, resource.Objects]", "core/foo/foo.go", "package foo\n" + resImp + "type box2[A, B any] struct { b B }\ntype objBox2 = box2[int, resource.Objects]", "type-alias:Objects"},
+		{"generic reflect.TypeFor[resource.Objects]", "core/foo/foo.go", "package foo\nimport \"reflect\"\n" + resImp + "func f() { _ = reflect.TypeFor[resource.Objects]() }", "generic-type-arg:Objects"},
+		{"generic func type arg resource.Config", "core/foo/foo.go", "package foo\n" + resImp + "func alloc[T any]() *T { return new(T) }\nfunc f() { _ = alloc[resource.Config]() }", "generic-type-arg:Config"},
+	}
+	for _, tc := range objBad {
+		t.Run("objects/"+tc.name, func(t *testing.T) {
+			fset, file := parseSnippet(t, tc.src)
+			_, got := objectsConstructionViolations(tc.rel, fset, file)
+			for _, f := range got {
+				if f.key == tc.want {
+					return
+				}
+			}
+			t.Fatalf("no finding with key %q in %v", tc.want, got)
+		})
+	}
+	t.Run("objects/clean allowlisted NewObjects with Schemas", func(t *testing.T) {
+		fset, file := parseSnippet(t, "package wire\n"+resImp+"func (h *Handler) openWriteObjects(st any, s resource.Schemas) { _ = resource.NewObjects(st, resource.Config{Schemas: s}) }")
+		sites, got := objectsConstructionViolations("core/wire/handler.go", fset, file)
+		if len(got) != 0 || len(sites) != 1 {
+			t.Fatalf("got sites=%v findings=%v, want 1 site and no findings", sites, got)
+		}
+	})
+	t.Run("objects/clean allowlisted Objects literal in NewObjects", func(t *testing.T) {
+		fset, file := parseSnippet(t, "package resource\nfunc NewObjects() *Objects { return &Objects{} }")
+		sites, got := objectsConstructionViolations("core/resource/objects.go", fset, file)
+		if len(got) != 0 || len(sites) != 1 {
+			t.Fatalf("got sites=%v findings=%v, want 1 site and no findings", sites, got)
+		}
+	})
+	t.Run("objects/clean unrelated Objects type", func(t *testing.T) {
+		fset, file := parseSnippet(t, "package foo\ntype Objects struct{}\nfunc f() Objects { return Objects{} }")
+		sites, got := objectsConstructionViolations("core/foo/foo.go", fset, file)
+		if len(got) != 0 || len(sites) != 0 {
+			t.Fatalf("got sites=%v findings=%v, want empty", sites, got)
+		}
+	})
+	t.Run("objects/clean pointer containers and non-empty Schemas", func(t *testing.T) {
+		src := "package wire\n" + resImp + `
+type holder struct { o *resource.Objects }
+func (h *Handler) openWriteObjects(st any, ks *resource.KindSchema) *resource.Objects {
+	return resource.NewObjects(st, resource.Config{Schemas: resource.Schemas{"unit": ks}})
+}
+func f(o *resource.Objects) {
+	_ = []*resource.Objects{nil, o}
+	_ = []*resource.Objects{nil, o}[0]
+	_ = [1]*resource.Objects{}
+	_ = map[string]*resource.Objects{"a": o}
+	_ = make([]*resource.Objects, 2)
+	_ = make(map[string]*resource.Objects, 2)
+}`
+		fset, file := parseSnippet(t, src)
+		sites, got := objectsConstructionViolations("core/wire/handler.go", fset, file)
+		if len(got) != 0 || len(sites) != 1 {
+			t.Fatalf("got sites=%v findings=%v, want 1 site and no findings", sites, got)
+		}
+	})
+}

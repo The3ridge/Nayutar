@@ -82,6 +82,7 @@ func TestEtcdObjects(t *testing.T) {
 	checkObjectsCore(t, newTenantStore)
 	checkObjectsPatchAndList(t, newTenantStore)
 	checkObjectsOwnership(t, newTenantStore)
+	checkObjectsApplyExact(t, newTenantStore)
 	checkObjectsADR0052(t, newTenantStore)
 	checkObjectsRefsSuite(t, isolatedRoot)
 	checkObjectsPatchRefs(t, isolatedRoot)

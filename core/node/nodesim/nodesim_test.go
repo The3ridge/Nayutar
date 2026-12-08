@@ -255,14 +255,41 @@ func TestMultiContainerDeleteFaultInjectionByIndex(t *testing.T) {
 						t.Fatalf("NewRunner: %v", err)
 					}
 					st, runErr := r.Run(context.Background())
-					if runErr == nil || st.CleanupErrors != 1 || st.Phase != lifecycle.PhaseStopped || !st.ResourcesEmpty() {
-						t.Fatalf("expected 1 cleanup error and clean PhaseStopped, got st=%+v err=%v", st, runErr)
+					wantAttempts := lifecycle.DefaultDeleteTaskMaxRetries + 1
+					if runErr == nil || !st.Failed || st.DesiredRunning || st.CleanupErrors != wantAttempts || st.Phase != lifecycle.PhaseTeardownFailed {
+						t.Fatalf("expected %d cleanup errors and PhaseTeardownFailed, got st=%+v err=%v", wantAttempts, st, runErr)
 					}
-					if err := world.AssertClean(); err != nil {
+					if !st.Containers[failIdx].TaskCreated || st.Containers[failIdx].TaskDeleteAttempts != wantAttempts {
+						t.Fatalf("slot %d = %+v, want TaskCreated=true TaskDeleteAttempts=%d", failIdx, st.Containers[failIdx], wantAttempts)
+					}
+					if err := world.AssertNoViolations(); err != nil {
 						t.Fatal(err)
 					}
+					if cleanErr := world.AssertClean(); cleanErr == nil || !strings.Contains(cleanErr.Error(), "leaked tasks:") {
+						t.Fatalf("expected retained task in world after permanent DeleteTask failure, got %v", cleanErr)
+					}
+					var want []string
+					want = append(want, "create_netns:/sim/netns/"+unitID, "add_cni:"+unitID+":0", "add_cni:"+unitID+":1")
+					for i := range n {
+						want = append(want, fmt.Sprintf("ensure_image:oci.local/c%d:v1", i))
+					}
+					for i := range n {
+						want = append(want, "create_container:"+cids[i])
+					}
+					for i := range n {
+						want = append(want, "start_task:"+cids[i]+"#0")
+					}
+					for i := range n {
+						want = append(want, "task_exited:"+cids[i]+":0")
+					}
+					for i := n - 1; i > failIdx; i-- {
+						want = append(want, "delete_task:"+cids[i])
+					}
+					for range wantAttempts {
+						want = append(want, "delete_task:"+cids[failIdx])
+					}
 					ops := world.Ops()
-					if got, want := opSeq(ops), expectedFullOps(); !reflect.DeepEqual(got, want) {
+					if got := opSeq(ops); !reflect.DeepEqual(got, want) {
 						t.Fatalf("ops =\n%v\nwant\n%v", got, want)
 					}
 					for _, op := range ops {
@@ -973,5 +1000,267 @@ func TestBridgeProducedUnitWithCDIDevicesInWorld(t *testing.T) {
 				t.Fatalf("unstable TraceHash across identical runs: %q vs %q", hashes[0], hashes[1])
 			}
 		})
+	}
+}
+
+func TestDeleteTaskReliabilityScenarios(t *testing.T) {
+	t.Run("transient_delete_task_retry_recovers_before_delete_container_and_is_deterministic", func(t *testing.T) {
+		var hashes [2]string
+		for run := range 2 {
+			synctest.Test(t, func(t *testing.T) {
+				f := nodesim.DefaultFaults()
+				f.FailDeleteTaskIndex = 1
+				f.FailDeleteTaskTransientCount = 3
+				f.TaskBehavior = func(_ int, spec node.ContainerSpec) nodesim.TaskScript {
+					if spec.Name == "c0" {
+						return nodesim.TaskScript{RunDuration: 20 * time.Millisecond, ExitCode: 0}
+					}
+					return nodesim.TaskScript{RunDuration: 40 * time.Millisecond, ExitCode: 0}
+				}
+				world := nodesim.NewWorld(node.RealClock(), 2, f)
+				r, err := node.NewRunner(node.RunnerConfig{
+					Unit:    makeUnit("retry-ok", lifecycle.RestartNever, node.DefaultRuntimeClass, 2),
+					Runtime: world,
+					Netns:   world,
+					CNI:     world,
+				})
+				if err != nil {
+					t.Fatalf("NewRunner: %v", err)
+				}
+				st, runErr := r.Run(context.Background())
+				if runErr == nil || st.Failed || st.Phase != lifecycle.PhaseStopped || !st.ResourcesEmpty() || st.CleanupErrors != 3 {
+					t.Fatalf("unexpected state: st=%+v err=%v", st, runErr)
+				}
+				if err := world.AssertClean(); err != nil {
+					t.Fatal(err)
+				}
+				c1 := node.ContainerID("retry-ok", "c1")
+				var delC1Times []int64
+				firstDelCtrIdx, lastDelTaskIdx := -1, -1
+				for i, op := range world.Ops() {
+					if op.Op == "delete_task" {
+						lastDelTaskIdx = i
+						if op.Detail == c1 {
+							delC1Times = append(delC1Times, op.TimeMs)
+						}
+					}
+					if op.Op == "delete_container" && firstDelCtrIdx == -1 {
+						firstDelCtrIdx = i
+					}
+				}
+				if firstDelCtrIdx < 0 || lastDelTaskIdx >= firstDelCtrIdx {
+					t.Fatalf("delete_container (%d) preceded final delete_task (%d)", firstDelCtrIdx, lastDelTaskIdx)
+				}
+				wantTimes := []int64{40, 140, 340, 740}
+				if !reflect.DeepEqual(delC1Times, wantTimes) {
+					t.Fatalf("delete_task times for c1 = %v, want %v", delC1Times, wantTimes)
+				}
+				hashes[run] = world.TraceHash()
+			})
+		}
+		if hashes[0] == "" || hashes[0] != hashes[1] {
+			t.Fatalf("unstable TraceHash: %q vs %q", hashes[0], hashes[1])
+		}
+	})
+
+	t.Run("backoff_transient_delete_task_recovers_and_restarts", func(t *testing.T) {
+		var hashes [2]string
+		for run := range 2 {
+			synctest.Test(t, func(t *testing.T) {
+				f := nodesim.DefaultFaults()
+				f.FailDeleteTaskIndex = 0
+				f.FailDeleteTaskTransientCount = 2
+				f.TaskBehavior = func(attempt int, spec node.ContainerSpec) nodesim.TaskScript {
+					if attempt == 0 && spec.Name == "c1" {
+						return nodesim.TaskScript{RunDuration: 30 * time.Millisecond, ExitCode: 2}
+					}
+					if attempt == 0 {
+						return nodesim.TaskScript{RunDuration: 0}
+					}
+					if spec.Name == "c0" {
+						return nodesim.TaskScript{RunDuration: 20 * time.Millisecond, ExitCode: 0}
+					}
+					return nodesim.TaskScript{RunDuration: 40 * time.Millisecond, ExitCode: 0}
+				}
+				world := nodesim.NewWorld(node.RealClock(), 2, f)
+				r, err := node.NewRunner(node.RunnerConfig{
+					Unit:    makeUnit("bo-retry", lifecycle.RestartOnFailure, node.DefaultRuntimeClass, 2),
+					Runtime: world,
+					Netns:   world,
+					CNI:     world,
+				})
+				if err != nil {
+					t.Fatalf("NewRunner: %v", err)
+				}
+				st, runErr := r.Run(context.Background())
+				if runErr == nil || st.Failed || st.Phase != lifecycle.PhaseStopped || st.RestartCount != 1 || !st.AllCleanExited() || st.CleanupErrors != 2 {
+					t.Fatalf("unexpected state: st=%+v err=%v", st, runErr)
+				}
+				if err := world.AssertClean(); err != nil {
+					t.Fatal(err)
+				}
+				hashes[run] = world.TraceHash()
+			})
+		}
+		if hashes[0] == "" || hashes[0] != hashes[1] {
+			t.Fatalf("unstable TraceHash: %q vs %q", hashes[0], hashes[1])
+		}
+	})
+
+	t.Run("backoff_retry_exhaustion_enters_teardown_failed_without_restart_or_violations", func(t *testing.T) {
+		var hashes [2]string
+		for run := range 2 {
+			synctest.Test(t, func(t *testing.T) {
+				f := nodesim.DefaultFaults()
+				f.FailDeleteTaskIndex = 0
+				f.TaskBehavior = func(_ int, spec node.ContainerSpec) nodesim.TaskScript {
+					if spec.Name == "c1" {
+						return nodesim.TaskScript{RunDuration: 30 * time.Millisecond, ExitCode: 1}
+					}
+					return nodesim.TaskScript{RunDuration: 0}
+				}
+				world := nodesim.NewWorld(node.RealClock(), 2, f)
+				unit := makeUnit("bo-exhaust", lifecycle.RestartAlways, node.DefaultRuntimeClass, 2)
+				r, err := node.NewRunner(node.RunnerConfig{
+					Unit:    unit,
+					Runtime: world,
+					Netns:   world,
+					CNI:     world,
+				})
+				if err != nil {
+					t.Fatalf("NewRunner: %v", err)
+				}
+				st, runErr := r.Run(context.Background())
+				if runErr == nil || !st.Failed || st.DesiredRunning || st.Phase != lifecycle.PhaseTeardownFailed {
+					t.Fatalf("expected PhaseTeardownFailed, got st=%+v err=%v", st, runErr)
+				}
+				if !st.Containers[0].TaskCreated || st.Containers[0].TaskDeleteAttempts != lifecycle.DefaultDeleteTaskMaxRetries+1 {
+					t.Fatalf("unexpected slot 0: %+v", st.Containers[0])
+				}
+				if err := world.AssertNoViolations(); err != nil {
+					t.Fatal(err)
+				}
+				createCount := 0
+				for _, op := range world.Ops() {
+					switch op.Op {
+					case "delete_container", "del_cni", "remove_netns":
+						t.Fatalf("forbidden lower-layer op %+v after stuck DeleteTask", op)
+					case "create_container":
+						createCount++
+					}
+				}
+				if createCount != 2 {
+					t.Fatalf("create_container count = %d, want 2 (no restart attempted)", createCount)
+				}
+				hashes[run] = world.TraceHash()
+			})
+		}
+		if hashes[0] == "" || hashes[0] != hashes[1] {
+			t.Fatalf("unstable TraceHash: %q vs %q", hashes[0], hashes[1])
+		}
+	})
+
+	t.Run("start_task_leak_with_transient_delete_failure_recovers_in_lifo_order", func(t *testing.T) {
+		var hashes [2]string
+		for run := range 2 {
+			synctest.Test(t, func(t *testing.T) {
+				f := nodesim.DefaultFaults()
+				f.FailStartTaskIndex = 1
+				f.LeakTaskOnStartFail = true
+				f.FailDeleteTaskIndex = 1
+				f.FailDeleteTaskTransientCount = 2
+				f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+					return nodesim.TaskScript{RunDuration: 0}
+				}
+				world := nodesim.NewWorld(node.RealClock(), 2, f)
+				r, err := node.NewRunner(node.RunnerConfig{
+					Unit:    makeUnit("leak-retry", lifecycle.RestartOnFailure, node.DefaultRuntimeClass, 2),
+					Runtime: world,
+					Netns:   world,
+					CNI:     world,
+				})
+				if err != nil {
+					t.Fatalf("NewRunner: %v", err)
+				}
+				st, runErr := r.Run(context.Background())
+				if !errors.Is(runErr, node.ErrTaskNotDeleted) {
+					t.Fatalf("runErr = %v, want ErrTaskNotDeleted", runErr)
+				}
+				if !st.Failed || st.Phase != lifecycle.PhaseStopped || !st.ResourcesEmpty() || st.CleanupErrors != 2 {
+					t.Fatalf("unexpected state: %+v", st)
+				}
+				if err := world.AssertClean(); err != nil {
+					t.Fatal(err)
+				}
+				c0 := node.ContainerID("leak-retry", "c0")
+				c1 := node.ContainerID("leak-retry", "c1")
+				wantOps := []string{
+					"create_netns:/sim/netns/leak-retry",
+					"add_cni:leak-retry:0",
+					"add_cni:leak-retry:1",
+					"ensure_image:oci.local/c0:v1",
+					"ensure_image:oci.local/c1:v1",
+					"create_container:" + c0,
+					"create_container:" + c1,
+					"start_task:" + c0 + "#0",
+					"start_task:" + c1,
+					"signal_task:" + c0 + ":15",
+					"task_exited:" + c0 + ":143",
+					"delete_task:" + c1,
+					"delete_task:" + c1,
+					"delete_task:" + c1,
+					"delete_task:" + c0,
+					"delete_container:" + c1,
+					"delete_container:" + c0,
+					"del_cni:leak-retry:1",
+					"del_cni:leak-retry:0",
+					"remove_netns:leak-retry",
+				}
+				if got := opSeq(world.Ops()); !reflect.DeepEqual(got, wantOps) {
+					t.Fatalf("ops =\n%v\nwant\n%v", got, wantOps)
+				}
+				hashes[run] = world.TraceHash()
+			})
+		}
+		if hashes[0] == "" || hashes[0] != hashes[1] {
+			t.Fatalf("unstable TraceHash: %q vs %q", hashes[0], hashes[1])
+		}
+	})
+}
+
+func TestRunSeedCoversDeleteTaskFaultsDeterministically(t *testing.T) {
+	var sawTransientRecovery, sawStartLeak, sawTeardownFailed bool
+	for seed := uint64(0); seed < 120; seed++ {
+		var rep1, rep2 nodesim.SimReport
+		synctest.Test(t, func(t *testing.T) {
+			var err error
+			rep1, err = nodesim.RunSeed(seed)
+			if err != nil {
+				t.Fatalf("seed %d failed: %v", seed, err)
+			}
+		})
+		if rep1.FinalState.Phase == lifecycle.PhaseStopped && rep1.FinalState.CleanupErrors > 0 {
+			sawTransientRecovery = true
+		}
+		if errors.Is(rep1.RunErr, node.ErrTaskNotDeleted) {
+			sawStartLeak = true
+		}
+		if rep1.FinalState.Phase == lifecycle.PhaseTeardownFailed {
+			sawTeardownFailed = true
+			synctest.Test(t, func(t *testing.T) {
+				var err error
+				rep2, err = nodesim.RunSeed(seed)
+				if err != nil {
+					t.Fatalf("seed %d rerun failed: %v", seed, err)
+				}
+			})
+			if rep1.TraceHash != rep2.TraceHash {
+				t.Fatalf("seed %d non-deterministic TraceHash: %s vs %s", seed, rep1.TraceHash, rep2.TraceHash)
+			}
+		}
+	}
+	if !sawTransientRecovery || !sawStartLeak || !sawTeardownFailed {
+		t.Fatalf("missing fault coverage across 120 seeds: transientRecovery=%v startLeak=%v teardownFailed=%v",
+			sawTransientRecovery, sawStartLeak, sawTeardownFailed)
 	}
 }

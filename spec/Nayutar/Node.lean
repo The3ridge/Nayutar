@@ -16,7 +16,19 @@ def shouldRestart (policy : RestartPolicy) (exitCode : Nat) : Bool :=
   | .onFailure => exitCode != 0
   | .never => false
 
-/-- Immutable lifecycle parameters for one multi-container unit in integer milliseconds. -/
+/-- Default retry cap after an initial `deleteTask` failure (5 total attempts). -/
+def defaultDeleteTaskMaxRetries : Nat := 4
+
+/-- Default initial backoff delay in milliseconds before retrying `deleteTask`. -/
+def defaultDeleteTaskBackoffBaseMs : Nat := 100
+
+/-- Default maximum backoff delay in milliseconds between `deleteTask` retries. -/
+def defaultDeleteTaskBackoffMaxMs : Nat := 1600
+
+/-- Immutable lifecycle parameters for one multi-container unit in integer milliseconds.
+Zero values for `deleteTaskMaxRetries`, `deleteTaskBackoffBaseMs`, and `deleteTaskBackoffMaxMs`
+resolve to `defaultDeleteTaskMaxRetries`, `defaultDeleteTaskBackoffBaseMs`, and
+`defaultDeleteTaskBackoffMaxMs`. -/
 structure Spec where
   restartPolicy : RestartPolicy
   stopGraceMs : Nat
@@ -25,7 +37,25 @@ structure Spec where
   backoffResetMs : Nat
   cniCount : Nat
   containerCount : Nat
+  deleteTaskMaxRetries : Nat := 0
+  deleteTaskBackoffBaseMs : Nat := 0
+  deleteTaskBackoffMaxMs : Nat := 0
   deriving Repr, DecidableEq
+
+/-- Effective retry cap for `deleteTask`, mapping `0` to `defaultDeleteTaskMaxRetries`. -/
+def Spec.effectiveDeleteTaskMaxRetries (spec : Spec) : Nat :=
+  if spec.deleteTaskMaxRetries == 0 then defaultDeleteTaskMaxRetries
+  else spec.deleteTaskMaxRetries
+
+/-- Effective initial backoff (ms) for `deleteTask`, mapping `0` to `defaultDeleteTaskBackoffBaseMs`. -/
+def Spec.effectiveDeleteTaskBackoffBaseMs (spec : Spec) : Nat :=
+  if spec.deleteTaskBackoffBaseMs == 0 then defaultDeleteTaskBackoffBaseMs
+  else spec.deleteTaskBackoffBaseMs
+
+/-- Effective maximum backoff (ms) for `deleteTask`, mapping `0` to `defaultDeleteTaskBackoffMaxMs`. -/
+def Spec.effectiveDeleteTaskBackoffMaxMs (spec : Spec) : Nat :=
+  if spec.deleteTaskBackoffMaxMs == 0 then defaultDeleteTaskBackoffMaxMs
+  else spec.deleteTaskBackoffMaxMs
 
 /-- Minimum of two natural numbers. -/
 def natMin (a b : Nat) : Nat :=
@@ -52,7 +82,13 @@ inductive Phase where
   | rollingBack
   | stopping
   | stopped
+  | teardownFailed
   deriving Repr, DecidableEq
+
+/-- Whether `p` is a terminal absorbing phase (`stopped` or `teardownFailed`). -/
+def isTerminalPhase : Phase → Bool
+  | .stopped | .teardownFailed => true
+  | _ => false
 
 /-- Whether `p` is a teardown phase (`stopping` or `rollingBack`). -/
 def isTeardownPhase : Phase → Bool
@@ -75,6 +111,8 @@ structure ContainerSlot where
   hasExited : Bool := false
   lastExitCode : Nat := 0
   stopSentAtMs : Nat := 0
+  taskDeleteAttempts : Nat := 0
+  taskDeleteRetryAtMs : Nat := 0
   deriving Repr, DecidableEq
 
 /-- Whether zero external resources are held by one container slot. -/
@@ -179,6 +217,10 @@ def wellFormed (spec : Spec) (s : State) : Bool :=
       s.containers.all (fun c => c.imageReady)
     | .stopping | .rollingBack =>
       !s.desiredRunning && s.netnsCreated
+    | .teardownFailed =>
+      !s.desiredRunning && s.failed && s.netnsCreated &&
+      s.containers.all (fun c => !c.taskRunning) &&
+      s.containers.any (fun c => c.taskCreated)
   hier && phaseOk
 
 /-- Resource dependency hierarchy invariant for one container slot. -/
@@ -220,6 +262,10 @@ def WellFormed (spec : Spec) (s : State) : Prop :=
       (∀ c ∈ s.containers, c.imageReady = true)
   | .stopping | .rollingBack =>
       s.desiredRunning = false ∧ s.netnsCreated = true
+  | .teardownFailed =>
+      s.desiredRunning = false ∧ s.failed = true ∧ s.netnsCreated = true ∧
+      (∀ c ∈ s.containers, c.taskRunning = false) ∧
+      (∃ c ∈ s.containers, c.taskCreated = true)
 
 /-- Next external action selected by `nextStep`. -/
 inductive Action where
@@ -254,10 +300,20 @@ def stopTaskAction (spec : Spec) (c : ContainerSlot) (idx nowMs : Nat) : Action 
   else
     .wait 0
 
+/-- Delete-task retry sub-step (backoff wait or `deleteTask`) for container `idx`. -/
+def deleteTaskAction (c : ContainerSlot) (idx nowMs : Nat) : Action :=
+  if c.taskDeleteAttempts > 0 then
+    if nowMs < c.taskDeleteRetryAtMs then
+      .wait c.taskDeleteRetryAtMs
+    else
+      .deleteTask idx
+  else
+    .deleteTask idx
+
 /-- Next external action required for `s` at monotonic timestamp `nowMs`. -/
 def nextStep (spec : Spec) (s : State) (nowMs : Nat) : Action :=
   match s.phase with
-  | .init | .stopped => .none
+  | .init | .stopped | .teardownFailed => .none
   | .running => .wait 0
   | .starting =>
     if !s.netnsCreated then .createNetns
@@ -280,7 +336,10 @@ def nextStep (spec : Spec) (s : State) (nowMs : Nat) : Action :=
       | none => .none
     | none =>
       match findLastIdx s.containers (fun c => c.taskCreated) with
-      | some idx => .deleteTask idx
+      | some idx =>
+        match s.containers[idx]? with
+        | some c => deleteTaskAction c idx nowMs
+        | none => .none
       | none =>
         match findLastIdx s.containers (fun c => c.containerCreated) with
         | some idx => .deleteContainer idx
@@ -296,7 +355,10 @@ def nextStep (spec : Spec) (s : State) (nowMs : Nat) : Action :=
       | none => .none
     | none =>
       match findLastIdx s.containers (fun c => c.taskCreated) with
-      | some idx => .deleteTask idx
+      | some idx =>
+        match s.containers[idx]? with
+        | some c => deleteTaskAction c idx nowMs
+        | none => .none
       | none =>
         match findLastIdx s.containers (fun c => c.containerCreated) with
         | some idx => .deleteContainer idx
@@ -336,6 +398,7 @@ structure Event where
   containerIndex : Nat := 0
   exitCode : Nat := 0
   ok : Bool := false
+  taskCreated : Bool := false
   deriving Repr, DecidableEq
 
 /-- Guard for creating container `idx` in initial startup or after backoff expires. -/
@@ -353,7 +416,7 @@ def canCreateContainer (spec : Spec) (s : State) (idx nowMs : Nat) : Bool :=
 
 /-- Deterministic single-event transition; invalid or stale events are no-ops. -/
 def applyEvent (spec : Spec) (s : State) (ev : Event) : State :=
-  if s.phase == .stopped then
+  if isTerminalPhase s.phase then
     s
   else
     match ev.kind with
@@ -480,7 +543,16 @@ def applyEvent (spec : Spec) (s : State) (ev : Event) : State :=
         | none => s
         | some c =>
           if c.taskRunning then s
-          else { s with failed := true, desiredRunning := false, phase := .rollingBack }
+          else if ev.taskCreated then
+            { s with
+              containers := updateSlot s.containers ev.containerIndex (fun slot =>
+                { slot with taskCreated := true })
+              failed := true
+              desiredRunning := false
+              phase := .rollingBack
+            }
+          else
+            { s with failed := true, desiredRunning := false, phase := .rollingBack }
     | .termSent =>
       if !isTeardownOrBackoff s.phase then s
       else if findLastIdx s.containers (fun c => c.taskRunning) != some ev.containerIndex then s
@@ -579,17 +651,49 @@ def applyEvent (spec : Spec) (s : State) (ev : Event) : State :=
                 hasExited := true
                 lastExitCode := 0
               }
-          | .init | .stopped => s
+          | .init | .stopped | .teardownFailed => s
     | .taskDeleted =>
       if !isTeardownOrBackoff s.phase then s
       else if s.containers.any (fun c => c.taskRunning) then s
       else if findLastIdx s.containers (fun c => c.taskCreated) != some ev.containerIndex then s
-      else
+      else if ev.ok then
         { s with
           containers := updateSlot s.containers ev.containerIndex (fun slot =>
-            { slot with taskCreated := false, stopSent := false, killSent := false })
-          cleanupErrors := if ev.ok then s.cleanupErrors else s.cleanupErrors + 1
+            { slot with
+              taskCreated := false
+              stopSent := false
+              killSent := false
+              taskDeleteAttempts := 0
+              taskDeleteRetryAtMs := 0
+            })
         }
+      else
+        match s.containers[ev.containerIndex]? with
+        | none => s
+        | some c =>
+          if c.taskDeleteAttempts + 1 ≤ spec.effectiveDeleteTaskMaxRetries then
+            { s with
+              containers := updateSlot s.containers ev.containerIndex (fun slot =>
+                { slot with
+                  taskDeleteAttempts := c.taskDeleteAttempts + 1
+                  taskDeleteRetryAtMs := ev.nowMs +
+                    backoffMs spec.effectiveDeleteTaskBackoffBaseMs
+                      spec.effectiveDeleteTaskBackoffMaxMs c.taskDeleteAttempts
+                })
+              cleanupErrors := s.cleanupErrors + 1
+            }
+          else
+            { s with
+              containers := updateSlot s.containers ev.containerIndex (fun slot =>
+                { slot with
+                  taskDeleteAttempts := c.taskDeleteAttempts + 1
+                  taskDeleteRetryAtMs := 0
+                })
+              cleanupErrors := s.cleanupErrors + 1
+              failed := true
+              desiredRunning := false
+              phase := .teardownFailed
+            }
     | .containerDeleted =>
       if !isTeardownOrBackoff s.phase then s
       else if s.containers.any (fun c => c.taskRunning || c.taskCreated) then s

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"testing"
 
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
@@ -113,8 +114,12 @@ meta {
 }
 spec {
   containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  restart = .onFailure
+  stopGraceMs = 10000
   backoffBaseMs = 1000
   backoffMaxMs = 300000
+  backoffResetMs = 60000
 }
 `)
 	seedRawStoredObject(t, root, "alpha", "00000000-0000-4000-8000-000000000002", `@lkal "0.1"
@@ -127,8 +132,12 @@ spec {
   replicas = 1
   template {
     containers "app" { order = 10, image = "img:1" }
+    runtimeClass = "runc"
+    restart = .onFailure
+    stopGraceMs = 10000
     backoffBaseMs = 1000
     backoffMaxMs = 5000
+    backoffResetMs = 60000
   }
 }
 `)
@@ -139,6 +148,7 @@ meta {
   name = "np-ok"
 }
 spec {
+  intraTenant = .allow
   rules "allow-http" {
     order = 10
     direction = .ingress
@@ -156,6 +166,12 @@ meta {
 }
 spec {
   containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  restart = .onFailure
+  stopGraceMs = 10000
+  backoffBaseMs = 1000
+  backoffMaxMs = 300000
+  backoffResetMs = 60000
 }
 `)
 
@@ -253,6 +269,27 @@ spec {
 }
 `)
 
+	seedRawStoredObject(t, root, "alpha", "00000000-0000-4000-8000-000000000017", `@lkal "0.1"
+meta {
+  group = "work.nayutar"
+  kind = "unit"
+  name = "u-uncompleted-default"
+}
+spec {
+  containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  restart = .onFailure
+  stopGraceMs = 10000
+  backoffBaseMs = 1000
+  backoffMaxMs = 300000
+  backoffResetMs = 60000
+  devices "gpu" {
+    class = "gpu"
+    container = "app"
+  }
+}
+`)
+
 	want := []resource.ScanViolation{
 		{
 			Tenant: "alpha",
@@ -274,6 +311,13 @@ spec {
 			Name:   "u-bad-backoff-onesided",
 			Code:   "L504",
 			Path:   "spec/backoffMaxMs",
+		},
+		{
+			Tenant: "alpha",
+			Kind:   work.QualifiedUnit,
+			Name:   "u-uncompleted-default",
+			Code:   resource.ScanCodeUncompletedDefault,
+			Path:   "spec",
 		},
 		{
 			Tenant: "alpha",
@@ -416,4 +460,576 @@ func TestScanStoredSpecsRejectsNilStoreAndInvalidSchemas(t *testing.T) {
 	if len(got) != 0 {
 		t.Fatalf("ScanStoredSpecs(empty) = %+v, want empty", got)
 	}
+}
+
+func TestScanStoredSpecsUncompletedDefault(t *testing.T) {
+	ctx := context.Background()
+	schemas := migrationScanSchemas(t)
+
+	cases := []struct {
+		name      string
+		kind      string
+		objName   string
+		doc       string
+		wantCode  string
+		wantPath  string
+		wantClean bool
+	}{
+		{
+			name:      "unit_all_defaults_present_reordered",
+			kind:      work.QualifiedUnit,
+			objName:   "u-complete",
+			wantClean: true,
+			doc: `@lkal "0.1"
+meta {
+  group = "work.nayutar"
+  kind = "unit"
+  name = "u-complete"
+}
+spec {
+  backoffResetMs = 60000
+  restart = .onFailure
+  devices "gpu" {
+    container = "app"
+    count = 1
+    class = "gpu"
+    slice { memory = 1.0Gi, compute = 0.50 }
+  }
+  placement {
+    node = "node-1"
+    epoch = 1
+    devices "gpu" {
+      forNode = "node-1"
+      forRequest {
+        class = "gpu"
+        count = 1
+        container = "app"
+      }
+      ids = ["gpu-0"]
+    }
+  }
+  backoffMaxMs = 300000
+  runtimeClass = "runc"
+  stopGraceMs = 10000
+  backoffBaseMs = 1000
+  containers "app" {
+    image = "img:1"
+    order = 10
+    mounts "data" {
+      source = "/src"
+      destination = "/dst"
+      type = "bind"
+    }
+  }
+}
+`,
+		},
+		{
+			name:     "unit_missing_runtimeClass",
+			kind:     work.QualifiedUnit,
+			objName:  "u-no-rc",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "unit", name = "u-no-rc" }
+spec {
+  containers "app" { order = 10, image = "img:1" }
+  restart = .onFailure
+  stopGraceMs = 10000
+  backoffBaseMs = 1000
+  backoffMaxMs = 300000
+  backoffResetMs = 60000
+}
+`,
+		},
+		{
+			name:     "unit_missing_restart",
+			kind:     work.QualifiedUnit,
+			objName:  "u-no-restart",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "unit", name = "u-no-restart" }
+spec {
+  containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  stopGraceMs = 10000
+  backoffBaseMs = 1000
+  backoffMaxMs = 300000
+  backoffResetMs = 60000
+}
+`,
+		},
+		{
+			name:     "unit_missing_stopGraceMs",
+			kind:     work.QualifiedUnit,
+			objName:  "u-no-grace",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "unit", name = "u-no-grace" }
+spec {
+  containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  restart = .onFailure
+  backoffBaseMs = 1000
+  backoffMaxMs = 300000
+  backoffResetMs = 60000
+}
+`,
+		},
+		{
+			name:     "unit_missing_backoffBaseMs",
+			kind:     work.QualifiedUnit,
+			objName:  "u-no-bbase",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "unit", name = "u-no-bbase" }
+spec {
+  containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  restart = .onFailure
+  stopGraceMs = 10000
+  backoffMaxMs = 300000
+  backoffResetMs = 60000
+}
+`,
+		},
+		{
+			name:     "unit_missing_backoffMaxMs",
+			kind:     work.QualifiedUnit,
+			objName:  "u-no-bmax",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "unit", name = "u-no-bmax" }
+spec {
+  containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  restart = .onFailure
+  stopGraceMs = 10000
+  backoffBaseMs = 1000
+  backoffResetMs = 60000
+}
+`,
+		},
+		{
+			name:     "unit_missing_backoffResetMs",
+			kind:     work.QualifiedUnit,
+			objName:  "u-no-breset",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "unit", name = "u-no-breset" }
+spec {
+  containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  restart = .onFailure
+  stopGraceMs = 10000
+  backoffBaseMs = 1000
+  backoffMaxMs = 300000
+}
+`,
+		},
+		{
+			name:     "unit_missing_mount_type",
+			kind:     work.QualifiedUnit,
+			objName:  "u-no-mount-type",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "unit", name = "u-no-mount-type" }
+spec {
+  containers "app" {
+    order = 10
+    image = "img:1"
+    mounts "data" { source = "/src", destination = "/dst" }
+  }
+  runtimeClass = "runc"
+  restart = .onFailure
+  stopGraceMs = 10000
+  backoffBaseMs = 1000
+  backoffMaxMs = 300000
+  backoffResetMs = 60000
+}
+`,
+		},
+		{
+			name:     "unit_missing_device_count",
+			kind:     work.QualifiedUnit,
+			objName:  "u-no-dev-count",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "unit", name = "u-no-dev-count" }
+spec {
+  containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  restart = .onFailure
+  stopGraceMs = 10000
+  backoffBaseMs = 1000
+  backoffMaxMs = 300000
+  backoffResetMs = 60000
+  devices "gpu" { class = "gpu", container = "app" }
+}
+`,
+		},
+		{
+			name:     "unit_missing_placement_forRequest_count",
+			kind:     work.QualifiedUnit,
+			objName:  "u-no-place-count",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "unit", name = "u-no-place-count" }
+spec {
+  containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  restart = .onFailure
+  stopGraceMs = 10000
+  backoffBaseMs = 1000
+  backoffMaxMs = 300000
+  backoffResetMs = 60000
+  devices "gpu" { class = "gpu", count = 1, container = "app" }
+  placement {
+    node = "node-1"
+    epoch = 1
+    devices "gpu" {
+      forNode = "node-1"
+      forRequest { class = "gpu", container = "app" }
+      ids = ["gpu-0"]
+    }
+  }
+}
+`,
+		},
+		{
+			name:     "workload_missing_device_count",
+			kind:     work.QualifiedWorkload,
+			objName:  "w-no-dev-count",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "workload", name = "w-no-dev-count" }
+spec {
+  replicas = 1
+  template {
+    containers "app" { order = 10, image = "img:1" }
+    runtimeClass = "runc"
+    restart = .onFailure
+    stopGraceMs = 10000
+    backoffBaseMs = 1000
+    backoffMaxMs = 300000
+    backoffResetMs = 60000
+    devices "gpu" { class = "gpu", container = "app" }
+  }
+}
+`,
+		},
+		{
+			name:     "workload_missing_mount_type",
+			kind:     work.QualifiedWorkload,
+			objName:  "w-no-mount-type",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "workload", name = "w-no-mount-type" }
+spec {
+  replicas = 1
+  template {
+    containers "app" {
+      order = 10
+      image = "img:1"
+      mounts "data" { source = "/src", destination = "/dst" }
+    }
+    runtimeClass = "runc"
+    restart = .onFailure
+    stopGraceMs = 10000
+    backoffBaseMs = 1000
+    backoffMaxMs = 300000
+    backoffResetMs = 60000
+  }
+}
+`,
+		},
+		{
+			name:     "netpol_missing_intraTenant",
+			kind:     netpol.QualifiedResourceKind,
+			objName:  "np-no-intra",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "net.nayutar", kind = "networkpolicy", name = "np-no-intra" }
+spec {
+  rules "r1" {
+    order = 10
+    direction = .ingress
+    peerTenant = "beta"
+    protocol = .tcp
+  }
+}
+`,
+		},
+		{
+			name:     "netpol_missing_rule_protocol",
+			kind:     netpol.QualifiedResourceKind,
+			objName:  "np-no-proto",
+			wantCode: resource.ScanCodeUncompletedDefault,
+			wantPath: "spec",
+			doc: `@lkal "0.1"
+meta { group = "net.nayutar", kind = "networkpolicy", name = "np-no-proto" }
+spec {
+  intraTenant = .allow
+  rules "r1" {
+    order = 10
+    direction = .ingress
+    peerTenant = "beta"
+  }
+}
+`,
+		},
+		{
+			name:     "post_complete_schema_error_precedes_uncompleted_default",
+			kind:     work.QualifiedUnit,
+			objName:  "u-onesided",
+			wantCode: "L504",
+			wantPath: "spec/backoffMaxMs",
+			doc: `@lkal "0.1"
+meta { group = "work.nayutar", kind = "unit", name = "u-onesided" }
+spec {
+  containers "app" { order = 10, image = "img:1" }
+  runtimeClass = "runc"
+  restart = .onFailure
+  stopGraceMs = 10000
+  backoffBaseMs = 500000
+  backoffResetMs = 60000
+}
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := memstore.New()
+			if err := tenant.NewRegistry(root).Register(ctx, "alpha"); err != nil {
+				t.Fatalf("register alpha: %v", err)
+			}
+			seedRawStoredObject(t, root, "alpha", "00000000-0000-4000-8000-000000000101", tc.doc)
+
+			got, err := resource.ScanStoredSpecs(ctx, &readOnlyStore{Store: root, t: t}, schemas)
+			if err != nil {
+				t.Fatalf("ScanStoredSpecs: %v", err)
+			}
+			if tc.wantClean {
+				if len(got) != 0 {
+					t.Fatalf("got violations %+v, want none", got)
+				}
+				return
+			}
+			want := []resource.ScanViolation{{
+				Tenant: "alpha",
+				Kind:   tc.kind,
+				Name:   tc.objName,
+				Code:   tc.wantCode,
+				Path:   tc.wantPath,
+			}}
+			if err := checkExpectedScanViolations(got, want); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
+func TestScanStoredSpecsAcceptsObjectsCreateAndDetectsSchemaDefaultUpgrade(t *testing.T) {
+	ctx := context.Background()
+	td, err := identity.ParseTrustDomain("cluster.local")
+	if err != nil {
+		t.Fatalf("ParseTrustDomain: %v", err)
+	}
+
+	t.Run("objects_create_materializes_defaults", func(t *testing.T) {
+		root := memstore.New()
+		reg := tenant.NewRegistry(root)
+		if err := reg.Register(ctx, "alpha"); err != nil {
+			t.Fatalf("register alpha: %v", err)
+		}
+		tv, err := reg.View(ctx, "alpha")
+		if err != nil {
+			t.Fatalf("reg.View: %v", err)
+		}
+		schemas := migrationScanSchemas(t)
+		objs := resource.NewObjects(tv, resource.Config{
+			Tenant:      "alpha",
+			TrustDomain: td,
+			Schemas:     schemas,
+		})
+		cand := parseEnvelopeDoc(t, `@lkal "0.1"
+meta {
+  group = "work.nayutar"
+  kind = "workload"
+  name = "w-created"
+}
+spec {
+  replicas = 1
+  template {
+    containers "app" {
+      order = 10
+      image = "img:1"
+      mounts "data" { source = "/src", destination = "/dst" }
+    }
+    devices "gpu" {
+      class = "gpu"
+      container = "app"
+      slice { memory = 2Gi, compute = 0.5 }
+    }
+  }
+}
+`)
+		if _, err := objs.Create(ctx, identity.Principal{}, cand); err != nil {
+			t.Fatalf("objs.Create: %v", err)
+		}
+		got, err := resource.ScanStoredSpecs(ctx, &readOnlyStore{Store: root, t: t}, schemas)
+		if err != nil {
+			t.Fatalf("ScanStoredSpecs: %v", err)
+		}
+		if len(got) != 0 {
+			t.Fatalf("ScanStoredSpecs after Objects.Create = %+v, want none", got)
+		}
+	})
+
+	t.Run("schema_upgrade_adding_default_and_variant_default", func(t *testing.T) {
+		schemaV1, err := resource.CompileKindSchema("item-v1.schema.lkal", []byte(`@lkal "0.1"
+lkal-schema = "0.3"
+root {
+  field "spec" {
+    type = .record
+    discriminator = "kind"
+    field "kind" {
+      type = .enum
+      required = true
+      values = [.a, .b]
+    }
+    variant "a" {
+      field "mode" { type = .string }
+    }
+    variant "b" {
+      field "flag" { type = .bool }
+    }
+  }
+}
+`))
+		if err != nil {
+			t.Fatalf("compile v1: %v", err)
+		}
+		schemaV2, err := resource.CompileKindSchema("item-v2.schema.lkal", []byte(`@lkal "0.1"
+lkal-schema = "0.3"
+root {
+  field "spec" {
+    type = .record
+    discriminator = "kind"
+    field "kind" {
+      type = .enum
+      required = true
+      values = [.a, .b]
+    }
+    variant "a" {
+      field "mode" {
+        type = .string
+        default = "fast"
+      }
+    }
+    variant "b" {
+      field "flag" { type = .bool }
+    }
+  }
+}
+`))
+		if err != nil {
+			t.Fatalf("compile v2: %v", err)
+		}
+
+		root := memstore.New()
+		if err := tenant.NewRegistry(root).Register(ctx, "alpha"); err != nil {
+			t.Fatalf("register alpha: %v", err)
+		}
+		seedRawStoredObject(t, root, "alpha", "00000000-0000-4000-8000-000000000201", `@lkal "0.1"
+meta { kind = "item", name = "var-a" }
+spec { kind = .a }
+`)
+		seedRawStoredObject(t, root, "alpha", "00000000-0000-4000-8000-000000000202", `@lkal "0.1"
+meta { kind = "item", name = "var-b" }
+spec { kind = .b }
+`)
+		seedRawStoredObject(t, root, "alpha", "00000000-0000-4000-8000-000000000203", `@lkal "0.1"
+meta { kind = "item", name = "no-spec" }
+`)
+
+		ro := &readOnlyStore{Store: root, t: t}
+		gotV1, err := resource.ScanStoredSpecs(ctx, ro, resource.Schemas{"item": schemaV1})
+		if err != nil {
+			t.Fatalf("ScanStoredSpecs(v1): %v", err)
+		}
+		if len(gotV1) != 0 {
+			t.Fatalf("v1 violations = %+v, want none", gotV1)
+		}
+
+		gotV2, err := resource.ScanStoredSpecs(ctx, ro, resource.Schemas{"item": schemaV2})
+		if err != nil {
+			t.Fatalf("ScanStoredSpecs(v2): %v", err)
+		}
+		wantV2 := []resource.ScanViolation{{
+			Tenant: "alpha",
+			Kind:   "item",
+			Name:   "var-a",
+			Code:   resource.ScanCodeUncompletedDefault,
+			Path:   "spec",
+		}}
+		if err := checkExpectedScanViolations(gotV2, wantV2); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("empty_spec_with_child_default_is_flagged", func(t *testing.T) {
+		ks, err := resource.CompileKindSchema("opt.schema.lkal", []byte(`@lkal "0.1"
+lkal-schema = "0.3"
+root {
+  field "spec" {
+    type = .record
+    field "tier" {
+      type = .string
+      default = "std"
+    }
+  }
+}
+`))
+		if err != nil {
+			t.Fatalf("compile opt: %v", err)
+		}
+		root := memstore.New()
+		if err := tenant.NewRegistry(root).Register(ctx, "alpha"); err != nil {
+			t.Fatalf("register alpha: %v", err)
+		}
+		seedRawStoredObject(t, root, "alpha", "00000000-0000-4000-8000-000000000301", `@lkal "0.1"
+meta { kind = "opt", name = "empty-spec" }
+spec {}
+`)
+		seedRawStoredObject(t, root, "alpha", "00000000-0000-4000-8000-000000000302", `@lkal "0.1"
+meta { kind = "opt", name = "absent-spec" }
+`)
+		got, err := resource.ScanStoredSpecs(ctx, &readOnlyStore{Store: root, t: t}, resource.Schemas{"opt": ks})
+		if err != nil {
+			t.Fatalf("ScanStoredSpecs: %v", err)
+		}
+		want := []resource.ScanViolation{{
+			Tenant: "alpha",
+			Kind:   "opt",
+			Name:   "empty-spec",
+			Code:   resource.ScanCodeUncompletedDefault,
+			Path:   "spec",
+		}}
+		if err := checkExpectedScanViolations(got, want); err != nil {
+			t.Fatal(err)
+		}
+	})
 }

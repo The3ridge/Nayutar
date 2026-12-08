@@ -14,6 +14,7 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
 	"github.com/Kaikei-e/Nayutar/core/resource/refs"
+	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
 	"github.com/Kaikei-e/Nayutar/core/store/tenant"
@@ -24,24 +25,27 @@ func newValidatedWorkObjects(t *testing.T, view tenant.Store, scopeResolver reso
 	t.Helper()
 	fixedNow := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
 	return resource.NewObjects(view, resource.Config{
-		Now:            func() time.Time { return fixedNow },
-		Rand:           &seqRand{},
-		Tenant:         "alpha",
-		Schemas:        work.Schemas(),
-		SpecValidators: work.SpecValidators(),
-		Authorizer:     allowAllWorkAuth{},
-		ScopeResolver:  scopeResolver,
+		Now:           func() time.Time { return fixedNow },
+		Rand:          &seqRand{},
+		Tenant:        "alpha",
+		Schemas:       work.Schemas(),
+		Authorizer:    allowAllWorkAuth{},
+		ScopeResolver: scopeResolver,
 	})
 }
 
 func newUnvalidatedWorkObjects(t *testing.T, view tenant.Store) *resource.Objects {
 	t.Helper()
 	fixedNow := time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC)
+	schemas := work.Schemas()
+	for k, ks := range schemas {
+		schemas[k] = ks.UnsafeWithoutSpecValidatorForTest()
+	}
 	return resource.NewObjects(view, resource.Config{
 		Now:        func() time.Time { return fixedNow },
 		Rand:       &seqRand{},
 		Tenant:     "alpha",
-		Schemas:    work.Schemas(),
+		Schemas:    schemas,
 		Authorizer: allowAllWorkAuth{},
 	})
 }
@@ -374,6 +378,21 @@ spec {
 				assertMalformedWithPath(t, err, rc.wantPath)
 			})
 
+			t.Run("ApplyExact_create", func(t *testing.T) {
+				objs := newValidatedWorkObjects(t, newTenantView(t), nil)
+				_, err := objs.ApplyExact(ctx, principal, rc.badDoc(t, "u-apply-exact-new"), resource.ApplyOptions{})
+				assertMalformedWithPath(t, err, rc.wantPath)
+			})
+
+			t.Run("ApplyExact_existing", func(t *testing.T) {
+				objs := newValidatedWorkObjects(t, newTenantView(t), nil)
+				if _, err := objs.Create(ctx, principal, validUnitDoc(t, "u-apply-exact-upd")); err != nil {
+					t.Fatalf("seed Create: %v", err)
+				}
+				_, err := objs.ApplyExact(ctx, principal, rc.badDoc(t, "u-apply-exact-upd"), resource.ApplyOptions{})
+				assertMalformedWithPath(t, err, rc.wantPath)
+			})
+
 			t.Run("Prune", func(t *testing.T) {
 				view := newTenantView(t)
 				unvalidated := newUnvalidatedWorkObjects(t, view)
@@ -614,25 +633,31 @@ func TestSpecValidatorInvocationAndReadExclusion(t *testing.T) {
 
 	var calls int
 	var sawRuntimeClass string
-	objs := resource.NewObjects(newTenantView(t), resource.Config{
-		Now:     func() time.Time { return time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC) },
-		Rand:    &seqRand{},
-		Tenant:  "alpha",
-		Schemas: work.Schemas(),
-		SpecValidators: resource.SpecValidators{
-			work.QualifiedUnit: func(spec lkal.Record) error {
-				calls++
-				for _, f := range spec.Fields {
-					if f.Key == "runtimeClass" {
-						if s, ok := f.Value.(lkal.String); ok {
-							sawRuntimeClass = string(s)
-						}
-					}
+	spyUnitSchema, err := work.UnitSchema().UnsafeWithoutSpecValidatorForTest().WithSpecValidator(func(spec lkal.Record) error {
+		calls++
+		for _, f := range spec.Fields {
+			if f.Key == "runtimeClass" {
+				if s, ok := f.Value.(lkal.String); ok {
+					sawRuntimeClass = string(s)
 				}
-				return work.ValidateUnitSpec(spec)
-			},
-		},
+			}
+		}
+		return work.ValidateUnitSpec(spec)
+	})
+	if err != nil {
+		t.Fatalf("bind spy validator: %v", err)
+	}
+	schemas := work.Schemas()
+	schemas[work.QualifiedUnit] = spyUnitSchema
+	objs := resource.NewObjects(newTenantView(t), resource.Config{
+		Now:        func() time.Time { return time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC) },
+		Rand:       &seqRand{},
+		Tenant:     "alpha",
+		Schemas:    schemas,
 		Authorizer: allowAllWorkAuth{},
+		ScopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+			return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
+		},
 	})
 
 	created, err := objs.Create(ctx, principal, validUnitDoc(t, "u-spy"))
@@ -686,6 +711,49 @@ status {
 		t.Fatalf("calls after PatchStatus = %d, want 1", calls)
 	}
 
+	exp, err := objs.Explain(ctx, obj, 0)
+	if err != nil {
+		t.Fatalf("Explain before Release: %v", err)
+	}
+	var imgExpect string
+	for _, lf := range exp.Leaves {
+		if lf.Path.String() == "spec/containers/a/image" {
+			imgExpect = lf.Expect
+			break
+		}
+	}
+	if imgExpect == "" {
+		t.Fatal("missing spec/containers/a/image leaf in Explain output")
+	}
+	relRes, err := objs.Release(ctx, principal, obj, resource.ResolveOptions{
+		Path:             "spec/containers/a/image",
+		Expect:           imgExpect,
+		ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+	})
+	if err != nil {
+		t.Fatalf("Release: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls after Release = %d, want 1", calls)
+	}
+	var unownedExpect string
+	for _, lf := range relRes.Explanation.Leaves {
+		if lf.Path.String() == "spec/containers/a/image" {
+			unownedExpect = lf.Expect
+			break
+		}
+	}
+	if _, err := objs.Adopt(ctx, identity.Principal{Type: "User", ID: "bob"}, obj, resource.ResolveOptions{
+		Path:             "spec/containers/a/image",
+		Expect:           unownedExpect,
+		ExpectedOwnerRev: store.Rev(relRes.Explanation.OwnerRevision),
+	}); err != nil {
+		t.Fatalf("Adopt: %v", err)
+	}
+	if calls != 1 {
+		t.Fatalf("calls after Adopt = %d, want 1", calls)
+	}
+
 	if err := objs.Delete(ctx, obj, 0); err != nil {
 		t.Fatalf("Delete: %v", err)
 	}
@@ -694,23 +762,71 @@ status {
 	}
 }
 
-func TestSpecValidatorInvalidConfigFailsClosed(t *testing.T) {
+func TestKindSchemaWithSpecValidatorContract(t *testing.T) {
+	noop := func(lkal.Record) error { return nil }
+
+	var nilSchema *resource.KindSchema
+	if _, err := nilSchema.WithSpecValidator(noop); err == nil {
+		t.Fatal("nil KindSchema WithSpecValidator succeeded, want error")
+	}
+	if got := nilSchema.UnsafeWithoutSpecValidatorForTest(); got != nil {
+		t.Fatalf("nil KindSchema UnsafeWithoutSpecValidatorForTest = %v, want nil", got)
+	}
+	if _, err := (&resource.KindSchema{}).WithSpecValidator(noop); err == nil {
+		t.Fatal("zero KindSchema (nil specSchema) WithSpecValidator succeeded, want error")
+	}
+	if _, err := work.SecretSchema().WithSpecValidator(nil); err == nil {
+		t.Fatal("WithSpecValidator(nil) succeeded, want error")
+	}
+	if _, err := work.UnitSchema().WithSpecValidator(noop); err == nil {
+		t.Fatal("overwrite bound UnitSchema validator succeeded, want error")
+	}
+	if _, err := work.WorkloadSchema().WithSpecValidator(noop); err == nil {
+		t.Fatal("overwrite bound WorkloadSchema validator succeeded, want error")
+	}
+
+	// Binding and clearing return copies without mutating the receiver.
+	base := work.SecretSchema()
+	bound, err := base.WithSpecValidator(noop)
+	if err != nil {
+		t.Fatalf("bind validator on SecretSchema: %v", err)
+	}
+	if bound == base {
+		t.Fatal("WithSpecValidator returned receiver instead of a copy")
+	}
+	if _, err := bound.WithSpecValidator(noop); err == nil {
+		t.Fatal("re-binding bound schema succeeded, want error")
+	}
+	if _, err := base.WithSpecValidator(noop); err != nil {
+		t.Fatalf("base schema mutated by WithSpecValidator: %v", err)
+	}
+
+	stripped := work.UnitSchema().UnsafeWithoutSpecValidatorForTest()
+	if stripped == work.UnitSchema() {
+		t.Fatal("UnsafeWithoutSpecValidatorForTest returned receiver instead of a copy")
+	}
+	if _, err := work.UnitSchema().WithSpecValidator(noop); err == nil {
+		t.Fatal("UnsafeWithoutSpecValidatorForTest mutated original UnitSchema")
+	}
+	if _, err := stripped.WithSpecValidator(noop); err != nil {
+		t.Fatalf("re-binding stripped copy failed: %v", err)
+	}
+
+	// Nil KindSchema in Config.Schemas still fails closed with refs.ErrInternal.
 	ctx := context.Background()
 	principal := identity.Principal{Type: "User", ID: "alice"}
-
+	badSchemas := work.Schemas()
+	badSchemas[work.QualifiedUnit] = nil
 	objs := resource.NewObjects(newTenantView(t), resource.Config{
-		Now:     func() time.Time { return time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC) },
-		Rand:    &seqRand{},
-		Tenant:  "alpha",
-		Schemas: work.Schemas(),
-		SpecValidators: resource.SpecValidators{
-			work.QualifiedUnit: nil,
-		},
+		Now:        func() time.Time { return time.Date(2026, 12, 7, 0, 0, 0, 0, time.UTC) },
+		Rand:       &seqRand{},
+		Tenant:     "alpha",
+		Schemas:    badSchemas,
 		Authorizer: allowAllWorkAuth{},
 	})
-	_, err := objs.Create(ctx, principal, validUnitDoc(t, "u-nil"))
+	_, err = objs.Create(ctx, principal, validUnitDoc(t, "u-nil"))
 	var re *refs.Error
 	if !errors.As(err, &re) || re.Kind != refs.ErrInternal {
-		t.Fatalf("nil validator config err = %v, want refs.ErrInternal", err)
+		t.Fatalf("nil schema config err = %v, want refs.ErrInternal", err)
 	}
 }

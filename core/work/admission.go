@@ -5,7 +5,6 @@ import (
 	"slices"
 
 	"github.com/Kaikei-e/LKAL"
-	"github.com/Kaikei-e/Nayutar/core/resource"
 )
 
 type admissionError struct {
@@ -24,23 +23,6 @@ func (e *admissionError) Unwrap() error {
 
 func (e *admissionError) ValidationPath() string {
 	return e.path
-}
-
-// RegisterSpecValidators inserts the semantic admission spec validators for
-// work.nayutar/unit and work.nayutar/workload into dst.
-func RegisterSpecValidators(dst resource.SpecValidators) {
-	if dst == nil {
-		return
-	}
-	dst[QualifiedUnit] = ValidateUnitSpec
-	dst[QualifiedWorkload] = ValidateWorkloadSpec
-}
-
-// SpecValidators returns a new resource.SpecValidators map for work resource kinds.
-func SpecValidators() resource.SpecValidators {
-	out := make(resource.SpecValidators, 2)
-	RegisterSpecValidators(out)
-	return out
 }
 
 // ValidateUnitSpec enforces semantic admission rules on a completed work.nayutar/unit spec:

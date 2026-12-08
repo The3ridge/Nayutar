@@ -16,13 +16,16 @@ import (
 )
 
 type nodeSpecWire struct {
-	RestartPolicy  string `json:"restart_policy"`
-	StopGraceMs    int64  `json:"stop_grace_ms"`
-	BackoffBaseMs  int64  `json:"backoff_base_ms"`
-	BackoffMaxMs   int64  `json:"backoff_max_ms"`
-	BackoffResetMs int64  `json:"backoff_reset_ms"`
-	CNICount       int    `json:"cni_count"`
-	ContainerCount int    `json:"container_count"`
+	RestartPolicy           string `json:"restart_policy"`
+	StopGraceMs             int64  `json:"stop_grace_ms"`
+	BackoffBaseMs           int64  `json:"backoff_base_ms"`
+	BackoffMaxMs            int64  `json:"backoff_max_ms"`
+	BackoffResetMs          int64  `json:"backoff_reset_ms"`
+	CNICount                int    `json:"cni_count"`
+	ContainerCount          int    `json:"container_count"`
+	DeleteTaskMaxRetries    int    `json:"delete_task_max_retries"`
+	DeleteTaskBackoffBaseMs int64  `json:"delete_task_backoff_base_ms"`
+	DeleteTaskBackoffMaxMs  int64  `json:"delete_task_backoff_max_ms"`
 }
 
 type nodeOp struct {
@@ -33,6 +36,7 @@ type nodeOp struct {
 	ContainerIndex int
 	ExitCode       uint32
 	OK             bool
+	TaskCreated    bool
 	BaseMs         int64
 	MaxMs          int64
 	Attempt        int
@@ -49,7 +53,8 @@ func (o nodeOp) MarshalJSON() ([]byte, error) {
 			ContainerIndex int    `json:"container_index"`
 			ExitCode       uint32 `json:"exit_code"`
 			OK             bool   `json:"ok"`
-		}{o.Op, o.Kind, o.NowMs, o.CNIIndex, o.ContainerIndex, o.ExitCode, o.OK})
+			TaskCreated    bool   `json:"task_created"`
+		}{o.Op, o.Kind, o.NowMs, o.CNIIndex, o.ContainerIndex, o.ExitCode, o.OK, o.TaskCreated})
 	case "next_step":
 		return json.Marshal(struct {
 			Op    string `json:"op"`
@@ -81,15 +86,17 @@ type nodeActionWire struct {
 }
 
 type nodeContainerSlotWire struct {
-	ImageReady       bool   `json:"image_ready"`
-	ContainerCreated bool   `json:"container_created"`
-	TaskCreated      bool   `json:"task_created"`
-	TaskRunning      bool   `json:"task_running"`
-	StopSent         bool   `json:"stop_sent"`
-	KillSent         bool   `json:"kill_sent"`
-	HasExited        bool   `json:"has_exited"`
-	LastExitCode     uint32 `json:"last_exit_code"`
-	StopSentAtMs     int64  `json:"stop_sent_at_ms"`
+	ImageReady          bool   `json:"image_ready"`
+	ContainerCreated    bool   `json:"container_created"`
+	TaskCreated         bool   `json:"task_created"`
+	TaskRunning         bool   `json:"task_running"`
+	StopSent            bool   `json:"stop_sent"`
+	KillSent            bool   `json:"kill_sent"`
+	HasExited           bool   `json:"has_exited"`
+	LastExitCode        uint32 `json:"last_exit_code"`
+	StopSentAtMs        int64  `json:"stop_sent_at_ms"`
+	TaskDeleteAttempts  int    `json:"task_delete_attempts"`
+	TaskDeleteRetryAtMs int64  `json:"task_delete_retry_at_ms"`
 }
 
 type nodeStateWire struct {
@@ -123,7 +130,7 @@ type nodeResult struct {
 
 var (
 	nodeRestartPolicies = []string{"never", "onFailure", "always"}
-	nodePhases          = []string{"init", "starting", "running", "backoff", "rolling_back", "stopping", "stopped"}
+	nodePhases          = []string{"init", "starting", "running", "backoff", "rolling_back", "stopping", "stopped", "teardown_failed"}
 	nodeActionKinds     = []string{
 		"none", "wait", "create_netns", "add_cni", "ensure_image", "create_container",
 		"start_task", "term_task", "kill_task", "delete_task", "delete_container",
@@ -171,13 +178,16 @@ func toLifecycleSpec(w nodeSpecWire) (lifecycle.Spec, error) {
 		return lifecycle.Spec{}, err
 	}
 	sp := lifecycle.Spec{
-		RestartPolicy:  rp,
-		StopGraceMs:    w.StopGraceMs,
-		BackoffBaseMs:  w.BackoffBaseMs,
-		BackoffMaxMs:   w.BackoffMaxMs,
-		BackoffResetMs: w.BackoffResetMs,
-		CNICount:       w.CNICount,
-		ContainerCount: w.ContainerCount,
+		RestartPolicy:           rp,
+		StopGraceMs:             w.StopGraceMs,
+		BackoffBaseMs:           w.BackoffBaseMs,
+		BackoffMaxMs:            w.BackoffMaxMs,
+		BackoffResetMs:          w.BackoffResetMs,
+		CNICount:                w.CNICount,
+		ContainerCount:          w.ContainerCount,
+		DeleteTaskMaxRetries:    w.DeleteTaskMaxRetries,
+		DeleteTaskBackoffBaseMs: w.DeleteTaskBackoffBaseMs,
+		DeleteTaskBackoffMaxMs:  w.DeleteTaskBackoffMaxMs,
 	}
 	if err := sp.Validate(); err != nil {
 		return lifecycle.Spec{}, err
@@ -207,15 +217,17 @@ func toNodeStateWire(st lifecycle.State) nodeStateWire {
 	slots := make([]nodeContainerSlotWire, len(st.Containers))
 	for i, c := range st.Containers {
 		slots[i] = nodeContainerSlotWire{
-			ImageReady:       c.ImageReady,
-			ContainerCreated: c.ContainerCreated,
-			TaskCreated:      c.TaskCreated,
-			TaskRunning:      c.TaskRunning,
-			StopSent:         c.StopSent,
-			KillSent:         c.KillSent,
-			HasExited:        c.HasExited,
-			LastExitCode:     c.LastExitCode,
-			StopSentAtMs:     c.StopSentAtMs,
+			ImageReady:          c.ImageReady,
+			ContainerCreated:    c.ContainerCreated,
+			TaskCreated:         c.TaskCreated,
+			TaskRunning:         c.TaskRunning,
+			StopSent:            c.StopSent,
+			KillSent:            c.KillSent,
+			HasExited:           c.HasExited,
+			LastExitCode:        c.LastExitCode,
+			StopSentAtMs:        c.StopSentAtMs,
+			TaskDeleteAttempts:  c.TaskDeleteAttempts,
+			TaskDeleteRetryAtMs: c.TaskDeleteRetryAtMs,
 		}
 	}
 	return nodeStateWire{
@@ -271,6 +283,16 @@ func genNodeSpec(rng *rand.Rand, profile string) nodeSpecWire {
 	resetMs := int64(rng.IntN(20001))
 	cniCount := rng.IntN(4) // 0..3
 	containerCount := 1 + rng.IntN(4)
+	var delMaxRetries int
+	var delBaseMs, delMaxMs int64
+	if chance(rng, 50) {
+		delMaxRetries = 1 + rng.IntN(5)
+		delBaseMs = 10 + int64(rng.IntN(200))
+		delMaxMs = delBaseMs + int64(rng.IntN(800))
+		if chance(rng, 20) {
+			delMaxMs = delBaseMs
+		}
+	}
 
 	switch profile {
 	case "rollback_netns", "rollback_cni0", "rollback_cni1", "rollback_image", "rollback_container", "rollback_task":
@@ -284,12 +306,14 @@ func genNodeSpec(rng *rand.Rand, profile string) nodeSpecWire {
 		maxMs = base * 4
 		resetMs = 5000 + int64(rng.IntN(5000))
 		cniCount = 1 + rng.IntN(3)
+		delMaxRetries, delBaseMs, delMaxMs = 0, 0, 0
 	case "restart_on_failure":
 		policy = "onFailure"
 		base = 100 + int64(rng.IntN(300))
 		maxMs = base * 8
 		resetMs = 4000
 		cniCount = 2
+		delMaxRetries, delBaseMs, delMaxMs = 0, 0, 0
 	case "restart_never":
 		policy = "never"
 		cniCount = 2
@@ -301,6 +325,7 @@ func genNodeSpec(rng *rand.Rand, profile string) nodeSpecWire {
 		base = 500
 		maxMs = 4000
 		cniCount = 2
+		delMaxRetries, delBaseMs, delMaxMs = 0, 0, 0
 	case "stop_in_init", "stop_in_starting_empty", "stop_in_starting_partial":
 		cniCount = 2
 	case "clean_exit_all_peers":
@@ -318,6 +343,7 @@ func genNodeSpec(rng *rand.Rand, profile string) nodeSpecWire {
 		resetMs = 4000
 		cniCount = 2
 		containerCount = 2 + rng.IntN(3) // 2..4
+		delMaxRetries, delBaseMs, delMaxMs = 0, 0, 0
 	case "clean_exit_then_fail_never":
 		policy = "never"
 		cniCount = 2
@@ -341,20 +367,63 @@ func genNodeSpec(rng *rand.Rand, profile string) nodeSpecWire {
 		resetMs = 500 + int64(rng.IntN(1000))
 		cniCount = 2
 		containerCount = 2 + rng.IntN(3) // 2..4
+		delMaxRetries, delBaseMs, delMaxMs = 0, 0, 0
 	case "out_of_order_wrong_index":
 		policy = "never"
 		cniCount = 2
 		containerCount = 2 + rng.IntN(3) // 2..4
+	case "delete_task_retry_recover":
+		policy = "never"
+		cniCount = 1 + rng.IntN(2)
+		containerCount = 1 + rng.IntN(3)
+		if chance(rng, 50) {
+			delMaxRetries, delBaseMs, delMaxMs = 0, 0, 0
+		} else {
+			delMaxRetries = 2 + rng.IntN(3)
+			delBaseMs = 25 + int64(rng.IntN(100))
+			delMaxMs = delBaseMs * 4
+		}
+	case "delete_task_retry_exhaust_stopping":
+		policy = "never"
+		cniCount = 1 + rng.IntN(2)
+		containerCount = 1 + rng.IntN(3)
+		if chance(rng, 50) {
+			delMaxRetries, delBaseMs, delMaxMs = 0, 0, 0
+		} else {
+			delMaxRetries = 1 + rng.IntN(3)
+			delBaseMs = 20 + int64(rng.IntN(80))
+			delMaxMs = delBaseMs * 4
+		}
+	case "delete_task_retry_exhaust_backoff":
+		policy = "onFailure"
+		base = 200 + int64(rng.IntN(300))
+		maxMs = base * 4
+		cniCount = 1 + rng.IntN(2)
+		containerCount = 1 + rng.IntN(3)
+		if chance(rng, 50) {
+			delMaxRetries, delBaseMs, delMaxMs = 0, 0, 0
+		} else {
+			delMaxRetries = 1 + rng.IntN(2)
+			delBaseMs = 20 + int64(rng.IntN(80))
+			delMaxMs = delBaseMs * 4
+		}
+	case "rollback_task_start_failed_leak":
+		policy = "never"
+		cniCount = 2
+		containerCount = 2 + rng.IntN(2)
 	}
 
 	return nodeSpecWire{
-		RestartPolicy:  policy,
-		StopGraceMs:    stopGrace,
-		BackoffBaseMs:  base,
-		BackoffMaxMs:   maxMs,
-		BackoffResetMs: resetMs,
-		CNICount:       cniCount,
-		ContainerCount: containerCount,
+		RestartPolicy:           policy,
+		StopGraceMs:             stopGrace,
+		BackoffBaseMs:           base,
+		BackoffMaxMs:            maxMs,
+		BackoffResetMs:          resetMs,
+		CNICount:                cniCount,
+		ContainerCount:          containerCount,
+		DeleteTaskMaxRetries:    delMaxRetries,
+		DeleteTaskBackoffBaseMs: delBaseMs,
+		DeleteTaskBackoffMaxMs:  delMaxMs,
 	}
 }
 
@@ -407,6 +476,21 @@ func makeEventOp(kind lifecycle.EventKind, nowMs int64, cniIdx, containerIdx int
 	}
 }
 
+func makeEventOpWithTaskCreated(kind lifecycle.EventKind, nowMs int64, cniIdx, containerIdx int, exitCode uint32, ok, taskCreated bool) nodeOp {
+	op := makeEventOp(kind, nowMs, cniIdx, containerIdx, exitCode, ok)
+	op.TaskCreated = taskCreated
+	return op
+}
+
+func highestTaskCreatedContainerIndex(st lifecycle.State) (int, bool) {
+	for i := len(st.Containers) - 1; i >= 0; i-- {
+		if st.Containers[i].TaskCreated {
+			return i, true
+		}
+	}
+	return 0, false
+}
+
 func runningContainerIndices(st lifecycle.State) []int {
 	out := make([]int, 0, len(st.Containers))
 	for i, c := range st.Containers {
@@ -453,6 +537,10 @@ func generateNodeCases(seed uint64, n int) []nodeCase {
 		"clean_exit_then_stop",
 		"late_exit_during_backoff",
 		"out_of_order_wrong_index",
+		"delete_task_retry_recover",
+		"delete_task_retry_exhaust_stopping",
+		"delete_task_retry_exhaust_backoff",
+		"rollback_task_start_failed_leak",
 		"random",
 	}
 
@@ -492,6 +580,7 @@ func generateNodeCases(seed uint64, n int) []nodeCase {
 					ContainerIndex: op.ContainerIndex,
 					ExitCode:       op.ExitCode,
 					OK:             op.OK,
+					TaskCreated:    op.TaskCreated,
 				})
 			}
 		}
@@ -502,7 +591,7 @@ func generateNodeCases(seed uint64, n int) []nodeCase {
 		}
 
 		drainTeardown := func() {
-			for range 80 {
+			for range 160 {
 				act := emitNext(now)
 				switch act.Kind {
 				case lifecycle.ActionNone:
@@ -604,7 +693,7 @@ func generateNodeCases(seed uint64, n int) []nodeCase {
 		}
 
 		restartThroughBackoff := func() {
-			for range 80 {
+			for range 160 {
 				if st.Phase == lifecycle.PhaseRunning {
 					return
 				}
@@ -987,6 +1076,126 @@ func generateNodeCases(seed uint64, n int) []nodeCase {
 			emit(makeEventOp(lifecycle.EvCNIDeleted, now, 0, 0, 0, true))
 			emit(makeEventOp(lifecycle.EvNetnsRemoved, now, 0, 0, 0, true))
 			drainTeardown()
+		case "delete_task_retry_recover":
+			effectiveMaxRetries := sp.DeleteTaskMaxRetries
+			if effectiveMaxRetries == 0 {
+				effectiveMaxRetries = lifecycle.DefaultDeleteTaskMaxRetries
+			}
+			driveToRunning(lifecycle.ActionNone, -1, -1)
+			now += 50
+			emit(makeEventOp(lifecycle.EvStopRequested, now, 0, 0, 0, false))
+			for idx := sp.ContainerCount - 1; idx >= 0; idx-- {
+				emitNext(now)
+				emit(makeEventOp(lifecycle.EvTermSent, now, 0, idx, 0, true))
+				now += 10
+				emit(makeEventOp(lifecycle.EvTaskExited, now, 0, idx, 143, true))
+			}
+			target := sp.ContainerCount - 1
+			fails := 1 + rng.IntN(effectiveMaxRetries)
+			for range fails {
+				emitNext(now)
+				emit(makeEventOp(lifecycle.EvTaskDeleted, now, 0, target, 0, false))
+				act := emitNext(now)
+				emit(makeEventOp(lifecycle.EvContainerDeleted, now, 0, target, 0, true))
+				if act.WaitUntilMs > now {
+					emitNext(act.WaitUntilMs - 1)
+					now = act.WaitUntilMs
+				} else {
+					now += 10
+				}
+			}
+			emitNext(now)
+			emit(makeEventOp(lifecycle.EvTaskDeleted, now, 0, target, 0, true))
+			now += 10
+			drainTeardown()
+		case "delete_task_retry_exhaust_stopping":
+			effectiveMaxRetries := sp.DeleteTaskMaxRetries
+			if effectiveMaxRetries == 0 {
+				effectiveMaxRetries = lifecycle.DefaultDeleteTaskMaxRetries
+			}
+			driveToRunning(lifecycle.ActionNone, -1, -1)
+			now += 50
+			emit(makeEventOp(lifecycle.EvStopRequested, now, 0, 0, 0, false))
+			for idx := sp.ContainerCount - 1; idx >= 0; idx-- {
+				emitNext(now)
+				emit(makeEventOp(lifecycle.EvTermSent, now, 0, idx, 0, true))
+				now += 10
+				emit(makeEventOp(lifecycle.EvTaskExited, now, 0, idx, 143, true))
+			}
+			target := sp.ContainerCount - 1
+			for range effectiveMaxRetries + 1 {
+				act := emitNext(now)
+				if act.Kind == lifecycle.ActionWait && act.WaitUntilMs > now {
+					emitNext(act.WaitUntilMs - 1)
+					now = act.WaitUntilMs
+					emitNext(now)
+				}
+				emit(makeEventOp(lifecycle.EvTaskDeleted, now, 0, target, 0, false))
+				now++
+			}
+			emitNext(now + 100)
+			emit(makeEventOp(lifecycle.EvContainerDeleted, now+100, 0, target, 0, true))
+			emit(makeEventOp(lifecycle.EvTaskDeleted, now+100, 0, target, 0, true))
+			emit(makeEventOp(lifecycle.EvStartRequested, now+100, 0, 0, 0, false))
+			emit(makeEventOp(lifecycle.EvStopRequested, now+100, 0, 0, 0, false))
+			emitNext(now + 200)
+		case "delete_task_retry_exhaust_backoff":
+			effectiveMaxRetries := sp.DeleteTaskMaxRetries
+			if effectiveMaxRetries == 0 {
+				effectiveMaxRetries = lifecycle.DefaultDeleteTaskMaxRetries
+			}
+			driveToRunning(lifecycle.ActionNone, -1, -1)
+			now += 50
+			target := sp.ContainerCount - 1
+			emit(makeEventOp(lifecycle.EvTaskExited, now, 0, target, 1, true))
+			for idx := target - 1; idx >= 0; idx-- {
+				emitNext(now)
+				emit(makeEventOp(lifecycle.EvTermSent, now, 0, idx, 0, true))
+				now += 10
+				emit(makeEventOp(lifecycle.EvTaskExited, now, 0, idx, 143, true))
+			}
+			for range effectiveMaxRetries + 1 {
+				act := emitNext(now)
+				if act.Kind == lifecycle.ActionWait && act.WaitUntilMs > now {
+					emitNext(act.WaitUntilMs - 1)
+					now = act.WaitUntilMs
+					emitNext(now)
+				}
+				emit(makeEventOp(lifecycle.EvTaskDeleted, now, 0, target, 0, false))
+				now++
+			}
+			emit(makeEventOp(lifecycle.EvContainerCreated, now+10000, 0, 0, 0, true))
+			emit(makeEventOp(lifecycle.EvContainerDeleted, now+10000, 0, target, 0, true))
+			emitNext(now + 10000)
+		case "rollback_task_start_failed_leak":
+			failIdx := 1 + rng.IntN(sp.ContainerCount-1)
+			emitNext(now)
+			emit(makeEventOp(lifecycle.EvStartRequested, now, 0, 0, 0, false))
+			now += 10
+		leakLoop:
+			for range 60 {
+				act := emitNext(now)
+				if act.Kind == lifecycle.ActionStartTask && act.ContainerIndex == failIdx {
+					emit(makeEventOpWithTaskCreated(lifecycle.EvTaskStartFailed, now, 0, failIdx, 0, false, true))
+					break leakLoop
+				}
+				switch act.Kind {
+				case lifecycle.ActionCreateNetns:
+					emit(makeEventOp(lifecycle.EvNetnsCreated, now, 0, 0, 0, true))
+				case lifecycle.ActionAddCNI:
+					emit(makeEventOp(lifecycle.EvCNIAdded, now, act.CNIIndex, 0, 0, true))
+				case lifecycle.ActionEnsureImage:
+					emit(makeEventOp(lifecycle.EvImageReady, now, 0, act.ContainerIndex, 0, true))
+				case lifecycle.ActionCreateContainer:
+					emit(makeEventOp(lifecycle.EvContainerCreated, now, 0, act.ContainerIndex, 0, true))
+				case lifecycle.ActionStartTask:
+					emit(makeEventOp(lifecycle.EvTaskStarted, now, 0, act.ContainerIndex, 0, true))
+				default:
+					break leakLoop
+				}
+				now += 10
+			}
+			drainTeardown()
 		default:
 			// Random mix of guided actions, noisy out-of-order events, next_step queries, and backoff ops.
 			numOps := 30 + rng.IntN(60)
@@ -1051,7 +1260,7 @@ func generateNodeCases(seed uint64, n int) []nodeCase {
 						if chance(rng, 85) {
 							emit(makeEventOp(lifecycle.EvTaskStarted, now, 0, act.ContainerIndex, 0, true))
 						} else {
-							emit(makeEventOp(lifecycle.EvTaskStartFailed, now, 0, act.ContainerIndex, 0, false))
+							emit(makeEventOpWithTaskCreated(lifecycle.EvTaskStartFailed, now, 0, act.ContainerIndex, 0, false, chance(rng, 50)))
 						}
 					case lifecycle.ActionTermTask:
 						emit(makeEventOp(lifecycle.EvTermSent, now, 0, act.ContainerIndex, 0, true))
@@ -1095,13 +1304,14 @@ func generateNodeCases(seed uint64, n int) []nodeCase {
 					} else {
 						evNow = now + int64(rng.IntN(500))
 					}
-					emit(makeEventOp(
+					emit(makeEventOpWithTaskCreated(
 						pick(rng, nodeEventKinds),
 						evNow,
 						rng.IntN(max(1, sp.CNICount+2)),
 						rng.IntN(sp.ContainerCount+2),
 						uint32(rng.IntN(4)),
 						chance(rng, 50),
+						chance(rng, 25),
 					))
 				}
 			}
@@ -1161,6 +1371,10 @@ type nodeHooks struct {
 	ignoreCleanupErrorCount           bool
 	containerDeleteKeepsImageTeardown bool
 	stopInStartingEmptyEntersStopping bool
+	deleteTaskFailClearsCreated       bool
+	deleteTaskRetryNoWait             bool
+	deleteTaskExhaustGoesStopped      bool
+	taskStartFailedIgnoresLeak        bool
 }
 
 func runNodeCase(tc nodeCase, hooks nodeHooks) (nodeResult, error) {
@@ -1185,6 +1399,7 @@ func runNodeCase(tc nodeCase, hooks nodeHooks) (nodeResult, error) {
 				ContainerIndex: op.ContainerIndex,
 				ExitCode:       op.ExitCode,
 				OK:             op.OK,
+				TaskCreated:    op.TaskCreated,
 			}
 			st = applyNodeEventWithHooks(sp, st, ev, hooks)
 			steps[i] = nodeStep{
@@ -1320,6 +1535,11 @@ func nextNodeStepWithHooks(sp lifecycle.Spec, st lifecycle.State, nowMs int64, h
 	if hooks.killBeforeGraceElapsed && isTeardownOrBackoff {
 		if idx, ok := highestRunningContainerIndex(st); ok && st.Containers[idx].StopSent && !st.Containers[idx].KillSent {
 			return lifecycle.Action{Kind: lifecycle.ActionKillTask, ContainerIndex: idx}
+		}
+	}
+	if hooks.deleteTaskRetryNoWait && isTeardownOrBackoff && !anySlotRunning(st) {
+		if idx, ok := highestTaskCreatedContainerIndex(st); ok && st.Containers[idx].TaskDeleteAttempts > 0 {
+			return lifecycle.Action{Kind: lifecycle.ActionDeleteTask, ContainerIndex: idx}
 		}
 	}
 	return lifecycle.NextStep(sp, st, nowMs)
@@ -1478,7 +1698,27 @@ func applyNodeEventWithHooks(sp lifecycle.Spec, st lifecycle.State, ev lifecycle
 		}
 	}
 
+	if hooks.taskStartFailedIgnoresLeak && ev.Kind == lifecycle.EvTaskStartFailed && ev.TaskCreated {
+		ev.TaskCreated = false
+	}
+
 	next := lifecycle.ApplyEvent(sp, st, ev)
+	if hooks.deleteTaskFailClearsCreated && ev.Kind == lifecycle.EvTaskDeleted && !ev.OK &&
+		validIdx && prev.Containers[ev.ContainerIndex].TaskCreated && next.Containers[ev.ContainerIndex].TaskCreated &&
+		next.CleanupErrors > prev.CleanupErrors {
+		slots := slices.Clone(next.Containers)
+		slots[ev.ContainerIndex].TaskCreated = false
+		slots[ev.ContainerIndex].StopSent = false
+		slots[ev.ContainerIndex].KillSent = false
+		slots[ev.ContainerIndex].TaskDeleteAttempts = 0
+		slots[ev.ContainerIndex].TaskDeleteRetryAtMs = 0
+		next.Containers = slots
+		next.Phase = prev.Phase
+	}
+	if hooks.deleteTaskExhaustGoesStopped && ev.Kind == lifecycle.EvTaskDeleted && !ev.OK &&
+		prev.Phase != lifecycle.PhaseTeardownFailed && next.Phase == lifecycle.PhaseTeardownFailed {
+		next.Phase = lifecycle.PhaseStopped
+	}
 	if hooks.backoffNoIncrementOnRestart && ev.Kind == lifecycle.EvTaskStarted && next.Phase == lifecycle.PhaseRunning && prev.Phase == lifecycle.PhaseStarting {
 		next.BackoffAttempt = prev.BackoffAttempt
 	}
@@ -1539,6 +1779,7 @@ func decodeNodeContainerSlot(raw json.RawMessage) (nodeContainerSlotWire, error)
 	obj, err := decodeObject(raw,
 		"image_ready", "container_created", "task_created", "task_running",
 		"stop_sent", "kill_sent", "has_exited", "last_exit_code", "stop_sent_at_ms",
+		"task_delete_attempts", "task_delete_retry_at_ms",
 	)
 	if err != nil {
 		return nodeContainerSlotWire{}, err
@@ -1579,16 +1820,26 @@ func decodeNodeContainerSlot(raw json.RawMessage) (nodeContainerSlotWire, error)
 	if err != nil {
 		return nodeContainerSlotWire{}, fmt.Errorf("stop_sent_at_ms: %w", err)
 	}
+	taskDeleteAttempts, err := decodeNonNegInt(obj["task_delete_attempts"])
+	if err != nil {
+		return nodeContainerSlotWire{}, fmt.Errorf("task_delete_attempts: %w", err)
+	}
+	taskDeleteRetryAt, err := decodeNonNegInt64(obj["task_delete_retry_at_ms"])
+	if err != nil {
+		return nodeContainerSlotWire{}, fmt.Errorf("task_delete_retry_at_ms: %w", err)
+	}
 	return nodeContainerSlotWire{
-		ImageReady:       imageReady,
-		ContainerCreated: containerCreated,
-		TaskCreated:      taskCreated,
-		TaskRunning:      taskRunning,
-		StopSent:         stopSent,
-		KillSent:         killSent,
-		HasExited:        hasExited,
-		LastExitCode:     lastExitCode,
-		StopSentAtMs:     stopSentAt,
+		ImageReady:          imageReady,
+		ContainerCreated:    containerCreated,
+		TaskCreated:         taskCreated,
+		TaskRunning:         taskRunning,
+		StopSent:            stopSent,
+		KillSent:            killSent,
+		HasExited:           hasExited,
+		LastExitCode:        lastExitCode,
+		StopSentAtMs:        stopSentAt,
+		TaskDeleteAttempts:  taskDeleteAttempts,
+		TaskDeleteRetryAtMs: taskDeleteRetryAt,
 	}, nil
 }
 
@@ -1784,6 +2035,10 @@ func compareNodeState(step int, w, g nodeStateWire) string {
 			return fmt.Sprintf("step %d state.containers[%d].last_exit_code: lean=%d go=%d", step, k, wc.LastExitCode, gc.LastExitCode)
 		case wc.StopSentAtMs != gc.StopSentAtMs:
 			return fmt.Sprintf("step %d state.containers[%d].stop_sent_at_ms: lean=%d go=%d", step, k, wc.StopSentAtMs, gc.StopSentAtMs)
+		case wc.TaskDeleteAttempts != gc.TaskDeleteAttempts:
+			return fmt.Sprintf("step %d state.containers[%d].task_delete_attempts: lean=%d go=%d", step, k, wc.TaskDeleteAttempts, gc.TaskDeleteAttempts)
+		case wc.TaskDeleteRetryAtMs != gc.TaskDeleteRetryAtMs:
+			return fmt.Sprintf("step %d state.containers[%d].task_delete_retry_at_ms: lean=%d go=%d", step, k, wc.TaskDeleteRetryAtMs, gc.TaskDeleteRetryAtMs)
 		}
 	}
 	switch {
@@ -1928,6 +2183,11 @@ func TestNodeCasesReachEveryOutcome(t *testing.T) {
 	}
 	cases := generateNodeCases(cfg.Seed, cfg.Cases)
 	_, _, results := leanNodeResults(t, cases)
+	assertNodeCasesReachEveryOutcome(t, cfg, cases, results)
+}
+
+func assertNodeCasesReachEveryOutcome(t *testing.T, cfg Config, cases []nodeCase, results []nodeResult) {
+	t.Helper()
 
 	seen := map[string]int{}
 	for i, tc := range cases {
@@ -1961,6 +2221,15 @@ func TestNodeCasesReachEveryOutcome(t *testing.T) {
 						seen["action/wait_indefinite"]++
 					} else {
 						seen["action/wait_deadline"]++
+						if (prev.Phase == "stopping" || prev.Phase == "rolling_back" || prev.Phase == "backoff") &&
+							!hasAnyRunningSlot(prev) {
+							for _, c := range prev.Containers {
+								if c.TaskCreated && c.TaskDeleteAttempts > 0 && op.NowMs < c.TaskDeleteRetryAtMs {
+									seen["delete_task/wait_before_retry"]++
+									break
+								}
+							}
+						}
 					}
 				}
 				if s.Action.Kind == "del_cni" && s.Action.CNIIndex > 0 {
@@ -2057,6 +2326,27 @@ func TestNodeCasesReachEveryOutcome(t *testing.T) {
 				if op.Kind == "start_requested" && prev.Phase == "stopped" && s.State.Phase == "stopped" {
 					seen["stopped/ignored_start"]++
 				}
+				if op.Kind == "task_deleted" && !op.OK && inBounds &&
+					s.State.CleanupErrors == prev.CleanupErrors+1 &&
+					s.State.Containers[op.ContainerIndex].TaskCreated &&
+					s.State.Containers[op.ContainerIndex].TaskDeleteAttempts == prev.Containers[op.ContainerIndex].TaskDeleteAttempts+1 &&
+					s.State.Phase == prev.Phase {
+					seen["delete_task/retry_retained"]++
+				}
+				if op.Kind == "task_deleted" && !op.OK && prev.Phase != "teardown_failed" && s.State.Phase == "teardown_failed" {
+					seen["delete_task/exhausted_teardown_failed"]++
+					if prev.Phase == "backoff" {
+						seen["delete_task/exhausted_from_backoff"]++
+					}
+				}
+				if op.Kind == "task_start_failed" && op.TaskCreated && inBounds &&
+					prev.Phase == "starting" && s.State.Phase == "rolling_back" &&
+					s.State.Containers[op.ContainerIndex].TaskCreated {
+					seen["rollback/task_start_leak"]++
+				}
+				if op.Kind == "container_deleted" && prev.Phase == "teardown_failed" && unchanged {
+					seen["teardown_failed/ignored_container_delete"]++
+				}
 			case "backoff":
 				if op.BaseMs == 0 {
 					seen["backoff/zero_base"]++
@@ -2117,6 +2407,12 @@ func TestNodeCasesReachEveryOutcome(t *testing.T) {
 		"stop/during_backoff",
 		"stop/starting_empty",
 		"stopped/ignored_start",
+		"delete_task/retry_retained",
+		"delete_task/wait_before_retry",
+		"delete_task/exhausted_teardown_failed",
+		"delete_task/exhausted_from_backoff",
+		"rollback/task_start_leak",
+		"teardown_failed/ignored_container_delete",
 		"backoff/zero_base",
 		"backoff/zero_max",
 		"backoff/max_lt_base",
@@ -2218,6 +2514,12 @@ func TestNodeComparisonDetectsEveryFieldMutation(t *testing.T) {
 				assertDetects("slot-stop_sent_at_ms+1", orig, func(r *nodeResult) {
 					r.Steps[j].State.Containers[k].StopSentAtMs++
 				})
+				assertDetects("slot-task_delete_attempts+1", orig, func(r *nodeResult) {
+					r.Steps[j].State.Containers[k].TaskDeleteAttempts++
+				})
+				assertDetects("slot-task_delete_retry_at_ms+1", orig, func(r *nodeResult) {
+					r.Steps[j].State.Containers[k].TaskDeleteRetryAtMs++
+				})
 			}
 			assertDetects("state-failed", orig, func(r *nodeResult) { r.Steps[j].State.Failed = !r.Steps[j].State.Failed })
 			assertDetects("state-cleanup_errors+1", orig, func(r *nodeResult) { r.Steps[j].State.CleanupErrors++ })
@@ -2241,6 +2543,7 @@ func TestNodeComparisonDetectsEveryFieldMutation(t *testing.T) {
 		"state-containers-drop", "state-containers-append",
 		"slot-image_ready", "slot-container_created", "slot-task_created", "slot-task_running",
 		"slot-stop_sent", "slot-kill_sent", "slot-has_exited", "slot-last_exit_code+1", "slot-stop_sent_at_ms+1",
+		"slot-task_delete_attempts+1", "slot-task_delete_retry_at_ms+1",
 		"state-failed", "state-cleanup_errors+1", "state-restart_count+1", "state-backoff_attempt+1",
 		"state-has_exited", "state-last_exit_code+1", "state-exit_recorded_for_cycle",
 		"state-started_at_ms+1", "state-next_start_at_ms+1",
@@ -2260,7 +2563,7 @@ func TestNodeComparisonDetectsEveryFieldMutation(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	const validSlot = `{"image_ready":false,"container_created":false,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":0}`
+	const validSlot = `{"image_ready":false,"container_created":false,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":0,"task_delete_attempts":0,"task_delete_retry_at_ms":0}`
 	const validState = `{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":[` + validSlot + `],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0}`
 	const validAct = `{"kind":"none","cni_index":0,"container_index":0,"wait_until_ms":0}`
 
@@ -2284,8 +2587,11 @@ func TestNodeComparisonDetectsEveryFieldMutation(t *testing.T) {
 		{"null well_formed", `{"id":0,"steps":[{"action":` + validAct + `,"state":` + validState + `,"well_formed":null,"backoff_ms":0}]}`},
 		{"negative cni_added", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":-1,"containers":[` + validSlot + `],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0},"well_formed":true,"backoff_ms":0}]}`},
 		{"null containers", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":null,"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0},"well_formed":true,"backoff_ms":0}]}`},
-		{"negative slot stop_sent_at_ms", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":[{"image_ready":false,"container_created":false,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":-1}],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0},"well_formed":true,"backoff_ms":0}]}`},
-		{"extra slot field", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":[{"image_ready":false,"container_created":false,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":0,"extra":1}],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0},"well_formed":true,"backoff_ms":0}]}`},
+		{"negative slot stop_sent_at_ms", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":[{"image_ready":false,"container_created":false,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":-1,"task_delete_attempts":0,"task_delete_retry_at_ms":0}],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0},"well_formed":true,"backoff_ms":0}]}`},
+		{"negative slot task_delete_attempts", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":[{"image_ready":false,"container_created":false,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":0,"task_delete_attempts":-1,"task_delete_retry_at_ms":0}],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0},"well_formed":true,"backoff_ms":0}]}`},
+		{"negative slot task_delete_retry_at_ms", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":[{"image_ready":false,"container_created":false,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":0,"task_delete_attempts":0,"task_delete_retry_at_ms":-1}],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0},"well_formed":true,"backoff_ms":0}]}`},
+		{"missing slot task_delete_attempts", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":[{"image_ready":false,"container_created":false,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":0,"task_delete_retry_at_ms":0}],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0},"well_formed":true,"backoff_ms":0}]}`},
+		{"extra slot field", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":[{"image_ready":false,"container_created":false,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":0,"task_delete_attempts":0,"task_delete_retry_at_ms":0,"extra":1}],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0},"well_formed":true,"backoff_ms":0}]}`},
 		{"missing exit_recorded_for_cycle", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":[` + validSlot + `],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"started_at_ms":0,"next_start_at_ms":0},"well_formed":true,"backoff_ms":0}]}`},
 		{"extra state field", `{"id":0,"steps":[{"action":` + validAct + `,"state":{"phase":"init","desired_running":false,"netns_created":false,"cni_added":0,"containers":[` + validSlot + `],"failed":false,"cleanup_errors":0,"restart_count":0,"backoff_attempt":0,"has_exited":false,"last_exit_code":0,"exit_recorded_for_cycle":false,"started_at_ms":0,"next_start_at_ms":0,"extra":1},"well_formed":true,"backoff_ms":0}]}`},
 	}
@@ -2295,7 +2601,7 @@ func TestNodeComparisonDetectsEveryFieldMutation(t *testing.T) {
 		}
 	}
 
-	validLine := `{"id":5,"steps":[{"action":{"kind":"delete_container","cni_index":0,"container_index":1,"wait_until_ms":0},"state":{"phase":"rolling_back","desired_running":false,"netns_created":true,"cni_added":2,"containers":[{"image_ready":true,"container_created":true,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":true,"last_exit_code":137,"stop_sent_at_ms":200},{"image_ready":true,"container_created":true,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":0}],"failed":true,"cleanup_errors":1,"restart_count":2,"backoff_attempt":1,"has_exited":true,"last_exit_code":137,"exit_recorded_for_cycle":true,"started_at_ms":100,"next_start_at_ms":300},"well_formed":true,"backoff_ms":2000}]}`
+	validLine := `{"id":5,"steps":[{"action":{"kind":"delete_container","cni_index":0,"container_index":1,"wait_until_ms":0},"state":{"phase":"rolling_back","desired_running":false,"netns_created":true,"cni_added":2,"containers":[{"image_ready":true,"container_created":true,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":true,"last_exit_code":137,"stop_sent_at_ms":200,"task_delete_attempts":2,"task_delete_retry_at_ms":450},{"image_ready":true,"container_created":true,"task_created":false,"task_running":false,"stop_sent":false,"kill_sent":false,"has_exited":false,"last_exit_code":0,"stop_sent_at_ms":0,"task_delete_attempts":0,"task_delete_retry_at_ms":0}],"failed":true,"cleanup_errors":1,"restart_count":2,"backoff_attempt":1,"has_exited":true,"last_exit_code":137,"exit_recorded_for_cycle":true,"started_at_ms":100,"next_start_at_ms":300},"well_formed":true,"backoff_ms":2000}]}`
 	got, err := decodeNodeResult([]byte(validLine))
 	if err != nil {
 		t.Fatalf("decodeNodeResult(valid): %v", err)
@@ -2310,7 +2616,7 @@ func TestNodeComparisonDetectsEveryFieldMutation(t *testing.T) {
 				NetnsCreated:   true,
 				CNIAdded:       2,
 				Containers: []nodeContainerSlotWire{
-					{ImageReady: true, ContainerCreated: true, HasExited: true, LastExitCode: 137, StopSentAtMs: 200},
+					{ImageReady: true, ContainerCreated: true, HasExited: true, LastExitCode: 137, StopSentAtMs: 200, TaskDeleteAttempts: 2, TaskDeleteRetryAtMs: 450},
 					{ImageReady: true, ContainerCreated: true},
 				},
 				Failed:               true,
@@ -2332,6 +2638,38 @@ func TestNodeComparisonDetectsEveryFieldMutation(t *testing.T) {
 	}
 }
 
+var nodeBrokenVariants = []struct {
+	name  string
+	hooks nodeHooks
+}{
+	{"CNI add failure does not count attempted plugin", nodeHooks{cniAddFailNoCountAttempt: true}},
+	{"CNI DEL runs forward from index 0", nodeHooks{delCNIForwardOrder: true}},
+	{"container deleted while task still created", nodeHooks{deleteContainerWhileTaskCreated: true}},
+	{"task deleted while still running", nodeHooks{deleteTaskWhileRunning: true}},
+	{"netns removed while CNI still added", nodeHooks{removeNetnsBeforeCNIClean: true}},
+	{"netns removed while container resources still held", nodeHooks{removeNetnsBeforeContainerClean: true}},
+	{"container deleted in forward order", nodeHooks{deleteContainerForwardOrder: true}},
+	{"task deleted in forward order", nodeHooks{deleteTaskForwardOrder: true}},
+	{"task started out of order", nodeHooks{startTaskOutOfOrder: true}},
+	{"SIGKILL escalates before grace period", nodeHooks{killBeforeGraceElapsed: true}},
+	{"RestartNever restarts on non-zero exit", nodeHooks{restartNeverRestarts: true}},
+	{"RestartOnFailure restarts on exit 0", nodeHooks{restartOnFailureRestartsOnZero: true}},
+	{"RestartAlways stops on exit 0", nodeHooks{restartAlwaysStopsOnZero: true}},
+	{"backoff omits max cap", nodeHooks{backoffNoCap: true}},
+	{"backoff does not reset after healthy run", nodeHooks{backoffNoResetAfterHealthy: true}},
+	{"backoff attempt does not increment on restart", nodeHooks{backoffNoIncrementOnRestart: true}},
+	{"stop during backoff jumps straight to stopped", nodeHooks{stopInBackoffJumpsToStopped: true}},
+	{"container created before backoff deadline", nodeHooks{containerCreateBeforeBackoffWait: true}},
+	{"stopped accepts start_requested", nodeHooks{stoppedAcceptsStart: true}},
+	{"cleanup errors not counted", nodeHooks{ignoreCleanupErrorCount: true}},
+	{"container delete keeps image_ready during teardown", nodeHooks{containerDeleteKeepsImageTeardown: true}},
+	{"stop in empty starting enters stopping", nodeHooks{stopInStartingEmptyEntersStopping: true}},
+	{"task delete failure clears task_created", nodeHooks{deleteTaskFailClearsCreated: true}},
+	{"task delete retry skips backoff wait", nodeHooks{deleteTaskRetryNoWait: true}},
+	{"task delete exhaustion transitions to stopped", nodeHooks{deleteTaskExhaustGoesStopped: true}},
+	{"task start failure ignores leaked task_created", nodeHooks{taskStartFailedIgnoresLeak: true}},
+}
+
 func TestNodeDRTCatchesBrokenImplementations(t *testing.T) {
 	cfg, err := ConfigFromEnv()
 	if err != nil {
@@ -2340,35 +2678,7 @@ func TestNodeDRTCatchesBrokenImplementations(t *testing.T) {
 	cases := generateNodeCases(cfg.Seed, cfg.Cases)
 	_, _, leanResults := leanNodeResults(t, cases)
 
-	variants := []struct {
-		name  string
-		hooks nodeHooks
-	}{
-		{"CNI add failure does not count attempted plugin", nodeHooks{cniAddFailNoCountAttempt: true}},
-		{"CNI DEL runs forward from index 0", nodeHooks{delCNIForwardOrder: true}},
-		{"container deleted while task still created", nodeHooks{deleteContainerWhileTaskCreated: true}},
-		{"task deleted while still running", nodeHooks{deleteTaskWhileRunning: true}},
-		{"netns removed while CNI still added", nodeHooks{removeNetnsBeforeCNIClean: true}},
-		{"netns removed while container resources still held", nodeHooks{removeNetnsBeforeContainerClean: true}},
-		{"container deleted in forward order", nodeHooks{deleteContainerForwardOrder: true}},
-		{"task deleted in forward order", nodeHooks{deleteTaskForwardOrder: true}},
-		{"task started out of order", nodeHooks{startTaskOutOfOrder: true}},
-		{"SIGKILL escalates before grace period", nodeHooks{killBeforeGraceElapsed: true}},
-		{"RestartNever restarts on non-zero exit", nodeHooks{restartNeverRestarts: true}},
-		{"RestartOnFailure restarts on exit 0", nodeHooks{restartOnFailureRestartsOnZero: true}},
-		{"RestartAlways stops on exit 0", nodeHooks{restartAlwaysStopsOnZero: true}},
-		{"backoff omits max cap", nodeHooks{backoffNoCap: true}},
-		{"backoff does not reset after healthy run", nodeHooks{backoffNoResetAfterHealthy: true}},
-		{"backoff attempt does not increment on restart", nodeHooks{backoffNoIncrementOnRestart: true}},
-		{"stop during backoff jumps straight to stopped", nodeHooks{stopInBackoffJumpsToStopped: true}},
-		{"container created before backoff deadline", nodeHooks{containerCreateBeforeBackoffWait: true}},
-		{"stopped accepts start_requested", nodeHooks{stoppedAcceptsStart: true}},
-		{"cleanup errors not counted", nodeHooks{ignoreCleanupErrorCount: true}},
-		{"container delete keeps image_ready during teardown", nodeHooks{containerDeleteKeepsImageTeardown: true}},
-		{"stop in empty starting enters stopping", nodeHooks{stopInStartingEmptyEntersStopping: true}},
-	}
-
-	for _, v := range variants {
+	for _, v := range nodeBrokenVariants {
 		t.Run(v.name, func(t *testing.T) {
 			mismatches := 0
 			for i, tc := range cases {
@@ -2401,15 +2711,55 @@ func TestGenerateNodeCasesIsDeterministic(t *testing.T) {
 	}
 }
 
+func TestNodeGeneratorCoverageAndHooksOffline(t *testing.T) {
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := generateNodeCases(cfg.Seed, cfg.Cases)
+	base := make([]nodeResult, len(cases))
+	for i, tc := range cases {
+		res, err := runNodeCase(tc, nodeHooks{})
+		if err != nil {
+			t.Fatalf("id=%d: %v", tc.ID, err)
+		}
+		for j, step := range res.Steps {
+			if !step.WellFormed {
+				t.Fatalf("id=%d step=%d: well_formed=false in phase %q", tc.ID, j, step.State.Phase)
+			}
+		}
+		base[i] = res
+	}
+	assertNodeCasesReachEveryOutcome(t, cfg, cases, base)
+
+	for _, v := range nodeBrokenVariants {
+		mismatches := 0
+		for i, tc := range cases {
+			got, err := runNodeCase(tc, v.hooks)
+			if err != nil {
+				t.Fatalf("variant %q id=%d: %v", v.name, tc.ID, err)
+			}
+			if compareNodeResult(base[i], got) != "" {
+				mismatches++
+			}
+		}
+		if mismatches == 0 {
+			t.Errorf("broken variant %q had 0 mismatches against Go reference", v.name)
+		}
+	}
+}
+
 func TestNodeModelRejectsMalformedCase(t *testing.T) {
-	valid := `{"id":0,"spec":{"restart_policy":"never","stop_grace_ms":1000,"backoff_base_ms":100,"backoff_max_ms":1000,"backoff_reset_ms":5000,"cni_count":2,"container_count":1},"ops":[{"op":"next_step","now_ms":0}]}`
-	const prefix = `{"id":1,"spec":{"restart_policy":"never","stop_grace_ms":1000,"backoff_base_ms":100,"backoff_max_ms":1000,"backoff_reset_ms":5000,"cni_count":2,"container_count":1},"ops":[`
+	valid := `{"id":0,"spec":{"restart_policy":"never","stop_grace_ms":1000,"backoff_base_ms":100,"backoff_max_ms":1000,"backoff_reset_ms":5000,"cni_count":2,"container_count":1,"delete_task_max_retries":0,"delete_task_backoff_base_ms":0,"delete_task_backoff_max_ms":0},"ops":[{"op":"next_step","now_ms":0}]}`
+	const prefix = `{"id":1,"spec":{"restart_policy":"never","stop_grace_ms":1000,"backoff_base_ms":100,"backoff_max_ms":1000,"backoff_reset_ms":5000,"cni_count":2,"container_count":1,"delete_task_max_retries":0,"delete_task_backoff_base_ms":0,"delete_task_backoff_max_ms":0},"ops":[`
 	for _, badOp := range []string{
 		`{"op":"explode"}`,
-		`{"op":"event","kind":"bogus","now_ms":0,"cni_index":0,"container_index":0,"exit_code":0,"ok":false}`,
-		`{"op":"event","kind":"start_requested","now_ms":-1,"cni_index":0,"container_index":0,"exit_code":0,"ok":false}`,
-		`{"op":"event","kind":"start_requested","now_ms":0,"cni_index":0,"container_index":-1,"exit_code":0,"ok":false}`,
-		`{"op":"event","kind":"start_requested","now_ms":0,"cni_index":0,"exit_code":0,"ok":false}`,
+		`{"op":"event","kind":"bogus","now_ms":0,"cni_index":0,"container_index":0,"exit_code":0,"ok":false,"task_created":false}`,
+		`{"op":"event","kind":"start_requested","now_ms":-1,"cni_index":0,"container_index":0,"exit_code":0,"ok":false,"task_created":false}`,
+		`{"op":"event","kind":"start_requested","now_ms":0,"cni_index":0,"container_index":-1,"exit_code":0,"ok":false,"task_created":false}`,
+		`{"op":"event","kind":"start_requested","now_ms":0,"cni_index":0,"exit_code":0,"ok":false,"task_created":false}`,
+		`{"op":"event","kind":"start_requested","now_ms":0,"cni_index":0,"container_index":0,"exit_code":0,"ok":false}`,
+		`{"op":"event","kind":"task_start_failed","now_ms":0,"cni_index":0,"container_index":0,"exit_code":0,"ok":false,"task_created":1}`,
 		`{"op":"next_step","now_ms":-5}`,
 		`{"op":"backoff","base_ms":100,"max_ms":1000,"attempt":"bad"}`,
 	} {
@@ -2425,8 +2775,18 @@ func TestNodeModelRejectsMalformedCase(t *testing.T) {
 		}
 	}
 
-	missingContainerCount := `{"id":1,"spec":{"restart_policy":"never","stop_grace_ms":1000,"backoff_base_ms":100,"backoff_max_ms":1000,"backoff_reset_ms":5000,"cni_count":2},"ops":[]}`
-	if _, err := RunModel("node", [][]byte{[]byte(valid), []byte(missingContainerCount)}); err == nil {
-		t.Errorf("RunModel accepted spec missing container_count")
+	for _, badSpec := range []struct {
+		name string
+		line string
+	}{
+		{"missing container_count", `{"id":1,"spec":{"restart_policy":"never","stop_grace_ms":1000,"backoff_base_ms":100,"backoff_max_ms":1000,"backoff_reset_ms":5000,"cni_count":2,"delete_task_max_retries":0,"delete_task_backoff_base_ms":0,"delete_task_backoff_max_ms":0},"ops":[]}`},
+		{"missing delete_task_max_retries", `{"id":1,"spec":{"restart_policy":"never","stop_grace_ms":1000,"backoff_base_ms":100,"backoff_max_ms":1000,"backoff_reset_ms":5000,"cni_count":2,"container_count":1,"delete_task_backoff_base_ms":0,"delete_task_backoff_max_ms":0},"ops":[]}`},
+		{"negative delete_task_max_retries", `{"id":1,"spec":{"restart_policy":"never","stop_grace_ms":1000,"backoff_base_ms":100,"backoff_max_ms":1000,"backoff_reset_ms":5000,"cni_count":2,"container_count":1,"delete_task_max_retries":-1,"delete_task_backoff_base_ms":0,"delete_task_backoff_max_ms":0},"ops":[]}`},
+		{"negative delete_task_backoff_base_ms", `{"id":1,"spec":{"restart_policy":"never","stop_grace_ms":1000,"backoff_base_ms":100,"backoff_max_ms":1000,"backoff_reset_ms":5000,"cni_count":2,"container_count":1,"delete_task_max_retries":0,"delete_task_backoff_base_ms":-1,"delete_task_backoff_max_ms":0},"ops":[]}`},
+		{"negative delete_task_backoff_max_ms", `{"id":1,"spec":{"restart_policy":"never","stop_grace_ms":1000,"backoff_base_ms":100,"backoff_max_ms":1000,"backoff_reset_ms":5000,"cni_count":2,"container_count":1,"delete_task_max_retries":0,"delete_task_backoff_base_ms":0,"delete_task_backoff_max_ms":-1},"ops":[]}`},
+	} {
+		if _, err := RunModel("node", [][]byte{[]byte(valid), []byte(badSpec.line)}); err == nil {
+			t.Errorf("RunModel accepted spec %s", badSpec.name)
+		}
 	}
 }

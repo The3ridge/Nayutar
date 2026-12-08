@@ -23,6 +23,29 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
 )
 
+func mustRecordField(t *testing.T, rec lkal.Record, path ...string) lkal.Value {
+	t.Helper()
+	var cur lkal.Value = rec
+	for i, key := range path {
+		r, ok := cur.(lkal.Record)
+		if !ok {
+			t.Fatalf("path %s is %T, want lkal.Record", strings.Join(path[:i], "/"), cur)
+		}
+		found := false
+		for _, f := range r.Fields {
+			if f.Key == key {
+				cur = f.Value
+				found = true
+				break
+			}
+		}
+		if !found {
+			t.Fatalf("missing field %s in record %#v", strings.Join(path[:i+1], "/"), r)
+		}
+	}
+	return cur
+}
+
 func mustPrefix(t *testing.T, s string) netpol.Prefix {
 	t.Helper()
 	p, err := netpol.ParsePrefix(s)
@@ -836,21 +859,16 @@ tenants "alpha" {
 	if err != nil {
 		t.Fatalf("Objects.Create(networkpolicy): %v", err)
 	}
-	var specRec lkal.Record
-	for _, f := range created.Fields {
-		if f.Key == "spec" {
-			specRec = f.Value.(lkal.Record)
-		}
+	if got := mustRecordField(t, created, "spec", "intraTenant"); got != lkal.Enum("allow") {
+		t.Fatalf("spec/intraTenant = %#v, want .allow", got)
 	}
-	tp, err := netpol.DecodeTenantPolicySpec("alpha", specRec, []netpol.Prefix{mustPrefix(t, "10.40.0.0/24")})
-	if err != nil {
-		t.Fatalf("DecodeTenantPolicySpec: %v", err)
+	rulesVal := mustRecordField(t, created, "spec", "rules")
+	rulesRec, ok := rulesVal.(lkal.Record)
+	if !ok || len(rulesRec.Fields) != 1 {
+		t.Fatalf("spec/rules = %#v, want 1 rule", rulesVal)
 	}
-	if tp.IntraTenant != netpol.IntraTenantAllow || len(tp.Rules) != 1 || tp.Rules[0].Protocol != netpol.RuleProtoAny {
-		t.Fatalf("defaults not completed via resource.Objects: %+v", tp)
-	}
-	if _, cerr := netpol.Compile(netpol.PolicyBundle{Tenants: []netpol.TenantPolicy{tp}}); cerr != nil {
-		t.Fatalf("Compile(from resource): %v", cerr)
+	if got := mustRecordField(t, created, "spec", "rules", "allow-ext", "protocol"); got != lkal.Enum("any") {
+		t.Fatalf("spec/rules/allow-ext/protocol = %#v, want .any", got)
 	}
 
 	// Duplicate rule order must be rejected by KindSchema ordered set enforcement.

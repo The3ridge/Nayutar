@@ -974,3 +974,142 @@ func TestRunnerMultiContainerCoordination(t *testing.T) {
 		})
 	})
 }
+
+func TestRunnerDeleteTaskRetryExhaustionAndStartLeak(t *testing.T) {
+	t.Run("transient_delete_task_retries_with_default_backoff_then_cleans_up", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := nodesim.DefaultFaults()
+			f.FailDeleteTask = true
+			f.FailDeleteTaskTransientCount = lifecycle.DefaultDeleteTaskMaxRetries
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 50 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			r, err := node.NewRunner(node.RunnerConfig{
+				Unit:    testUnit(lifecycle.RestartNever),
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			st, runErr := r.Run(context.Background())
+			if runErr == nil {
+				t.Fatal("expected non-nil aggregated cleanup error after transient DeleteTask failures")
+			}
+			if st.Phase != lifecycle.PhaseStopped || st.Failed || !st.ResourcesEmpty() || st.CleanupErrors != 4 {
+				t.Fatalf("unexpected final state: %+v", st)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+			var deleteTimes []int64
+			for _, op := range world.Ops() {
+				if op.Op == "delete_task" {
+					deleteTimes = append(deleteTimes, op.TimeMs)
+				}
+			}
+			wantTimes := []int64{50, 150, 350, 750, 1550}
+			if !reflect.DeepEqual(deleteTimes, wantTimes) {
+				t.Fatalf("delete_task times = %v, want %v", deleteTimes, wantTimes)
+			}
+		})
+	})
+
+	t.Run("permanent_delete_task_failure_terminates_in_teardown_failed", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := nodesim.DefaultFaults()
+			f.FailDeleteTask = true
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 50 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			r, err := node.NewRunner(node.RunnerConfig{
+				Unit:    testUnit(lifecycle.RestartNever),
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			st, runErr := r.Run(context.Background())
+			if runErr == nil {
+				t.Fatal("expected non-nil error on permanent DeleteTask failure")
+			}
+			if st.Phase != lifecycle.PhaseTeardownFailed || !st.Failed || st.DesiredRunning || st.CleanupErrors != 5 {
+				t.Fatalf("unexpected state: %+v", st)
+			}
+			if !st.Containers[0].TaskCreated || st.Containers[0].TaskDeleteAttempts != 5 {
+				t.Fatalf("expected residual TaskCreated=true with 5 attempts, got %+v", st.Containers[0])
+			}
+			if got := work.ProjectLifecyclePhase(st); got != work.PhaseFailed {
+				t.Fatalf("ProjectLifecyclePhase = %q, want %q", got, work.PhaseFailed)
+			}
+			if err := world.AssertNoViolations(); err != nil {
+				t.Fatal(err)
+			}
+			if err := world.AssertClean(); err == nil || !strings.Contains(err.Error(), "leaked tasks: 1") {
+				t.Fatalf("expected retained task leak in world, got err=%v", err)
+			}
+		})
+	})
+
+	t.Run("start_task_err_task_not_deleted_rolls_back_via_delete_task", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			f := nodesim.DefaultFaults()
+			f.FailStartTaskIndex = 1
+			f.LeakTaskOnStartFail = true
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			unit := multiContainerUnit("rb-leak", lifecycle.RestartAlways, "first", "second")
+			r, err := node.NewRunner(node.RunnerConfig{
+				Unit:    unit,
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			st, runErr := r.Run(context.Background())
+			if !errors.Is(runErr, node.ErrTaskNotDeleted) {
+				t.Fatalf("Run err = %v, want errors.Is(ErrTaskNotDeleted)", runErr)
+			}
+			if st.Phase != lifecycle.PhaseStopped || !st.Failed || !st.ResourcesEmpty() {
+				t.Fatalf("unexpected state: %+v", st)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+			c0 := node.ContainerID("rb-leak", "first")
+			c1 := node.ContainerID("rb-leak", "second")
+			wantOps := []string{
+				"create_netns:/sim/netns/rb-leak",
+				"add_cni:rb-leak:0",
+				"add_cni:rb-leak:1",
+				"ensure_image:oci.local/first:v1",
+				"ensure_image:oci.local/second:v1",
+				"create_container:" + c0,
+				"create_container:" + c1,
+				"start_task:" + c0 + "#0",
+				"start_task:" + c1,
+				"signal_task:" + c0 + ":15",
+				"task_exited:" + c0 + ":143",
+				"delete_task:" + c1,
+				"delete_task:" + c0,
+				"delete_container:" + c1,
+				"delete_container:" + c0,
+				"del_cni:rb-leak:1",
+				"del_cni:rb-leak:0",
+				"remove_netns:rb-leak",
+			}
+			if got := opSequence(world.Ops()); !reflect.DeepEqual(got, wantOps) {
+				t.Fatalf("ops =\n%v\nwant\n%v", got, wantOps)
+			}
+		})
+	})
+}

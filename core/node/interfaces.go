@@ -28,6 +28,8 @@ var (
 	ErrUnknownRuntimeClass = errors.New("node: unknown runtimeClass")
 	// ErrCDIDeviceUnresolved reports that a requested CDI device could not be resolved.
 	ErrCDIDeviceUnresolved = errors.New("node: cdi device unresolved")
+	// ErrTaskNotDeleted reports that cleanup deletion of a partially started task failed and the task may remain live.
+	ErrTaskNotDeleted = errors.New("node: task not deleted")
 )
 
 // ResolveRuntime looks up runtimeClass in allowlist without any implicit fallback.

@@ -56,6 +56,9 @@ private def parseSpec (j : Json) : Except String Spec := do
     backoffResetMs := ← nat j "backoff_reset_ms"
     cniCount := ← nat j "cni_count"
     containerCount := ← nat j "container_count"
+    deleteTaskMaxRetries := ← nat j "delete_task_max_retries"
+    deleteTaskBackoffBaseMs := ← nat j "delete_task_backoff_base_ms"
+    deleteTaskBackoffMaxMs := ← nat j "delete_task_backoff_max_ms"
   }
 
 private def parseEventKind : String → Except String EventKind
@@ -90,6 +93,7 @@ private def parseOp (j : Json) : Except String DrtOp := do
       containerIndex := ← nat j "container_index"
       exitCode := ← nat j "exit_code"
       ok := ← bool j "ok"
+      taskCreated := ← bool j "task_created"
     }
   | "next_step" =>
     return .nextStep (← nat j "now_ms")
@@ -134,6 +138,7 @@ private def phaseName : Phase → String
   | .rollingBack => "rolling_back"
   | .stopping => "stopping"
   | .stopped => "stopped"
+  | .teardownFailed => "teardown_failed"
 
 private def mkActionJson (kind : String) (cniIndex containerIndex waitUntilMs : Nat) : Json :=
   Json.mkObj [
@@ -168,7 +173,9 @@ private def containerSlotToJson (c : ContainerSlot) : Json :=
     ("kill_sent", toJson c.killSent),
     ("has_exited", toJson c.hasExited),
     ("last_exit_code", toJson c.lastExitCode),
-    ("stop_sent_at_ms", toJson c.stopSentAtMs)
+    ("stop_sent_at_ms", toJson c.stopSentAtMs),
+    ("task_delete_attempts", toJson c.taskDeleteAttempts),
+    ("task_delete_retry_at_ms", toJson c.taskDeleteRetryAtMs)
   ]
 
 private def stateToJson (s : State) : Json :=

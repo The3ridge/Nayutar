@@ -1,6 +1,6 @@
 ---
 title: TemplateEquivalent は既定値補完済み文書を前提とし、補完不変条件を書き込み境界・実行外殻ガード・スキャンで強制する
-status: proposed
+status: accepted
 date: 2026-12-07
 depends-on: ["0051", "0054", "0096"]
 ---

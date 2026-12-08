@@ -1,6 +1,6 @@
 ---
 title: 葉パス所有権に宣言葉の設定と退役葉の削除を単一 CAS で行う ApplyExact 入口を追加し、workload コントローラから利用する
-status: proposed
+status: accepted
 date: 2026-12-06
 depends-on: ["0013", "0030", "0051", "0052", "0054", "0066", "0089"]
 ---
