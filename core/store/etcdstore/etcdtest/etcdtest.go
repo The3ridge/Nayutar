@@ -10,7 +10,9 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -304,30 +306,143 @@ func (c *Cluster) StopMember(i int) error {
 	return nil
 }
 
-// PauseMember sends SIGSTOP to member i.
+const pauseStopTimeout = 5 * time.Second
+
+// PauseMember sends SIGSTOP to member i and on Linux waits until every OS
+// thread of the member process has entered the stopped state.
 func (c *Cluster) PauseMember(i int) error {
-	return c.signalMember(i, syscall.SIGSTOP)
+	pid, err := c.signalMember(i, syscall.SIGSTOP)
+	if err != nil {
+		return err
+	}
+	if err := waitProcessStopped(pid, pauseStopTimeout); err != nil {
+		_, _ = c.signalMember(i, syscall.SIGCONT)
+		return fmt.Errorf("wait member %d (pid %d) stopped: %w", i, pid, err)
+	}
+	return nil
 }
 
 // ResumeMember sends SIGCONT to member i.
 func (c *Cluster) ResumeMember(i int) error {
-	return c.signalMember(i, syscall.SIGCONT)
+	_, err := c.signalMember(i, syscall.SIGCONT)
+	return err
 }
 
-func (c *Cluster) signalMember(i int, sig syscall.Signal) error {
+func (c *Cluster) signalMember(i int, sig syscall.Signal) (int, error) {
 	if i < 0 || i >= Members {
-		return fmt.Errorf("member index %d out of range [0, %d)", i, Members)
+		return 0, fmt.Errorf("member index %d out of range [0, %d)", i, Members)
 	}
 	c.mu.Lock()
 	cmd := c.members[i].cmd
 	c.mu.Unlock()
 	if cmd == nil || cmd.Process == nil {
-		return fmt.Errorf("member %d is not running", i)
+		return 0, fmt.Errorf("member %d is not running", i)
 	}
 	if err := cmd.Process.Signal(sig); err != nil {
-		return fmt.Errorf("signal %s to member %d: %w", sig, i, err)
+		return 0, fmt.Errorf("signal %s to member %d: %w", sig, i, err)
 	}
-	return nil
+	return cmd.Process.Pid, nil
+}
+
+func waitProcessStopped(pid int, timeout time.Duration) error {
+	if runtime.GOOS != "linux" {
+		return nil
+	}
+	taskDir := fmt.Sprintf("/proc/%d/task", pid)
+	leaderTID := strconv.Itoa(pid)
+	deadline := time.Now().Add(timeout)
+	lastState := "unknown"
+	for {
+		stopped, state, fatalErr := checkAllThreadsStopped(taskDir, leaderTID, readTaskTIDs, os.ReadFile)
+		if fatalErr != nil {
+			return fatalErr
+		}
+		if stopped {
+			return nil
+		}
+		if state != "" {
+			lastState = state
+		}
+		if !time.Now().Before(deadline) {
+			return fmt.Errorf("timed out after %s (last observed %s)", timeout, lastState)
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+}
+
+func readTaskTIDs(taskDir string) ([]string, error) {
+	entries, err := os.ReadDir(taskDir)
+	if err != nil {
+		return nil, err
+	}
+	tids := make([]string, len(entries))
+	for i, entry := range entries {
+		tids[i] = entry.Name()
+	}
+	return tids, nil
+}
+
+func checkAllThreadsStopped(
+	taskDir, leaderTID string,
+	listTIDs func(string) ([]string, error),
+	readFile func(string) ([]byte, error),
+) (stopped bool, lastState string, fatalErr error) {
+	tids, err := listTIDs(taskDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, "", fmt.Errorf("process exited while waiting for stop: %w", err)
+		}
+		return false, err.Error(), nil
+	}
+	if len(tids) == 0 {
+		return false, "no tasks", nil
+	}
+	for _, tid := range tids {
+		raw, err := readFile(filepath.Join(taskDir, tid, "stat"))
+		if err != nil {
+			if errors.Is(err, os.ErrNotExist) {
+				return false, "thread exited during scan", nil
+			}
+			return false, err.Error(), nil
+		}
+		state, ok := procStatState(raw)
+		if !ok {
+			return false, fmt.Sprintf("tid %s unparseable stat", tid), nil
+		}
+		if tid == leaderTID && (state == 'Z' || state == 'X') {
+			return false, "", fmt.Errorf("process exited with state %q while waiting for stop", state)
+		}
+		if state != 'T' && state != 't' {
+			return false, fmt.Sprintf("tid %s state %q", tid, state), nil
+		}
+	}
+	// Re-read the task list so a thread cloned just before its parent stopped cannot slip past the scan.
+	after, err := listTIDs(taskDir)
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return false, "", fmt.Errorf("process exited while waiting for stop: %w", err)
+		}
+		return false, err.Error(), nil
+	}
+	if !slices.Equal(after, tids) {
+		return false, "task set changed during scan", nil
+	}
+	return true, "", nil
+}
+
+func procStatState(raw []byte) (byte, bool) {
+	idx := bytes.LastIndexByte(raw, ')')
+	if idx < 0 || bytes.IndexByte(raw[:idx], '(') < 0 || idx+2 >= len(raw) || raw[idx+1] != ' ' {
+		return 0, false
+	}
+	if idx+3 < len(raw) && raw[idx+3] != ' ' && raw[idx+3] != '\n' {
+		return 0, false
+	}
+	state := raw[idx+2]
+	if state == ' ' || state == '\n' {
+		return 0, false
+	}
+	return state, true
 }
 
 // StartMember restarts member i on its existing data directory and URLs and

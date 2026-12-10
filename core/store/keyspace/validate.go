@@ -12,12 +12,37 @@ var ErrInvalid = errors.New("keyspace: invalid")
 // CoreGroup is the reserved group name for built-in kinds.
 const CoreGroup = "core"
 
+const (
+	LeaderSlotHeartbeat = "heartbeat"
+	LeaderSlotTerm      = "term"
+
+	ProtoTCP = "tcp"
+	ProtoUDP = "udp"
+
+	IPFamilyV4 = "v4"
+	IPFamilyV6 = "v6"
+
+	ipv4MappedStartLo uint64 = 0x0000ffff00000000
+	ipv4MappedEndLo   uint64 = 0x0000ffffffffffff
+)
+
 func isAlnum(b byte) bool {
 	return (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
 }
 
 func isHexLower(b byte) bool {
 	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+func hexVal(b byte) (uint64, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return uint64(b - '0'), true
+	case b >= 'a' && b <= 'f':
+		return uint64(b-'a') + 10, true
+	default:
+		return 0, false
+	}
 }
 
 func validateElement(s, field string) error {
@@ -115,6 +140,209 @@ func ValidateIdentityHash(s string) error {
 // ValidateVersion reports whether s is a valid schema version label.
 func ValidateVersion(s string) error {
 	return validateLabel(s, "version")
+}
+
+func ValidateRole(s string) error {
+	return validateLabel(s, "role")
+}
+
+func ValidateLeaderSlot(s string) error {
+	if s != LeaderSlotHeartbeat && s != LeaderSlotTerm {
+		return fmt.Errorf("%w: invalid leader slot %q", ErrInvalid, s)
+	}
+	return nil
+}
+
+func ValidateInstance(s string) error {
+	return validateLabel(s, "instance")
+}
+
+func ValidateID(s string) error {
+	return validateLabel(s, "id")
+}
+
+func ValidateTokenID(s string) error {
+	if len(s) != 6 {
+		return fmt.Errorf("%w: tokenId length %d must be 6", ErrInvalid, len(s))
+	}
+	for i := range len(s) {
+		if !isAlnum(s[i]) {
+			return fmt.Errorf("%w: tokenId invalid byte %q at index %d", ErrInvalid, s[i], i)
+		}
+	}
+	return nil
+}
+
+func ValidatePolicyName(s string) error {
+	return validateLabel(s, "name")
+}
+
+func ValidateProto(s string) error {
+	if s != ProtoTCP && s != ProtoUDP {
+		return fmt.Errorf("%w: invalid proto %q", ErrInvalid, s)
+	}
+	return nil
+}
+
+func ValidatePort(port int) error {
+	if port < 1 || port > 65535 {
+		return fmt.Errorf("%w: port %d must be 1..65535", ErrInvalid, port)
+	}
+	return nil
+}
+
+func ValidateIPFamily(s string) error {
+	if s != IPFamilyV4 && s != IPFamilyV6 {
+		return fmt.Errorf("%w: invalid ip family %q", ErrInvalid, s)
+	}
+	return nil
+}
+
+func parsePosDecimal(s string, lo, hi int) (int, bool) {
+	if len(s) == 0 || len(s) > 5 || s[0] < '1' || s[0] > '9' {
+		return 0, false
+	}
+	n := 0
+	for i := range len(s) {
+		b := s[i]
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		n = n*10 + int(b-'0')
+	}
+	if n < lo || n > hi {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseOctet(s string) (uint32, bool) {
+	if s == "0" {
+		return 0, true
+	}
+	if len(s) == 0 || len(s) > 3 || s[0] < '1' || s[0] > '9' {
+		return 0, false
+	}
+	var n uint32
+	for i := range len(s) {
+		b := s[i]
+		if b < '0' || b > '9' {
+			return 0, false
+		}
+		n = n*10 + uint32(b-'0')
+	}
+	if n > 255 {
+		return 0, false
+	}
+	return n, true
+}
+
+func parseHex16(s string) (uint64, bool) {
+	if len(s) != 16 {
+		return 0, false
+	}
+	var v uint64
+	for i := range 16 {
+		d, ok := hexVal(s[i])
+		if !ok {
+			return 0, false
+		}
+		v = (v << 4) | d
+	}
+	return v, true
+}
+
+func ValidateCIDRPrefixKey(ipFamily, prefixKey string) error {
+	if err := ValidateIPFamily(ipFamily); err != nil {
+		return err
+	}
+	addrStr, bitsStr, ok := strings.Cut(prefixKey, "_")
+	if !ok || strings.IndexByte(bitsStr, '_') >= 0 {
+		return fmt.Errorf("%w: invalid prefix key %q", ErrInvalid, prefixKey)
+	}
+	if ipFamily == IPFamilyV4 {
+		bits, ok := parsePosDecimal(bitsStr, 1, 32)
+		if !ok {
+			return fmt.Errorf("%w: invalid IPv4 prefix length in %q", ErrInvalid, prefixKey)
+		}
+		a, b, c, d, ok := split4Sep(addrStr, ".")
+		if !ok {
+			return fmt.Errorf("%w: invalid IPv4 address in %q", ErrInvalid, prefixKey)
+		}
+		o0, ok0 := parseOctet(a)
+		o1, ok1 := parseOctet(b)
+		o2, ok2 := parseOctet(c)
+		o3, ok3 := parseOctet(d)
+		if !ok0 || !ok1 || !ok2 || !ok3 {
+			return fmt.Errorf("%w: invalid IPv4 octet in %q", ErrInvalid, prefixKey)
+		}
+		addr := (o0 << 24) | (o1 << 16) | (o2 << 8) | o3
+		if bits < 32 {
+			hostMask := (uint32(1) << uint(32-bits)) - 1
+			if (addr & hostMask) != 0 {
+				return fmt.Errorf("%w: non-zero IPv4 host bits in %q", ErrInvalid, prefixKey)
+			}
+		}
+		return nil
+	}
+	bits, ok := parsePosDecimal(bitsStr, 1, 128)
+	if !ok {
+		return fmt.Errorf("%w: invalid IPv6 prefix length in %q", ErrInvalid, prefixKey)
+	}
+	if len(addrStr) != 32 {
+		return fmt.Errorf("%w: invalid IPv6 address length in %q", ErrInvalid, prefixKey)
+	}
+	hi, okHi := parseHex16(addrStr[:16])
+	lo, okLo := parseHex16(addrStr[16:])
+	if !okHi || !okLo {
+		return fmt.Errorf("%w: invalid IPv6 hex address in %q", ErrInvalid, prefixKey)
+	}
+	var endHi, endLo uint64
+	switch {
+	case bits < 64:
+		hiMask := (uint64(1) << uint(64-bits)) - 1
+		if lo != 0 || (hi&hiMask) != 0 {
+			return fmt.Errorf("%w: non-zero IPv6 host bits in %q", ErrInvalid, prefixKey)
+		}
+		endHi = hi | hiMask
+		endLo = ^uint64(0)
+	case bits == 64:
+		if lo != 0 {
+			return fmt.Errorf("%w: non-zero IPv6 host bits in %q", ErrInvalid, prefixKey)
+		}
+		endHi = hi
+		endLo = ^uint64(0)
+	case bits < 128:
+		loMask := (uint64(1) << uint(128-bits)) - 1
+		if (lo & loMask) != 0 {
+			return fmt.Errorf("%w: non-zero IPv6 host bits in %q", ErrInvalid, prefixKey)
+		}
+		endHi = hi
+		endLo = lo | loMask
+	default:
+		endHi = hi
+		endLo = lo
+	}
+	if hi == 0 && lo <= ipv4MappedEndLo && (endHi > 0 || endLo >= ipv4MappedStartLo) {
+		return fmt.Errorf("%w: IPv4-mapped IPv6 overlap in %q", ErrInvalid, prefixKey)
+	}
+	return nil
+}
+
+func split4Sep(s, sep string) (a, b, c, d string, ok bool) {
+	a, rest, ok := strings.Cut(s, sep)
+	if !ok {
+		return "", "", "", "", false
+	}
+	b, rest, ok = strings.Cut(rest, sep)
+	if !ok {
+		return "", "", "", "", false
+	}
+	c, d, ok = strings.Cut(rest, sep)
+	if !ok || strings.Contains(d, sep) {
+		return "", "", "", "", false
+	}
+	return a, b, c, d, true
 }
 
 // QualifiedKind formats group and kind as <kind> when group is CoreGroup, or <kind>.<group> otherwise.

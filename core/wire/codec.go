@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/leader"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
@@ -21,6 +22,8 @@ const (
 	MediaTypePatch = "application/vnd.nayutar.lkal-patch+json"
 	// HeaderOwnerRevision carries the ownership key's store mod revision on ownership write responses.
 	HeaderOwnerRevision = "Nayutar-Owner-Revision"
+	// HeaderLeaderTerm carries the active leader term mod revision on fenced write requests.
+	HeaderLeaderTerm = leader.HeaderLeaderTerm
 )
 
 // WatchEventType identifies the kind of event delivered on a wire watch stream.

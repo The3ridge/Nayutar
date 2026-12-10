@@ -1,0 +1,32 @@
+@lkal "0.1"
+
+lkal-schema = "0.3"
+id = "nayutar:sys/leader-term/0.1"
+version = "0.1.0"
+doc = "Schema for /sys/leaders/<role>/term (ModRev is the canonical fencing token)."
+
+root {
+  field "holder" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 128
+  }
+  field "principal" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 594
+  }
+  field "termSeq" {
+    type = .int
+    required = true
+    min = 1
+    max = 9007199254740991
+  }
+  field "state" {
+    type = .enum
+    required = true
+    values = [.active, .vacant]
+  }
+}

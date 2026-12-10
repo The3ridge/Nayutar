@@ -293,7 +293,7 @@ func newNayutarHarness(t *testing.T, cacheCfg watchcache.Config) *nayutarHarness
 			if actor == "controller:workload" {
 				return actor, work.WorkloadUnitScope(), nil
 			}
-			if actor == "controller:placement" {
+			if actor == "controller:unit-placement" {
 				return actor, work.PlacementUnitScope(), nil
 			}
 		}
@@ -389,7 +389,7 @@ func (nh *nayutarHarness) newControllerClients(t *testing.T, tenantName string) 
 	}
 	plClient, err := controller.NewScopedClient(controller.ClientConfig{
 		Scope:     controller.UnitPlacementControllerScope(tenantName),
-		Principal: identity.Principal{Type: "controller", ID: "placement"},
+		Principal: identity.Principal{Type: "controller", ID: "unit-placement"},
 		Backend:   backend,
 		Clock:     nh.clock,
 		Rand:      sim.NewDetRand(202),

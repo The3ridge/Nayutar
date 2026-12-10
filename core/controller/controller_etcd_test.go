@@ -7,6 +7,8 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"slices"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -371,6 +373,656 @@ func TestEtcdControllerRoC(t *testing.T) {
 		})
 		if !errors.Is(kErr, ownership.ErrOwnershipConflict) || kOut.Attempts != 1 || fb.applyCalls != 1 {
 			t.Fatalf("etcd K201 = (attempts=%d calls=%d err=%v), want 1/1/K201", kOut.Attempts, fb.applyCalls, kErr)
+		}
+	})
+}
+
+func TestEtcdControllerNodeHealthAndCordon(t *testing.T) {
+	t.Run("ScopeAndNilHealthRegistryFailClosed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		env := newEtcdCtrlEnv(t, 931)
+
+		plScope := controller.UnitPlacementControllerScope("acme")
+		wlScope := controller.WorkloadControllerScope("acme")
+
+		if err := controller.InScope(plScope, controller.Request{
+			SysResource: controller.SysNodeHealth,
+			Entrance:    controller.EntranceNone,
+			Verb:        controller.VerbList,
+		}); err != nil {
+			t.Fatalf("placement List /sys/node-health/ = %v, want nil", err)
+		}
+		for _, verb := range []controller.Verb{
+			controller.VerbApply,
+			controller.VerbPrune,
+			controller.VerbApplyExact,
+			controller.VerbDelete,
+			controller.VerbUpdateStatus,
+			controller.VerbPatchStatus,
+		} {
+			if err := controller.InScope(plScope, controller.Request{
+				SysResource: controller.SysNodeHealth,
+				Entrance:    controller.EntranceNone,
+				Verb:        verb,
+			}); !errors.Is(err, controller.ErrOutOfScope) {
+				t.Fatalf("placement %s /sys/node-health/ = %v, want ErrOutOfScope", verb, err)
+			}
+		}
+		for _, verb := range []controller.Verb{controller.VerbGet, controller.VerbList, controller.VerbWatch} {
+			if err := controller.InScope(wlScope, controller.Request{
+				SysResource: controller.SysNodeHealth,
+				Entrance:    controller.EntranceNone,
+				Verb:        verb,
+			}); !errors.Is(err, controller.ErrOutOfScope) {
+				t.Fatalf("workload %s /sys/node-health/ = %v, want ErrOutOfScope", verb, err)
+			}
+		}
+
+		spy := &nodeHealthSpyBackend{Backend: env.backend}
+		wlClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope:     wlScope,
+			Principal: pWorkload,
+			Backend:   spy,
+			Clock:     &instantSimClock{now: env.clock.Now()},
+			Rand:      sim.NewDetRand(932),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(wl): %v", err)
+		}
+		if _, err := wlClient.ListNodeHealth(ctx, 0); !errors.Is(err, controller.ErrOutOfScope) {
+			t.Fatalf("wlClient.ListNodeHealth = %v, want ErrOutOfScope", err)
+		}
+		if len(spy.listHealthAtRev) != 0 {
+			t.Fatalf("out-of-scope workload ListNodeHealth reached etcd backend (%d calls)", len(spy.listHealthAtRev))
+		}
+
+		rec, err := env.nodes.Register(ctx, "node-a", []string{"zone-a", "rack-0"}, 100)
+		if err != nil {
+			t.Fatalf("register node-a: %v", err)
+		}
+		if out, err := env.nodes.SetReady(ctx, rec, 200); err != nil || out != liveness.Committed {
+			t.Fatalf("SetReady(node-a) = (%v, %v)", out, err)
+		}
+		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+			t.Fatalf("create w: %v", err)
+		}
+		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
+		uSpec, err := work.EncodeUnitSpec(work.UnitSpec{
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v1"),
+		})
+		if err != nil {
+			t.Fatalf("EncodeUnitSpec: %v", err)
+		}
+		if _, err := env.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("seed w-0: %v", err)
+		}
+
+		nilBackend := controller.NewObjectsBackend(map[string]controller.TenantObjects{
+			"acme": {Objects: env.objects, Store: env.view},
+		}, env.nodes, nil)
+		if _, err := nilBackend.ListNodeHealth(ctx, 0); err == nil || err.Error() != "controller: node health registry unavailable" {
+			t.Fatalf("nilBackend.ListNodeHealth = %v, want \"controller: node health registry unavailable\"", err)
+		}
+		plClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope:     plScope,
+			Principal: pPlacement,
+			Backend:   nilBackend,
+			Clock:     &instantSimClock{now: env.clock.Now()},
+			Rand:      sim.NewDetRand(933),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(pl): %v", err)
+		}
+		err = controller.ExecutePlacementReconcile(ctx, plClient, "acme", "w-0")
+		if err == nil || !strings.Contains(err.Error(), "controller: node health registry unavailable") {
+			t.Fatalf("ExecutePlacementReconcile with nil health = %v, want unavailable error", err)
+		}
+		uDoc, err := env.objects.Get(ctx, uObj)
+		if err != nil {
+			t.Fatalf("get w-0: %v", err)
+		}
+		uItem, err := controller.DecodeUnitItem(uDoc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(w-0): %v", err)
+		}
+		if uItem.Spec.Placement != nil {
+			t.Fatalf("nil health registry wrote placement %+v, want nil", uItem.Spec.Placement)
+		}
+	})
+
+	t.Run("SameSnapshotCordonExclusionNoEvictionAndModRevDecoupling", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		env := newEtcdCtrlEnv(t, 941)
+
+		topoA := []string{"zone-a", "rack-0"}
+		topoB := []string{"zone-a", "rack-1", "nvlink-0"}
+		recA, err := env.nodes.Register(ctx, "node-a", topoA, 100)
+		if err != nil {
+			t.Fatalf("register node-a: %v", err)
+		}
+		if out, err := env.nodes.SetReady(ctx, recA, 200); err != nil || out != liveness.Committed {
+			t.Fatalf("SetReady(node-a) = (%v, %v)", out, err)
+		}
+		recB, err := env.nodes.Register(ctx, "node-b", topoB, 101)
+		if err != nil {
+			t.Fatalf("register node-b: %v", err)
+		}
+		if out, err := env.nodes.SetReady(ctx, recB, 201); err != nil || out != liveness.Committed {
+			t.Fatalf("SetReady(node-b) = (%v, %v)", out, err)
+		}
+
+		recA, err = env.nodes.Get(ctx, "node-a")
+		if err != nil {
+			t.Fatalf("get node-a: %v", err)
+		}
+		recB, err = env.nodes.Get(ctx, "node-b")
+		if err != nil {
+			t.Fatalf("get node-b: %v", err)
+		}
+		if !slices.Equal(recA.Topology, topoA) || !slices.Equal(recB.Topology, topoB) {
+			t.Fatalf("topologies after SetReady = (%v, %v), want (%v, %v)", recA.Topology, recB.Topology, topoA, topoB)
+		}
+		nodeAModRev := recA.ModRev
+		nodeBModRev := recB.ModRev
+
+		curA, exists, err := env.health.Get(ctx, "node-a")
+		if err != nil || exists {
+			t.Fatalf("initial health Get(node-a) = (%+v, %v, %v), want absent", curA, exists, err)
+		}
+		curB, exists, err := env.health.Get(ctx, "node-b")
+		if err != nil || exists {
+			t.Fatalf("initial health Get(node-b) = (%+v, %v, %v), want absent", curB, exists, err)
+		}
+		if !work.IsPlacementEligible(work.NodeCandidateFromRecords(recB, nil)) {
+			t.Fatal("absent health record must be placement-eligible")
+		}
+
+		curA, out, err := env.health.SetCordon(ctx, curA, "maintenance", 1000)
+		if err != nil || out != nodehealth.Committed {
+			t.Fatalf("SetCordon(node-a) = (%v, %v)", out, err)
+		}
+		candA := work.NodeCandidateFromRecords(recA, &curA)
+		if work.IsPlacementEligible(candA) {
+			t.Fatal("cordoned node-a must not be placement-eligible")
+		}
+		if work.ShouldEvictPlacement("node-a", []work.NodeCandidate{candA}) {
+			t.Fatal("cordoned node-a must not trigger eviction")
+		}
+		gotA, err := env.nodes.Get(ctx, "node-a")
+		if err != nil || gotA.ModRev != nodeAModRev || !slices.Equal(gotA.Topology, topoA) {
+			t.Fatalf("SetCordon mutated /sys/nodes/node-a: (%+v, %v), want ModRev=%d Topology=%v", gotA, err, nodeAModRev, topoA)
+		}
+
+		inspectStore := &cmpInspectTenantStore{Store: env.view}
+		inspectObjs := resource.NewObjects(inspectStore, resource.Config{
+			Now:           env.clock.Now,
+			Rand:          sim.RandReader(sim.NewDetRand(942)),
+			Tenant:        "acme",
+			Schemas:       work.Schemas(),
+			Authorizer:    allowAllRefs{},
+			ScopeResolver: testScopeResolver,
+		})
+		inspectBackend := controller.NewObjectsBackend(map[string]controller.TenantObjects{
+			"acme": {Objects: inspectObjs, Store: inspectStore},
+		}, env.nodes, env.health)
+		spy := &nodeHealthSpyBackend{Backend: inspectBackend}
+
+		if _, err := inspectObjs.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+			t.Fatalf("create w: %v", err)
+		}
+		uSpec, err := work.EncodeUnitSpec(work.UnitSpec{
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v1"),
+		})
+		if err != nil {
+			t.Fatalf("EncodeUnitSpec: %v", err)
+		}
+		u0Obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
+		if _, err := inspectObjs.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(u0Obj, 0, uSpec), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("seed w-0: %v", err)
+		}
+
+		plClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope:     controller.UnitPlacementControllerScope("acme"),
+			Principal: pPlacement,
+			Backend:   spy,
+			Clock:     &instantSimClock{now: env.clock.Now()},
+			Rand:      sim.NewDetRand(943),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(pl): %v", err)
+		}
+		if err := controller.ExecutePlacementReconcile(ctx, plClient, "acme", "w-0"); err != nil {
+			t.Fatalf("ExecutePlacementReconcile(w-0): %v", err)
+		}
+		if len(spy.listNodesRevs) != 1 || len(spy.listHealthAtRev) != 1 || spy.listNodesRevs[0] != spy.listHealthAtRev[0] || spy.listNodesRevs[0] == 0 {
+			t.Fatalf("same-snapshot check failed: listNodesRevs=%v listHealthAtRev=%v", spy.listNodesRevs, spy.listHealthAtRev)
+		}
+		if inspectStore.sawSysHealthCmp.Load() {
+			t.Fatal("placement Txn unexpectedly compared /sys/node-health/")
+		}
+		u0Doc, err := inspectObjs.Get(ctx, u0Obj)
+		if err != nil {
+			t.Fatalf("get w-0: %v", err)
+		}
+		u0Item, err := controller.DecodeUnitItem(u0Doc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(w-0): %v", err)
+		}
+		if u0Item.Spec.Placement == nil || u0Item.Spec.Placement.Node != "node-b" || u0Item.Spec.Placement.Epoch != 1 {
+			t.Fatalf("w-0 placement = %+v, want node-b epoch 1", u0Item.Spec.Placement)
+		}
+		if cond := u0Item.Status.Conditions[work.ConditionScheduled]; cond.State != "true" || cond.Reason != "Placed" {
+			t.Fatalf("w-0 Scheduled = %+v, want true/Placed", cond)
+		}
+
+		// Failed device and degraded link without cordon must keep node-b eligible and leave /sys/nodes/node-b ModRev intact.
+		curB, out, err = env.health.SetDeviceHealth(ctx, curB, "nvidia.com/gpu=0", nodehealth.StateFailed, "ecc", 1001)
+		if err != nil || out != nodehealth.Committed {
+			t.Fatalf("SetDeviceHealth(node-b) = (%v, %v)", out, err)
+		}
+		curB, out, err = env.health.SetLinkHealth(ctx, curB, "nvlink/0", nodehealth.StateDegraded, "flap", 1002)
+		if err != nil || out != nodehealth.Committed {
+			t.Fatalf("SetLinkHealth(node-b) = (%v, %v)", out, err)
+		}
+		gotB, err := env.nodes.Get(ctx, "node-b")
+		if err != nil || gotB.ModRev != nodeBModRev || !slices.Equal(gotB.Topology, topoB) {
+			t.Fatalf("device/link health write mutated /sys/nodes/node-b: (%+v, %v), want ModRev=%d Topology=%v", gotB, err, nodeBModRev, topoB)
+		}
+		uDevObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-dev"}
+		if _, err := inspectObjs.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uDevObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("seed w-dev: %v", err)
+		}
+		if err := controller.ExecutePlacementReconcile(ctx, plClient, "acme", "w-dev"); err != nil {
+			t.Fatalf("ExecutePlacementReconcile(w-dev): %v", err)
+		}
+		uDevDoc, err := inspectObjs.Get(ctx, uDevObj)
+		if err != nil {
+			t.Fatalf("get w-dev: %v", err)
+		}
+		uDevItem, err := controller.DecodeUnitItem(uDevDoc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(w-dev): %v", err)
+		}
+		if uDevItem.Spec.Placement == nil || uDevItem.Spec.Placement.Node != "node-b" {
+			t.Fatalf("w-dev placement = %+v, want node-b (failed device without cordon stays eligible)", uDevItem.Spec.Placement)
+		}
+
+		// Cordoning node-b must NOT evict existing w-0 placement.
+		if _, out, err := env.health.SetCordon(ctx, curB, "drain", 1003); err != nil || out != nodehealth.Committed {
+			t.Fatalf("SetCordon(node-b) = (%v, %v)", out, err)
+		}
+		if err := controller.ExecutePlacementReconcile(ctx, plClient, "acme", "w-0"); err != nil {
+			t.Fatalf("ExecutePlacementReconcile(w-0 after cordon): %v", err)
+		}
+		u0Doc, err = inspectObjs.Get(ctx, u0Obj)
+		if err != nil {
+			t.Fatalf("get w-0 after cordon: %v", err)
+		}
+		u0Item, err = controller.DecodeUnitItem(u0Doc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(w-0 after cordon): %v", err)
+		}
+		if u0Item.Spec.Placement == nil || u0Item.Spec.Placement.Node != "node-b" || u0Item.Spec.Placement.Epoch != 1 {
+			t.Fatalf("cordon evicted existing w-0 placement: got %+v, want node-b epoch 1", u0Item.Spec.Placement)
+		}
+		if cond := u0Item.Status.Conditions[work.ConditionEvicted]; cond.State == "true" {
+			t.Fatalf("cordon set Evicted=true on w-0: %+v", cond)
+		}
+
+		// With all Ready nodes cordoned, new unit w-1 stays unplaced with Scheduled=false/Unschedulable.
+		u1Obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-1"}
+		if _, err := inspectObjs.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(u1Obj, 0, uSpec), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("seed w-1: %v", err)
+		}
+		if err := controller.ExecutePlacementReconcile(ctx, plClient, "acme", "w-1"); err != nil {
+			t.Fatalf("ExecutePlacementReconcile(w-1 all cordoned): %v", err)
+		}
+		u1Doc, err := inspectObjs.Get(ctx, u1Obj)
+		if err != nil {
+			t.Fatalf("get w-1 all cordoned: %v", err)
+		}
+		u1Item, err := controller.DecodeUnitItem(u1Doc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(w-1 all cordoned): %v", err)
+		}
+		if u1Item.Spec.Placement != nil {
+			t.Fatalf("w-1 placed while all nodes cordoned: %+v", u1Item.Spec.Placement)
+		}
+		if cond := u1Item.Status.Conditions[work.ConditionScheduled]; cond.State != "false" || cond.Reason != "Unschedulable" {
+			t.Fatalf("w-1 Scheduled = %+v, want false/Unschedulable", cond)
+		}
+
+		// Clearing cordon on node-a auto-deletes its empty health record and unblocks w-1 without bumping /sys/nodes/node-a ModRev.
+		if _, out, err := env.health.ClearCordon(ctx, curA); err != nil || out != nodehealth.Committed {
+			t.Fatalf("ClearCordon(node-a) = (%v, %v)", out, err)
+		}
+		if _, exists, err := env.health.Get(ctx, "node-a"); err != nil || exists {
+			t.Fatalf("health Get(node-a) after ClearCordon = (exists=%v, err=%v), want auto-deleted", exists, err)
+		}
+		gotA, err = env.nodes.Get(ctx, "node-a")
+		if err != nil || gotA.ModRev != nodeAModRev {
+			t.Fatalf("ClearCordon mutated /sys/nodes/node-a ModRev: (%+v, %v), want %d", gotA, err, nodeAModRev)
+		}
+		if err := controller.ExecutePlacementReconcile(ctx, plClient, "acme", "w-1"); err != nil {
+			t.Fatalf("ExecutePlacementReconcile(w-1 after uncordon): %v", err)
+		}
+		u1Doc, err = inspectObjs.Get(ctx, u1Obj)
+		if err != nil {
+			t.Fatalf("get w-1 after uncordon: %v", err)
+		}
+		u1Item, err = controller.DecodeUnitItem(u1Doc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(w-1 after uncordon): %v", err)
+		}
+		if u1Item.Spec.Placement == nil || u1Item.Spec.Placement.Node != "node-a" {
+			t.Fatalf("w-1 placement after uncordon = %+v, want node-a", u1Item.Spec.Placement)
+		}
+		if cond := u1Item.Status.Conditions[work.ConditionScheduled]; cond.State != "true" || cond.Reason != "Placed" {
+			t.Fatalf("w-1 Scheduled after uncordon = %+v, want true/Placed", cond)
+		}
+
+		// Deleting node-b atomically removes /sys/node-health/node-b on etcd.
+		if err := env.nodes.Delete(ctx, "node-b"); err != nil {
+			t.Fatalf("nodes.Delete(node-b): %v", err)
+		}
+		if _, exists, err := env.health.Get(ctx, "node-b"); err != nil || exists {
+			t.Fatalf("health Get(node-b) after nodes.Delete = (exists=%v, err=%v), want absent", exists, err)
+		}
+	})
+
+	t.Run("CorruptHealthRecordAndRealEtcdCompactionFailClosed", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		env := newEtcdCtrlEnv(t, 951)
+
+		rec, err := env.nodes.Register(ctx, "node-a", []string{"zone-a", "rack-0"}, 100)
+		if err != nil {
+			t.Fatalf("register node-a: %v", err)
+		}
+		if out, err := env.nodes.SetReady(ctx, rec, 200); err != nil || out != liveness.Committed {
+			t.Fatalf("SetReady(node-a) = (%v, %v)", out, err)
+		}
+		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+			t.Fatalf("create w: %v", err)
+		}
+		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
+		uSpec, err := work.EncodeUnitSpec(work.UnitSpec{
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v1"),
+		})
+		if err != nil {
+			t.Fatalf("EncodeUnitSpec: %v", err)
+		}
+		if _, err := env.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("seed w-0: %v", err)
+		}
+
+		corruptKey, err := (keyspace.Key{Family: keyspace.FamilyNodeHealth, Node: "node-a"}).Encode()
+		if err != nil {
+			t.Fatalf("encode health key: %v", err)
+		}
+		if ok, _, err := env.root.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: corruptKey, Value: []byte("{corrupt")}}); err != nil || !ok {
+			t.Fatalf("inject corrupt health record: (%v, %v)", ok, err)
+		}
+		plClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope:     controller.UnitPlacementControllerScope("acme"),
+			Principal: pPlacement,
+			Backend:   env.backend,
+			Clock:     &instantSimClock{now: env.clock.Now()},
+			Rand:      sim.NewDetRand(952),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(pl): %v", err)
+		}
+		core, err := controller.NewRunnerCore(controller.RunnerCoreConfig{
+			Rand: sim.NewDetRand(953),
+			Reconcile: func(rctx context.Context, key string) error {
+				return controller.ExecutePlacementReconcile(rctx, plClient, "acme", key)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunnerCore: %v", err)
+		}
+		core.Enqueue("w-0")
+		step := core.Step(ctx)
+		if !errors.Is(step.Err, nodehealth.ErrCorruptRecord) {
+			t.Fatalf("corrupt health step.Err = %v, want nodehealth.ErrCorruptRecord", step.Err)
+		}
+		if controller.IsReadFailure(step.Err) || controller.ShouldRequeueError(step.Err) || step.Requeue {
+			t.Fatalf("corrupt health classification: IsReadFailure=%v ShouldRequeue=%v step.Requeue=%v, want all false",
+				controller.IsReadFailure(step.Err), controller.ShouldRequeueError(step.Err), step.Requeue)
+		}
+		uDoc, err := env.objects.Get(ctx, uObj)
+		if err != nil {
+			t.Fatalf("get w-0 after corrupt health: %v", err)
+		}
+		uItem, err := controller.DecodeUnitItem(uDoc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(w-0): %v", err)
+		}
+		if uItem.Spec.Placement != nil {
+			t.Fatalf("corrupt health record wrote placement %+v, want nil", uItem.Spec.Placement)
+		}
+
+		if err := env.health.Delete(ctx, "node-a"); err != nil {
+			t.Fatalf("delete corrupt health record: %v", err)
+		}
+
+		// Real etcd compaction between ListNodes and ListNodeHealth(atRev) produces ErrReadFailed wrapping ErrCompacted and requeues.
+		var (
+			compactOnce     atomic.Bool
+			compactSetupErr error
+		)
+		compactOnce.Store(true)
+		spy := &nodeHealthSpyBackend{
+			Backend: env.backend,
+			onListHealth: func(rctx context.Context, atRev store.Rev) ([]nodehealth.Record, error) {
+				if compactOnce.CompareAndSwap(true, false) {
+					curA, _, gerr := env.health.Get(rctx, "node-a")
+					if gerr != nil {
+						compactSetupErr = fmt.Errorf("health Get: %w", gerr)
+					} else if bumped, out, serr := env.health.SetDeviceHealth(rctx, curA, "nvidia.com/gpu=0", nodehealth.StateHealthy, "bump", 2000); serr != nil || out != nodehealth.Committed {
+						compactSetupErr = fmt.Errorf("SetDeviceHealth bump: (%v, %w)", out, serr)
+					} else if bumped.ModRev <= atRev {
+						compactSetupErr = fmt.Errorf("expected bumped.ModRev (%d) > atRev (%d)", bumped.ModRev, atRev)
+					} else if cerr := env.root.Compact(rctx, bumped.ModRev); cerr != nil {
+						compactSetupErr = fmt.Errorf("Compact(%d): %w", bumped.ModRev, cerr)
+					}
+				}
+				return env.backend.ListNodeHealth(rctx, atRev)
+			},
+		}
+		plCompactClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope:     controller.UnitPlacementControllerScope("acme"),
+			Principal: pPlacement,
+			Backend:   spy,
+			Clock:     &instantSimClock{now: env.clock.Now()},
+			Rand:      sim.NewDetRand(954),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(plCompact): %v", err)
+		}
+		coreCompact, err := controller.NewRunnerCore(controller.RunnerCoreConfig{
+			Rand: sim.NewDetRand(955),
+			Reconcile: func(rctx context.Context, key string) error {
+				return controller.ExecutePlacementReconcile(rctx, plCompactClient, "acme", key)
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewRunnerCore(compact): %v", err)
+		}
+		coreCompact.Enqueue("w-0")
+		cStep := coreCompact.Step(ctx)
+		if compactSetupErr != nil {
+			t.Fatalf("compaction setup failed: %v", compactSetupErr)
+		}
+		if !errors.Is(cStep.Err, resource.ErrReadFailed) || !errors.Is(cStep.Err, store.ErrCompacted) {
+			t.Fatalf("compacted health err = %v, want ErrReadFailed wrapping store.ErrCompacted", cStep.Err)
+		}
+		if !controller.IsReadFailure(cStep.Err) || !controller.ShouldRequeueError(cStep.Err) || !cStep.Requeue {
+			t.Fatalf("compacted health classification: IsReadFailure=%v ShouldRequeue=%v step.Requeue=%v, want all true",
+				controller.IsReadFailure(cStep.Err), controller.ShouldRequeueError(cStep.Err), cStep.Requeue)
+		}
+		uDoc, err = env.objects.Get(ctx, uObj)
+		if err != nil {
+			t.Fatalf("get w-0 after compaction: %v", err)
+		}
+		uItem, err = controller.DecodeUnitItem(uDoc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(w-0 after compaction): %v", err)
+		}
+		if uItem.Spec.Placement != nil {
+			t.Fatalf("compacted health read wrote placement %+v, want nil", uItem.Spec.Placement)
+		}
+
+		coreCompact.Enqueue("w-0")
+		cStep2 := coreCompact.Step(ctx)
+		if cStep2.Err != nil || cStep2.Requeue {
+			t.Fatalf("retry after compaction = (err=%v requeue=%v), want (nil, false)", cStep2.Err, cStep2.Requeue)
+		}
+		uDoc, err = env.objects.Get(ctx, uObj)
+		if err != nil {
+			t.Fatalf("get w-0 after recovery: %v", err)
+		}
+		uItem, err = controller.DecodeUnitItem(uDoc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(w-0 after recovery): %v", err)
+		}
+		if uItem.Spec.Placement == nil || uItem.Spec.Placement.Node != "node-a" {
+			t.Fatalf("w-0 placement after compaction recovery = %+v, want node-a", uItem.Spec.Placement)
+		}
+	})
+
+	t.Run("TopologyPreservedAcrossTransitionsAndLegacyRackRejected", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		env := newEtcdCtrlEnv(t, 961)
+
+		revBefore, err := env.root.CurrentRev(ctx)
+		if err != nil {
+			t.Fatalf("CurrentRev: %v", err)
+		}
+		if _, err := env.nodes.Register(ctx, "node-bad", nil, 100); !errors.Is(err, liveness.ErrInvalidTopology) {
+			t.Fatalf("Register(nil topology) err = %v, want ErrInvalidTopology", err)
+		}
+		revAfter, err := env.root.CurrentRev(ctx)
+		if err != nil || revAfter != revBefore {
+			t.Fatalf("invalid topology changed revision: before=%d after=%d err=%v", revBefore, revAfter, err)
+		}
+
+		wantTopo := []string{"zone-a", "rack-02", "sw-01", "nvlink-3"}
+		inputTopo := slices.Clone(wantTopo)
+		rec, err := env.nodes.Register(ctx, "node-t", inputTopo, 1000)
+		if err != nil {
+			t.Fatalf("Register(node-t): %v", err)
+		}
+		inputTopo[0] = "mutated"
+		if !slices.Equal(rec.Topology, wantTopo) {
+			t.Fatalf("caller slice mutation leaked into Record.Topology: got %v, want %v", rec.Topology, wantTopo)
+		}
+		if _, err := env.nodes.Register(ctx, "node-peer", []string{"zone-a", "rack-03"}, 1001); err != nil {
+			t.Fatalf("Register(node-peer): %v", err)
+		}
+
+		checkTopo := func(step string) liveness.Record {
+			t.Helper()
+			got, gerr := env.nodes.Get(ctx, "node-t")
+			if gerr != nil {
+				t.Fatalf("Get(node-t) after %s: %v", step, gerr)
+			}
+			if !slices.Equal(got.Topology, wantTopo) {
+				t.Fatalf("Topology after %s = %v, want %v", step, got.Topology, wantTopo)
+			}
+			return got
+		}
+
+		if out, err := env.nodes.SetReady(ctx, rec, 2000); err != nil || out != liveness.Committed {
+			t.Fatalf("SetReady #1 = (%v, %v)", out, err)
+		}
+		rec = checkTopo("SetReady #1")
+
+		if out, err := env.nodes.SetNotReady(ctx, rec, 3000); err != nil || out != liveness.Committed {
+			t.Fatalf("SetNotReady = (%v, %v)", out, err)
+		}
+		rec = checkTopo("SetNotReady")
+
+		if out, err := env.nodes.GrantEviction(ctx, rec, 4000, 2); err != nil || out != liveness.Committed {
+			t.Fatalf("GrantEviction = (%v, %v)", out, err)
+		}
+		rec = checkTopo("GrantEviction")
+		if !rec.Evictable {
+			t.Fatal("expected Evictable=true after GrantEviction")
+		}
+
+		if out, err := env.nodes.SetReady(ctx, rec, 5000); err != nil || out != liveness.Committed {
+			t.Fatalf("SetReady #2 = (%v, %v)", out, err)
+		}
+		rec = checkTopo("SetReady #2")
+		if rec.Evictable {
+			t.Fatal("expected Evictable=false after SetReady #2")
+		}
+
+		legacyKey, err := (keyspace.Key{Family: keyspace.FamilyNode, Node: "node-legacy"}).Encode()
+		if err != nil {
+			t.Fatalf("encode legacy node key: %v", err)
+		}
+		legacyVal := []byte(`{"$lkal":"0.1","evictable":false,"rack":"r1","since":0,"state":{"$enum":"ready"}}`)
+		if ok, _, err := env.root.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: legacyKey, Value: legacyVal}}); err != nil || !ok {
+			t.Fatalf("inject legacy rack node record: (%v, %v)", ok, err)
+		}
+		if _, err := env.nodes.Get(ctx, "node-legacy"); !errors.Is(err, liveness.ErrCorruptRecord) {
+			t.Fatalf("nodes.Get(legacy rack) = %v, want liveness.ErrCorruptRecord", err)
+		}
+		if _, _, err := env.nodes.List(ctx); !errors.Is(err, liveness.ErrCorruptRecord) {
+			t.Fatalf("nodes.List(with legacy rack) = %v, want liveness.ErrCorruptRecord", err)
+		}
+
+		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+			t.Fatalf("create w: %v", err)
+		}
+		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
+		uSpec, err := work.EncodeUnitSpec(work.UnitSpec{
+			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			Containers: singleContainer("v1"),
+		})
+		if err != nil {
+			t.Fatalf("EncodeUnitSpec: %v", err)
+		}
+		if _, err := env.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
+			t.Fatalf("seed w-0: %v", err)
+		}
+		plClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope:     controller.UnitPlacementControllerScope("acme"),
+			Principal: pPlacement,
+			Backend:   env.backend,
+			Clock:     &instantSimClock{now: env.clock.Now()},
+			Rand:      sim.NewDetRand(962),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(pl): %v", err)
+		}
+		err = controller.ExecutePlacementReconcile(ctx, plClient, "acme", "w-0")
+		if !errors.Is(err, liveness.ErrCorruptRecord) {
+			t.Fatalf("ExecutePlacementReconcile(legacy rack) = %v, want liveness.ErrCorruptRecord", err)
+		}
+		if controller.IsReadFailure(err) || controller.ShouldRequeueError(err) {
+			t.Fatalf("legacy rack classification: IsReadFailure=%v ShouldRequeue=%v, want false/false",
+				controller.IsReadFailure(err), controller.ShouldRequeueError(err))
+		}
+		uDoc, err := env.objects.Get(ctx, uObj)
+		if err != nil {
+			t.Fatalf("get w-0 after legacy rack: %v", err)
+		}
+		uItem, err := controller.DecodeUnitItem(uDoc)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(w-0): %v", err)
+		}
+		if uItem.Spec.Placement != nil {
+			t.Fatalf("legacy rack record allowed placement %+v, want nil", uItem.Spec.Placement)
 		}
 	})
 }

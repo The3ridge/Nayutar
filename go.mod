@@ -3,7 +3,7 @@ module github.com/Kaikei-e/Nayutar
 go 1.27.3
 
 require (
-	github.com/Kaikei-e/LKAL v0.3.0
+	github.com/Kaikei-e/LKAL v0.4.0
 	github.com/anishathalye/porcupine v1.3.1
 	github.com/cedar-policy/cedar-go v1.9.3
 	github.com/containerd/containerd/api v1.11.1

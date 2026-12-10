@@ -8,6 +8,7 @@ import (
 
 	"go.etcd.io/etcd/api/v3/v3rpc/rpctypes"
 
+	"github.com/Kaikei-e/Nayutar/core/leader"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/store"
@@ -172,6 +173,18 @@ func TestMapBackendErrorReadFailedAndPriorityPreservation(t *testing.T) {
 			err:        tenant.ErrFenced,
 			wantStatus: http.StatusConflict,
 			wantKind:   KindConflict,
+		},
+		{
+			name:       "leader.ErrStaleTerm maps to 412 KindStaleTerm",
+			err:        leader.ErrStaleTerm,
+			wantStatus: http.StatusPreconditionFailed,
+			wantKind:   KindStaleTerm,
+		},
+		{
+			name:       "leader.ErrStaleTerm beats ErrReadFailed -> 412 KindStaleTerm",
+			err:        fmt.Errorf("%w: %w", resource.ErrReadFailed, leader.ErrStaleTerm),
+			wantStatus: http.StatusPreconditionFailed,
+			wantKind:   KindStaleTerm,
 		},
 	}
 

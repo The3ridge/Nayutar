@@ -14,6 +14,7 @@ import (
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/identity"
+	"github.com/Kaikei-e/Nayutar/core/leader"
 	"github.com/Kaikei-e/Nayutar/core/liveness"
 	"github.com/Kaikei-e/Nayutar/core/nodehealth"
 	"github.com/Kaikei-e/Nayutar/core/resource"
@@ -49,7 +50,8 @@ var ErrUncompletedDocument = errors.New("controller: uncompleted document missin
 
 // CheckUnitTemplateCompleted verifies that all schema-defaulted fields of def "unit-template"
 // (runtimeClass, restart, stopGraceMs, backoffBaseMs, backoffMaxMs, backoffResetMs,
-// containers/*/mounts/*/type, devices/*/count) are materialized in t.
+// containers/*/envRefs/*/optional, containers/*/mounts/*/type, containers/*/ports/*/protocol,
+// containers/*/projectedMounts/*/defaultMode, devices/*/count) are materialized in t.
 func CheckUnitTemplateCompleted(t work.UnitTemplate) error {
 	if t.RuntimeClass == "" {
 		return fmt.Errorf("%w: missing runtimeClass", ErrUncompletedDocument)
@@ -70,9 +72,24 @@ func CheckUnitTemplateCompleted(t work.UnitTemplate) error {
 		return fmt.Errorf("%w: missing backoffResetMs", ErrUncompletedDocument)
 	}
 	for cName, c := range t.Containers {
+		for erName, er := range c.EnvRefs {
+			if er.Optional == nil {
+				return fmt.Errorf("%w: missing containers/%s/envRefs/%s/optional", ErrUncompletedDocument, cName, erName)
+			}
+		}
 		for mName, m := range c.Mounts {
 			if m.Type == "" {
 				return fmt.Errorf("%w: missing containers/%s/mounts/%s/type", ErrUncompletedDocument, cName, mName)
+			}
+		}
+		for pName, p := range c.Ports {
+			if p.Protocol == "" {
+				return fmt.Errorf("%w: missing containers/%s/ports/%s/protocol", ErrUncompletedDocument, cName, pName)
+			}
+		}
+		for pmName, pm := range c.ProjectedMounts {
+			if pm.DefaultMode == "" {
+				return fmt.Errorf("%w: missing containers/%s/projectedMounts/%s/defaultMode", ErrUncompletedDocument, cName, pmName)
 			}
 		}
 	}
@@ -111,7 +128,7 @@ func checkWorkloadSnapshotCompleted(wl WorkloadItem, units []UnitItem) error {
 // Read failures (ErrReadFailed / wire 503 without code) are classified separately via IsReadFailure
 // and return DispositionFailClosed here so RoC never retries them in place.
 func ClassifyWriteError(err error) RetryDisposition {
-	if err == nil {
+	if err == nil || errors.Is(err, leader.ErrStaleTerm) {
 		return DispositionFailClosed
 	}
 	if isIndeterminateOutcome(err) {
@@ -134,7 +151,7 @@ var joinErrType = reflect.TypeOf(errors.Join(errors.New("")))
 // resource.ErrReadFailed wrapping internal-snapshot store.ErrCompacted or pre-Txn store.ErrTooLarge
 // remains a requeueable read failure.
 func IsReadFailure(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, leader.ErrStaleTerm) {
 		return false
 	}
 	return isReadFailureNode(err)
@@ -190,6 +207,7 @@ func isDirectNonReadFailure(err error) bool {
 
 func hasReadFailureExclusion(err error) bool {
 	if isIndeterminateOutcome(err) ||
+		errors.Is(err, leader.ErrStaleTerm) ||
 		errors.Is(err, ErrConflictBudgetExhausted) ||
 		errors.Is(err, ErrUncompletedDocument) ||
 		errors.Is(err, ErrOutOfScope) ||
@@ -239,7 +257,7 @@ func isSingleChainReadFailure(err error) bool {
 // requires Runner requeue with backoff: CAS conflict budget exhaustion, indeterminate
 // write outcome (K502), or a read failure. Fail-closed errors return false.
 func ShouldRequeueError(err error) bool {
-	if err == nil {
+	if err == nil || errors.Is(err, leader.ErrStaleTerm) {
 		return false
 	}
 	return errors.Is(err, ErrConflictBudgetExhausted) ||
@@ -319,7 +337,7 @@ func ownershipCodeReasonToken(code ownership.Code) string {
 }
 
 func failureReasonToken(err error) string {
-	if err == nil || ShouldRequeueError(err) {
+	if err == nil || ShouldRequeueError(err) || errors.Is(err, leader.ErrStaleTerm) {
 		return ""
 	}
 	if errors.Is(err, ErrOutOfScope) {
@@ -832,6 +850,15 @@ func (c *ScopedClient) CheckThenApply(
 	})
 }
 
+// wrapPostIndeterminateError preserves an unresolved K502 only when the subsequent re-read fails
+// transiently or the caller's context ends before re-evaluation completes (ADR 0051 D3/D4).
+func wrapPostIndeterminateError(pending, err error) error {
+	if pending != nil && (IsReadFailure(err) || (!hasReadFailureExclusion(err) && (errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)))) {
+		return fmt.Errorf("%w: %w", pending, err)
+	}
+	return err
+}
+
 func (c *ScopedClient) checkThenApply(
 	ctx context.Context,
 	tenantName string,
@@ -848,10 +875,7 @@ func (c *ScopedClient) checkThenApply(
 		} else {
 			doc, exists, err := c.Get(ctx, tenantName, obj)
 			if err != nil {
-				if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-					return ApplyOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-				}
-				return ApplyOutcome{Attempts: attempt}, err
+				return ApplyOutcome{Attempts: attempt}, wrapPostIndeterminateError(pendingIndeterminate, err)
 			}
 			if exists {
 				latest = &doc
@@ -860,10 +884,7 @@ func (c *ScopedClient) checkThenApply(
 
 		spec, ok, err := compute(attempt, latest)
 		if err != nil {
-			if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-				return ApplyOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-			}
-			return ApplyOutcome{Attempts: attempt}, err
+			return ApplyOutcome{Attempts: attempt}, wrapPostIndeterminateError(pendingIndeterminate, err)
 		}
 		pendingIndeterminate = nil
 		if !ok {
@@ -935,10 +956,7 @@ func (c *ScopedClient) checkThenPrune(
 		} else {
 			doc, exists, err := c.Get(ctx, tenantName, obj)
 			if err != nil {
-				if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-					return ApplyOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-				}
-				return ApplyOutcome{Attempts: attempt}, err
+				return ApplyOutcome{Attempts: attempt}, wrapPostIndeterminateError(pendingIndeterminate, err)
 			}
 			if !exists {
 				return ApplyOutcome{Applied: false, Attempts: attempt}, nil
@@ -948,10 +966,7 @@ func (c *ScopedClient) checkThenPrune(
 
 		spec, ok, err := compute(attempt, latest)
 		if err != nil {
-			if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-				return ApplyOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-			}
-			return ApplyOutcome{Attempts: attempt}, err
+			return ApplyOutcome{Attempts: attempt}, wrapPostIndeterminateError(pendingIndeterminate, err)
 		}
 		pendingIndeterminate = nil
 		if !ok {
@@ -1012,10 +1027,7 @@ func (c *ScopedClient) checkThenApplyExact(
 		} else {
 			doc, exists, err := c.Get(ctx, tenantName, obj)
 			if err != nil {
-				if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-					return ApplyOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-				}
-				return ApplyOutcome{Attempts: attempt}, err
+				return ApplyOutcome{Attempts: attempt}, wrapPostIndeterminateError(pendingIndeterminate, err)
 			}
 			if !exists {
 				return ApplyOutcome{Applied: false, Attempts: attempt}, nil
@@ -1025,10 +1037,7 @@ func (c *ScopedClient) checkThenApplyExact(
 
 		spec, ok, err := compute(attempt, latest)
 		if err != nil {
-			if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-				return ApplyOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-			}
-			return ApplyOutcome{Attempts: attempt}, err
+			return ApplyOutcome{Attempts: attempt}, wrapPostIndeterminateError(pendingIndeterminate, err)
 		}
 		pendingIndeterminate = nil
 		if !ok {
@@ -1088,10 +1097,7 @@ func (c *ScopedClient) checkThenUpdateStatus(
 		} else {
 			doc, exists, err := c.Get(ctx, tenantName, obj)
 			if err != nil {
-				if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-					return StatusOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-				}
-				return StatusOutcome{Attempts: attempt}, err
+				return StatusOutcome{Attempts: attempt}, wrapPostIndeterminateError(pendingIndeterminate, err)
 			}
 			if !exists {
 				return StatusOutcome{Updated: false, Attempts: attempt}, nil
@@ -1101,10 +1107,7 @@ func (c *ScopedClient) checkThenUpdateStatus(
 
 		statusRec, ok, err := compute(attempt, latest)
 		if err != nil {
-			if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-				return StatusOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-			}
-			return StatusOutcome{Attempts: attempt}, err
+			return StatusOutcome{Attempts: attempt}, wrapPostIndeterminateError(pendingIndeterminate, err)
 		}
 		pendingIndeterminate = nil
 		if !ok {
@@ -1165,10 +1168,7 @@ func (c *ScopedClient) checkThenPatchStatus(
 		} else {
 			doc, exists, err := c.Get(ctx, tenantName, obj)
 			if err != nil {
-				if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-					return StatusOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-				}
-				return StatusOutcome{Attempts: attempt}, err
+				return StatusOutcome{Attempts: attempt}, wrapPostIndeterminateError(pendingIndeterminate, err)
 			}
 			if !exists {
 				return StatusOutcome{Updated: false, Attempts: attempt}, nil
@@ -1178,10 +1178,7 @@ func (c *ScopedClient) checkThenPatchStatus(
 
 		ops, ok, err := compute(attempt, latest)
 		if err != nil {
-			if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-				return StatusOutcome{Attempts: attempt}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-			}
-			return StatusOutcome{Attempts: attempt}, err
+			return StatusOutcome{Attempts: attempt}, wrapPostIndeterminateError(pendingIndeterminate, err)
 		}
 		pendingIndeterminate = nil
 		if !ok || len(ops) == 0 {
@@ -1262,10 +1259,7 @@ func (c *ScopedClient) checkThenDelete(
 		} else {
 			doc, exists, err := c.Get(ctx, tenantName, obj)
 			if err != nil {
-				if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-					return deleteOutcome{}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-				}
-				return deleteOutcome{}, err
+				return deleteOutcome{}, wrapPostIndeterminateError(pendingIndeterminate, err)
 			}
 			if !exists {
 				return deleteOutcome{absent: true}, nil
@@ -1275,10 +1269,7 @@ func (c *ScopedClient) checkThenDelete(
 
 		ok, err := shouldDelete(attempt, latest)
 		if err != nil {
-			if pendingIndeterminate != nil && !errors.Is(err, ErrOutOfScope) {
-				return deleteOutcome{}, fmt.Errorf("%w: %w", pendingIndeterminate, err)
-			}
-			return deleteOutcome{}, err
+			return deleteOutcome{}, wrapPostIndeterminateError(pendingIndeterminate, err)
 		}
 		pendingIndeterminate = nil
 		if !ok {
@@ -1632,7 +1623,7 @@ func ExecuteWorkloadReconcile(ctx context.Context, client *ScopedClient, tenantN
 		}
 
 		if opErr != nil {
-			if ShouldRequeueError(opErr) || errors.Is(opErr, ErrUncompletedDocument) {
+			if ShouldRequeueError(opErr) || errors.Is(opErr, ErrUncompletedDocument) || errors.Is(opErr, leader.ErrStaleTerm) {
 				return joinErrors(append(failClosedErrs, opErr))
 			}
 			failedTargets[act.Object] = true
@@ -1953,7 +1944,7 @@ func ExecutePlacementReconcile(ctx context.Context, client *ScopedClient, tenant
 		}
 
 		if opErr != nil {
-			if ShouldRequeueError(opErr) || errors.Is(opErr, ErrUncompletedDocument) {
+			if ShouldRequeueError(opErr) || errors.Is(opErr, ErrUncompletedDocument) || errors.Is(opErr, leader.ErrStaleTerm) {
 				return joinErrors(append(failClosedErrs, opErr))
 			}
 			failedTargets[act.Object] = true

@@ -12,6 +12,27 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/store/watchcache/btree"
 )
 
+const secretObjectRelPrefix = "o/core/secret/"
+
+func isSecretObjectKey(key string) bool {
+	if strings.HasPrefix(key, secretObjectRelPrefix) {
+		rest := key[len(secretObjectRelPrefix):]
+		return rest != "" && !strings.ContainsRune(rest, '/')
+	}
+	if strings.HasPrefix(key, "/t/") {
+		rest := key[len("/t/"):]
+		tenant, after, ok := strings.Cut(rest, "/")
+		if !ok || tenant == "" {
+			return false
+		}
+		if strings.HasPrefix(after, secretObjectRelPrefix) {
+			name := after[len(secretObjectRelPrefix):]
+			return name != "" && !strings.ContainsRune(name, '/')
+		}
+	}
+	return false
+}
+
 var (
 	// ErrTooOld is returned when a requested revision or lagging cursor is older than the retained window.
 	ErrTooOld = errors.New("watchcache: revision is older than the cache retains")
@@ -29,9 +50,33 @@ type Config struct {
 	MaxEvents int
 }
 
+// ClearSecret zero-clears v when key names a secret object. Callers use it on
+// value slices they own and drop without handing them to a Window.
+func ClearSecret(key string, v []byte) {
+	if isSecretObjectKey(key) {
+		clear(v)
+	}
+}
+
+// ClearSecretKVs applies ClearSecret to every pair in kvs.
+func ClearSecretKVs(kvs []store.KV) {
+	for _, kv := range kvs {
+		ClearSecret(kv.Key, kv.Value)
+	}
+}
+
+// entry.prev is the secret value this change displaced from the state. The
+// Window owns every value slice handed to New and Event and shares one slice
+// between the ring and the trees. A live value is never cleared; a displaced
+// one stays reachable from older snapshots until this entry is evicted.
 type entry struct {
-	ev store.Event
-	at time.Time
+	ev   store.Event
+	prev []byte
+	at   time.Time
+}
+
+func (e entry) clearSecrets() {
+	clear(e.prev)
 }
 
 type snapshot struct {
@@ -130,7 +175,8 @@ type Cursor struct {
 }
 
 // New constructs a Window initialized to the listed state kvs as of listRev.
-// kvs must have pairwise distinct keys.
+// kvs must have pairwise distinct keys. The Window takes ownership of the
+// value slices and zero-clears secret ones when it drops them.
 func New(cfg Config, listRev store.Rev, kvs []store.KV) *Window {
 	var t btree.Tree
 	for _, kv := range kvs {
@@ -163,6 +209,12 @@ func (w *Window) Event(ev store.Event, now time.Time) error {
 		Rev:  ev.Rev,
 		Key:  ev.Key,
 	}
+	var prev []byte
+	if isSecretObjectKey(ev.Key) {
+		if old, ok := w.applied.Get(ev.Key); ok {
+			prev = old.Value
+		}
+	}
 	if ev.Type == store.EventPut {
 		stored.Value = ev.Value
 		w.applied = w.applied.Put(store.KV{
@@ -174,7 +226,7 @@ func (w *Window) Event(ev store.Event, now time.Time) error {
 		w.applied, _ = w.applied.Delete(ev.Key)
 	}
 
-	w.entries.pushBack(entry{ev: stored, at: now})
+	w.entries.pushBack(entry{ev: stored, prev: prev, at: now})
 	w.totalSeq++
 	w.rev = ev.Rev - 1
 	w.open = true
@@ -232,12 +284,38 @@ func (w *Window) evict(now time.Time) {
 		if !over && !old {
 			return
 		}
+		// The new base is the snapshot at r, so values displaced at r or
+		// earlier are no longer reachable from any tree the Window holds.
+		for i := range groupLen {
+			w.entries.at(i).clearSecrets()
+		}
 		w.entries.popFront(groupLen)
 		w.startSeq += int64(groupLen)
 		w.floor = r
 		w.base = snap.tree
 		w.snaps.popFront(1)
 	}
+}
+
+// ClearEntries zero-clears every secret payload the Window holds, in the history
+// ring and in the state snapshots, and empties both. The Window must not be
+// used afterwards. Every secret value in a retained snapshot is either still in
+// the applied state or displaced by a retained entry, so both are covered.
+func (w *Window) ClearEntries() {
+	n := w.entries.len()
+	for i := range n {
+		w.entries.at(i).clearSecrets()
+	}
+	w.entries.popFront(n)
+	w.applied.Ascend("", "", func(kv store.KV) bool {
+		if isSecretObjectKey(kv.Key) {
+			clear(kv.Value)
+		}
+		return true
+	})
+	w.snaps.popFront(w.snaps.len())
+	w.base = btree.Tree{}
+	w.applied = btree.Tree{}
 }
 
 // Rev returns the closed revision.
@@ -399,6 +477,7 @@ func (w *Window) WatchList(prefix string, minRev store.Rev) (btree.Tree, store.R
 
 // Poll returns matching events from c's current position, advancing across at
 // most limit received changes (or all remaining changes when limit is 0).
+// Values are the Window's own slices; copy them before the Window changes.
 func (w *Window) Poll(c *Cursor, limit int) ([]store.Event, error) {
 	if limit < 0 || c == nil {
 		return nil, store.ErrInvalidArgument

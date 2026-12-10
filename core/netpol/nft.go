@@ -1,13 +1,22 @@
 package netpol
 
 import (
+	"net/netip"
+	"slices"
 	"strconv"
 	"strings"
+
+	"github.com/Kaikei-e/Nayutar/core/hostport"
 )
 
 const (
-	guardForwardChain = "guard_forward"
-	guardInputChain   = "guard_input"
+	guardForwardChain    = "guard_forward"
+	guardInputChain      = "guard_input"
+	forwardDispatchChain = "forward_dispatch"
+	hostPortInChain      = "hostport_in"
+	natPreroutingChain   = "nat_prerouting"
+	natOutputChain       = "nat_output"
+	natPostroutingChain  = "nat_postrouting"
 )
 
 // NftActionKind identifies the terminal or control-flow action of an NftRule.
@@ -332,16 +341,61 @@ func RenderNft(cp *CompiledPolicy) (string, error) {
 	return renderVerified(verified), nil
 }
 
+// RenderNftWithHostPorts validates cp and hp and renders a single atomic nft -f - batch that
+// integrates host-port NAT and forward dispatch around the unmodified compiled forward chain.
+func RenderNftWithHostPorts(cp *CompiledPolicy, hp HostPortConfig) (string, error) {
+	verified, bindings, err := verifyDeployableWithHostPorts(cp, hp)
+	if err != nil {
+		return "", err
+	}
+	return renderVerifiedWithHostPorts(verified, bindings), nil
+}
+
+// LoopbackHostPortBridges returns the sorted unique tenant bridge names that have active IPv4
+// loopback-reachable host-port bindings (127.0.0.1 or 0.0.0.0).
+func LoopbackHostPortBridges(bindings []hostport.HostPortBinding) []string {
+	seen := make(map[string]struct{})
+	var out []string
+	for _, b := range bindings {
+		if b.HostIP.Is4() && (b.HostIP.IsLoopback() || b.HostIP.IsUnspecified()) {
+			br := TenantBridgeName(b.Tenant)
+			if _, ok := seen[br]; !ok {
+				seen[br] = struct{}{}
+				out = append(out, br)
+			}
+		}
+	}
+	slices.Sort(out)
+	return out
+}
+
 func renderVerified(cp *CompiledPolicy) string {
+	return renderVerifiedWithHostPorts(cp, nil)
+}
+
+func renderVerifiedWithHostPorts(cp *CompiledPolicy, bindings []hostport.HostPortBinding) string {
 	tbl := CompileNft(cp)
+	hasHostPorts := len(bindings) > 0
 	var b strings.Builder
 	b.WriteString("table inet nayutar\ndelete table inet nayutar\ntable bridge nayutar\ndelete table bridge nayutar\n")
 
 	b.WriteString("table inet nayutar {\n")
-	writeGuardForward(&b, cp)
-	writeGuardInput(&b, cp)
-	for _, ch := range tbl.Chains {
-		writeChain(&b, ch, ch.Name == "forward")
+	writeGuardForward(&b, cp, hasHostPorts)
+	writeGuardInput(&b, cp, hasHostPorts)
+	if hasHostPorts {
+		allV4, allV6 := allTenantPrefixLists(cp)
+		writeForwardDispatch(&b, allV4, allV6)
+		writeHostPortIn(&b, bindings)
+		for _, ch := range tbl.Chains {
+			writeChain(&b, ch, false)
+		}
+		writeNatPrerouting(&b, bindings, allV4, allV6)
+		writeNatOutput(&b, bindings, allV4, allV6)
+		writeNatPostrouting(&b, bindings)
+	} else {
+		for _, ch := range tbl.Chains {
+			writeChain(&b, ch, ch.Name == "forward")
+		}
 	}
 	b.WriteString("}\n")
 
@@ -363,6 +417,197 @@ func renderVerified(cp *CompiledPolicy) string {
 		b.WriteString("}\n")
 	}
 	return b.String()
+}
+
+func allTenantPrefixLists(cp *CompiledPolicy) (v4, v6 []string) {
+	var p4, p6 []Prefix
+	for _, t := range cp.Tenants {
+		for _, c := range t.CIDRs {
+			if c.Family == FamilyIPv4 {
+				p4 = append(p4, c)
+			} else {
+				p6 = append(p6, c)
+			}
+		}
+	}
+	slices.SortFunc(p4, comparePrefix)
+	slices.SortFunc(p6, comparePrefix)
+	v4 = make([]string, len(p4))
+	for i, p := range p4 {
+		v4[i] = p.String()
+	}
+	v6 = make([]string, len(p6))
+	for i, p := range p6 {
+		v6[i] = p.String()
+	}
+	return v4, v6
+}
+
+func formatNftSet(elems []string) string {
+	return "{ " + strings.Join(elems, ", ") + " }"
+}
+
+func formatDnatTarget(unitIP netip.Addr, port uint16) string {
+	p := strconv.FormatUint(uint64(port), 10)
+	if unitIP.Is6() {
+		return "dnat ip6 to [" + unitIP.String() + "]:" + p
+	}
+	return "dnat ip to " + unitIP.String() + ":" + p
+}
+
+func writeForwardDispatch(b *strings.Builder, allV4, allV6 []string) {
+	b.WriteString("  chain " + forwardDispatchChain + " {\n")
+	b.WriteString("    type filter hook forward priority 0; policy drop;\n")
+	b.WriteString("    ct state invalid drop\n")
+	b.WriteString("    ct state { established, related } accept\n")
+	if len(allV4) > 0 {
+		b.WriteString(`    iifname != "` + TenantBridgePrefix + `*" ip saddr != ` + formatNftSet(allV4) + " ct status dnat jump " + hostPortInChain + "\n")
+	} else {
+		b.WriteString(`    iifname != "` + TenantBridgePrefix + `*" meta nfproto ipv4 ct status dnat jump ` + hostPortInChain + "\n")
+	}
+	if len(allV6) > 0 {
+		b.WriteString(`    iifname != "` + TenantBridgePrefix + `*" ip6 saddr != ` + formatNftSet(allV6) + " ct status dnat jump " + hostPortInChain + "\n")
+	} else {
+		b.WriteString(`    iifname != "` + TenantBridgePrefix + `*" meta nfproto ipv6 ct status dnat jump ` + hostPortInChain + "\n")
+	}
+	b.WriteString("    jump forward\n")
+	b.WriteString("  }\n")
+}
+
+type hostPortTargetKey struct {
+	tenant        string
+	unitIP        netip.Addr
+	proto         hostport.Protocol
+	containerPort uint16
+}
+
+func writeHostPortIn(b *strings.Builder, bindings []hostport.HostPortBinding) {
+	b.WriteString("  chain " + hostPortInChain + " {\n")
+	seen := make(map[hostPortTargetKey]struct{}, len(bindings))
+	for _, hp := range bindings {
+		if hp.HostIP.IsLoopback() {
+			continue
+		}
+		k := hostPortTargetKey{
+			tenant:        hp.Tenant,
+			unitIP:        hp.UnitIP,
+			proto:         hp.Protocol,
+			containerPort: hp.ContainerPort,
+		}
+		if _, dup := seen[k]; dup {
+			continue
+		}
+		seen[k] = struct{}{}
+		ipKw := "ip"
+		if hp.UnitIP.Is6() {
+			ipKw = "ip6"
+		}
+		b.WriteString("    " + ipKw + " daddr " + hp.UnitIP.String() + " " + string(hp.Protocol) + " dport " + strconv.FormatUint(uint64(hp.ContainerPort), 10) + " jump " + TenantInChainName(hp.Tenant) + "\n")
+	}
+	b.WriteString("    drop\n")
+	b.WriteString("  }\n")
+}
+
+func writeNatPrerouting(b *strings.Builder, bindings []hostport.HostPortBinding, allV4, allV6 []string) {
+	b.WriteString("  chain " + natPreroutingChain + " {\n")
+	b.WriteString("    type nat hook prerouting priority dstnat; policy accept;\n")
+	for _, hp := range bindings {
+		if hp.HostIP.IsLoopback() {
+			continue
+		}
+		br := TenantBridgeName(hp.Tenant)
+		dnat := formatDnatTarget(hp.UnitIP, hp.ContainerPort)
+		l4 := string(hp.Protocol) + " dport " + strconv.FormatUint(uint64(hp.HostPort), 10)
+		var extPrefix, dstExpr string
+		if hp.HostIP.Is4() {
+			extPrefix = `iifname != "` + TenantBridgePrefix + `*" `
+			if len(allV4) > 0 {
+				extPrefix += "ip saddr != " + formatNftSet(allV4) + " "
+			}
+			if hp.HostIP.IsUnspecified() {
+				excl := append([]string{"127.0.0.0/8"}, allV4...)
+				dstExpr = "fib daddr type local ip daddr != " + formatNftSet(excl)
+			} else {
+				dstExpr = "ip daddr " + hp.HostIP.String()
+			}
+		} else {
+			extPrefix = `iifname != "` + TenantBridgePrefix + `*" `
+			if len(allV6) > 0 {
+				extPrefix += "ip6 saddr != " + formatNftSet(allV6) + " "
+			}
+			if hp.HostIP.IsUnspecified() {
+				excl := append([]string{"::1"}, allV6...)
+				dstExpr = "fib daddr type local ip6 daddr != " + formatNftSet(excl)
+			} else {
+				dstExpr = "ip6 daddr " + hp.HostIP.String()
+			}
+		}
+		b.WriteString("    " + extPrefix + dstExpr + " " + l4 + " " + dnat + "\n")
+		b.WriteString(`    iifname "` + br + `" ` + dstExpr + " " + l4 + " " + dnat + "\n")
+	}
+	b.WriteString("  }\n")
+}
+
+func writeNatOutput(b *strings.Builder, bindings []hostport.HostPortBinding, allV4, allV6 []string) {
+	b.WriteString("  chain " + natOutputChain + " {\n")
+	b.WriteString("    type nat hook output priority dstnat; policy accept;\n")
+	for _, hp := range bindings {
+		dnat := formatDnatTarget(hp.UnitIP, hp.ContainerPort)
+		l4 := string(hp.Protocol) + " dport " + strconv.FormatUint(uint64(hp.HostPort), 10)
+		var dstExpr string
+		if hp.HostIP.Is4() {
+			if hp.HostIP.IsUnspecified() {
+				if len(allV4) > 0 {
+					dstExpr = "fib daddr type local ip daddr != " + formatNftSet(allV4)
+				} else {
+					dstExpr = "meta nfproto ipv4 fib daddr type local"
+				}
+			} else {
+				dstExpr = "ip daddr " + hp.HostIP.String()
+			}
+		} else {
+			if hp.HostIP.IsUnspecified() {
+				excl := append([]string{"::1"}, allV6...)
+				dstExpr = "fib daddr type local ip6 daddr != " + formatNftSet(excl)
+			} else {
+				dstExpr = "ip6 daddr " + hp.HostIP.String()
+			}
+		}
+		b.WriteString("    " + dstExpr + " " + l4 + " " + dnat + "\n")
+	}
+	b.WriteString("  }\n")
+}
+
+func writeNatPostrouting(b *strings.Builder, bindings []hostport.HostPortBinding) {
+	b.WriteString("  chain " + natPostroutingChain + " {\n")
+	b.WriteString("    type nat hook postrouting priority srcnat; policy accept;\n")
+	seenLoopback := make(map[string]struct{})
+	var loopbackTenants []string
+	seenHairpin := make(map[string]struct{})
+	var hairpinTenants []string
+	for _, hp := range bindings {
+		if hp.HostIP.Is4() && (hp.HostIP.IsLoopback() || hp.HostIP.IsUnspecified()) {
+			if _, ok := seenLoopback[hp.Tenant]; !ok {
+				seenLoopback[hp.Tenant] = struct{}{}
+				loopbackTenants = append(loopbackTenants, hp.Tenant)
+			}
+		}
+		if !hp.HostIP.IsLoopback() {
+			if _, ok := seenHairpin[hp.Tenant]; !ok {
+				seenHairpin[hp.Tenant] = struct{}{}
+				hairpinTenants = append(hairpinTenants, hp.Tenant)
+			}
+		}
+	}
+	for _, t := range loopbackTenants {
+		b.WriteString(`    ip saddr 127.0.0.0/8 oifname "` + TenantBridgeName(t) + `" ct status dnat masquerade` + "\n")
+	}
+	for _, t := range hairpinTenants {
+		br := TenantBridgeName(t)
+		b.WriteString(`    iifname "` + br + `" oifname "` + br + `" ct status dnat masquerade` + "\n")
+	}
+	b.WriteString("    ct status dnat return\n")
+	b.WriteString("  }\n")
 }
 
 func writeChain(b *strings.Builder, ch NftChain, base bool) {
@@ -454,9 +699,13 @@ func knownTenantBridges(cp *CompiledPolicy) []string {
 	return known
 }
 
-func writeGuardForward(b *strings.Builder, cp *CompiledPolicy) {
+func writeGuardForward(b *strings.Builder, cp *CompiledPolicy, hasHostPorts bool) {
 	b.WriteString("  chain " + guardForwardChain + " {\n")
 	b.WriteString("    type filter hook forward priority -10; policy accept;\n")
+	if hasHostPorts {
+		b.WriteString(`    iifname "` + TenantBridgePrefix + `*" ip daddr 127.0.0.0/8 drop` + "\n")
+		b.WriteString(`    iifname "` + TenantBridgePrefix + `*" ip6 daddr ::1 drop` + "\n")
+	}
 	known := knownTenantBridges(cp)
 	for _, dir := range []string{"iifname", "oifname"} {
 		wild := dir + ` "` + TenantBridgePrefix + `*"`
@@ -482,10 +731,15 @@ func writeGuardForward(b *strings.Builder, cp *CompiledPolicy) {
 	b.WriteString("  }\n")
 }
 
-func writeGuardInput(b *strings.Builder, cp *CompiledPolicy) {
+func writeGuardInput(b *strings.Builder, cp *CompiledPolicy, hasHostPorts bool) {
 	in := `iifname "` + TenantBridgePrefix + `*"`
 	b.WriteString("  chain " + guardInputChain + " {\n")
 	b.WriteString("    type filter hook input priority 0; policy accept;\n")
+	if hasHostPorts {
+		// Un-SNAT runs in prerouting before input priority 0, so host-originated 127.0.0.1 replies arrive with ct direction reply.
+		b.WriteString("    " + in + " ip daddr 127.0.0.0/8 ct direction original drop\n")
+		b.WriteString("    " + in + " ip6 daddr ::1 drop\n")
+	}
 	known := knownTenantBridges(cp)
 	if len(known) == 0 {
 		b.WriteString("    " + in + " drop\n")

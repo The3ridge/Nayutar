@@ -6,11 +6,13 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net/netip"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"github.com/Kaikei-e/Nayutar/core/hostport"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/node/cgroup"
@@ -42,6 +44,7 @@ type runtimeDeps struct {
 	statusCoalesce     time.Duration
 	statusFlushTimeout time.Duration
 	statusLimiter      *statusTokenBucket
+	listenPorts        []hostport.ListenPort
 }
 
 func defaultDeps() runtimeDeps {
@@ -158,6 +161,13 @@ func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI,
 	if err != nil {
 		return 1, err
 	}
+	if err := rejectNodeConfigPorts(configPath, src); err != nil {
+		return 1, err
+	}
+	allowedRanges := cfg.HostPorts.AllowedRanges
+	if err := allowedRanges.ValidateNoListenOverlap(effectiveNodeListenPorts(cfg.ListenPorts(), d.listenPorts)); err != nil {
+		return 1, err
+	}
 
 	sigCtx, stopSig := d.signalContext(ctx)
 	defer stopSig()
@@ -170,7 +180,10 @@ func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI,
 	runCtx, cancelRun := context.WithCancel(sigCtx)
 	defer cancelRun()
 
-	var statusWriter *nodeStatusWriter
+	var (
+		statusWriter *nodeStatusWriter
+		portSpecs    []hostport.PortSpec
+	)
 	if statusCfg != nil {
 		stderr = &syncWriter{w: stderr}
 		if cfg.Unit.Tenant == "" {
@@ -225,8 +238,20 @@ func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI,
 		if err := statusWriter.VerifyInitialFence(sigCtx); err != nil {
 			return 1, fmt.Errorf("verify unit placement %s: %w", cfg.Unit.ID, err)
 		}
+		if unitDoc, ok := statusWriter.Latest(); ok {
+			portSpecs, err = deriveHostPortSpecsFromWorkDoc(unitDoc)
+			if err != nil {
+				return 1, fmt.Errorf("derive host ports from unit %s: %w", cfg.Unit.ID, err)
+			}
+		}
 	}
 
+	var (
+		netpolEnforcer *netpol.Enforcer
+		compiledNetpol *netpol.CompiledPolicy
+		netpolSysctl   sim.Disk
+		localSubnets   map[string][]netip.Prefix
+	)
 	if cfg.Netpol != nil {
 		npSrc, err := disk.ReadFile(cfg.Netpol.PolicyFile)
 		if err != nil {
@@ -248,7 +273,14 @@ func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI,
 			if err := cp.ValidateUnitSubnets(cfg.Unit.Tenant, subnets); err != nil {
 				return 1, err
 			}
+			localSubnets, err = parseLocalSubnets(cfg.Unit.Tenant, cfg.CNI.Ranges)
+			if err != nil {
+				return 1, err
+			}
 		} else if err := cp.ValidateUntenantedSubnets(subnets); err != nil {
+			return 1, err
+		}
+		if err := preflightHostPorts(cfg.Unit.Tenant, portSpecs, true, cp, localSubnets, allowedRanges); err != nil {
 			return 1, err
 		}
 		buildNP := d.buildNetpol
@@ -277,11 +309,31 @@ func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI,
 		if err := enforcer.ApplyCompiled(sigCtx, cp); err != nil {
 			return 1, fmt.Errorf("apply netpol: %w", err)
 		}
+		netpolEnforcer = enforcer
+		compiledNetpol = cp
+		netpolSysctl = sysctl
+	} else if err := preflightHostPorts(cfg.Unit.Tenant, portSpecs, false, nil, nil, allowedRanges); err != nil {
+		return 1, err
 	}
 
 	rt, nsMgr, cniRunner, closeFn, err := d.buildAdapters(cfg)
 	if err != nil {
 		return 1, err
+	}
+	if hasActiveHostPorts(portSpecs) {
+		cniRunner = &hostPortCNIRunner{
+			inner:         cniRunner,
+			enforcer:      netpolEnforcer,
+			sysctl:        netpolSysctl,
+			cp:            compiledNetpol,
+			tenant:        cfg.Unit.Tenant,
+			specs:         portSpecs,
+			localSubnets:  localSubnets,
+			allowedRanges: allowedRanges,
+			onError: func(e error) {
+				_, _ = fmt.Fprintf(stderr, "lk-node: %v\n", e)
+			},
+		}
 	}
 	if closeFn != nil {
 		defer func() {

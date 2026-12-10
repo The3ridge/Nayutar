@@ -9,6 +9,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/leader"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
@@ -35,6 +36,7 @@ const (
 	KindConflict             ErrorKind = "conflict"
 	KindCasConflict          ErrorKind = "casConflict"
 	KindGone                 ErrorKind = "gone"
+	KindStaleTerm            ErrorKind = "staleTerm"
 	KindTooLarge             ErrorKind = "tooLarge"
 	KindUnsupportedMediaType ErrorKind = "unsupportedMediaType"
 	KindUnprocessable        ErrorKind = "unprocessable"
@@ -56,6 +58,7 @@ var (
 	ErrConflict             = errors.New("wire: conflict")
 	ErrCasConflict          = errors.New("wire: casConflict")
 	ErrGone                 = errors.New("wire: gone")
+	ErrStaleTerm            = fmt.Errorf("wire: staleTerm: %w", leader.ErrStaleTerm)
 	ErrTooLarge             = errors.New("wire: tooLarge")
 	ErrUnsupportedMediaType = errors.New("wire: unsupportedMediaType")
 	ErrUnprocessable        = errors.New("wire: unprocessable")
@@ -91,6 +94,8 @@ func (k ErrorKind) sentinel() error {
 		return ErrCasConflict
 	case KindGone:
 		return ErrGone
+	case KindStaleTerm:
+		return ErrStaleTerm
 	case KindTooLarge:
 		return ErrTooLarge
 	case KindUnsupportedMediaType:
@@ -132,6 +137,8 @@ func kindForStatus(status int) ErrorKind {
 		return KindConflict
 	case http.StatusGone:
 		return KindGone
+	case http.StatusPreconditionFailed:
+		return KindStaleTerm
 	case http.StatusRequestEntityTooLarge:
 		return KindTooLarge
 	case http.StatusUnsupportedMediaType:
@@ -210,6 +217,14 @@ func IsCasConflict(err error) bool {
 		return we.Kind == KindCasConflict && we.Code == ""
 	}
 	return errors.Is(err, ErrCasConflict)
+}
+
+func IsStaleTerm(err error) bool {
+	var we *Error
+	if errors.As(err, &we) {
+		return we.Kind == KindStaleTerm && we.Code == ""
+	}
+	return errors.Is(err, ErrStaleTerm) || errors.Is(err, leader.ErrStaleTerm)
 }
 
 func errorToRecord(e *Error) (lkal.Record, error) {
@@ -510,6 +525,26 @@ func mapBackendError(err error) *Error {
 			Message: "request body exceeds maximum allowed size",
 		}
 	}
+	if errors.Is(err, leader.ErrStaleTerm) {
+		var se *leader.StaleTermError
+		path := ""
+		if errors.As(err, &se) {
+			path = se.Key
+		}
+		return &Error{
+			Kind:    KindStaleTerm,
+			Status:  http.StatusPreconditionFailed,
+			Path:    path,
+			Message: "leader term is stale",
+		}
+	}
+	if errors.Is(err, leader.ErrFenceReadFailed) || errors.Is(err, tenant.ErrFenceReadFailed) {
+		return &Error{
+			Kind:    KindUnavailable,
+			Status:  http.StatusServiceUnavailable,
+			Message: "store read unavailable",
+		}
+	}
 	var oe *ownership.Error
 	if errors.As(err, &oe) {
 		diags := toWireDiagnostics(oe.Diagnostics)
@@ -682,6 +717,12 @@ func mapBackendError(err error) *Error {
 		}
 	}
 	switch {
+	case errors.Is(err, leader.ErrStaleTerm):
+		return &Error{
+			Kind:    KindStaleTerm,
+			Status:  http.StatusPreconditionFailed,
+			Message: "leader term is stale",
+		}
 	case errors.Is(err, resource.ErrNotFound), errors.Is(err, store.ErrNotFound):
 		return &Error{
 			Kind:    KindNotFound,

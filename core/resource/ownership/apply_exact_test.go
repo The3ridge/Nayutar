@@ -195,7 +195,7 @@ func TestSelectModeForPathFullTable(t *testing.T) {
 
 func TestPlanApplyExactTwoPassOrderingAndLexIndependence(t *testing.T) {
 	alice := ownership.ActorID("controller:workload")
-	placement := ownership.ActorID("controller:placement")
+	placement := ownership.ActorID("controller:unit-placement")
 	scope := ownership.RootScope(ownership.PermRegular)
 
 	mkDoc := func(containerName string, order int64, image string, includeDef bool) lkal.Record {

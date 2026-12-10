@@ -51,6 +51,9 @@ var (
 	ErrTerminating = errors.New("tenant: terminating")
 	// ErrFenced is returned by a fenced view's Txn when the registration changed after the view was opened.
 	ErrFenced = errors.New("tenant: registration changed since the view was opened")
+	// ErrFenceReadFailed is returned by a fenced view's Txn when reading the registration key
+	// after a rejected transaction fails for a reason other than ErrNotFound.
+	ErrFenceReadFailed = errors.New("tenant: fence read failed")
 	// ErrCorruptRecord is returned when a registry entry has an invalid key or unreadable value.
 	ErrCorruptRecord = errors.New("tenant: unreadable registry record")
 )

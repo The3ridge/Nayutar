@@ -245,3 +245,38 @@ func TestIsolatedLeaderIsReplaced(t *testing.T) {
 	}
 	t.Fatalf("linearizable Get on healed member %d did not succeed within 15s: %v", oldLeader, err)
 }
+
+func TestPauseMemberHaltsMemberImmediately(t *testing.T) {
+	c := startCluster(t)
+	leader := findLeader(t, c)
+	follower := (leader + 1) % etcdtest.Members
+
+	if err := c.PauseMember(follower); err != nil {
+		t.Fatalf("PauseMember(%d): %v", follower, err)
+	}
+	t.Cleanup(func() { _ = c.ResumeMember(follower) })
+
+	if err := c.PauseMember(follower); err != nil {
+		t.Fatalf("second PauseMember(%d) should be idempotent: %v", follower, err)
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(context.Background(), 300*time.Millisecond)
+	_, err := c.MemberRevision(probeCtx, follower)
+	probeCancel()
+	if err == nil {
+		t.Fatalf("MemberRevision succeeded on paused member %d", follower)
+	}
+
+	otherClient := memberClient(t, otherEndpoints(c, follower)...)
+	putCtx, putCancel := context.WithTimeout(context.Background(), 5*time.Second)
+	resp, err := otherClient.Put(putCtx, "while-paused", "v")
+	putCancel()
+	if err != nil {
+		t.Fatalf("put while follower %d paused: %v", follower, err)
+	}
+
+	if err := c.ResumeMember(follower); err != nil {
+		t.Fatalf("ResumeMember(%d): %v", follower, err)
+	}
+	waitMemberRevision(t, c, follower, resp.Header.Revision)
+}

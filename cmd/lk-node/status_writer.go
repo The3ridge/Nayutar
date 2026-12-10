@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/controller"
 	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
@@ -212,6 +213,8 @@ type statusWriterConfig struct {
 
 type nodeStatusWriter struct {
 	client              unitStatusAPI
+	scope               controller.ControllerScope
+	planPatch           func(work.NodePlacementFence, work.NodeStatusProjection, lkal.Record) (work.NodeStatusPlan, error)
 	tenant              string
 	obj                 keyspace.Object
 	fence               work.NodePlacementFence
@@ -336,6 +339,8 @@ func newNodeStatusWriter(cfg statusWriterConfig) (*nodeStatusWriter, error) {
 	}
 	return &nodeStatusWriter{
 		client:              cfg.Client,
+		scope:               controller.NodeUnitStatusScope(cfg.Fence.Node, cfg.Tenant),
+		planPatch:           work.PlanNodeStatusPatchFromProjection,
 		tenant:              cfg.Tenant,
 		obj:                 keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: cfg.UnitName},
 		fence:               cfg.Fence,
@@ -358,9 +363,31 @@ func newNodeStatusWriter(cfg statusWriterConfig) (*nodeStatusWriter, error) {
 	}, nil
 }
 
+func (w *nodeStatusWriter) checkGetScope() error {
+	return controller.InScope(w.scope, controller.Request{
+		Tenant:   w.tenant,
+		Object:   w.obj,
+		Entrance: controller.EntranceNone,
+		Verb:     controller.VerbGet,
+	})
+}
+
+func (w *nodeStatusWriter) checkPatchStatusScope(ops []patch.Op) error {
+	req := controller.Action{
+		Kind:      controller.ActionPatchStatus,
+		Tenant:    w.tenant,
+		Object:    w.obj,
+		StatusOps: ops,
+	}.ToRequest()
+	return controller.InScope(w.scope, req)
+}
+
 // VerifyInitialFence reads the unit from the control plane and validates its placement fence
 // before local container startup begins, seeding the cached latest envelope on success.
 func (w *nodeStatusWriter) VerifyInitialFence(ctx context.Context) error {
+	if err := w.checkGetScope(); err != nil {
+		return err
+	}
 	doc, err := w.client.Get(ctx, w.tenant, w.obj, 0)
 	w.mu.Lock()
 	w.getCalls++
@@ -398,6 +425,13 @@ func (w *nodeStatusWriter) SeedLatest(doc lkal.Record) error {
 	w.needReload = false
 	w.mu.Unlock()
 	return nil
+}
+
+// Latest returns the most recently fetched unit envelope and whether one is cached.
+func (w *nodeStatusWriter) Latest() (lkal.Record, bool) {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	return w.latest, w.hasLatest
 }
 
 // Start launches the single background flush worker goroutine.
@@ -678,6 +712,11 @@ func (w *nodeStatusWriter) run() {
 
 func (w *nodeStatusWriter) flushOne(rpcCtx context.Context, entry work.NodeStatusEntry, needReload bool, latest lkal.Record) {
 	if needReload {
+		if err := w.checkGetScope(); err != nil {
+			w.reportErr(err)
+			w.halt(false, err)
+			return
+		}
 		doc, err := w.client.Get(rpcCtx, w.tenant, w.obj, 0)
 		w.mu.Lock()
 		w.getCalls++
@@ -726,7 +765,7 @@ func (w *nodeStatusWriter) flushOne(rpcCtx context.Context, entry work.NodeStatu
 		w.mu.Unlock()
 	}
 
-	plan, err := work.PlanNodeStatusPatchFromProjection(w.fence, entry.Projection, latest)
+	plan, err := w.planPatch(w.fence, entry.Projection, latest)
 	if err != nil {
 		w.reportErr(err)
 		w.halt(errors.Is(err, work.ErrNodePlacementLost), err)
@@ -743,6 +782,12 @@ func (w *nodeStatusWriter) flushOne(rpcCtx context.Context, entry work.NodeStatu
 		w.requeueAttempt = 0
 		w.hasRetryAt = false
 		w.mu.Unlock()
+		return
+	}
+
+	if err := w.checkPatchStatusScope(plan.Ops); err != nil {
+		w.reportErr(err)
+		w.halt(false, err)
 		return
 	}
 
@@ -850,6 +895,9 @@ func classifyPatchStatusError(err error) work.NodeStatusErrorAction {
 	if err == nil {
 		return work.NodeStatusActionFailClosed
 	}
+	if errors.Is(err, controller.ErrOutOfScope) {
+		return work.NodeStatusActionFailClosed
+	}
 	var we *wire.Error
 	if errors.As(err, &we) && we != nil {
 		return work.ClassifyNodeStatusFailure(work.NodeStatusFailure{
@@ -887,6 +935,9 @@ func classifyPatchStatusError(err error) work.NodeStatusErrorAction {
 
 func classifyGetError(err error) work.NodeStatusErrorAction {
 	if err == nil {
+		return work.NodeStatusActionFailClosed
+	}
+	if errors.Is(err, controller.ErrOutOfScope) {
 		return work.NodeStatusActionFailClosed
 	}
 	var we *wire.Error

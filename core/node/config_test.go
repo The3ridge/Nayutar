@@ -10,6 +10,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/Kaikei-e/Nayutar/core/hostport"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
@@ -1368,4 +1369,578 @@ deviceCatalog {
 			})
 		}
 	})
+}
+
+func TestDecodeConfigListenPortsAndDefaults(t *testing.T) {
+	t.Run("omitted_sections_populate_fail_closed_default_listen_ports", func(t *testing.T) {
+		src := `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }
+`
+		cfg, err := node.DecodeConfig("defaults.lkal", []byte(src))
+		if err != nil {
+			t.Fatalf("DecodeConfig: %v", err)
+		}
+		if cfg.HostPorts.AllowedRanges != nil {
+			t.Fatalf("HostPorts.AllowedRanges = %+v, want nil", cfg.HostPorts.AllowedRanges)
+		}
+		if cfg.HealthListen.Addr != node.DefaultHealthListenAddr {
+			t.Fatalf("HealthListen.Addr = %q, want %q", cfg.HealthListen.Addr, node.DefaultHealthListenAddr)
+		}
+		if cfg.Network.RTProto != node.DefaultNetworkRTProto {
+			t.Fatalf("Network.RTProto = %d, want %d", cfg.Network.RTProto, node.DefaultNetworkRTProto)
+		}
+		wantWG := node.WireGuardConfig{
+			ListenPort:         node.DefaultWireGuardListenPort,
+			Device:             node.DefaultWireGuardDevice,
+			PeerStaleTimeoutMs: node.DefaultWireGuardPeerStaleMs,
+		}
+		if cfg.Network.WireGuard != wantWG {
+			t.Fatalf("Network.WireGuard = %+v, want %+v", cfg.Network.WireGuard, wantWG)
+		}
+		if cfg.Liveness != nil || cfg.Logs != nil {
+			t.Fatalf("Liveness=%+v Logs=%+v, want both nil", cfg.Liveness, cfg.Logs)
+		}
+		wantPorts := []hostport.ListenPort{
+			{Name: "network.wireguard.listenPort", Proto: hostport.ProtocolUDP, Port: 51820},
+			{Name: "healthListen.addr", Proto: hostport.ProtocolTCP, Port: 10447},
+			{Name: "dns", Proto: hostport.ProtocolUDP, Port: 53},
+			{Name: "dns", Proto: hostport.ProtocolTCP, Port: 53},
+		}
+		if got := cfg.ListenPorts(); !reflect.DeepEqual(got, wantPorts) {
+			t.Fatalf("ListenPorts() = %+v, want %+v", got, wantPorts)
+		}
+	})
+
+	t.Run("empty_optional_blocks_complete_defaults", func(t *testing.T) {
+		src := `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }
+hostPorts {}
+healthListen {}
+network { wireguard {} }
+`
+		cfg, err := node.DecodeConfig("empty-blocks.lkal", []byte(src))
+		if err != nil {
+			t.Fatalf("DecodeConfig: %v", err)
+		}
+		if cfg.HealthListen.Addr != node.DefaultHealthListenAddr {
+			t.Fatalf("HealthListen.Addr = %q, want %q", cfg.HealthListen.Addr, node.DefaultHealthListenAddr)
+		}
+		if cfg.Network.WireGuard.ListenPort != node.DefaultWireGuardListenPort ||
+			cfg.Network.WireGuard.Device != node.DefaultWireGuardDevice ||
+			cfg.Network.WireGuard.PeerStaleTimeoutMs != node.DefaultWireGuardPeerStaleMs {
+			t.Fatalf("Network.WireGuard = %+v", cfg.Network.WireGuard)
+		}
+	})
+
+	t.Run("full_listener_and_network_sections_decoded_and_ordered", func(t *testing.T) {
+		src := `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }
+hostPorts {
+  allowedRanges "web" {
+    min = 18000
+    max = 18999
+    protocols = [.tcp]
+  }
+  allowedRanges "both" {
+    min = 20000
+    max = 20010
+  }
+}
+liveness {
+  endpoints = ["https://10.0.0.1:10444", "https://[fd00::1]:10444", "https://live-2.cluster.local"]
+  listenAddr = ":10445"
+  advertiseAddr = "192.0.2.10:10445"
+  heartbeatIntervalMs = 2000
+}
+logs {
+  listenAddr = "[::]:10446"
+  advertiseAddr = "[fd00::10]:10446"
+  maxFileBytes = 2097152
+  maxFiles = 4
+  maxUnitTotalBytes = 16777216
+  retentionAfterExitMs = 60000
+}
+healthListen {
+  addr = "127.0.0.1:10448"
+}
+network {
+  uplink = "eth0"
+  mtu = 1500
+  rtproto = 121
+  snatAddressV4 = "198.51.100.1"
+  snatAddressV6 = "2001:db8::1"
+  wireguard {
+    listenPort = 51821
+    device = "wg-nayutar0"
+    peerStaleTimeoutMs = 30000
+  }
+}
+`
+		cfg, err := node.DecodeConfig("full.lkal", []byte(src))
+		if err != nil {
+			t.Fatalf("DecodeConfig: %v", err)
+		}
+		wantRanges := hostport.AllowedRanges{
+			"web":  {Min: 18000, Max: 18999, Protocols: []hostport.Protocol{hostport.ProtocolTCP}},
+			"both": {Min: 20000, Max: 20010},
+		}
+		if !reflect.DeepEqual(cfg.HostPorts.AllowedRanges, wantRanges) {
+			t.Fatalf("HostPorts.AllowedRanges = %+v, want %+v", cfg.HostPorts.AllowedRanges, wantRanges)
+		}
+		if cfg.Liveness == nil || cfg.Liveness.ListenAddr != ":10445" || cfg.Liveness.AdvertiseAddr != "192.0.2.10:10445" || cfg.Liveness.HeartbeatIntervalMs != 2000 {
+			t.Fatalf("Liveness = %+v", cfg.Liveness)
+		}
+		if len(cfg.Liveness.Endpoints) != 3 {
+			t.Fatalf("Liveness.Endpoints = %v", cfg.Liveness.Endpoints)
+		}
+		if cfg.Logs == nil || cfg.Logs.ListenAddr != "[::]:10446" || cfg.Logs.AdvertiseAddr != "[fd00::10]:10446" ||
+			cfg.Logs.MaxFileBytes != 2097152 || cfg.Logs.MaxFiles != 4 ||
+			cfg.Logs.MaxUnitTotalBytes != 16777216 || cfg.Logs.RetentionAfterExitMs != 60000 {
+			t.Fatalf("Logs = %+v", cfg.Logs)
+		}
+		if cfg.HealthListen.Addr != "127.0.0.1:10448" {
+			t.Fatalf("HealthListen.Addr = %q", cfg.HealthListen.Addr)
+		}
+		if cfg.Network.Uplink != "eth0" || cfg.Network.MTU != 1500 || cfg.Network.RTProto != 121 ||
+			cfg.Network.SNATAddressV4 != "198.51.100.1" || cfg.Network.SNATAddressV6 != "2001:db8::1" ||
+			cfg.Network.WireGuard.ListenPort != 51821 || cfg.Network.WireGuard.Device != "wg-nayutar0" ||
+			cfg.Network.WireGuard.PeerStaleTimeoutMs != 30000 {
+			t.Fatalf("Network = %+v", cfg.Network)
+		}
+		wantPorts := []hostport.ListenPort{
+			{Name: "network.wireguard.listenPort", Proto: hostport.ProtocolUDP, Port: 51821},
+			{Name: "liveness.listenAddr", Proto: hostport.ProtocolTCP, Port: 10445},
+			{Name: "logs.listenAddr", Proto: hostport.ProtocolTCP, Port: 10446},
+			{Name: "healthListen.addr", Proto: hostport.ProtocolTCP, Port: 10448},
+			{Name: "dns", Proto: hostport.ProtocolUDP, Port: 53},
+			{Name: "dns", Proto: hostport.ProtocolTCP, Port: 53},
+		}
+		if got := cfg.ListenPorts(); !reflect.DeepEqual(got, wantPorts) {
+			t.Fatalf("ListenPorts() = %+v, want %+v", got, wantPorts)
+		}
+		if err := cfg.HostPorts.AllowedRanges.ValidateNoListenOverlap(cfg.ListenPorts()); err != nil {
+			t.Fatalf("ValidateNoListenOverlap(disjoint) unexpected err: %v", err)
+		}
+	})
+
+	t.Run("same_port_different_protocol_and_hostname_advertise_accepted", func(t *testing.T) {
+		src := `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }
+liveness {
+  endpoints = ["https://live.example.com:10444"]
+  listenAddr = "0.0.0.0:10447"
+  advertiseAddr = "node-1.cluster.local:10447"
+}
+healthListen {
+  addr = "127.0.0.1:20447"
+}
+network {
+  wireguard {
+    listenPort = 20447
+  }
+}
+`
+		cfg, err := node.DecodeConfig("diff-proto.lkal", []byte(src))
+		if err != nil {
+			t.Fatalf("DecodeConfig: %v", err)
+		}
+		if cfg.Liveness.HeartbeatIntervalMs != 1000 {
+			t.Fatalf("Liveness.HeartbeatIntervalMs = %d, want 1000", cfg.Liveness.HeartbeatIntervalMs)
+		}
+	})
+
+	t.Run("valid_bracketed_ipv6_listeners_advertise_and_endpoints_accepted", func(t *testing.T) {
+		src := `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }
+healthListen {
+  addr = "[::1]:10447"
+}
+liveness {
+  endpoints = ["https://[2001:db8::1]:10444", "https://[::1]:10444"]
+  listenAddr = "[2001:db8::1]:10445"
+  advertiseAddr = "[2001:db8::1]:10445"
+}
+logs {
+  listenAddr = "[::1]:10446"
+  advertiseAddr = "[2001:db8::1]:10446"
+}
+`
+		cfg, err := node.DecodeConfig("ipv6-bracketed.lkal", []byte(src))
+		if err != nil {
+			t.Fatalf("DecodeConfig: %v", err)
+		}
+		if cfg.HealthListen.Addr != "[::1]:10447" || cfg.Liveness.ListenAddr != "[2001:db8::1]:10445" || cfg.Logs.ListenAddr != "[::1]:10446" {
+			t.Fatalf("unexpected decoded IPv6 addresses: health=%+v liveness=%+v logs=%+v", cfg.HealthListen, cfg.Liveness, cfg.Logs)
+		}
+	})
+
+	t.Run("zero_and_malformed_hand_constructed_config_listen_ports_fail_closed", func(t *testing.T) {
+		var zero node.Config
+		gotZero := zero.ListenPorts()
+		if len(gotZero) != 4 || gotZero[0].Port != 51820 || gotZero[1].Port != 10447 || gotZero[2].Port != 53 || gotZero[3].Port != 53 {
+			t.Fatalf("zero Config.ListenPorts() = %+v", gotZero)
+		}
+		bad := node.Config{HealthListen: node.HealthListenConfig{Addr: "not-an-addr"}}
+		var nilRanges hostport.AllowedRanges
+		if err := nilRanges.ValidateNoListenOverlap(bad.ListenPorts()); !errors.Is(err, hostport.ErrInvalidPort) {
+			t.Fatalf("malformed HealthListen.Addr err = %v, want ErrInvalidPort", err)
+		}
+	})
+}
+
+func TestDecodeConfigRejectsInvalidListenersAndNetwork(t *testing.T) {
+	const base = `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }
+`
+	cases := []struct {
+		name    string
+		extra   string
+		wantErr string
+	}{
+		{
+			name:    "liveness_missing_endpoints",
+			extra:   `liveness { listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "endpoints",
+		},
+		{
+			name:    "liveness_empty_endpoints",
+			extra:   `liveness { endpoints = [], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "endpoints",
+		},
+		{
+			name:    "liveness_http_endpoint_rejected",
+			extra:   `liveness { endpoints = ["http://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "https",
+		},
+		{
+			name:    "liveness_endpoint_userinfo_rejected",
+			extra:   `liveness { endpoints = ["https://user:pass@10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "userinfo",
+		},
+		{
+			name:    "liveness_endpoint_query_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444?a=1"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "query",
+		},
+		{
+			name:    "liveness_endpoint_wildcard_host_rejected",
+			extra:   `liveness { endpoints = ["https://0.0.0.0:10444"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "wildcard",
+		},
+		{
+			name:    "liveness_endpoint_zero_port_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:0"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "liveness.endpoints[0]",
+		},
+		{
+			name:    "liveness_endpoint_trailing_colon_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "empty port",
+		},
+		{
+			name:    "liveness_malformed_listenAddr_no_port",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = "127.0.0.1", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "liveness.listenAddr",
+		},
+		{
+			name:    "liveness_malformed_listenAddr_zero_port",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":0", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "liveness.listenAddr",
+		},
+		{
+			name:    "liveness_malformed_listenAddr_leading_zero_port",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":080", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "liveness.listenAddr",
+		},
+		{
+			name:    "liveness_malformed_listenAddr_zone_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = "[fe80::1%eth0]:10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "zone",
+		},
+		{
+			name:    "liveness_wildcard_advertiseAddr_colon_port",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = ":10445" }`,
+			wantErr: "non-wildcard",
+		},
+		{
+			name:    "liveness_wildcard_advertiseAddr_ipv4_zero",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "0.0.0.0:10445" }`,
+			wantErr: "wildcard",
+		},
+		{
+			name:    "liveness_wildcard_advertiseAddr_ipv6_zero",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "[::]:10445" }`,
+			wantErr: "wildcard",
+		},
+		{
+			name:    "liveness_wildcard_advertiseAddr_ipv6_expanded_zero",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "[0:0:0:0:0:0:0:0]:10445" }`,
+			wantErr: "wildcard",
+		},
+		{
+			name:    "liveness_advertiseAddr_ipv4_mapped_ipv6_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "[::ffff:192.0.2.1]:10445" }`,
+			wantErr: "IPv4-mapped",
+		},
+		{
+			name:    "liveness_advertiseAddr_noncanonical_numeric_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "0.0.0.00:10445" }`,
+			wantErr: "invalid host",
+		},
+		{
+			name:    "liveness_heartbeat_below_min",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445", heartbeatIntervalMs = 99 }`,
+			wantErr: "heartbeatIntervalMs",
+		},
+		{
+			name:    "logs_wildcard_advertiseAddr_colon_port",
+			extra:   `logs { listenAddr = ":10446", advertiseAddr = ":10446" }`,
+			wantErr: "non-wildcard",
+		},
+		{
+			name:    "logs_wildcard_advertiseAddr_ipv4_zero",
+			extra:   `logs { listenAddr = ":10446", advertiseAddr = "0.0.0.0:10446" }`,
+			wantErr: "wildcard",
+		},
+		{
+			name:    "logs_wildcard_advertiseAddr_ipv6_zero",
+			extra:   `logs { listenAddr = ":10446", advertiseAddr = "[::]:10446" }`,
+			wantErr: "wildcard",
+		},
+		{
+			name:    "logs_malformed_listenAddr",
+			extra:   `logs { listenAddr = "bad-addr", advertiseAddr = "192.0.2.1:10446" }`,
+			wantErr: "logs.listenAddr",
+		},
+		{
+			name:    "logs_maxFiles_below_min",
+			extra:   `logs { listenAddr = ":10446", advertiseAddr = "192.0.2.1:10446", maxFiles = 1 }`,
+			wantErr: "maxFiles",
+		},
+		{
+			name:    "healthListen_malformed_addr",
+			extra:   `healthListen { addr = "127.0.0.1" }`,
+			wantErr: "healthListen.addr",
+		},
+		{
+			name:    "healthListen_zero_port",
+			extra:   `healthListen { addr = "127.0.0.1:0" }`,
+			wantErr: "healthListen.addr",
+		},
+		{
+			name:    "healthListen_bad_host",
+			extra:   `healthListen { addr = "bad host:10447" }`,
+			wantErr: "healthListen.addr",
+		},
+		{
+			name:    "wireguard_port_zero",
+			extra:   `network { wireguard { listenPort = 0 } }`,
+			wantErr: "listenPort",
+		},
+		{
+			name:    "wireguard_port_overflow",
+			extra:   `network { wireguard { listenPort = 65536 } }`,
+			wantErr: "listenPort",
+		},
+		{
+			name:    "wireguard_device_reserved_prefix",
+			extra:   `network { wireguard { device = "nbr-wg0" } }`,
+			wantErr: "reserved",
+		},
+		{
+			name:    "wireguard_device_lo_rejected",
+			extra:   `network { wireguard { device = "lo" } }`,
+			wantErr: `"lo"`,
+		},
+		{
+			name:    "wireguard_device_equals_uplink_rejected",
+			extra:   `network { uplink = "eth0", wireguard { device = "eth0" } }`,
+			wantErr: "uplink",
+		},
+		{
+			name:    "wireguard_peerStaleTimeoutMs_below_min",
+			extra:   `network { wireguard { peerStaleTimeoutMs = 4999 } }`,
+			wantErr: "peerStaleTimeoutMs",
+		},
+		{
+			name:    "wireguard_peerStaleTimeoutMs_above_max",
+			extra:   `network { wireguard { peerStaleTimeoutMs = 600001 } }`,
+			wantErr: "peerStaleTimeoutMs",
+		},
+		{
+			name:    "network_snat_v4_loopback_rejected",
+			extra:   `network { snatAddressV4 = "127.0.0.1" }`,
+			wantErr: "snatAddressV4",
+		},
+		{
+			name:    "network_snat_v6_loopback_rejected",
+			extra:   `network { snatAddressV6 = "::1" }`,
+			wantErr: "snatAddressV6",
+		},
+		{
+			name: "collision_liveness_and_logs_same_tcp_port",
+			extra: `
+liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = "0.0.0.0:10445", advertiseAddr = "192.0.2.1:10445" }
+logs { listenAddr = "127.0.0.1:10445", advertiseAddr = "192.0.2.1:10445" }
+`,
+			wantErr: "collides",
+		},
+		{
+			name:    "collision_liveness_and_default_healthListen_port",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = "0.0.0.0:10447", advertiseAddr = "192.0.2.1:10447" }`,
+			wantErr: "collides",
+		},
+		{
+			name: "collision_logs_and_custom_healthListen_port",
+			extra: `
+logs { listenAddr = ":15000", advertiseAddr = "192.0.2.1:15000" }
+healthListen { addr = "127.0.0.1:15000" }
+`,
+			wantErr: "collides",
+		},
+		{
+			name:    "collision_healthListen_and_dns_tcp_53",
+			extra:   `healthListen { addr = "127.0.0.1:53" }`,
+			wantErr: "collides",
+		},
+		{
+			name:    "collision_liveness_and_dns_tcp_53",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":53", advertiseAddr = "192.0.2.1:53" }`,
+			wantErr: "collides",
+		},
+		{
+			name:    "collision_wireguard_and_dns_udp_53",
+			extra:   `network { wireguard { listenPort = 53 } }`,
+			wantErr: "collides",
+		},
+		{
+			name:    "healthListen_empty_brackets_rejected",
+			extra:   `healthListen { addr = "[]:10447" }`,
+			wantErr: "bracketed host",
+		},
+		{
+			name:    "healthListen_bracketed_ipv4_rejected",
+			extra:   `healthListen { addr = "[127.0.0.1]:10447" }`,
+			wantErr: "bracketed host",
+		},
+		{
+			name:    "healthListen_bracketed_hostname_rejected",
+			extra:   `healthListen { addr = "[localhost]:10447" }`,
+			wantErr: "bracketed host",
+		},
+		{
+			name:    "healthListen_bracketed_ipv4_mapped_ipv6_rejected",
+			extra:   `healthListen { addr = "[::ffff:127.0.0.1]:10447" }`,
+			wantErr: "IPv4-mapped",
+		},
+		{
+			name:    "liveness_listenAddr_empty_brackets_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = "[]:10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "bracketed host",
+		},
+		{
+			name:    "liveness_listenAddr_bracketed_ipv4_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = "[127.0.0.1]:10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "bracketed host",
+		},
+		{
+			name:    "liveness_listenAddr_bracketed_ipv4_mapped_ipv6_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = "[::ffff:127.0.0.1]:10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "IPv4-mapped",
+		},
+		{
+			name:    "liveness_advertiseAddr_bracketed_ipv4_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "[192.0.2.10]:10445" }`,
+			wantErr: "bracketed host",
+		},
+		{
+			name:    "liveness_advertiseAddr_bracketed_hostname_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "[node-1.cluster.local]:10445" }`,
+			wantErr: "bracketed host",
+		},
+		{
+			name:    "liveness_advertiseAddr_ipv4_this_network_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "0.0.0.1:10445" }`,
+			wantErr: "reserved address",
+		},
+		{
+			name:    "liveness_advertiseAddr_ipv4_broadcast_rejected",
+			extra:   `liveness { endpoints = ["https://10.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "255.255.255.255:10445" }`,
+			wantErr: "broadcast address",
+		},
+		{
+			name:    "logs_advertiseAddr_bracketed_ipv4_rejected",
+			extra:   `logs { listenAddr = ":10446", advertiseAddr = "[192.0.2.10]:10446" }`,
+			wantErr: "bracketed host",
+		},
+		{
+			name:    "logs_advertiseAddr_bracketed_hostname_rejected",
+			extra:   `logs { listenAddr = ":10446", advertiseAddr = "[node-1.cluster.local]:10446" }`,
+			wantErr: "bracketed host",
+		},
+		{
+			name:    "logs_advertiseAddr_ipv4_this_network_rejected",
+			extra:   `logs { listenAddr = ":10446", advertiseAddr = "0.1.2.3:10446" }`,
+			wantErr: "reserved address",
+		},
+		{
+			name:    "logs_advertiseAddr_ipv4_broadcast_rejected",
+			extra:   `logs { listenAddr = ":10446", advertiseAddr = "255.255.255.255:10446" }`,
+			wantErr: "broadcast address",
+		},
+		{
+			name:    "liveness_endpoint_bracketed_ipv4_rejected",
+			extra:   `liveness { endpoints = ["https://[10.0.0.1]:10444"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "invalid URL",
+		},
+		{
+			name:    "liveness_endpoint_bracketed_hostname_rejected",
+			extra:   `liveness { endpoints = ["https://[live.cluster.local]:10444"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "invalid URL",
+		},
+		{
+			name:    "liveness_endpoint_bracketed_ipv4_mapped_ipv6_rejected",
+			extra:   `liveness { endpoints = ["https://[::ffff:127.0.0.1]:10444"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "IPv4-mapped",
+		},
+		{
+			name:    "liveness_endpoint_empty_brackets_rejected",
+			extra:   `liveness { endpoints = ["https://[]:10444"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "invalid URL",
+		},
+		{
+			name:    "liveness_endpoint_ipv4_this_network_rejected",
+			extra:   `liveness { endpoints = ["https://0.0.0.1:10444"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "reserved address",
+		},
+		{
+			name:    "liveness_endpoint_ipv4_broadcast_rejected",
+			extra:   `liveness { endpoints = ["https://255.255.255.255:10444"], listenAddr = ":10445", advertiseAddr = "192.0.2.1:10445" }`,
+			wantErr: "broadcast address",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := node.DecodeConfig(tc.name+".lkal", []byte(base+tc.extra+"\n"))
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
 }

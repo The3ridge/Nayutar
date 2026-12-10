@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/controller"
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
 	"github.com/Kaikei-e/Nayutar/core/node/nodesim"
@@ -1360,4 +1361,247 @@ func TestValidateControlPlaneURL(t *testing.T) {
 			t.Errorf("validateControlPlaneURL(%q) = %q, want error", raw, got)
 		}
 	}
+}
+
+func TestStatusWriterEnforcesNodeUnitStatusScope(t *testing.T) {
+	cases := []struct {
+		name      string
+		mutateOps func([]patch.Op) []patch.Op
+	}{
+		{
+			name: "set_scheduled_condition",
+			mutateOps: func(ops []patch.Op) []patch.Op {
+				return append(ops, patch.Op{
+					Kind: patch.OpSet,
+					Path: "status/condition/" + work.ConditionScheduled,
+					Value: lkal.Record{Fields: []lkal.Field{
+						{Key: "state", Value: lkal.Enum("false")},
+						{Key: "reason", Value: lkal.String("HijackedByNode")},
+					}},
+				})
+			},
+		},
+		{
+			name: "del_scheduled_condition",
+			mutateOps: func(ops []patch.Op) []patch.Op {
+				return append(ops, patch.Op{
+					Kind: patch.OpDel,
+					Path: "status/condition/" + work.ConditionScheduled,
+				})
+			},
+		},
+		{
+			name: "set_evicted_condition",
+			mutateOps: func(ops []patch.Op) []patch.Op {
+				return append(ops, patch.Op{
+					Kind: patch.OpSet,
+					Path: "status/condition/" + work.ConditionEvicted,
+					Value: lkal.Record{Fields: []lkal.Field{
+						{Key: "state", Value: lkal.Enum("true")},
+						{Key: "reason", Value: lkal.String("HijackedByNode")},
+					}},
+				})
+			},
+		},
+		{
+			name: "set_spec_placement_node",
+			mutateOps: func(ops []patch.Op) []patch.Op {
+				return append(ops, patch.Op{
+					Kind:  patch.OpSet,
+					Path:  "spec/placement/node",
+					Value: lkal.String("node-b"),
+				})
+			},
+		},
+		{
+			name: "optest_only_without_mutation",
+			mutateOps: func(ops []patch.Op) []patch.Op {
+				return append([]patch.Op(nil), ops[:4]...)
+			},
+		},
+		{
+			name: "invalid_optest_path",
+			mutateOps: func(ops []patch.Op) []patch.Op {
+				return append(ops, patch.Op{
+					Kind:  patch.OpTest,
+					Path:  "other/field",
+					Value: lkal.String("x"),
+				})
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run("patch_"+tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := startWireTestEnv(t, "acme")
+				created, fence := env.createPlacedUnit(t, "acme", "web-0", "node-a", 1, nil, true)
+				origScheduled := mustUnitStatus(t, created).Conditions[work.ConditionScheduled]
+				origEvicted := mustUnitStatus(t, created).Conditions[work.ConditionEvicted]
+
+				limiter, err := newStatusTokenBucket(time.Second, 1, node.RealClock().Now())
+				if err != nil {
+					t.Fatalf("newStatusTokenBucket: %v", err)
+				}
+				spy := &interceptStatusClient{inner: env.client}
+				var (
+					errMu         sync.Mutex
+					reportedErr   error
+					teardownCalls atomic.Int32
+				)
+				w, err := newNodeStatusWriter(statusWriterConfig{
+					Client:          spy,
+					Tenant:          "acme",
+					UnitName:        "web-0",
+					Fence:           fence,
+					OrderedNames:    []string{"app"},
+					Clock:           node.RealClock(),
+					Rand:            sim.NewDetRand(1),
+					DisableCoalesce: true,
+					RateLimiter:     limiter,
+					OnTeardown:      func(error) { teardownCalls.Add(1) },
+					OnError: func(e error) {
+						errMu.Lock()
+						reportedErr = e
+						errMu.Unlock()
+					},
+				})
+				if err != nil {
+					t.Fatalf("newNodeStatusWriter: %v", err)
+				}
+				w.planPatch = func(f work.NodePlacementFence, proj work.NodeStatusProjection, latest lkal.Record) (work.NodeStatusPlan, error) {
+					plan, err := work.PlanNodeStatusPatchFromProjection(f, proj, latest)
+					if err != nil || plan.Outcome != work.NodeStatusPlanPatch {
+						return plan, err
+					}
+					plan.Ops = tc.mutateOps(plan.Ops)
+					return plan, nil
+				}
+
+				ctx, cancel := sim.WithTimeout(context.Background(), node.RealClock(), 5*time.Second)
+				defer cancel()
+				if err := w.VerifyInitialFence(ctx); err != nil {
+					t.Fatalf("VerifyInitialFence: %v", err)
+				}
+				w.Start()
+				st := lifecycle.InitState(1)
+				st.Phase = lifecycle.PhaseRunning
+				st.Containers[0].TaskCreated = true
+				st.Containers[0].TaskRunning = true
+				w.OnTransition(st)
+				synctest.Wait()
+
+				// Subsequent transitions after halt must remain ignored with zero wire writes.
+				w.OnTransition(lifecycle.State{
+					Phase:      lifecycle.PhaseStopped,
+					Containers: []lifecycle.ContainerSlot{{HasExited: true, LastExitCode: 0}},
+				})
+				closeErr := w.Close(ctx)
+				if !errors.Is(closeErr, controller.ErrOutOfScope) {
+					t.Fatalf("Close err = %v, want ErrOutOfScope", closeErr)
+				}
+				if halted, herr := w.Halted(); !halted || !errors.Is(herr, controller.ErrOutOfScope) {
+					t.Fatalf("Halted = (%v, %v), want (true, ErrOutOfScope)", halted, herr)
+				}
+				if triggered, _ := w.TeardownTriggered(); triggered || teardownCalls.Load() != 0 {
+					t.Fatalf("out-of-scope rejection must not trigger teardown (triggered=%v calls=%d)", triggered, teardownCalls.Load())
+				}
+				errMu.Lock()
+				gotReported := reportedErr
+				errMu.Unlock()
+				if !errors.Is(gotReported, controller.ErrOutOfScope) {
+					t.Fatalf("OnError = %v, want ErrOutOfScope", gotReported)
+				}
+				gets, patches := spy.counts()
+				if gets != 1 || patches != 0 {
+					t.Fatalf("wire calls: gets=%d patches=%d, want 1 and 0", gets, patches)
+				}
+				if st := w.stats(); st.PatchCalls != 0 {
+					t.Fatalf("writer stats PatchCalls = %d, want 0", st.PatchCalls)
+				}
+				if wait := limiter.reserve(node.RealClock().Now()); wait != 0 {
+					t.Fatalf("rate limiter token was consumed by rejected op (wait=%v)", wait)
+				}
+
+				got, err := env.client.Get(ctx, "acme", keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}, 0)
+				if err != nil {
+					t.Fatalf("Get: %v", err)
+				}
+				us := mustUnitStatus(t, got)
+				if us.Conditions[work.ConditionScheduled] != origScheduled {
+					t.Fatalf("Scheduled overwritten: got %+v, want %+v", us.Conditions[work.ConditionScheduled], origScheduled)
+				}
+				if us.Conditions[work.ConditionEvicted] != origEvicted {
+					t.Fatalf("Evicted overwritten: got %+v, want %+v", us.Conditions[work.ConditionEvicted], origEvicted)
+				}
+				if us.Phase != "" {
+					t.Fatalf("unit phase mutated despite out-of-scope rejection: %+v", us)
+				}
+			})
+		})
+	}
+
+	t.Run("get_out_of_scope_refused_before_wire_call", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := startWireTestEnv(t, "acme")
+			_, fence := env.createPlacedUnit(t, "acme", "web-0", "node-a", 1, nil, false)
+
+			newWriter := func(spy *interceptStatusClient) *nodeStatusWriter {
+				w, err := newNodeStatusWriter(statusWriterConfig{
+					Client:          spy,
+					Tenant:          "acme",
+					UnitName:        "web-0",
+					Fence:           fence,
+					OrderedNames:    []string{"app"},
+					Clock:           node.RealClock(),
+					Rand:            sim.NewDetRand(2),
+					DisableCoalesce: true,
+				})
+				if err != nil {
+					t.Fatalf("newNodeStatusWriter: %v", err)
+				}
+				return w
+			}
+
+			spy := &interceptStatusClient{inner: env.client}
+			w := newWriter(spy)
+			w.tenant = "other"
+			if err := w.VerifyInitialFence(context.Background()); !errors.Is(err, controller.ErrOutOfScope) {
+				t.Fatalf("VerifyInitialFence(wrong tenant) = %v, want ErrOutOfScope", err)
+			}
+			w.Start()
+			w.OnTransition(lifecycle.State{
+				Phase:      lifecycle.PhaseRunning,
+				Containers: []lifecycle.ContainerSlot{{TaskCreated: true, TaskRunning: true}},
+			})
+			ctx, cancel := sim.WithTimeout(context.Background(), node.RealClock(), 2*time.Second)
+			defer cancel()
+			if err := w.Close(ctx); !errors.Is(err, controller.ErrOutOfScope) {
+				t.Fatalf("Close(reload wrong tenant) = %v, want ErrOutOfScope", err)
+			}
+			if gets, patches := spy.counts(); gets != 0 || patches != 0 {
+				t.Fatalf("wrong tenant wire calls: gets=%d patches=%d, want 0 and 0", gets, patches)
+			}
+
+			spyKind := &interceptStatusClient{inner: env.client}
+			wKind := newWriter(spyKind)
+			wKind.obj.Kind = work.KindWorkload
+			if err := wKind.VerifyInitialFence(context.Background()); !errors.Is(err, controller.ErrOutOfScope) {
+				t.Fatalf("VerifyInitialFence(wrong kind) = %v, want ErrOutOfScope", err)
+			}
+			if gets, patches := spyKind.counts(); gets != 0 || patches != 0 {
+				t.Fatalf("wrong kind wire calls: gets=%d patches=%d, want 0 and 0", gets, patches)
+			}
+		})
+	})
+
+	t.Run("classify_out_of_scope_is_fail_closed", func(t *testing.T) {
+		wrapped := fmt.Errorf("scope check: %w", controller.ErrOutOfScope)
+		if got := classifyPatchStatusError(wrapped); got != work.NodeStatusActionFailClosed {
+			t.Fatalf("classifyPatchStatusError(ErrOutOfScope) = %v, want FailClosed", got)
+		}
+		if got := classifyGetError(wrapped); got != work.NodeStatusActionFailClosed {
+			t.Fatalf("classifyGetError(ErrOutOfScope) = %v, want FailClosed", got)
+		}
+	})
 }

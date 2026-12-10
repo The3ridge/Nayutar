@@ -161,7 +161,10 @@ func (c *Cache) Close() {
 	if !already {
 		c.closed = true
 		c.ready = false
-		c.win = nil
+		if c.win != nil {
+			c.win.ClearEntries()
+			c.win = nil
+		}
 		c.stream = nil
 		c.gen++
 		c.notifyLocked()
@@ -448,6 +451,7 @@ func (c *Cache) listAll(ctx context.Context) ([]store.KV, store.Rev, error) {
 	for cont != "" {
 		page, _, cont, err = c.src.Range(ctx, c.prefix, rev, c.cfg.ListPageSize, cont)
 		if err != nil {
+			window.ClearSecretKVs(all)
 			return nil, 0, err
 		}
 		all = append(all, page...)
@@ -457,7 +461,10 @@ func (c *Cache) listAll(ctx context.Context) ([]store.KV, store.Rev, error) {
 
 func (c *Cache) clearReadyLocked() {
 	c.ready = false
-	c.win = nil
+	if c.win != nil {
+		c.win.ClearEntries()
+		c.win = nil
+	}
 	c.stream = nil
 	c.gen++
 	c.notifyLocked()
@@ -483,6 +490,7 @@ func (c *Cache) syncLoop() {
 		ws, err := c.src.Watch(watchCtx, c.prefix, listRev+1)
 		if err != nil {
 			cancelWatch()
+			window.ClearSecretKVs(kvs)
 			if !c.waitBackoff(backoff) {
 				return
 			}
@@ -491,10 +499,12 @@ func (c *Cache) syncLoop() {
 		}
 
 		win := window.New(c.winCfg, listRev, kvs)
+		kvs = nil
 		c.mu.Lock()
 		if c.closed {
 			c.mu.Unlock()
 			cancelWatch()
+			win.ClearEntries()
 			return
 		}
 		c.win = win
@@ -542,6 +552,7 @@ func (c *Cache) pumpStream(ws store.WatchStream, win *window.Window, backoff *ti
 			c.mu.Lock()
 			if c.closed {
 				c.mu.Unlock()
+				window.ClearSecret(ev.Key, ev.Value)
 				return receivedAny
 			}
 			var err error
@@ -558,6 +569,7 @@ func (c *Cache) pumpStream(ws store.WatchStream, win *window.Window, backoff *ti
 			}
 			if err != nil {
 				c.mu.Unlock()
+				window.ClearSecret(ev.Key, ev.Value)
 				return receivedAny
 			}
 			receivedAny = true

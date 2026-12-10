@@ -1,0 +1,44 @@
+@lkal "0.1"
+
+lkal-schema = "0.3"
+id = "nayutar:sys/node-identity/0.1"
+version = "0.1.0"
+doc = "Schema for node identity lineage and revocation tombstone records under /sys/node-identities/<node>."
+
+root {
+  field "generation" {
+    type = .int
+    required = true
+    min = 1
+    max = 9007199254740991
+  }
+  field "bootstrapSerialHex" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 64
+    pattern = "[0-9a-f]+"
+  }
+  field "activeSerialHex" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 64
+    pattern = "[0-9a-f]+"
+  }
+  field "previousSerialHex" {
+    type = .string
+    min-length = 1
+    max-length = 64
+    pattern = "[0-9a-f]+"
+  }
+  field "revoked" {
+    type = .bool
+    required = true
+  }
+  field "updatedAt" {
+    type = .string
+    required = true
+    pattern = "[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z"
+  }
+}

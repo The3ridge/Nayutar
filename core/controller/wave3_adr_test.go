@@ -737,13 +737,29 @@ func TestCheckUnitTemplateCompletedAndSchemaSync(t *testing.T) {
 	unitDefaults := collectDefaults(t, "unit.schema.lkal", work.UnitSchemaBytes(), true)
 
 	makeComplete := func() work.UnitTemplate {
+		optFalse := false
 		return work.UnitTemplate{
 			Containers: map[string]work.ContainerSpec{
 				"main": {
 					Order: 10,
 					Image: "app:v1",
+					EnvRefs: map[string]work.EnvRef{
+						"TOKEN": {Ref: "auth", Key: "token", Optional: &optFalse},
+					},
 					Mounts: map[string]work.Mount{
 						"cfg": {Source: "/src", Destination: "/dst", Type: "bind"},
+					},
+					ProjectedMounts: map[string]work.ProjectedMount{
+						"sec": {
+							Destination: "/run/secrets",
+							DefaultMode: "0400",
+							Items: map[string]work.ProjectedItem{
+								"tok": {Ref: "auth", Key: "token", Path: "token"},
+							},
+						},
+					},
+					Ports: map[string]work.ContainerPort{
+						"http": {ContainerPort: 8080, Protocol: "tcp"},
 					},
 				},
 			},
@@ -764,10 +780,25 @@ func TestCheckUnitTemplateCompletedAndSchemaSync(t *testing.T) {
 		"backoffBaseMs":  func(u *work.UnitTemplate) { u.BackoffBaseMs = nil },
 		"backoffMaxMs":   func(u *work.UnitTemplate) { u.BackoffMaxMs = nil },
 		"backoffResetMs": func(u *work.UnitTemplate) { u.BackoffResetMs = nil },
+		"containers/*/envRefs/*/optional": func(u *work.UnitTemplate) {
+			er := u.Containers["main"].EnvRefs["TOKEN"]
+			er.Optional = nil
+			u.Containers["main"].EnvRefs["TOKEN"] = er
+		},
 		"containers/*/mounts/*/type": func(u *work.UnitTemplate) {
 			m := u.Containers["main"].Mounts["cfg"]
 			m.Type = ""
 			u.Containers["main"].Mounts["cfg"] = m
+		},
+		"containers/*/ports/*/protocol": func(u *work.UnitTemplate) {
+			p := u.Containers["main"].Ports["http"]
+			p.Protocol = ""
+			u.Containers["main"].Ports["http"] = p
+		},
+		"containers/*/projectedMounts/*/defaultMode": func(u *work.UnitTemplate) {
+			pm := u.Containers["main"].ProjectedMounts["sec"]
+			pm.DefaultMode = ""
+			u.Containers["main"].ProjectedMounts["sec"] = pm
 		},
 		"devices/*/count": func(u *work.UnitTemplate) {
 			u.Devices = mustParseRecord(t, `gpu0 { class = "gpu", container = "main" }`)

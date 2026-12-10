@@ -384,6 +384,66 @@ func checkHealthRegistryCore(t *testing.T, newRoot func(t *testing.T) store.Stor
 			t.Fatalf("expected record still absent after Conflict, ok=%v err=%v", ok, err)
 		}
 
+		// Case 4: Non-empty cur with ModRev 0 while store key is absent must return Conflict without issuing a Txn.
+		decodedZeroRev, err := nodehealth.DecodeRecord("n1", []byte(`{"$lkal":"0.1","cordon":{"reason":"maint","since":1000}}`), 0)
+		if err != nil {
+			t.Fatalf("DecodeRecord(modRev=0): %v", err)
+		}
+		zeroRevCases := []struct {
+			name string
+			call func() (nodehealth.Record, nodehealth.Outcome, error)
+		}{
+			{
+				name: "SetCordon",
+				call: func() (nodehealth.Record, nodehealth.Outcome, error) {
+					cur := nodehealth.Record{Node: "n1", Cordon: &nodehealth.Cordon{Reason: "maint", Since: 1000}}
+					return reg.SetCordon(ctx, cur, "maint", 4000)
+				},
+			},
+			{
+				name: "SetDeviceHealth",
+				call: func() (nodehealth.Record, nodehealth.Outcome, error) {
+					cur := nodehealth.Record{
+						Node:    "n1",
+						Devices: map[string]nodehealth.Entry{"nvidia.com/gpu=0": {State: nodehealth.StateDegraded, Reason: "ecc", Since: 1000}},
+					}
+					return reg.SetDeviceHealth(ctx, cur, "nvidia.com/gpu=0", nodehealth.StateDegraded, "ecc", 4000)
+				},
+			},
+			{
+				name: "SetLinkHealth",
+				call: func() (nodehealth.Record, nodehealth.Outcome, error) {
+					cur := nodehealth.Record{
+						Node:  "n1",
+						Links: map[string]nodehealth.Entry{"nic/eth0": {State: nodehealth.StateHealthy, Since: 1000}},
+					}
+					return reg.SetLinkHealth(ctx, cur, "nic/eth0", nodehealth.StateHealthy, "", 4000)
+				},
+			},
+			{
+				name: "ApplyPatchNoOpDecodedZeroRev",
+				call: func() (nodehealth.Record, nodehealth.Outcome, error) {
+					return reg.ApplyPatch(ctx, decodedZeroRev, nodehealth.Patch{}, 4000)
+				},
+			},
+		}
+		for _, tc := range zeroRevCases {
+			txnsBefore = counted.txns.Load()
+			got, out, err := tc.call()
+			if err != nil || out != nodehealth.Conflict || got.Node != "" || got.ModRev != 0 || !got.IsEmpty() {
+				t.Fatalf("%s(non-empty ModRev=0 while absent) = (%+v, %v, %v), want (zero, Conflict, nil)", tc.name, got, out, err)
+			}
+			if counted.txns.Load() != txnsBefore {
+				t.Fatalf("%s(non-empty ModRev=0 while absent) issued %d Txns, want 0", tc.name, counted.txns.Load()-txnsBefore)
+			}
+		}
+		if revAfter, err := raw.CurrentRev(ctx); err != nil || revAfter != revBefore {
+			t.Fatalf("store rev changed on non-empty ModRev=0 no-op: %d -> %d", revBefore, revAfter)
+		}
+		if _, ok, err := reg.Get(ctx, "n1"); err != nil || ok {
+			t.Fatalf("expected record still absent after ModRev=0 Conflict, ok=%v err=%v", ok, err)
+		}
+
 		// Current empty cur returns Unchanged without advancing store rev.
 		emptyCur, ok, err := reg.Get(ctx, "n1")
 		if err != nil || ok {

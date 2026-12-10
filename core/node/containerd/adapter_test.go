@@ -1,25 +1,42 @@
 package containerd
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
+	"maps"
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"slices"
 	"strings"
 	"sync"
 	"syscall"
 	"testing"
 	"testing/synctest"
+	"time"
 
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
+	"github.com/Kaikei-e/Nayutar/core/sim"
+	introspectionapi "github.com/containerd/containerd/api/services/introspection/v1"
 	"github.com/containerd/containerd/v2/client"
 	"github.com/containerd/containerd/v2/core/containers"
+	"github.com/containerd/containerd/v2/core/content"
+	"github.com/containerd/containerd/v2/core/images"
+	"github.com/containerd/containerd/v2/core/introspection"
+	"github.com/containerd/containerd/v2/core/leases"
+	"github.com/containerd/containerd/v2/core/mount"
+	"github.com/containerd/containerd/v2/core/snapshots"
 	"github.com/containerd/containerd/v2/pkg/cio"
+	"github.com/containerd/containerd/v2/pkg/namespaces"
 	"github.com/containerd/containerd/v2/pkg/oci"
 	"github.com/containerd/errdefs"
+	"github.com/opencontainers/go-digest"
+	imagebase "github.com/opencontainers/image-spec/specs-go"
+	ocispec "github.com/opencontainers/image-spec/specs-go/v1"
 	"github.com/opencontainers/runtime-spec/specs-go"
 	"tags.cncf.io/container-device-interface/pkg/cdi"
 )
@@ -970,4 +987,382 @@ func TestReconcileUnitScopedRetryAndFailClosed(t *testing.T) {
 			}
 		})
 	})
+}
+
+func (f *fakeTask) getDeleteCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleteCalls
+}
+
+func (f *fakeContainer) getDeleteCalls() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.deleteCalls
+}
+
+func TestReconcileUnitRetriesUseInjectedClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := sim.NewFakeClock(sim.DefaultEpoch)
+		start := clk.Now()
+		a, err := NewWithClient((*client.Client)(nil), Config{Clock: clk})
+		if err != nil {
+			t.Fatalf("NewWithClient: %v", err)
+		}
+
+		var mu sync.Mutex
+		var delTimes []int64
+		failsLeft := lifecycle.DefaultDeleteTaskMaxRetries
+		tk := &fakeTask{
+			id: "u1-retry",
+			deleteFn: func(_ context.Context, _ ...client.ProcessDeleteOpts) (*client.ExitStatus, error) {
+				mu.Lock()
+				delTimes = append(delTimes, clk.Now().Sub(start).Milliseconds())
+				fail := failsLeft > 0
+				if fail {
+					failsLeft--
+				}
+				mu.Unlock()
+				if fail {
+					return nil, errors.New("shim busy")
+				}
+				return nil, nil
+			},
+		}
+		ctr := &fakeContainer{id: "u1-retry", task: tk}
+		a.listTaskIDsFn = func(_ context.Context) ([]string, error) {
+			return []string{"u1-retry"}, nil
+		}
+		a.loadContainerFn = func(_ context.Context, id string) (client.Container, error) {
+			if id == "u1-retry" {
+				return ctr, nil
+			}
+			return nil, errdefs.ErrNotFound
+		}
+
+		ctx, cancel := context.WithCancel(context.Background())
+		errCh := make(chan error, 1)
+		finished := false
+		defer func() {
+			if !finished {
+				cancel()
+				<-errCh
+			}
+			cancel()
+		}()
+
+		go func() {
+			errCh <- a.ReconcileUnit(ctx, "unit-1", []string{"u1-retry"})
+		}()
+
+		synctest.Wait()
+
+		wantBackoffs := []time.Duration{
+			100 * time.Millisecond,
+			200 * time.Millisecond,
+			400 * time.Millisecond,
+			800 * time.Millisecond,
+		}
+		for i, delay := range wantBackoffs {
+			wantAttempts := i + 1
+			if got := tk.getDeleteCalls(); got != wantAttempts {
+				t.Fatalf("before backoff %d (%v): delete calls = %d, want %d", i, delay, got, wantAttempts)
+			}
+			if got := ctr.getDeleteCalls(); got != 0 {
+				t.Fatalf("before backoff %d (%v): DeleteContainer called %d times before task deleted", i, delay, got)
+			}
+			if got := clk.PendingTimers(); got != 1 {
+				t.Fatalf("before backoff %d (%v): FakeClock pending timers = %d, want 1", i, delay, got)
+			}
+			select {
+			case rerr := <-errCh:
+				t.Fatalf("ReconcileUnit returned early before backoff %d: %v", i, rerr)
+			default:
+			}
+
+			clk.Advance(delay - time.Millisecond)
+			synctest.Wait()
+			if got := tk.getDeleteCalls(); got != wantAttempts {
+				t.Fatalf("after %v (< %v): delete calls = %d, want %d", delay-time.Millisecond, delay, got, wantAttempts)
+			}
+			if got := clk.PendingTimers(); got != 1 {
+				t.Fatalf("after %v (< %v): FakeClock pending timers = %d, want 1", delay-time.Millisecond, delay, got)
+			}
+
+			clk.Advance(time.Millisecond)
+			synctest.Wait()
+			if got := tk.getDeleteCalls(); got != wantAttempts+1 {
+				t.Fatalf("after %v: delete calls = %d, want %d", delay, got, wantAttempts+1)
+			}
+		}
+
+		rerr := <-errCh
+		finished = true
+		if rerr != nil {
+			t.Fatalf("ReconcileUnit: %v", rerr)
+		}
+		if got := clk.PendingTimers(); got != 0 {
+			t.Fatalf("FakeClock pending timers after ReconcileUnit = %d, want 0", got)
+		}
+		if got := ctr.getDeleteCalls(); got != 1 {
+			t.Fatalf("DeleteContainer calls = %d, want 1", got)
+		}
+		mu.Lock()
+		gotTimes := slices.Clone(delTimes)
+		mu.Unlock()
+		wantTimes := []int64{0, 100, 300, 700, 1500}
+		if !reflect.DeepEqual(gotTimes, wantTimes) {
+			t.Fatalf("retry timestamps = %v, want %v", gotTimes, wantTimes)
+		}
+		if len(a.tasks) != 0 {
+			t.Fatalf("expected empty tracked tasks map after reconcile, got %v", a.tasks)
+		}
+	})
+}
+
+type fakeLeaseManager struct {
+	leases.Manager
+}
+
+func (fakeLeaseManager) Create(_ context.Context, _ ...leases.Opt) (leases.Lease, error) {
+	return leases.Lease{ID: "test-lease"}, nil
+}
+
+func (fakeLeaseManager) Delete(_ context.Context, _ leases.Lease, _ ...leases.DeleteOpt) error {
+	return nil
+}
+
+type fakeImageStore struct {
+	images.Store
+	img images.Image
+}
+
+func (s *fakeImageStore) Get(_ context.Context, name string) (images.Image, error) {
+	if name != s.img.Name {
+		return images.Image{}, errdefs.ErrNotFound
+	}
+	return s.img, nil
+}
+
+type bytesReaderAt struct {
+	*bytes.Reader
+}
+
+func (bytesReaderAt) Close() error { return nil }
+
+type fakeContentStore struct {
+	content.Store
+	blobs map[digest.Digest][]byte
+}
+
+func (s *fakeContentStore) ReaderAt(_ context.Context, desc ocispec.Descriptor) (content.ReaderAt, error) {
+	b, ok := s.blobs[desc.Digest]
+	if !ok {
+		return nil, errdefs.ErrNotFound
+	}
+	return bytesReaderAt{Reader: bytes.NewReader(b)}, nil
+}
+
+type fakeSnapshotter struct {
+	snapshots.Snapshotter
+}
+
+func (fakeSnapshotter) Stat(_ context.Context, key string) (snapshots.Info, error) {
+	return snapshots.Info{Name: key, Kind: snapshots.KindCommitted}, nil
+}
+
+func (fakeSnapshotter) Prepare(_ context.Context, _, _ string, _ ...snapshots.Opt) ([]mount.Mount, error) {
+	return nil, nil
+}
+
+func (fakeSnapshotter) Mounts(_ context.Context, _ string) ([]mount.Mount, error) {
+	return nil, nil
+}
+
+func (fakeSnapshotter) Remove(_ context.Context, _ string) error {
+	return nil
+}
+
+type fakeNamespaceStore struct {
+	namespaces.Store
+}
+
+func (fakeNamespaceStore) Labels(_ context.Context, _ string) (map[string]string, error) {
+	return nil, nil
+}
+
+type fakeIntrospectionService struct {
+	introspection.Service
+}
+
+func (fakeIntrospectionService) Plugins(_ context.Context, _ ...string) (*introspectionapi.PluginsResponse, error) {
+	return &introspectionapi.PluginsResponse{
+		Plugins: []*introspectionapi.Plugin{
+			{Type: "io.containerd.snapshotter.v1", ID: DefaultSnapshotter},
+		},
+	}, nil
+}
+
+type fakeContainerStore struct {
+	containers.Store
+	mu      sync.Mutex
+	created []containers.Container
+}
+
+func (s *fakeContainerStore) Create(_ context.Context, c containers.Container) (containers.Container, error) {
+	cp := c
+	cp.Labels = maps.Clone(c.Labels)
+	s.mu.Lock()
+	s.created = append(s.created, cp)
+	s.mu.Unlock()
+	return c, nil
+}
+
+func newTestInMemoryContainerdClient(t *testing.T, imageRef string) (*client.Client, *fakeContainerStore) {
+	t.Helper()
+	cfgBytes, err := json.Marshal(ocispec.Image{
+		Platform: ocispec.Platform{OS: runtime.GOOS, Architecture: runtime.GOARCH},
+		Config:   ocispec.ImageConfig{Cmd: []string{"/bin/true"}},
+		RootFS: ocispec.RootFS{
+			Type:    "layers",
+			DiffIDs: []digest.Digest{digest.FromString("layer-0")},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal image config: %v", err)
+	}
+	cfgDigest := digest.FromBytes(cfgBytes)
+	manifestBytes, err := json.Marshal(ocispec.Manifest{
+		Versioned: imagebase.Versioned{SchemaVersion: 2},
+		MediaType: ocispec.MediaTypeImageManifest,
+		Config: ocispec.Descriptor{
+			MediaType: ocispec.MediaTypeImageConfig,
+			Digest:    cfgDigest,
+			Size:      int64(len(cfgBytes)),
+		},
+		Layers: []ocispec.Descriptor{
+			{
+				MediaType: ocispec.MediaTypeImageLayerGzip,
+				Digest:    digest.FromString("layer-blob-0"),
+				Size:      0,
+			},
+		},
+	})
+	if err != nil {
+		t.Fatalf("marshal image manifest: %v", err)
+	}
+	manifestDigest := digest.FromBytes(manifestBytes)
+
+	ctrStore := &fakeContainerStore{}
+	c, err := client.New("",
+		client.WithDefaultNamespace(DefaultNamespace),
+		client.WithServices(
+			client.WithLeasesService(fakeLeaseManager{}),
+			client.WithImageStore(&fakeImageStore{
+				img: images.Image{
+					Name: imageRef,
+					Target: ocispec.Descriptor{
+						MediaType: ocispec.MediaTypeImageManifest,
+						Digest:    manifestDigest,
+						Size:      int64(len(manifestBytes)),
+					},
+				},
+			}),
+			client.WithContentStore(&fakeContentStore{
+				blobs: map[digest.Digest][]byte{
+					cfgDigest:      cfgBytes,
+					manifestDigest: manifestBytes,
+				},
+			}),
+			client.WithSnapshotters(map[string]snapshots.Snapshotter{
+				DefaultSnapshotter: fakeSnapshotter{},
+			}),
+			client.WithNamespaceService(fakeNamespaceStore{}),
+			client.WithIntrospectionService(fakeIntrospectionService{}),
+			client.WithContainerStore(ctrStore),
+		),
+	)
+	if err != nil {
+		t.Fatalf("client.New with in-memory services: %v", err)
+	}
+	return c, ctrStore
+}
+
+func TestCreateContainerPassesContainerLabels(t *testing.T) {
+	const imageRef = "oci.local/app:v1"
+	c, ctrStore := newTestInMemoryContainerdClient(t, imageRef)
+	a, err := NewWithClient(c, Config{
+		Clock: sim.NewFakeClock(sim.DefaultEpoch),
+		Runtimes: map[string]string{
+			node.DefaultRuntimeClass: node.DefaultRuntimeShim,
+			"kata":                   "io.containerd.kata.v2",
+		},
+	})
+	if err != nil {
+		t.Fatalf("NewWithClient: %v", err)
+	}
+
+	cases := []struct {
+		name       string
+		spec       node.ContainerSpec
+		wantLabels map[string]string
+	}{
+		{
+			name: "runc_sets_managed_by_and_unit_id",
+			spec: node.ContainerSpec{
+				ID:           node.ContainerID("unit-runc", "app"),
+				UnitID:       "unit-runc",
+				Name:         "app",
+				RuntimeClass: node.DefaultRuntimeClass,
+				Image:        imageRef,
+			},
+			wantLabels: map[string]string{
+				LabelManagedBy: ManagedByValue,
+				LabelUnitID:    "unit-runc",
+			},
+		},
+		{
+			name: "non_runc_sets_managed_by_and_unit_id",
+			spec: node.ContainerSpec{
+				ID:           node.ContainerID("unit-kata", "app"),
+				UnitID:       "unit-kata",
+				Name:         "app",
+				RuntimeClass: "kata",
+				Image:        imageRef,
+			},
+			wantLabels: map[string]string{
+				LabelManagedBy: ManagedByValue,
+				LabelUnitID:    "unit-kata",
+			},
+		},
+		{
+			name: "empty_unit_id_sets_only_managed_by",
+			spec: node.ContainerSpec{
+				ID:           "ctr-no-unit",
+				Name:         "app",
+				RuntimeClass: node.DefaultRuntimeClass,
+				Image:        imageRef,
+			},
+			wantLabels: map[string]string{
+				LabelManagedBy: ManagedByValue,
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if err := a.CreateContainer(context.Background(), tc.spec); err != nil {
+				t.Fatalf("CreateContainer: %v", err)
+			}
+			ctrStore.mu.Lock()
+			got := ctrStore.created[len(ctrStore.created)-1]
+			ctrStore.mu.Unlock()
+			if got.ID != tc.spec.ID {
+				t.Fatalf("created container ID = %q, want %q", got.ID, tc.spec.ID)
+			}
+			if !reflect.DeepEqual(got.Labels, tc.wantLabels) {
+				t.Fatalf("created container labels = %v, want %v", got.Labels, tc.wantLabels)
+			}
+		})
+	}
 }

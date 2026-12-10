@@ -4,13 +4,16 @@ import (
 	_ "embed"
 	"errors"
 	"fmt"
+	"net"
 	"net/netip"
+	"net/url"
 	"path/filepath"
 	"slices"
 	"strings"
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/LKAL/schema"
+	"github.com/Kaikei-e/Nayutar/core/hostport"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
 	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
 	"github.com/Kaikei-e/Nayutar/core/resource/orderedset"
@@ -94,6 +97,60 @@ type DeviceCatalogEntry struct {
 	CDIName string
 }
 
+const (
+	DefaultHealthListenAddr            = "127.0.0.1:10447"
+	DefaultNetworkRTProto              = 120
+	DefaultWireGuardListenPort  uint16 = 51820
+	DefaultWireGuardDevice             = "nayutar-wg0"
+	DefaultWireGuardPeerStaleMs int64  = 120000
+	DefaultDNSListenPort        uint16 = 53
+)
+
+// HostPortsConfig holds node-local host-port publication allowlist ranges.
+type HostPortsConfig struct {
+	AllowedRanges hostport.AllowedRanges
+}
+
+// HealthListenConfig configures the node's loopback /livez and /readyz admin listener.
+type HealthListenConfig struct {
+	Addr string
+}
+
+// WireGuardConfig holds node-local WireGuard mesh settings.
+type WireGuardConfig struct {
+	ListenPort         uint16
+	Device             string
+	PeerStaleTimeoutMs int64
+}
+
+// NetworkConfig holds multi-node underlay and WireGuard network settings.
+type NetworkConfig struct {
+	Uplink        string
+	MTU           int
+	RTProto       int
+	SNATAddressV4 string
+	SNATAddressV6 string
+	WireGuard     WireGuardConfig
+}
+
+// LivenessConfig holds lk-live heartbeat endpoints and dedicated liveness listener settings.
+type LivenessConfig struct {
+	Endpoints           []string
+	ListenAddr          string
+	AdvertiseAddr       string
+	HeartbeatIntervalMs int64
+}
+
+// LogsConfig holds the lk-gate-only container log endpoint and local log retention settings.
+type LogsConfig struct {
+	ListenAddr           string
+	AdvertiseAddr        string
+	MaxFileBytes         int64
+	MaxFiles             int
+	MaxUnitTotalBytes    int64
+	RetentionAfterExitMs int64
+}
+
 // Config is the validated, default-completed configuration for lk-node.
 type Config struct {
 	Containerd    ContainerdConfig
@@ -103,6 +160,50 @@ type Config struct {
 	DeviceCatalog map[string]DeviceCatalogEntry
 	Unit          UnitSpec
 	Netpol        *NetpolConfig
+	HostPorts     HostPortsConfig
+	HealthListen  HealthListenConfig
+	Network       NetworkConfig
+	Liveness      *LivenessConfig
+	Logs          *LogsConfig
+}
+
+// ListenPorts returns all active and default node-local listen ports used for
+// host-port overlap validation.
+func (c Config) ListenPorts() []hostport.ListenPort {
+	wgPort := c.Network.WireGuard.ListenPort
+	if wgPort == 0 {
+		wgPort = DefaultWireGuardListenPort
+	}
+	healthAddr := c.HealthListen.Addr
+	if healthAddr == "" {
+		healthAddr = DefaultHealthListenAddr
+	}
+	ports := make([]hostport.ListenPort, 0, 6)
+	ports = append(ports, hostport.ListenPort{
+		Name:  "network.wireguard.listenPort",
+		Proto: hostport.ProtocolUDP,
+		Port:  wgPort,
+	})
+	if c.Liveness != nil {
+		ports = append(ports, listenPortFromAddr("liveness.listenAddr", c.Liveness.ListenAddr))
+	}
+	if c.Logs != nil {
+		ports = append(ports, listenPortFromAddr("logs.listenAddr", c.Logs.ListenAddr))
+	}
+	ports = append(ports,
+		listenPortFromAddr("healthListen.addr", healthAddr),
+		hostport.ListenPort{Name: "dns", Proto: hostport.ProtocolUDP, Port: DefaultDNSListenPort},
+		hostport.ListenPort{Name: "dns", Proto: hostport.ProtocolTCP, Port: DefaultDNSListenPort},
+	)
+	return ports
+}
+
+func listenPortFromAddr(name, addr string) hostport.ListenPort {
+	lp, err := hostport.ParseListenAddr(name, hostport.ProtocolTCP, addr)
+	if err != nil {
+		return hostport.ListenPort{Name: name, Proto: hostport.ProtocolTCP, Port: 0}
+	}
+	return lp
 }
 
 // DecodeConfig parses, completes defaults, validates against Schema(), and decodes an LKAL config.
@@ -255,6 +356,49 @@ func DecodeConfig(name string, src []byte) (Config, error) {
 			PolicyFile: policyFile,
 			NftBin:     nftBin,
 		}
+	}
+
+	if hpRec, ok := recordField(root, "hostPorts"); ok {
+		hpCfg, err := decodeHostPortsConfig(hpRec)
+		if err != nil {
+			return Config{}, fmt.Errorf("validate %s: %w", name, err)
+		}
+		cfg.HostPorts = hpCfg
+	}
+
+	cfg.HealthListen = HealthListenConfig{Addr: DefaultHealthListenAddr}
+	if hlRec, ok := recordField(root, "healthListen"); ok {
+		addr := mustStringField(hlRec, "addr")
+		if _, err := parseNodeListenAddr("healthListen.addr", hostport.ProtocolTCP, addr); err != nil {
+			return Config{}, fmt.Errorf("validate %s: %w", name, err)
+		}
+		cfg.HealthListen.Addr = addr
+	}
+
+	netCfg, err := decodeNetworkConfig(root)
+	if err != nil {
+		return Config{}, fmt.Errorf("validate %s: %w", name, err)
+	}
+	cfg.Network = netCfg
+
+	if liveRec, ok := recordField(root, "liveness"); ok {
+		liveCfg, err := decodeLivenessConfig(liveRec)
+		if err != nil {
+			return Config{}, fmt.Errorf("validate %s: %w", name, err)
+		}
+		cfg.Liveness = &liveCfg
+	}
+
+	if logsRec, ok := recordField(root, "logs"); ok {
+		logsCfg, err := decodeLogsConfig(logsRec)
+		if err != nil {
+			return Config{}, fmt.Errorf("validate %s: %w", name, err)
+		}
+		cfg.Logs = &logsCfg
+	}
+
+	if err := validateDistinctNodeListenPorts(cfg.ListenPorts()); err != nil {
+		return Config{}, fmt.Errorf("validate %s: %w", name, err)
 	}
 
 	runtimeClass := mustStringField(unitRec, "runtimeClass")
@@ -528,6 +672,345 @@ func mustEnumField(rec lkal.Record, key string) string {
 	return ""
 }
 
+func decodeHostPortsConfig(hpRec lkal.Record) (HostPortsConfig, error) {
+	rangesRec, ok := recordField(hpRec, "allowedRanges")
+	if !ok {
+		return HostPortsConfig{}, nil
+	}
+	out := make(hostport.AllowedRanges, len(rangesRec.Fields))
+	for _, fld := range rangesRec.Fields {
+		entry := fld.Value.(lkal.Record)
+		var rng hostport.AllowedRange
+		for _, ef := range entry.Fields {
+			switch ef.Key {
+			case "min":
+				rng.Min = uint16(ef.Value.(lkal.Int))
+			case "max":
+				rng.Max = uint16(ef.Value.(lkal.Int))
+			case "protocols":
+				list := ef.Value.(lkal.List)
+				protos := make([]hostport.Protocol, len(list))
+				for i, item := range list {
+					protos[i] = hostport.Protocol(item.(lkal.Enum))
+				}
+				rng.Protocols = protos
+			}
+		}
+		out[fld.Key] = rng
+	}
+	if err := out.Validate(); err != nil {
+		return HostPortsConfig{}, err
+	}
+	return HostPortsConfig{AllowedRanges: out}, nil
+}
+
+func decodeNetworkConfig(root lkal.Record) (NetworkConfig, error) {
+	cfg := NetworkConfig{
+		RTProto: DefaultNetworkRTProto,
+		WireGuard: WireGuardConfig{
+			ListenPort:         DefaultWireGuardListenPort,
+			Device:             DefaultWireGuardDevice,
+			PeerStaleTimeoutMs: DefaultWireGuardPeerStaleMs,
+		},
+	}
+	netRec, ok := recordField(root, "network")
+	if !ok {
+		return cfg, nil
+	}
+	cfg.Uplink = optionalStringField(netRec, "uplink")
+	if cfg.Uplink != "" {
+		if err := validateLinuxInterfaceName("network.uplink", cfg.Uplink); err != nil {
+			return NetworkConfig{}, err
+		}
+	}
+	if mtu, ok := optionalIntField(netRec, "mtu"); ok {
+		cfg.MTU = int(mtu)
+	}
+	cfg.RTProto = int(mustIntField(netRec, "rtproto"))
+	cfg.SNATAddressV4 = optionalStringField(netRec, "snatAddressV4")
+	if cfg.SNATAddressV4 != "" {
+		if err := validateSNATAddress("network.snatAddressV4", cfg.SNATAddressV4, false); err != nil {
+			return NetworkConfig{}, err
+		}
+	}
+	cfg.SNATAddressV6 = optionalStringField(netRec, "snatAddressV6")
+	if cfg.SNATAddressV6 != "" {
+		if err := validateSNATAddress("network.snatAddressV6", cfg.SNATAddressV6, true); err != nil {
+			return NetworkConfig{}, err
+		}
+	}
+	if wgRec, ok := recordField(netRec, "wireguard"); ok {
+		cfg.WireGuard = WireGuardConfig{
+			ListenPort:         uint16(mustIntField(wgRec, "listenPort")),
+			Device:             mustStringField(wgRec, "device"),
+			PeerStaleTimeoutMs: mustIntField(wgRec, "peerStaleTimeoutMs"),
+		}
+	}
+	if err := validateLinuxInterfaceName("network.wireguard.device", cfg.WireGuard.Device); err != nil {
+		return NetworkConfig{}, err
+	}
+	if netpol.IsTenantBridgeName(cfg.WireGuard.Device) {
+		return NetworkConfig{}, fmt.Errorf("network.wireguard.device %q must not use reserved %q prefix", cfg.WireGuard.Device, netpol.TenantBridgePrefix)
+	}
+	if cfg.WireGuard.Device == "lo" {
+		return NetworkConfig{}, errors.New(`network.wireguard.device must not be "lo"`)
+	}
+	if cfg.Uplink != "" && cfg.WireGuard.Device == cfg.Uplink {
+		return NetworkConfig{}, fmt.Errorf("network.wireguard.device %q must differ from network.uplink", cfg.WireGuard.Device)
+	}
+	return cfg, nil
+}
+
+func decodeLivenessConfig(rec lkal.Record) (LivenessConfig, error) {
+	endpoints := optionalStringList(rec, "endpoints")
+	for i, ep := range endpoints {
+		if err := validateHTTPSURL(fmt.Sprintf("liveness.endpoints[%d]", i), ep); err != nil {
+			return LivenessConfig{}, err
+		}
+	}
+	listenAddr := mustStringField(rec, "listenAddr")
+	if _, err := parseNodeListenAddr("liveness.listenAddr", hostport.ProtocolTCP, listenAddr); err != nil {
+		return LivenessConfig{}, err
+	}
+	advertiseAddr := mustStringField(rec, "advertiseAddr")
+	if err := validateAdvertiseAddr("liveness.advertiseAddr", advertiseAddr); err != nil {
+		return LivenessConfig{}, err
+	}
+	return LivenessConfig{
+		Endpoints:           endpoints,
+		ListenAddr:          listenAddr,
+		AdvertiseAddr:       advertiseAddr,
+		HeartbeatIntervalMs: mustIntField(rec, "heartbeatIntervalMs"),
+	}, nil
+}
+
+func decodeLogsConfig(rec lkal.Record) (LogsConfig, error) {
+	listenAddr := mustStringField(rec, "listenAddr")
+	if _, err := parseNodeListenAddr("logs.listenAddr", hostport.ProtocolTCP, listenAddr); err != nil {
+		return LogsConfig{}, err
+	}
+	advertiseAddr := mustStringField(rec, "advertiseAddr")
+	if err := validateAdvertiseAddr("logs.advertiseAddr", advertiseAddr); err != nil {
+		return LogsConfig{}, err
+	}
+	return LogsConfig{
+		ListenAddr:           listenAddr,
+		AdvertiseAddr:        advertiseAddr,
+		MaxFileBytes:         mustIntField(rec, "maxFileBytes"),
+		MaxFiles:             int(mustIntField(rec, "maxFiles")),
+		MaxUnitTotalBytes:    mustIntField(rec, "maxUnitTotalBytes"),
+		RetentionAfterExitMs: mustIntField(rec, "retentionAfterExitMs"),
+	}, nil
+}
+
+var ipv4BroadcastAddr = netip.AddrFrom4([4]byte{255, 255, 255, 255})
+
+func parseNodeListenAddr(field string, proto hostport.Protocol, raw string) (hostport.ListenPort, error) {
+	lp, err := hostport.ParseListenAddr(field, proto, raw)
+	if err != nil {
+		return hostport.ListenPort{}, fmt.Errorf("%s: %w", field, err)
+	}
+	host, _, _ := net.SplitHostPort(raw)
+	if strings.HasPrefix(raw, "[") {
+		if err := validateBracketedIPv6(field, host); err != nil {
+			return hostport.ListenPort{}, err
+		}
+		return lp, nil
+	}
+	if host != "" {
+		if err := validateListenHost(field, host); err != nil {
+			return hostport.ListenPort{}, err
+		}
+	}
+	return lp, nil
+}
+
+func validateBracketedIPv6(field, host string) error {
+	addr, err := netip.ParseAddr(host)
+	if err != nil || !addr.Is6() {
+		return fmt.Errorf("%s: bracketed host %q must be an IPv6 literal", field, host)
+	}
+	if addr.Zone() != "" {
+		return fmt.Errorf("%s: IPv6 zone is not allowed in %q", field, host)
+	}
+	if addr.Is4In6() {
+		return fmt.Errorf("%s: IPv4-mapped IPv6 address %q is not allowed", field, host)
+	}
+	return nil
+}
+
+func validateListenHost(field, host string) error {
+	for i := range len(host) {
+		if host[i] <= 0x20 || host[i] >= 0x7f {
+			return fmt.Errorf("%s: invalid host %q", field, host)
+		}
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return fmt.Errorf("%s: IPv6 zone is not allowed in %q", field, host)
+		}
+		return nil
+	}
+	if !isValidHostname(host) {
+		return fmt.Errorf("%s: invalid host %q", field, host)
+	}
+	return nil
+}
+
+func validateAdvertiseAddr(field, raw string) error {
+	if _, err := hostport.ParseListenAddr(field, hostport.ProtocolTCP, raw); err != nil {
+		return fmt.Errorf("%s: %w", field, err)
+	}
+	host, _, _ := net.SplitHostPort(raw)
+	if strings.HasPrefix(raw, "[") {
+		if err := validateBracketedIPv6(field, host); err != nil {
+			return err
+		}
+	}
+	return validateNonWildcardHost(field, host)
+}
+
+func validateNonWildcardHost(field, host string) error {
+	if host == "" {
+		return fmt.Errorf("%s: must specify a non-wildcard host", field)
+	}
+	for i := range len(host) {
+		if host[i] <= 0x20 || host[i] >= 0x7f {
+			return fmt.Errorf("%s: invalid host %q", field, host)
+		}
+	}
+	if addr, err := netip.ParseAddr(host); err == nil {
+		if addr.Zone() != "" {
+			return fmt.Errorf("%s: IPv6 zone is not allowed in %q", field, host)
+		}
+		if addr.Is4In6() {
+			return fmt.Errorf("%s: IPv4-mapped IPv6 address %q is not allowed", field, host)
+		}
+		if addr.IsUnspecified() {
+			return fmt.Errorf("%s: wildcard address %q is not allowed", field, host)
+		}
+		if addr.IsMulticast() {
+			return fmt.Errorf("%s: multicast address %q is not allowed", field, host)
+		}
+		if addr.Is4() {
+			if addr.As4()[0] == 0 {
+				return fmt.Errorf("%s: reserved address %q is not allowed", field, host)
+			}
+			if addr == ipv4BroadcastAddr {
+				return fmt.Errorf("%s: broadcast address %q is not allowed", field, host)
+			}
+		}
+		return nil
+	}
+	if !isValidHostname(host) {
+		return fmt.Errorf("%s: invalid host %q", field, host)
+	}
+	return nil
+}
+
+func isValidHostname(host string) bool {
+	if len(host) == 0 || len(host) > 253 {
+		return false
+	}
+	labels := strings.Split(host, ".")
+	for _, lbl := range labels {
+		if len(lbl) == 0 || len(lbl) > 63 {
+			return false
+		}
+		if !isASCIIAlphaNum(lbl[0]) || !isASCIIAlphaNum(lbl[len(lbl)-1]) {
+			return false
+		}
+		for i := 1; i < len(lbl)-1; i++ {
+			if !isASCIIAlphaNum(lbl[i]) && lbl[i] != '-' {
+				return false
+			}
+		}
+	}
+	// Reject all-numeric final labels so malformed numeric IPs (e.g. "0.0.0.00") cannot bypass netip.ParseAddr.
+	last := labels[len(labels)-1]
+	allDigits := true
+	for i := range len(last) {
+		if last[i] < '0' || last[i] > '9' {
+			allDigits = false
+			break
+		}
+	}
+	return !allDigits
+}
+
+func validateHTTPSURL(field, raw string) error {
+	if raw == "" || strings.TrimSpace(raw) != raw {
+		return fmt.Errorf("%s: invalid URL %q", field, raw)
+	}
+	u, err := url.Parse(raw)
+	if err != nil {
+		return fmt.Errorf("%s: invalid URL %q: %w", field, raw, err)
+	}
+	if u.Scheme != "https" {
+		return fmt.Errorf("%s: URL %q must use https scheme", field, raw)
+	}
+	if u.User != nil {
+		return fmt.Errorf("%s: URL must not contain userinfo", field)
+	}
+	if u.ForceQuery || u.RawQuery != "" || u.Fragment != "" || strings.ContainsAny(raw, "?#") {
+		return fmt.Errorf("%s: URL must not contain query or fragment", field)
+	}
+	if u.Host == "" {
+		return fmt.Errorf("%s: URL %q must include a host", field, raw)
+	}
+	if u.Port() != "" {
+		if _, err := hostport.ParseListenAddr(field, hostport.ProtocolTCP, u.Host); err != nil {
+			return fmt.Errorf("%s: %w", field, err)
+		}
+	} else if strings.HasSuffix(u.Host, ":") {
+		return fmt.Errorf("%s: URL %q has empty port", field, raw)
+	}
+	host := u.Hostname()
+	if strings.HasPrefix(u.Host, "[") {
+		if err := validateBracketedIPv6(field, host); err != nil {
+			return err
+		}
+	}
+	return validateNonWildcardHost(field, host)
+}
+
+func validateLinuxInterfaceName(field, name string) error {
+	if len(name) == 0 || len(name) > 15 || name == "." || name == ".." {
+		return fmt.Errorf("%s: invalid Linux interface name %q", field, name)
+	}
+	for i := range len(name) {
+		b := name[i]
+		if b <= 0x20 || b >= 0x7f || b == '/' {
+			return fmt.Errorf("%s: invalid Linux interface name %q", field, name)
+		}
+	}
+	return nil
+}
+
+func validateSNATAddress(field, raw string, wantV6 bool) error {
+	addr, err := netip.ParseAddr(raw)
+	if err != nil || addr.Zone() != "" || addr.Is4In6() || addr.String() != raw || addr.Is6() != wantV6 {
+		return fmt.Errorf("%s: invalid canonical address %q", field, raw)
+	}
+	if addr.IsUnspecified() || addr.IsLoopback() || addr.IsMulticast() || addr.IsLinkLocalUnicast() {
+		return fmt.Errorf("%s: non-routable address %q is not allowed", field, raw)
+	}
+	return nil
+}
+
+func validateDistinctNodeListenPorts(ports []hostport.ListenPort) error {
+	for i := range ports {
+		for j := i + 1; j < len(ports); j++ {
+			if ports[i].Proto == ports[j].Proto && ports[i].Port == ports[j].Port {
+				return fmt.Errorf("%s (%s/%d) collides with %s (%s/%d)",
+					ports[j].Name, ports[j].Proto, ports[j].Port,
+					ports[i].Name, ports[i].Proto, ports[i].Port)
+			}
+		}
+	}
+	return nil
+}
+
 func mustIntField(rec lkal.Record, key string) int64 {
 	for _, f := range rec.Fields {
 		if f.Key == key {
@@ -535,6 +1018,17 @@ func mustIntField(rec lkal.Record, key string) int64 {
 		}
 	}
 	return 0
+}
+
+func optionalIntField(rec lkal.Record, key string) (int64, bool) {
+	for _, f := range rec.Fields {
+		if f.Key == key {
+			if v, ok := f.Value.(lkal.Int); ok {
+				return int64(v), true
+			}
+		}
+	}
+	return 0, false
 }
 
 func optionalStringList(rec lkal.Record, key string) []string {

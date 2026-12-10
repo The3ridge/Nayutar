@@ -6,15 +6,34 @@ def scheme : String := "spiffe"
 def maxIDLen : Nat := 2048
 def maxTrustDomainLen : Nat := 255
 def minUnitIDLen : Nat := 26
+def maxGateIDLen : Nat := 333
+def maxControllerIDLen : Nat := 339
+def maxSchedulerIDLen : Nat := 338
+def maxLiveIDLen : Nat := 333
+def maxNodeIDLen : Nat := 333
+def maxUserIDLen : Nat := 523
 def maxUnitIDLen : Nat := 594
+def principalTypeGate : String := "Nayutar::Gate"
+def principalTypeController : String := "Nayutar::Controller"
+def principalTypeScheduler : String := "Nayutar::Scheduler"
+def principalTypeLive : String := "Nayutar::Live"
+def principalTypeNode : String := "Nayutar::Node"
+def principalTypeUser : String := "Nayutar::User"
 def principalTypeUnit : String := "Nayutar::Unit"
 def entityTypeTenant : String := "Nayutar::Tenant"
+def schedulerActorID : String := "controller:unit-placement"
 
 inductive Error where
   | invalidTrustDomain
   | invalidSyntax
   | foreignTrustDomain
   | unknownKind
+  | invalidGate
+  | invalidController
+  | invalidScheduler
+  | invalidLive
+  | invalidNode
+  | invalidUser
   | invalidTenant
   | invalidUnit
   | invalidPrincipal
@@ -26,6 +45,12 @@ def Error.code : Error → String
   | .invalidSyntax => "invalid_syntax"
   | .foreignTrustDomain => "foreign_trust_domain"
   | .unknownKind => "unknown_kind"
+  | .invalidGate => "invalid_gate"
+  | .invalidController => "invalid_controller"
+  | .invalidScheduler => "invalid_scheduler"
+  | .invalidLive => "invalid_live"
+  | .invalidNode => "invalid_node"
+  | .invalidUser => "invalid_user"
   | .invalidTenant => "invalid_tenant"
   | .invalidUnit => "invalid_unit"
   | .invalidPrincipal => "invalid_principal"
@@ -34,10 +59,22 @@ def Error.code : Error → String
 inductive Kind where
   | unknown
   | unit
+  | gate
+  | controller
+  | scheduler
+  | live
+  | node
+  | user
   deriving Repr, DecidableEq
 
 def Kind.toString : Kind → String
   | .unit => "unit"
+  | .gate => "gate"
+  | .controller => "controller"
+  | .scheduler => "scheduler"
+  | .live => "live"
+  | .node => "node"
+  | .user => "user"
   | .unknown => "unknown"
 
 structure Principal where
@@ -50,34 +87,78 @@ structure ID where
   kind : Kind
   tenant : String
   unit : String
+  name : String
   deriving Repr, DecidableEq
 
 def zeroID : ID :=
-  { trustDomain := "", kind := .unknown, tenant := "", unit := "" }
+  { trustDomain := "", kind := .unknown, tenant := "", unit := "", name := "" }
 
 def ID.isZero (id : ID) : Bool :=
   id.kind == .unknown || id.trustDomain.isEmpty
 
+def ID.instanceName (id : ID) : String :=
+  if id.kind == .gate || id.kind == .live then id.name else ""
+
+def ID.controllerName (id : ID) : String :=
+  if id.kind == .controller then id.name else ""
+
+def ID.schedulerName (id : ID) : String :=
+  if id.kind == .scheduler then id.name else ""
+
+def ID.nodeName (id : ID) : String :=
+  if id.kind == .node then id.name else ""
+
+def ID.userName (id : ID) : String :=
+  if id.kind == .user then id.name else ""
+
 def ID.path (id : ID) : String :=
-  if !id.isZero && id.kind == .unit then
-    s!"/tenant/{id.tenant}/unit/{id.unit}"
-  else
+  if id.isZero then
     ""
+  else
+    match id.kind with
+    | .unit => s!"/tenant/{id.tenant}/unit/{id.unit}"
+    | .gate => s!"/gate/{id.name}"
+    | .controller => s!"/controller/{id.name}"
+    | .scheduler => s!"/scheduler/{id.name}"
+    | .live => s!"/live/{id.name}"
+    | .node => s!"/node/{id.name}"
+    | .user => s!"/user/{id.name}"
+    | .unknown => ""
 
 def ID.toString (id : ID) : String :=
-  if !id.isZero && id.kind == .unit then
-    s!"{scheme}://{id.trustDomain}{id.path}"
-  else
+  let p := id.path
+  if p.isEmpty then
     ""
+  else
+    s!"{scheme}://{id.trustDomain}{p}"
 
 def ID.actorID (id : ID) : String :=
-  id.toString
+  if id.isZero then
+    ""
+  else
+    match id.kind with
+    | .unit => id.toString
+    | .gate => ""
+    | .controller => s!"controller:{id.name}"
+    | .scheduler => schedulerActorID
+    | .live => ""
+    | .node => s!"node:{id.name}"
+    | .user => s!"user:{id.name}"
+    | .unknown => ""
 
 def ID.toPrincipal (id : ID) : Principal :=
-  if !id.isZero && id.kind == .unit then
-    { type := principalTypeUnit, id := id.toString }
-  else
+  if id.isZero then
     { type := "", id := "" }
+  else
+    match id.kind with
+    | .unit => { type := principalTypeUnit, id := id.toString }
+    | .gate => { type := principalTypeGate, id := id.toString }
+    | .controller => { type := principalTypeController, id := id.toString }
+    | .scheduler => { type := principalTypeScheduler, id := id.toString }
+    | .live => { type := principalTypeLive, id := id.toString }
+    | .node => { type := principalTypeNode, id := id.toString }
+    | .user => { type := principalTypeUser, id := id.toString }
+    | .unknown => { type := "", id := "" }
 
 def ID.isTenantScoped (id : ID) : Bool :=
   !id.isZero && id.kind == .unit
@@ -141,17 +222,59 @@ private def isTrustDomainBytes (bs : List UInt8) : Bool :=
 private def isTenantBytes (bs : List UInt8) : Bool :=
   decide (1 ≤ bs.length ∧ bs.length ≤ 63) && isElementBytes bs
 
+private def isLabelBytes (bs : List UInt8) : Bool :=
+  isTenantBytes bs
+
 private def isUnitBytes (bs : List UInt8) : Bool :=
   decide (1 ≤ bs.length ∧ bs.length ≤ 253) && (splitByte 46 bs).all isElementBytes
 
+private def isSubdomainBytes (bs : List UInt8) : Bool :=
+  isUnitBytes bs
+
 private def schemePrefixBytes : List UInt8 :=
   (scheme ++ "://").toUTF8.toList
+
+private def gateLiteralBytes : List UInt8 :=
+  "gate".toUTF8.toList
+
+private def controllerLiteralBytes : List UInt8 :=
+  "controller".toUTF8.toList
+
+private def schedulerLiteralBytes : List UInt8 :=
+  "scheduler".toUTF8.toList
+
+private def liveLiteralBytes : List UInt8 :=
+  "live".toUTF8.toList
+
+private def nodeLiteralBytes : List UInt8 :=
+  "node".toUTF8.toList
+
+private def userLiteralBytes : List UInt8 :=
+  "user".toUTF8.toList
 
 private def tenantLiteralBytes : List UInt8 :=
   "tenant".toUTF8.toList
 
 private def unitLiteralBytes : List UInt8 :=
   "unit".toUTF8.toList
+
+private def reservedControllerUnitPlacementBytes : List UInt8 :=
+  "unit-placement".toUTF8.toList
+
+private def reservedControllerLiveBytes : List UInt8 :=
+  "live".toUTF8.toList
+
+private def isReservedControllerBytes (bs : List UInt8) : Bool :=
+  bs == reservedControllerUnitPlacementBytes || bs == reservedControllerLiveBytes
+
+private def isKnownPrincipalType (typ : String) : Bool :=
+  typ == principalTypeGate ||
+  typ == principalTypeController ||
+  typ == principalTypeScheduler ||
+  typ == principalTypeLive ||
+  typ == principalTypeNode ||
+  typ == principalTypeUser ||
+  typ == principalTypeUnit
 
 private def isValidPathSegment (seg : List UInt8) : Bool :=
   !seg.isEmpty && seg != [46] && seg != [46, 46] && seg.all isPathSegmentByte
@@ -162,6 +285,55 @@ def parseTrustDomain (raw : String) : Except Error String :=
   else
     .error .invalidTrustDomain
 
+private def newLabelID (td : String) (kind : Kind) (name : String) (invalidErr : Error) : Except Error ID :=
+  if !isTrustDomainBytes td.toUTF8.toList then
+    .error .invalidTrustDomain
+  else if !isLabelBytes name.toUTF8.toList then
+    .error invalidErr
+  else
+    let id : ID := { trustDomain := td, kind := kind, tenant := "", unit := "", name := name }
+    if id.toString.toUTF8.size > maxIDLen then
+      .error .invalidSyntax
+    else
+      .ok id
+
+def newGate (td instanceName : String) : Except Error ID :=
+  newLabelID td .gate instanceName .invalidGate
+
+def newController (td name : String) : Except Error ID :=
+  let nameBytes := name.toUTF8.toList
+  if !isTrustDomainBytes td.toUTF8.toList then
+    .error .invalidTrustDomain
+  else if !isLabelBytes nameBytes || isReservedControllerBytes nameBytes then
+    .error .invalidController
+  else
+    let id : ID := { trustDomain := td, kind := .controller, tenant := "", unit := "", name := name }
+    if id.toString.toUTF8.size > maxIDLen then
+      .error .invalidSyntax
+    else
+      .ok id
+
+def newScheduler (td name : String) : Except Error ID :=
+  newLabelID td .scheduler name .invalidScheduler
+
+def newLive (td instanceName : String) : Except Error ID :=
+  newLabelID td .live instanceName .invalidLive
+
+def newNode (td node : String) : Except Error ID :=
+  newLabelID td .node node .invalidNode
+
+def newUser (td user : String) : Except Error ID :=
+  if !isTrustDomainBytes td.toUTF8.toList then
+    .error .invalidTrustDomain
+  else if !isSubdomainBytes user.toUTF8.toList then
+    .error .invalidUser
+  else
+    let id : ID := { trustDomain := td, kind := .user, tenant := "", unit := "", name := user }
+    if id.toString.toUTF8.size > maxIDLen then
+      .error .invalidSyntax
+    else
+      .ok id
+
 def newUnit (td tenant unit : String) : Except Error ID :=
   if !isTrustDomainBytes td.toUTF8.toList then
     .error .invalidTrustDomain
@@ -170,7 +342,7 @@ def newUnit (td tenant unit : String) : Except Error ID :=
   else if !isUnitBytes unit.toUTF8.toList then
     .error .invalidUnit
   else
-    let id : ID := { trustDomain := td, kind := .unit, tenant := tenant, unit := unit }
+    let id : ID := { trustDomain := td, kind := .unit, tenant := tenant, unit := unit, name := "" }
     if id.toString.toUTF8.size > maxIDLen then
       .error .invalidSyntax
     else
@@ -205,6 +377,39 @@ def parse (raw expectedTD : String) : Except Error ID :=
               .error .foreignTrustDomain
             else
               match segs with
+              | [s0, s1] =>
+                if s0 == gateLiteralBytes then
+                  if !isLabelBytes s1 then
+                    .error .invalidGate
+                  else
+                    .ok { trustDomain := expectedTD, kind := .gate, tenant := "", unit := "", name := asciiBytesToString s1 }
+                else if s0 == controllerLiteralBytes then
+                  if !isLabelBytes s1 || isReservedControllerBytes s1 then
+                    .error .invalidController
+                  else
+                    .ok { trustDomain := expectedTD, kind := .controller, tenant := "", unit := "", name := asciiBytesToString s1 }
+                else if s0 == schedulerLiteralBytes then
+                  if !isLabelBytes s1 then
+                    .error .invalidScheduler
+                  else
+                    .ok { trustDomain := expectedTD, kind := .scheduler, tenant := "", unit := "", name := asciiBytesToString s1 }
+                else if s0 == liveLiteralBytes then
+                  if !isLabelBytes s1 then
+                    .error .invalidLive
+                  else
+                    .ok { trustDomain := expectedTD, kind := .live, tenant := "", unit := "", name := asciiBytesToString s1 }
+                else if s0 == nodeLiteralBytes then
+                  if !isLabelBytes s1 then
+                    .error .invalidNode
+                  else
+                    .ok { trustDomain := expectedTD, kind := .node, tenant := "", unit := "", name := asciiBytesToString s1 }
+                else if s0 == userLiteralBytes then
+                  if !isSubdomainBytes s1 then
+                    .error .invalidUser
+                  else
+                    .ok { trustDomain := expectedTD, kind := .user, tenant := "", unit := "", name := asciiBytesToString s1 }
+                else
+                  .error .unknownKind
               | [s0, s1, s2, s3] =>
                 if s0 != tenantLiteralBytes || s2 != unitLiteralBytes then
                   .error .unknownKind
@@ -218,6 +423,7 @@ def parse (raw expectedTD : String) : Except Error ID :=
                     kind := .unit
                     tenant := asciiBytesToString s1
                     unit := asciiBytesToString s3
+                    name := ""
                   }
               | _ => .error .unknownKind
 
@@ -226,10 +432,16 @@ def fromPrincipal (p : Principal) (expectedTD : String) : Except Error ID :=
     .error .invalidTrustDomain
   else if p.type.isEmpty || p.id.isEmpty then
     .error .invalidPrincipal
-  else if p.type != principalTypeUnit then
+  else if !isKnownPrincipalType p.type then
     .error .unknownKind
   else
-    parse p.id expectedTD
+    match parse p.id expectedTD with
+    | .error e => .error e
+    | .ok id =>
+      if id.toPrincipal == p then
+        .ok id
+      else
+        .error .invalidPrincipal
 
 def checkTenant (id : ID) (targetTenant : String) : Except Error Unit :=
   if id.isZero then

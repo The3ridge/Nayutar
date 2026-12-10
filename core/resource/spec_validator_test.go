@@ -491,7 +491,7 @@ func TestSpecValidatorAllowsLegitimateParentWorkloadWriteWithChildPlacementDevic
 			case "workload":
 				return "controller:workload", parentUnitScope, nil
 			case "placement":
-				return "controller:placement", work.PlacementUnitScope(), nil
+				return "controller:unit-placement", work.PlacementUnitScope(), nil
 			}
 		}
 		return ownership.ActorID("controller:" + p.ID), ownership.RootScope(ownership.PermRegular), nil
@@ -775,7 +775,23 @@ func TestKindSchemaWithSpecValidatorContract(t *testing.T) {
 	if _, err := (&resource.KindSchema{}).WithSpecValidator(noop); err == nil {
 		t.Fatal("zero KindSchema (nil specSchema) WithSpecValidator succeeded, want error")
 	}
-	if _, err := work.SecretSchema().WithSpecValidator(nil); err == nil {
+	fresh, err := resource.CompileKindSchema("fresh-contract.schema.lkal", []byte(`@lkal "0.1"
+lkal-schema = "0.3"
+id = "nayutar:test/fresh-contract/0.3"
+version = "0.3.0"
+root {
+  field "spec" {
+    type = .record
+    field "value" {
+      type = .string
+    }
+  }
+}
+`))
+	if err != nil {
+		t.Fatalf("CompileKindSchema(fresh): %v", err)
+	}
+	if _, err := fresh.WithSpecValidator(nil); err == nil {
 		t.Fatal("WithSpecValidator(nil) succeeded, want error")
 	}
 	if _, err := work.UnitSchema().WithSpecValidator(noop); err == nil {
@@ -784,12 +800,18 @@ func TestKindSchemaWithSpecValidatorContract(t *testing.T) {
 	if _, err := work.WorkloadSchema().WithSpecValidator(noop); err == nil {
 		t.Fatal("overwrite bound WorkloadSchema validator succeeded, want error")
 	}
+	if _, err := work.SecretSchema().WithSpecValidator(noop); err == nil {
+		t.Fatal("overwrite bound SecretSchema validator succeeded, want error")
+	}
+	if _, err := work.ConfigMapSchema().WithSpecValidator(noop); err == nil {
+		t.Fatal("overwrite bound ConfigMapSchema validator succeeded, want error")
+	}
 
 	// Binding and clearing return copies without mutating the receiver.
-	base := work.SecretSchema()
+	base := fresh
 	bound, err := base.WithSpecValidator(noop)
 	if err != nil {
-		t.Fatalf("bind validator on SecretSchema: %v", err)
+		t.Fatalf("bind validator on fresh KindSchema: %v", err)
 	}
 	if bound == base {
 		t.Fatal("WithSpecValidator returned receiver instead of a copy")

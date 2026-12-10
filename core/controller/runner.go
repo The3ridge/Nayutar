@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/Kaikei-e/Nayutar/core/leader"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
@@ -167,6 +168,7 @@ type RunnerCoreConfig struct {
 	RequeueDelay    time.Duration
 	RequeueMaxDelay time.Duration
 	OnError         func(key string, err error)
+	OnStaleTerm     func()
 }
 
 // StepResult captures the outcome of one synchronous reconcile step.
@@ -186,6 +188,7 @@ type RunnerCore struct {
 	queue       *WorkQueue
 	reconcile   func(ctx context.Context, key string) error
 	onError     func(key string, err error)
+	onStaleTerm func()
 	requeueBase time.Duration
 	requeueMax  time.Duration
 
@@ -222,6 +225,7 @@ func NewRunnerCore(cfg RunnerCoreConfig) (*RunnerCore, error) {
 		queue:       q,
 		reconcile:   cfg.Reconcile,
 		onError:     cfg.OnError,
+		onStaleTerm: cfg.OnStaleTerm,
 		requeueBase: base,
 		requeueMax:  maxDelay,
 		rand:        rnd,
@@ -296,11 +300,33 @@ func (rc *RunnerCore) Step(ctx context.Context) StepResult {
 	return rc.ProcessKey(ctx, key)
 }
 
+func (rc *RunnerCore) handleStaleTerm(err error) bool {
+	if err == nil || !errors.Is(err, leader.ErrStaleTerm) {
+		return false
+	}
+	if rc.onStaleTerm != nil {
+		rc.onStaleTerm()
+	}
+	return true
+}
+
 // ProcessKey runs Reconcile for a dequeued key, calls WorkQueue.Done strictly after
 // Reconcile and before the requeue decision, notifies OnError, and returns the requeue decision.
 func (rc *RunnerCore) ProcessKey(ctx context.Context, key string) StepResult {
 	err := rc.reconcile(ctx, key)
 	rc.queue.Done(key)
+	if rc.handleStaleTerm(err) {
+		if rc.onError != nil {
+			rc.onError(key, err)
+		}
+		return StepResult{
+			Key:     key,
+			Handled: true,
+			Err:     err,
+			Requeue: false,
+			Delay:   0,
+		}
+	}
 	if err != nil && rc.onError != nil {
 		rc.onError(key, err)
 	}
@@ -390,8 +416,9 @@ type RunnerConfig struct {
 	// ResyncInterval controls periodic full-key resync; 0 uses DefaultResyncInterval, < 0 disables.
 	ResyncInterval time.Duration
 	// ResyncKeys optionally lists keys to enqueue on periodic resync in addition to watch caches.
-	ResyncKeys func(ctx context.Context) ([]string, error)
-	OnError    func(key string, err error)
+	ResyncKeys  func(ctx context.Context) ([]string, error)
+	OnError     func(key string, err error)
+	OnStaleTerm func()
 }
 
 // Controller is the SDK execution shell coupling watchcache watches (with automatic
@@ -431,6 +458,7 @@ func NewController(cfg RunnerConfig) (*Controller, error) {
 		RequeueDelay:    cfg.RequeueDelay,
 		RequeueMaxDelay: cfg.RequeueMaxDelay,
 		OnError:         cfg.OnError,
+		OnStaleTerm:     cfg.OnStaleTerm,
 	})
 	if err != nil {
 		return nil, err
@@ -471,7 +499,9 @@ func (c *Controller) RelistCount() int64 {
 
 // ReconcileOnce executes a single synchronous reconcile invocation for key.
 func (c *Controller) ReconcileOnce(ctx context.Context, key string) error {
-	return c.core.reconcile(ctx, key)
+	err := c.core.reconcile(ctx, key)
+	c.core.handleStaleTerm(err)
+	return err
 }
 
 // Run verifies all watch sources through InScope, starts watch, resync, and worker loops,
@@ -522,11 +552,17 @@ func (c *Controller) Run(ctx context.Context) error {
 
 func (c *Controller) runWorker(ctx context.Context, requeueWG *sync.WaitGroup) {
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		key, ok := c.core.Queue().Get(ctx)
 		if !ok {
 			return
 		}
 		res := c.core.ProcessKey(ctx, key)
+		if errors.Is(res.Err, leader.ErrStaleTerm) {
+			return
+		}
 		if res.Requeue && ctx.Err() == nil {
 			requeueWG.Add(1)
 			go func(k string, d time.Duration) {

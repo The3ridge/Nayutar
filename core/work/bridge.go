@@ -87,6 +87,9 @@ func ToNodeUnitWithDevices(tenant, name, nodeName string, spec lkal.Record, cata
 	if !ok {
 		return node.UnitSpec{}, fmt.Errorf("work: completed unit spec missing spec record")
 	}
+	if err := ValidateUnitSpec(completedSpecRec); err != nil {
+		return node.UnitSpec{}, fmt.Errorf("work: validate unit spec: %w", err)
+	}
 	completedSpec, err := DecodeUnitSpec(completedSpecRec)
 	if err != nil {
 		return node.UnitSpec{}, err

@@ -96,6 +96,7 @@ type Stats struct {
 	RoundsOpened             map[string]int
 	RoundsOpenedByAgg        map[string]int
 	RoundsOpenedByAggNode    map[string]map[string]int
+	NodeProbeRequests        map[string]map[string]int
 	NodeProbeResultsFailed   map[string]int
 	UnownedNodeProbeRequests map[string]int
 	SuspendedTime            map[string]int64
@@ -244,6 +245,7 @@ type Sim struct {
 	chaosFaults  map[uint64]chaosFault
 
 	roundsOpened    map[string]int
+	nodeProbeReqs   map[string]map[string]int
 	nodeProbeFailed map[string]int
 }
 
@@ -345,6 +347,7 @@ func New(cfg Config) (*Sim, error) {
 		traceBuf:        make([]byte, 0, 128),
 		chaosFaults:     make(map[uint64]chaosFault),
 		roundsOpened:    make(map[string]int, len(nodesSorted)),
+		nodeProbeReqs:   make(map[string]map[string]int, len(nodesSorted)),
 		nodeProbeFailed: make(map[string]int, len(nodesSorted)),
 	}
 
@@ -516,6 +519,12 @@ func (s *Sim) sendMessages(msgs []liveness.Message) {
 			if !a.owned[m.To.ID] {
 				a.unownedNodeProbeReqs++
 			}
+			byProber := s.nodeProbeReqs[m.Node]
+			if byProber == nil {
+				byProber = make(map[string]int)
+				s.nodeProbeReqs[m.Node] = byProber
+			}
+			byProber[m.To.ID]++
 		}
 		if !s.canDeliver(m.From, m.To) {
 			continue
@@ -1021,10 +1030,15 @@ func (s *Sim) Stats() Stats {
 		}
 		suspTime[a.id] = total
 	}
+	probeReqs := make(map[string]map[string]int, len(s.nodeProbeReqs))
+	for target, byProber := range s.nodeProbeReqs {
+		probeReqs[target] = maps.Clone(byProber)
+	}
 	return Stats{
 		RoundsOpened:             maps.Clone(s.roundsOpened),
 		RoundsOpenedByAgg:        byAgg,
 		RoundsOpenedByAggNode:    byAggNode,
+		NodeProbeRequests:        probeReqs,
 		NodeProbeResultsFailed:   maps.Clone(s.nodeProbeFailed),
 		UnownedNodeProbeRequests: unownedProbeReqs,
 		SuspendedTime:            suspTime,

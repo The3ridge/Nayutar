@@ -1,0 +1,43 @@
+@lkal "0.1"
+
+lkal-schema = "0.3"
+id = "nayutar:sys/ca-signer/0.1"
+version = "0.1.0"
+doc = "Schema for CA signer records under /sys/ca/signers/<id>."
+
+root {
+  field "role" {
+    type = .enum
+    required = true
+    values = [.root, .intermediate]
+  }
+  field "state" {
+    type = .enum
+    required = true
+    values = [.verifying, .active, .retiring]
+  }
+  field "certPEM" {
+    type = .string
+    required = true
+    min-length = 1
+  }
+  field "chainPEM" {
+    type = .string
+    min-length = 1
+  }
+  field "keyPEM" {
+    type = .string
+    required = true
+    min-length = 1
+  }
+  field "notBefore" {
+    type = .string
+    required = true
+    pattern = "[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z"
+  }
+  field "notAfter" {
+    type = .string
+    required = true
+    pattern = "[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z"
+  }
+}

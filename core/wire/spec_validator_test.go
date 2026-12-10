@@ -527,7 +527,7 @@ func TestWireSpecValidatorAllowsParentWorkloadWriteWithChildPlacementDevices(t *
 						return "controller:workload", parentScope, nil
 					}
 					if p.ID == "placement" {
-						return "controller:placement", work.PlacementUnitScope(), nil
+						return "controller:unit-placement", work.PlacementUnitScope(), nil
 					}
 				}
 				return ownership.ActorID("controller:" + p.ID), ownership.RootScope(ownership.PermRegular), nil

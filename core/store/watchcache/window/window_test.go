@@ -829,3 +829,111 @@ func TestErrorsAndEdgeCases(t *testing.T) {
 		t.Fatalf("Poll nil cursor err = %v, want ErrInvalidArgument", err)
 	}
 }
+
+func TestSecretPayloadZeroClearedOnEviction(t *testing.T) {
+	t0 := time.Unix(1_700_000_000, 0)
+
+	for _, tc := range []struct {
+		name      string
+		secretKey string
+		otherKey  string
+	}{
+		{
+			name:      "tenant-relative secret key",
+			secretKey: "o/core/secret/db-creds",
+			otherKey:  "o/core/configmap/app-cfg",
+		},
+		{
+			name:      "absolute secret key",
+			secretKey: "/t/acme/o/core/secret/db-creds",
+			otherKey:  "/t/acme/own/core/secret/db-creds",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := New(Config{MinEvents: 0, MinAge: 0, MaxEvents: 1}, 0, nil)
+			callerSecret := []byte("top-secret-token-value")
+			callerOther := []byte("non-secret-payload")
+
+			c, err := w.Watch("", 1)
+			if err != nil {
+				t.Fatalf("Watch: %v", err)
+			}
+			if err := w.Event(store.Event{Type: store.EventPut, Rev: 1, Key: tc.secretKey, Value: callerSecret}, t0); err != nil {
+				t.Fatalf("Event rev 1: %v", err)
+			}
+			polled, err := w.Poll(c, 0)
+			if err != nil || len(polled) != 1 {
+				t.Fatalf("Poll = (%+v, %v), want 1 event", polled, err)
+			}
+			if &polled[0].Value[0] != &callerSecret[0] {
+				t.Fatal("Poll copied the secret value; the reader copy belongs to the caller of Poll")
+			}
+
+			// Evicting rev 1 must not clear its value: it is still the live state.
+			if err := w.Event(store.Event{Type: store.EventPut, Rev: 2, Key: tc.otherKey, Value: callerOther}, t0.Add(time.Second)); err != nil {
+				t.Fatalf("Event rev 2: %v", err)
+			}
+			if w.Floor() != 1 {
+				t.Fatalf("Floor = %d, want 1 after rev 1 evicted", w.Floor())
+			}
+			kv, _, err := w.Get(tc.secretKey, 0)
+			if err != nil {
+				t.Fatalf("Get live secret: %v", err)
+			}
+			if &kv.Value[0] != &callerSecret[0] {
+				t.Fatal("Event copied the secret value instead of taking ownership")
+			}
+			if !bytes.Equal(kv.Value, []byte("top-secret-token-value")) {
+				t.Fatalf("live secret value = %q, want intact payload", kv.Value)
+			}
+
+			// Rev 3 displaces the secret; evicting rev 3 then clears the displaced value.
+			second := []byte("second-secret")
+			if err := w.Event(store.Event{Type: store.EventPut, Rev: 3, Key: tc.secretKey, Value: second}, t0.Add(2*time.Second)); err != nil {
+				t.Fatalf("Event rev 3: %v", err)
+			}
+			if !bytes.Equal(callerSecret, []byte("top-secret-token-value")) {
+				t.Fatalf("displaced secret cleared while rev 3 is retained: %q", callerSecret)
+			}
+			if err := w.Event(store.Event{Type: store.EventPut, Rev: 4, Key: tc.otherKey, Value: []byte("x")}, t0.Add(3*time.Second)); err != nil {
+				t.Fatalf("Event rev 4: %v", err)
+			}
+			if !allZero(callerSecret) {
+				t.Fatalf("displaced secret not cleared after its displacing entry was evicted: %q", callerSecret)
+			}
+			if !bytes.Equal(callerOther, []byte("non-secret-payload")) {
+				t.Fatalf("non-secret value modified: %q", callerOther)
+			}
+
+			w.ClearEntries()
+			if !allZero(second) {
+				t.Fatalf("ClearEntries left the live secret: %q", second)
+			}
+		})
+	}
+}
+
+func TestNewTakesOwnershipOfValues(t *testing.T) {
+	secret := []byte("listed-secret")
+	w := New(Config{MaxEvents: 1}, 1, []store.KV{{Key: "o/core/secret/a", Value: secret, ModRev: 1}})
+	kv, _, err := w.Get("o/core/secret/a", 0)
+	if err != nil {
+		t.Fatalf("Get: %v", err)
+	}
+	if &kv.Value[0] != &secret[0] {
+		t.Fatal("New copied the secret value instead of taking ownership")
+	}
+	w.ClearEntries()
+	if !allZero(secret) {
+		t.Fatalf("ClearEntries left the listed secret: %q", secret)
+	}
+}
+
+func allZero(b []byte) bool {
+	for _, x := range b {
+		if x != 0 {
+			return false
+		}
+	}
+	return true
+}

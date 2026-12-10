@@ -238,16 +238,17 @@ type testEnv struct {
 }
 
 type envOpts struct {
-	root          store.Store
-	schemas       resource.Schemas
-	trustDomain   identity.TrustDomain
-	useTLS        bool
-	cacheCfg      watchcache.Config
-	authFn        func(*http.Request) (identity.Principal, error)
-	authorizer    refs.Authorizer
-	scopeResolver resource.ScopeResolver
-	maxBodyBytes  int64
-	maxListLimit  int
+	root             store.Store
+	schemas          resource.Schemas
+	trustDomain      identity.TrustDomain
+	useTLS           bool
+	cacheCfg         watchcache.Config
+	authFn           func(*http.Request) (identity.Principal, error)
+	authorizer       refs.Authorizer
+	scopeResolver    resource.ScopeResolver
+	leaderTermSource wire.LeaderTermSource
+	maxBodyBytes     int64
+	maxListLimit     int
 }
 
 func startTestEnv(t *testing.T, opts envOpts) *testEnv {
@@ -285,17 +286,18 @@ func startTestEnv(t *testing.T, opts envOpts) *testEnv {
 		schemas = testSchemas(t)
 	}
 	h, err := wire.New(wire.Config{
-		Registry:      reg,
-		Caches:        caches,
-		TrustDomain:   opts.trustDomain,
-		Schemas:       schemas,
-		Authorizer:    opts.authorizer,
-		ScopeResolver: opts.scopeResolver,
-		Authenticate:  opts.authFn,
-		Now:           clk.Now,
-		Rand:          sim.RandReader(sim.NewDetRand(1)),
-		MaxBodyBytes:  opts.maxBodyBytes,
-		MaxListLimit:  opts.maxListLimit,
+		Caches:           caches,
+		TrustDomain:      opts.trustDomain,
+		Schemas:          schemas,
+		Authorizer:       opts.authorizer,
+		ScopeResolver:    opts.scopeResolver,
+		Authenticate:     opts.authFn,
+		LeaderTermSource: opts.leaderTermSource,
+		Root:             root,
+		Now:              clk.Now,
+		Rand:             sim.RandReader(sim.NewDetRand(1)),
+		MaxBodyBytes:     opts.maxBodyBytes,
+		MaxListLimit:     opts.maxListLimit,
 	})
 	if err != nil {
 		t.Fatalf("wire.New: %v", err)
@@ -421,6 +423,7 @@ func TestSchemasAndCodecs(t *testing.T) {
 		{wire.KindConflict, wire.ErrConflict, 409},
 		{wire.KindCasConflict, wire.ErrCasConflict, 409},
 		{wire.KindGone, wire.ErrGone, 410},
+		{wire.KindStaleTerm, wire.ErrStaleTerm, 412},
 		{wire.KindTooLarge, wire.ErrTooLarge, 413},
 		{wire.KindUnsupportedMediaType, wire.ErrUnsupportedMediaType, 415},
 		{wire.KindUnprocessable, wire.ErrUnprocessable, 422},

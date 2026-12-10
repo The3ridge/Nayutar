@@ -143,6 +143,199 @@ def "netpol" {
   }
 }
 
+def "host-port-range" {
+  type = .record
+  field "min" {
+    type = .int
+    required = true
+    min = 1
+    max = 65535
+  }
+  field "max" {
+    type = .int
+    required = true
+    min = 1
+    max = 65535
+  }
+  field "protocols" {
+    type = .list
+    min-items = 1
+    max-items = 2
+    unique = true
+    items {
+      type = .enum
+      values = [.tcp, .udp]
+    }
+  }
+  non-decreasing "range" = ["min", "max"]
+}
+
+def "host-ports" {
+  type = .record
+  field "allowedRanges" {
+    type = .map
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    value { use = &def/host-port-range }
+  }
+}
+
+def "liveness" {
+  type = .record
+  field "endpoints" {
+    type = .list
+    required = true
+    min-items = 1
+    items {
+      type = .string
+      min-length = 1
+    }
+  }
+  field "listenAddr" {
+    type = .string
+    required = true
+    min-length = 1
+  }
+  field "advertiseAddr" {
+    type = .string
+    required = true
+    min-length = 1
+  }
+  field "heartbeatIntervalMs" {
+    type = .int
+    default = 1000
+    min = 100
+    max = 60000
+  }
+}
+
+def "logs" {
+  type = .record
+  field "listenAddr" {
+    type = .string
+    required = true
+    min-length = 1
+  }
+  field "advertiseAddr" {
+    type = .string
+    required = true
+    min-length = 1
+  }
+  field "maxFileBytes" {
+    type = .int
+    default = 10485760
+    min = 65536
+    max = 1073741824
+  }
+  field "maxFiles" {
+    type = .int
+    default = 5
+    min = 2
+    max = 32
+  }
+  field "maxUnitTotalBytes" {
+    type = .int
+    default = 268435456
+    min = 131072
+    max = 10737418240
+  }
+  field "retentionAfterExitMs" {
+    type = .int
+    default = 86400000
+    min = 0
+    max = 604800000
+  }
+}
+
+def "health-listen" {
+  type = .record
+  field "addr" {
+    type = .string
+    default = "127.0.0.1:10447"
+    min-length = 1
+  }
+}
+
+def "wireguard" {
+  type = .record
+  field "listenPort" {
+    type = .int
+    default = 51820
+    min = 1
+    max = 65535
+  }
+  field "device" {
+    type = .string
+    default = "nayutar-wg0"
+    min-length = 1
+    max-length = 15
+  }
+  field "peerStaleTimeoutMs" {
+    type = .int
+    default = 120000
+    min = 5000
+    max = 600000
+  }
+}
+
+def "network" {
+  type = .record
+  field "uplink" {
+    type = .string
+    min-length = 1
+    max-length = 15
+  }
+  field "mtu" {
+    type = .int
+    min = 656
+    max = 65535
+  }
+  field "rtproto" {
+    type = .int
+    default = 120
+    min = 100
+    max = 185
+  }
+  field "snatAddressV4" {
+    type = .string
+    min-length = 7
+    max-length = 15
+  }
+  field "snatAddressV6" {
+    type = .string
+    min-length = 2
+    max-length = 39
+  }
+  field "wireguard" { use = &def/wireguard }
+}
+
+def "container-port" {
+  type = .record
+  field "containerPort" {
+    type = .int
+    required = true
+    min = 1
+    max = 65535
+  }
+  field "protocol" {
+    type = .enum
+    default = .tcp
+    values = [.tcp, .udp]
+  }
+  field "hostPort" {
+    type = .int
+    min = 1
+    max = 65535
+  }
+  field "hostIP" {
+    type = .string
+    min-length = 1
+  }
+}
+
 def "container-spec" {
   type = .record
   field "order" {
@@ -179,6 +372,17 @@ def "container-spec" {
       pattern = "[A-Za-z0-9._-]+"
     }
     value { use = &def/mount }
+  }
+  field "ports" {
+    type = .map
+    min-entries = 1
+    max-entries = 32
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    value { use = &def/container-port }
   }
   field "workingDir" {
     type = .string
@@ -310,6 +514,11 @@ root {
     use = &def/unit
   }
   field "netpol" { use = &def/netpol }
+  field "hostPorts" { use = &def/host-ports }
+  field "liveness" { use = &def/liveness }
+  field "logs" { use = &def/logs }
+  field "healthListen" { use = &def/health-listen }
+  field "network" { use = &def/network }
   field "deviceCatalog" {
     type = .map
     min-entries = 1

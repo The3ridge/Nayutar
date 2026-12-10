@@ -12,6 +12,7 @@ import (
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/identity"
+	"github.com/Kaikei-e/Nayutar/core/leader"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
 	"github.com/Kaikei-e/Nayutar/core/resource/patch"
@@ -29,7 +30,7 @@ var (
 	ErrExists = errors.New("resource: already exists")
 	// ErrCorrupt is returned when a stored value cannot be decoded or violates stored envelope invariants.
 	ErrCorrupt = errors.New("resource: stored value is not a valid envelope")
-	// ErrReadFailed is returned when a store read before a write transaction fails.
+	// ErrReadFailed is returned when a store read before a write transaction or after a rejected transaction fails.
 	ErrReadFailed = errors.New("resource: read failed")
 )
 
@@ -1689,20 +1690,26 @@ func (o *Objects) runResolve(ctx context.Context, principal identity.Principal, 
 }
 
 func mapTxnErr(op string, err error) error {
-	if errors.Is(err, store.ErrTooLarge) ||
-		errors.Is(err, store.ErrInvalidArgument) ||
-		errors.Is(err, tenant.ErrFenced) {
+	switch {
+	case errors.Is(err, leader.ErrStaleTerm):
 		return fmt.Errorf("%s: %w", op, err)
-	}
-	return &ownership.Error{
-		Code:   ownership.CodeIndeterminateOutcome,
-		Detail: "indeterminate transaction outcome",
-		Diagnostics: []ownership.Diagnostic{{
-			Code:       ownership.CodeIndeterminateOutcome,
-			Reason:     "indeterminate transaction outcome",
-			NextAction: "re-read object and ownership state via explain before retrying",
-		}},
-		Cause: err,
+	case errors.Is(err, tenant.ErrFenced):
+		return fmt.Errorf("%s: %w", op, err)
+	case errors.Is(err, tenant.ErrFenceReadFailed) || errors.Is(err, leader.ErrFenceReadFailed):
+		return fmt.Errorf("%w: %s: %w", ErrReadFailed, op, err)
+	case errors.Is(err, store.ErrTooLarge) || errors.Is(err, store.ErrInvalidArgument):
+		return fmt.Errorf("%s: %w", op, err)
+	default:
+		return &ownership.Error{
+			Code:   ownership.CodeIndeterminateOutcome,
+			Detail: "indeterminate transaction outcome",
+			Diagnostics: []ownership.Diagnostic{{
+				Code:       ownership.CodeIndeterminateOutcome,
+				Reason:     "indeterminate transaction outcome",
+				NextAction: "re-read object and ownership state via explain before retrying",
+			}},
+			Cause: err,
+		}
 	}
 }
 
@@ -1809,7 +1816,10 @@ func (o *Objects) deleteScanningBackRefs(ctx context.Context, obj keyspace.Objec
 		}
 		ok, _, err := o.st.Txn(ctx, cmps, ops)
 		if err != nil {
-			if errors.Is(err, store.ErrTooLarge) && n > 1 {
+			if errors.Is(err, store.ErrTooLarge) &&
+				!errors.Is(err, tenant.ErrFenceReadFailed) &&
+				!errors.Is(err, leader.ErrFenceReadFailed) &&
+				n > 1 {
 				batchSize = n / 2
 				continue
 			}

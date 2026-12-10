@@ -122,7 +122,7 @@ jobs:
           cache: true
 
       - name: Install lkal
-        run: go install github.com/Kaikei-e/LKAL/cmd/lkal@v0.3.0
+        run: go install github.com/Kaikei-e/LKAL/cmd/lkal@v0.4.0
 
       - name: Check, format-check and schema-check every .lkal file
         run: |
@@ -244,7 +244,7 @@ jobs:
           cache: true
 
       - name: Vet store, liveness, resource and wire packages with etcd tag
-        run: go vet -tags etcd ./core/store/... ./core/liveness/... ./core/nodehealth/... ./core/resource/... ./core/wire/... ./core/controller/...
+        run: go vet -tags etcd ./core/store/... ./core/liveness/... ./core/nodehealth/... ./core/resource/... ./core/wire/... ./core/controller/... ./core/ca/... ./core/hostport/... ./core/leader/...
 
       - name: Install etcd
         env:
@@ -264,7 +264,7 @@ jobs:
       - name: Run the store contract, linearizability checks, node registry, resource objects and wire handler against etcd with race detector
         env:
           NAYUTAR_ETCD_BIN: ${{ runner.temp }}/etcd/etcd
-        run: go test -race -count=1 -tags etcd ./core/store/... ./core/liveness/ ./core/nodehealth/... ./core/resource/ ./core/wire/ ./core/controller/
+        run: go test -race -count=1 -tags etcd ./core/store/... ./core/liveness/ ./core/nodehealth/... ./core/resource/ ./core/wire/... ./core/controller/ ./core/ca/... ./core/hostport/... ./core/leader/...
 
   node-containerd:
     name: Direct containerd execution (node)

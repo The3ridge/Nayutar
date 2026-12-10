@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -228,4 +229,210 @@ func checkIsolation(t *testing.T, root store.Store) {
 		evsAB[0].Type != store.EventPut || evsAB[0].Key != "k" || string(evsAB[0].Value) != "ab-1" || evsAB[0].Rev != r2 {
 		t.Fatalf("wab events = (%+v, prog=%d), want 1 event for ab at rev %d", evsAB, progAB, r2)
 	}
+}
+
+type fenceFaultStore struct {
+	store.Store
+	fenceKey        string
+	armFenceGet     atomic.Bool
+	failFenceGetErr error
+	fenceGetCalls   atomic.Int64
+	armTxnErr       atomic.Bool
+	failTxnErr      error
+}
+
+func (s *fenceFaultStore) Get(ctx context.Context, key string, atRev store.Rev) (store.KV, store.Rev, error) {
+	if key == s.fenceKey && s.armFenceGet.Load() {
+		s.fenceGetCalls.Add(1)
+		return store.KV{}, 0, s.failFenceGetErr
+	}
+	return s.Store.Get(ctx, key, atRev)
+}
+
+func (s *fenceFaultStore) Txn(ctx context.Context, cmps []store.Cmp, ops []store.Op) (bool, store.Rev, error) {
+	if s.armTxnErr.CompareAndSwap(true, false) {
+		return false, 0, s.failTxnErr
+	}
+	return s.Store.Txn(ctx, cmps, ops)
+}
+
+func TestFencedViewPostRejectionFenceReadFailure(t *testing.T) {
+	const fenceKey = "/sys/tenants/acme"
+
+	causes := []struct {
+		name string
+		err  error
+	}{
+		{"Generic", errors.New("quorum lost")},
+		{"DeadlineExceeded", context.DeadlineExceeded},
+		{"Canceled", context.Canceled},
+		{"ErrTooLarge", store.ErrTooLarge},
+		{"ErrInvalidArgument", store.ErrInvalidArgument},
+		{"ErrCompacted", store.ErrCompacted},
+	}
+
+	for _, tc := range causes {
+		t.Run("PostRejectionFenceGet/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			raw := memstore.New()
+			st := &fenceFaultStore{Store: raw, fenceKey: fenceKey, failFenceGetErr: tc.err}
+			reg := tenant.NewRegistry(st)
+			if err := reg.Register(ctx, "acme"); err != nil {
+				t.Fatal(err)
+			}
+			v, err := reg.View(ctx, "acme")
+			if err != nil {
+				t.Fatal(err)
+			}
+			ok, _, err := v.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: "k", Value: []byte("v1")}})
+			if err != nil || !ok {
+				t.Fatalf("seed write = (%t, %v)", ok, err)
+			}
+
+			st.armFenceGet.Store(true)
+			ok, rev, err := v.Txn(
+				ctx,
+				[]store.Cmp{{Key: "k", Op: store.CmpEqual, ModRev: 0}},
+				[]store.Op{{Type: store.OpPut, Key: "k", Value: []byte("v2")}},
+			)
+			if ok || rev != 0 {
+				t.Fatalf("Txn = (%t, %d, %v), want (false, 0, err)", ok, rev, err)
+			}
+			if !errors.Is(err, tenant.ErrFenceReadFailed) {
+				t.Fatalf("err = %v, want tenant.ErrFenceReadFailed", err)
+			}
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("err = %v, want wrapped cause %v", err, tc.err)
+			}
+			if errors.Is(err, tenant.ErrFenced) {
+				t.Fatalf("err = %v, must not match tenant.ErrFenced", err)
+			}
+			if st.fenceGetCalls.Load() != 1 {
+				t.Fatalf("fenceGetCalls = %d, want 1", st.fenceGetCalls.Load())
+			}
+
+			st.armFenceGet.Store(false)
+			kv, _, err := v.Get(ctx, "k", 0)
+			if err != nil || string(kv.Value) != "v1" {
+				t.Fatalf("Get(k) after failed Txn = (%+v, %v), want v1", kv, err)
+			}
+		})
+	}
+
+	for _, tc := range []struct {
+		name string
+		err  error
+	}{
+		{"Generic", errors.New("txn timeout")},
+		{"DeadlineExceeded", context.DeadlineExceeded},
+		{"ErrTooLarge", store.ErrTooLarge},
+	} {
+		t.Run("InnerTxnErrorNotWrapped/"+tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			raw := memstore.New()
+			st := &fenceFaultStore{
+				Store:           raw,
+				fenceKey:        fenceKey,
+				failFenceGetErr: errors.New("unexpected fence get"),
+				failTxnErr:      tc.err,
+			}
+			reg := tenant.NewRegistry(st)
+			if err := reg.Register(ctx, "acme"); err != nil {
+				t.Fatal(err)
+			}
+			v, err := reg.View(ctx, "acme")
+			if err != nil {
+				t.Fatal(err)
+			}
+
+			st.armFenceGet.Store(true)
+			st.armTxnErr.Store(true)
+			ok, _, err := v.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: "k", Value: []byte("v1")}})
+			if ok {
+				t.Fatal("expected inner Txn error, got ok=true")
+			}
+			if !errors.Is(err, tc.err) {
+				t.Fatalf("err = %v, want %v", err, tc.err)
+			}
+			if errors.Is(err, tenant.ErrFenceReadFailed) {
+				t.Fatalf("inner Txn error must not wrap tenant.ErrFenceReadFailed: %v", err)
+			}
+			if errors.Is(err, tenant.ErrFenced) {
+				t.Fatalf("inner Txn error must not wrap tenant.ErrFenced: %v", err)
+			}
+			if st.fenceGetCalls.Load() != 0 {
+				t.Fatalf("fenceGetCalls = %d, want 0", st.fenceGetCalls.Load())
+			}
+		})
+	}
+
+	t.Run("PostRejectionNotFoundStillFenced", func(t *testing.T) {
+		ctx := context.Background()
+		raw := memstore.New()
+		reg := tenant.NewRegistry(raw)
+		if err := reg.Register(ctx, "acme"); err != nil {
+			t.Fatal(err)
+		}
+		v, err := reg.View(ctx, "acme")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := reg.Delete(ctx, "acme"); err != nil {
+			t.Fatal(err)
+		}
+		ok, rev, err := v.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: "k", Value: []byte("v1")}})
+		if ok || rev != 0 || !errors.Is(err, tenant.ErrFenced) || errors.Is(err, tenant.ErrFenceReadFailed) {
+			t.Fatalf("Txn after Delete = (%t, %d, %v), want (false, 0, ErrFenced only)", ok, rev, err)
+		}
+	})
+
+	t.Run("PostRejectionModRevMismatchStillFenced", func(t *testing.T) {
+		ctx := context.Background()
+		raw := memstore.New()
+		reg := tenant.NewRegistry(raw)
+		if err := reg.Register(ctx, "acme"); err != nil {
+			t.Fatal(err)
+		}
+		v, err := reg.View(ctx, "acme")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, _, err := raw.Txn(ctx, nil, []store.Op{{
+			Type:  store.OpPut,
+			Key:   fenceKey,
+			Value: []byte(`{"$lkal":"0.1","state":{"$enum":"terminating"}}`),
+		}})
+		if err != nil || !ok {
+			t.Fatalf("mark terminating = (%t, %v)", ok, err)
+		}
+		ok, rev, err := v.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: "k", Value: []byte("v1")}})
+		if ok || rev != 0 || !errors.Is(err, tenant.ErrFenced) || errors.Is(err, tenant.ErrFenceReadFailed) {
+			t.Fatalf("Txn after ModRev change = (%t, %d, %v), want (false, 0, ErrFenced only)", ok, rev, err)
+		}
+	})
+
+	t.Run("PostRejectionMatchingModRevReturnsPlainFalse", func(t *testing.T) {
+		ctx := context.Background()
+		raw := memstore.New()
+		reg := tenant.NewRegistry(raw)
+		if err := reg.Register(ctx, "acme"); err != nil {
+			t.Fatal(err)
+		}
+		v, err := reg.View(ctx, "acme")
+		if err != nil {
+			t.Fatal(err)
+		}
+		ok, r1, err := v.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: "k", Value: []byte("v1")}})
+		if err != nil || !ok {
+			t.Fatalf("seed write = (%t, %v)", ok, err)
+		}
+		ok, rev, err := v.Txn(
+			ctx,
+			[]store.Cmp{{Key: "k", Op: store.CmpEqual, ModRev: 0}},
+			[]store.Op{{Type: store.OpPut, Key: "k", Value: []byte("v2")}},
+		)
+		if err != nil || ok || rev != r1 {
+			t.Fatalf("caller Cmp mismatch = (%t, %d, %v), want (false, %d, nil)", ok, rev, err, r1)
+		}
+	})
 }

@@ -1,0 +1,131 @@
+@lkal "0.1"
+
+lkal-schema = "0.3"
+id = "nayutar:sys/ca-bundle/0.1"
+version = "0.1.0"
+doc = "Schema for the cluster CA trust bundle record at /sys/ca/bundle."
+
+def "root-entry" {
+  type = .record
+  field "order" {
+    type = .int
+    required = true
+    min = 0
+    max = 9007199254740991
+  }
+  field "id" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+  }
+  field "certPEM" {
+    type = .string
+    required = true
+    min-length = 1
+  }
+  field "spkiSHA256" {
+    type = .string
+    required = true
+    min-length = 64
+    max-length = 64
+    pattern = "[0-9a-f]{64}"
+  }
+  field "notBefore" {
+    type = .string
+    required = true
+    pattern = "[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z"
+  }
+  field "notAfter" {
+    type = .string
+    required = true
+    pattern = "[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z"
+  }
+  field "state" {
+    type = .enum
+    required = true
+    values = [.verifying, .active, .retiring]
+  }
+}
+
+def "intermediate-entry" {
+  type = .record
+  field "order" {
+    type = .int
+    required = true
+    min = 0
+    max = 9007199254740991
+  }
+  field "id" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+  }
+  field "spkiSHA256" {
+    type = .string
+    required = true
+    min-length = 64
+    max-length = 64
+    pattern = "[0-9a-f]{64}"
+  }
+  field "notBefore" {
+    type = .string
+    required = true
+    pattern = "[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z"
+  }
+  field "notAfter" {
+    type = .string
+    required = true
+    pattern = "[0-9]{4}-(0[1-9]|1[0-2])-(0[1-9]|[12][0-9]|3[01])T([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]Z"
+  }
+  field "state" {
+    type = .enum
+    required = true
+    values = [.verifying, .active, .retiring]
+  }
+}
+
+root {
+  field "trustDomain" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 255
+    pattern = "[a-z0-9._-]+"
+  }
+  field "generation" {
+    type = .int
+    required = true
+    min = 1
+    max = 9007199254740991
+  }
+  field "roots" {
+    type = .map
+    required = true
+    min-entries = 1
+    max-entries = 4
+    unique-by = ["order"]
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    value { use = &def/root-entry }
+  }
+  field "activeIntermediates" {
+    type = .map
+    required = true
+    min-entries = 1
+    max-entries = 4
+    unique-by = ["order"]
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    value { use = &def/intermediate-entry }
+  }
+}

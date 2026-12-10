@@ -49,7 +49,7 @@ type Watch struct {
 	gen     uint64
 	cursor  *window.Cursor
 	hasSnap bool
-	snap    btree.Tree
+	initial []store.KV
 	snapRev store.Rev
 	out     chan Event
 
@@ -109,7 +109,7 @@ func (c *Cache) Watch(ctx context.Context, prefix string, opts WatchOptions) (*W
 
 	var (
 		cursor  *window.Cursor
-		snap    btree.Tree
+		initial []store.KV
 		snapRev store.Rev
 		hasSnap bool
 	)
@@ -122,7 +122,17 @@ func (c *Cache) Watch(ctx context.Context, prefix string, opts WatchOptions) (*W
 		if c.ready {
 			var err error
 			if opts.SendInitialEvents {
+				var snap btree.Tree
 				snap, snapRev, cursor, err = c.win.WatchList(prefix, minRev)
+				if err == nil {
+					// The window zero-clears secret values it drops, so the watch takes its own copies under the lock.
+					initial = nil
+					snap.Ascend(prefix, "", func(kv store.KV) bool {
+						kv.Value = bytes.Clone(kv.Value)
+						initial = append(initial, kv)
+						return true
+					})
+				}
 				hasSnap = true
 			} else {
 				cursor, err = c.win.Watch(prefix, opts.FromRev)
@@ -160,7 +170,7 @@ func (c *Cache) Watch(ctx context.Context, prefix string, opts WatchOptions) (*W
 		gen:     c.gen,
 		cursor:  cursor,
 		hasSnap: hasSnap,
-		snap:    snap,
+		initial: initial,
 		snapRev: snapRev,
 		out:     make(chan Event),
 	}
@@ -217,16 +227,21 @@ func (w *Watch) run() {
 
 	if w.hasSnap {
 		var sendErr error
-		w.snap.Ascend(w.prefix, "", func(kv store.KV) bool {
+		for i, kv := range w.initial {
 			ev := Event{
 				Type:  EventPut,
 				Rev:   kv.ModRev,
 				Key:   kv.Key,
-				Value: bytes.Clone(kv.Value),
+				Value: kv.Value,
 			}
-			sendErr = w.sendEvent(ev)
-			return sendErr == nil
-		})
+			w.initial[i] = store.KV{}
+			if sendErr = w.sendEvent(ev); sendErr != nil {
+				window.ClearSecret(ev.Key, ev.Value)
+				window.ClearSecretKVs(w.initial[i+1:])
+				break
+			}
+		}
+		w.initial = nil
 		if sendErr != nil {
 			w.finish(sendErr)
 			return
@@ -279,10 +294,18 @@ func (w *Watch) run() {
 			return
 		}
 		if len(evs) > 0 {
+			// The one reader copy is made under c.mu: eviction clears displaced window values.
+			batch := make([]Event, len(evs))
+			for i, sev := range evs {
+				batch[i] = convertEvent(sev)
+			}
 			w.setWaitingLocked(&waiting, false)
 			c.mu.Unlock()
-			for _, sev := range evs {
-				if err := w.sendEvent(convertEvent(sev)); err != nil {
+			for i, ev := range batch {
+				if err := w.sendEvent(ev); err != nil {
+					for _, rest := range batch[i:] {
+						window.ClearSecret(rest.Key, rest.Value)
+					}
 					w.finish(err)
 					return
 				}
