@@ -214,6 +214,141 @@ func TestValidators(t *testing.T) {
 			t.Errorf("ValidateIdentityHash(%q) = %v, want ErrInvalid", tc.in, err)
 		}
 	}
+
+	for _, tc := range []struct {
+		in    string
+		valid bool
+	}{
+		{"heartbeat", true},
+		{"term", true},
+		{"", false},
+		{"Heartbeat", false},
+		{"lease", false},
+		{"heartbeat/", false},
+	} {
+		err := keyspace.ValidateLeaderSlot(tc.in)
+		if tc.valid && err != nil {
+			t.Errorf("ValidateLeaderSlot(%q) = %v, want nil", tc.in, err)
+		}
+		if !tc.valid && !errors.Is(err, keyspace.ErrInvalid) {
+			t.Errorf("ValidateLeaderSlot(%q) = %v, want ErrInvalid", tc.in, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		in    string
+		valid bool
+	}{
+		{"a0b1c2", true},
+		{"000000", true},
+		{"zzzzzz", true},
+		{"", false},
+		{"a0b1c", false},
+		{"a0b1c23", false},
+		{"a0-1c2", false},
+		{"A0b1c2", false},
+		{"a0_1c2", false},
+	} {
+		err := keyspace.ValidateTokenID(tc.in)
+		if tc.valid && err != nil {
+			t.Errorf("ValidateTokenID(%q) = %v, want nil", tc.in, err)
+		}
+		if !tc.valid && !errors.Is(err, keyspace.ErrInvalid) {
+			t.Errorf("ValidateTokenID(%q) = %v, want ErrInvalid", tc.in, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		in    string
+		valid bool
+	}{
+		{"tcp", true},
+		{"udp", true},
+		{"", false},
+		{"TCP", false},
+		{"sctp", false},
+	} {
+		err := keyspace.ValidateProto(tc.in)
+		if tc.valid && err != nil {
+			t.Errorf("ValidateProto(%q) = %v, want nil", tc.in, err)
+		}
+		if !tc.valid && !errors.Is(err, keyspace.ErrInvalid) {
+			t.Errorf("ValidateProto(%q) = %v, want ErrInvalid", tc.in, err)
+		}
+	}
+
+	for _, tc := range []struct {
+		port  int
+		valid bool
+	}{
+		{1, true},
+		{80, true},
+		{65535, true},
+		{0, false},
+		{-1, false},
+		{65536, false},
+	} {
+		err := keyspace.ValidatePort(tc.port)
+		if tc.valid && err != nil {
+			t.Errorf("ValidatePort(%d) = %v, want nil", tc.port, err)
+		}
+		if !tc.valid && !errors.Is(err, keyspace.ErrInvalid) {
+			t.Errorf("ValidatePort(%d) = %v, want ErrInvalid", tc.port, err)
+		}
+	}
+
+	cidrCases := []struct {
+		fam   string
+		pkey  string
+		valid bool
+	}{
+		{"v4", "10.20.0.0_16", true},
+		{"v4", "0.0.0.0_1", true},
+		{"v4", "128.0.0.0_1", true},
+		{"v4", "255.255.255.255_32", true},
+		{"v4", "192.168.1.0_24", true},
+		{"v4", "0.0.0.0_0", false},
+		{"v4", "10.20.0.0_33", false},
+		{"v4", "10.20.0.0_016", false},
+		{"v4", "010.20.0.0_16", false},
+		{"v4", "10.20.00.0_16", false},
+		{"v4", "10.20.0.1_16", false},
+		{"v4", "10.20.1.0_16", false},
+		{"v4", "256.0.0.0_8", false},
+		{"v4", "10.20.0_16", false},
+		{"v4", "10.20.0.0.0_16", false},
+		{"v4", "10.20.0.0_16_1", false},
+		{"v4", "10.20.0.0/16", false},
+		{"v6", "fd000010000000000000000000000000_48", true},
+		{"v6", "80000000000000000000000000000000_1", true},
+		{"v6", "00000000000000000000000000000000_81", true},
+		{"v6", "00000000000000000000fffe00000000_96", true},
+		{"v6", "00000000000000000001000000000000_96", true},
+		{"v6", "00000000000000000000000000000001_128", true},
+		{"v6", "ffffffffffffffffffffffffffffffff_128", true},
+		{"v6", "00000000000000000000000000000000_0", false},
+		{"v6", "00000000000000000000000000000000_1", false},
+		{"v6", "00000000000000000000000000000000_64", false},
+		{"v6", "00000000000000000000000000000000_80", false},
+		{"v6", "00000000000000000000800000000000_81", false},
+		{"v6", "00000000000000000000ffff00000000_96", false},
+		{"v6", "00000000000000000000ffff0a000001_128", false},
+		{"v6", "fd000010000000000000000000000001_48", false},
+		{"v6", "FD000010000000000000000000000000_48", false},
+		{"v6", "fd00001000000000000000000000000_48", false},
+		{"v6", "fd000010000000000000000000000000_048", false},
+		{"v6", "fd000010000000000000000000000000_129", false},
+		{"v5", "10.20.0.0_16", false},
+	}
+	for _, tc := range cidrCases {
+		err := keyspace.ValidateCIDRPrefixKey(tc.fam, tc.pkey)
+		if tc.valid && err != nil {
+			t.Errorf("ValidateCIDRPrefixKey(%q, %q) = %v, want nil", tc.fam, tc.pkey, err)
+		}
+		if !tc.valid && !errors.Is(err, keyspace.ErrInvalid) {
+			t.Errorf("ValidateCIDRPrefixKey(%q, %q) = %v, want ErrInvalid", tc.fam, tc.pkey, err)
+		}
+	}
 }
 
 func TestQualifiedKind(t *testing.T) {
@@ -395,6 +530,156 @@ func TestEncodeAndParseCanonical(t *testing.T) {
 				Node:   "node-1.rack-a",
 			},
 			wantAbs: "/sys/node-health/node-1.rack-a",
+			hasRel:  false,
+		},
+		{
+			name: "leader heartbeat",
+			key: keyspace.Key{
+				Family:     keyspace.FamilyLeader,
+				Role:       "reconciler",
+				LeaderSlot: keyspace.LeaderSlotHeartbeat,
+			},
+			wantAbs: "/sys/leaders/reconciler/heartbeat",
+			hasRel:  false,
+		},
+		{
+			name: "leader term",
+			key: keyspace.Key{
+				Family:     keyspace.FamilyLeader,
+				Role:       "compactor",
+				LeaderSlot: keyspace.LeaderSlotTerm,
+			},
+			wantAbs: "/sys/leaders/compactor/term",
+			hasRel:  false,
+		},
+		{
+			name: "gate replica",
+			key: keyspace.Key{
+				Family:   keyspace.FamilyGateReplica,
+				Instance: "gate-1",
+			},
+			wantAbs: "/sys/gate-replicas/gate-1",
+			hasRel:  false,
+		},
+		{
+			name: "ca bundle",
+			key: keyspace.Key{
+				Family: keyspace.FamilyCABundle,
+			},
+			wantAbs: "/sys/ca/bundle",
+			hasRel:  false,
+		},
+		{
+			name: "ca signer",
+			key: keyspace.Key{
+				Family: keyspace.FamilyCASigner,
+				ID:     "signer-01",
+			},
+			wantAbs: "/sys/ca/signers/signer-01",
+			hasRel:  false,
+		},
+		{
+			name: "csr",
+			key: keyspace.Key{
+				Family: keyspace.FamilyCSR,
+				ID:     "csr-abc123",
+			},
+			wantAbs: "/sys/csr/csr-abc123",
+			hasRel:  false,
+		},
+		{
+			name: "join token",
+			key: keyspace.Key{
+				Family:  keyspace.FamilyJoinToken,
+				TokenID: "ab12cd",
+			},
+			wantAbs: "/sys/join-tokens/ab12cd",
+			hasRel:  false,
+		},
+		{
+			name: "node identity",
+			key: keyspace.Key{
+				Family: keyspace.FamilyNodeIdentity,
+				Node:   "node-1.rack-a",
+			},
+			wantAbs: "/sys/node-identities/node-1.rack-a",
+			hasRel:  false,
+		},
+		{
+			name: "policy",
+			key: keyspace.Key{
+				Family: keyspace.FamilyPolicy,
+				Name:   "allow-admin",
+			},
+			wantAbs: "/sys/policies/allow-admin",
+			hasRel:  false,
+		},
+		{
+			name: "policy entity",
+			key: keyspace.Key{
+				Family: keyspace.FamilyPolicyEntity,
+				Name:   "cluster-admins",
+			},
+			wantAbs: "/sys/policy-entities/cluster-admins",
+			hasRel:  false,
+		},
+		{
+			name: "node inventory",
+			key: keyspace.Key{
+				Family: keyspace.FamilyNodeInventory,
+				Node:   "node-1.rack-a",
+			},
+			wantAbs: "/sys/node-inventory/node-1.rack-a",
+			hasRel:  false,
+		},
+		{
+			name: "host port",
+			key: keyspace.Key{
+				Family: keyspace.FamilyHostPort,
+				Node:   "node-1.rack-a",
+				Proto:  keyspace.ProtoTCP,
+				Port:   8080,
+			},
+			wantAbs: "/sys/host-ports/node-1.rack-a/tcp/8080",
+			hasRel:  false,
+		},
+		{
+			name: "tenant network",
+			key: keyspace.Key{
+				Family: keyspace.FamilyTenantNetwork,
+				Tenant: "acme",
+			},
+			wantAbs: "/sys/tenant-networks/acme",
+			hasRel:  false,
+		},
+		{
+			name: "subnet lease",
+			key: keyspace.Key{
+				Family: keyspace.FamilySubnetLease,
+				Node:   "node-1.rack-a",
+				Tenant: "acme",
+			},
+			wantAbs: "/sys/subnet-leases/node-1.rack-a/acme",
+			hasRel:  false,
+		},
+		{
+			name: "cidr quarantine v4",
+			key: keyspace.Key{
+				Family:    keyspace.FamilyCIDRQuarantine,
+				IPFamily:  keyspace.IPFamilyV4,
+				PrefixKey: "10.20.0.0_16",
+			},
+			wantAbs: "/sys/cidr-quarantine/v4/10.20.0.0_16",
+			hasRel:  false,
+		},
+		{
+			name: "cidr quarantine v6",
+			key: keyspace.Key{
+				Family:    keyspace.FamilyCIDRQuarantine,
+				IPFamily:  keyspace.IPFamilyV6,
+				PrefixKey: "fd000010000000000000000000000000_48",
+			},
+			wantAbs: "/sys/cidr-quarantine/v6/fd000010000000000000000000000000_48",
 			hasRel:  false,
 		},
 	}
@@ -668,6 +953,57 @@ func TestEncodeStrictUnusedFieldsAndInvalidTenantRel(t *testing.T) {
 			Tenant: "ACME",
 			Object: keyspace.Object{Group: "core", Kind: "pod", Name: "p1"},
 		}},
+		{"object with port", keyspace.Key{
+			Family: keyspace.FamilyObject,
+			Tenant: "acme",
+			Object: keyspace.Object{Group: "core", Kind: "pod", Name: "p1"},
+			Port:   80,
+		}},
+		{"leader invalid slot", keyspace.Key{
+			Family:     keyspace.FamilyLeader,
+			Role:       "reconciler",
+			LeaderSlot: "other",
+		}},
+		{"leader with extra node", keyspace.Key{
+			Family:     keyspace.FamilyLeader,
+			Role:       "reconciler",
+			LeaderSlot: "term",
+			Node:       "n1",
+		}},
+		{"ca bundle with extra field", keyspace.Key{
+			Family: keyspace.FamilyCABundle,
+			ID:     "x",
+		}},
+		{"join token with hyphen", keyspace.Key{
+			Family:  keyspace.FamilyJoinToken,
+			TokenID: "ab-12c",
+		}},
+		{"policy with dotted name", keyspace.Key{
+			Family: keyspace.FamilyPolicy,
+			Name:   "a.b",
+		}},
+		{"host port zero", keyspace.Key{
+			Family: keyspace.FamilyHostPort,
+			Node:   "n1",
+			Proto:  "tcp",
+			Port:   0,
+		}},
+		{"host port overflow", keyspace.Key{
+			Family: keyspace.FamilyHostPort,
+			Node:   "n1",
+			Proto:  "tcp",
+			Port:   65536,
+		}},
+		{"cidr quarantine v4 host bits", keyspace.Key{
+			Family:    keyspace.FamilyCIDRQuarantine,
+			IPFamily:  "v4",
+			PrefixKey: "10.20.0.1_16",
+		}},
+		{"cidr quarantine v6 mapped overlap", keyspace.Key{
+			Family:    keyspace.FamilyCIDRQuarantine,
+			IPFamily:  "v6",
+			PrefixKey: "00000000000000000000ffff00000000_96",
+		}},
 	}
 
 	for _, tc := range invalidKeys {
@@ -729,6 +1065,45 @@ func TestParseRejections(t *testing.T) {
 		"/sys/liveness/evictions/extra",
 		"/sys/liveness/other",
 		"/sys/liveness/eviction",
+		"/sys/leaders",
+		"/sys/leaders/reconciler",
+		"/sys/leaders/reconciler/other",
+		"/sys/leaders/reconciler/term/",
+		"/sys/leaders/reconciler/term/extra",
+		"/sys/gate-replicas",
+		"/sys/gate-replicas/",
+		"/sys/gate-replicas/a.b",
+		"/sys/ca",
+		"/sys/ca/bundle/",
+		"/sys/ca/bundle/extra",
+		"/sys/ca/signers",
+		"/sys/ca/signers/",
+		"/sys/ca/signers/a/b",
+		"/sys/csr",
+		"/sys/csr/",
+		"/sys/join-tokens/abc12",
+		"/sys/join-tokens/abc1234",
+		"/sys/join-tokens/ab-123",
+		"/sys/node-identities/",
+		"/sys/node-identities/a/b",
+		"/sys/policies/a.b",
+		"/sys/policy-entities/a.b",
+		"/sys/node-inventory/",
+		"/sys/host-ports/n1/tcp/0",
+		"/sys/host-ports/n1/tcp/080",
+		"/sys/host-ports/n1/tcp/65536",
+		"/sys/host-ports/n1/sctp/80",
+		"/sys/host-ports/n1/tcp/80/extra",
+		"/sys/tenant-networks/a.b",
+		"/sys/subnet-leases/n1",
+		"/sys/subnet-leases/n1/a.b",
+		"/sys/subnet-leases/n1/acme/extra",
+		"/sys/cidr-quarantine/v4/10.0.0.0_0",
+		"/sys/cidr-quarantine/v4/10.0.0.1_16",
+		"/sys/cidr-quarantine/v4/010.0.0.0_16",
+		"/sys/cidr-quarantine/v6/00000000000000000000ffff00000000_96",
+		"/sys/cidr-quarantine/v6/00000000000000000000000000000000_1",
+		"/sys/cidr-quarantine/v4/10.0.0.0_16/extra",
 		"/sys/other/acme",
 		"/x",
 		"/x/",
@@ -966,6 +1341,127 @@ func randValidKey(rng *rand.Rand, fam keyspace.Family, forceMax bool) keyspace.K
 			Family: keyspace.FamilyNodeHealth,
 			Node:   randSubdomain(rng, 1, forceMax),
 		}
+	case keyspace.FamilyLeader:
+		slot := keyspace.LeaderSlotHeartbeat
+		if rng.IntN(2) == 1 {
+			slot = keyspace.LeaderSlotTerm
+		}
+		roleLen := 1 + rng.IntN(63)
+		if forceMax {
+			roleLen = 63
+		}
+		return keyspace.Key{
+			Family:     keyspace.FamilyLeader,
+			Role:       randLabel(rng, roleLen, roleLen),
+			LeaderSlot: slot,
+		}
+	case keyspace.FamilyGateReplica:
+		n := 1 + rng.IntN(63)
+		if forceMax {
+			n = 63
+		}
+		return keyspace.Key{
+			Family:   keyspace.FamilyGateReplica,
+			Instance: randLabel(rng, n, n),
+		}
+	case keyspace.FamilyCABundle:
+		return keyspace.Key{
+			Family: keyspace.FamilyCABundle,
+		}
+	case keyspace.FamilyCASigner:
+		n := 1 + rng.IntN(63)
+		if forceMax {
+			n = 63
+		}
+		return keyspace.Key{
+			Family: keyspace.FamilyCASigner,
+			ID:     randLabel(rng, n, n),
+		}
+	case keyspace.FamilyCSR:
+		n := 1 + rng.IntN(63)
+		if forceMax {
+			n = 63
+		}
+		return keyspace.Key{
+			Family: keyspace.FamilyCSR,
+			ID:     randLabel(rng, n, n),
+		}
+	case keyspace.FamilyJoinToken:
+		b := make([]byte, 6)
+		for i := range b {
+			b[i] = labelAlphabet[rng.IntN(36)]
+		}
+		return keyspace.Key{
+			Family:  keyspace.FamilyJoinToken,
+			TokenID: string(b),
+		}
+	case keyspace.FamilyNodeIdentity:
+		return keyspace.Key{
+			Family: keyspace.FamilyNodeIdentity,
+			Node:   randSubdomain(rng, 1, forceMax),
+		}
+	case keyspace.FamilyPolicy:
+		n := 1 + rng.IntN(63)
+		if forceMax {
+			n = 63
+		}
+		return keyspace.Key{
+			Family: keyspace.FamilyPolicy,
+			Name:   randLabel(rng, n, n),
+		}
+	case keyspace.FamilyPolicyEntity:
+		n := 1 + rng.IntN(63)
+		if forceMax {
+			n = 63
+		}
+		return keyspace.Key{
+			Family: keyspace.FamilyPolicyEntity,
+			Name:   randLabel(rng, n, n),
+		}
+	case keyspace.FamilyNodeInventory:
+		return keyspace.Key{
+			Family: keyspace.FamilyNodeInventory,
+			Node:   randSubdomain(rng, 1, forceMax),
+		}
+	case keyspace.FamilyHostPort:
+		proto := keyspace.ProtoTCP
+		if rng.IntN(2) == 1 {
+			proto = keyspace.ProtoUDP
+		}
+		port := 1 + rng.IntN(65535)
+		if forceMax {
+			port = 65535
+		}
+		return keyspace.Key{
+			Family: keyspace.FamilyHostPort,
+			Node:   randSubdomain(rng, 1, forceMax),
+			Proto:  proto,
+			Port:   port,
+		}
+	case keyspace.FamilyTenantNetwork:
+		return keyspace.Key{
+			Family: keyspace.FamilyTenantNetwork,
+			Tenant: randLabel(rng, tenantLen, tenantLen),
+		}
+	case keyspace.FamilySubnetLease:
+		return keyspace.Key{
+			Family: keyspace.FamilySubnetLease,
+			Node:   randSubdomain(rng, 1, forceMax),
+			Tenant: randLabel(rng, tenantLen, tenantLen),
+		}
+	case keyspace.FamilyCIDRQuarantine:
+		if rng.IntN(2) == 0 {
+			return keyspace.Key{
+				Family:    keyspace.FamilyCIDRQuarantine,
+				IPFamily:  keyspace.IPFamilyV4,
+				PrefixKey: "10.20.0.0_16",
+			}
+		}
+		return keyspace.Key{
+			Family:    keyspace.FamilyCIDRQuarantine,
+			IPFamily:  keyspace.IPFamilyV6,
+			PrefixKey: "fd000010000000000000000000000000_48",
+		}
 	default:
 		panic("unexpected family")
 	}
@@ -983,6 +1479,20 @@ func TestProperties(t *testing.T) {
 		keyspace.FamilyNode,
 		keyspace.FamilyEvictionBudget,
 		keyspace.FamilyNodeHealth,
+		keyspace.FamilyLeader,
+		keyspace.FamilyGateReplica,
+		keyspace.FamilyCABundle,
+		keyspace.FamilyCASigner,
+		keyspace.FamilyCSR,
+		keyspace.FamilyJoinToken,
+		keyspace.FamilyNodeIdentity,
+		keyspace.FamilyPolicy,
+		keyspace.FamilyPolicyEntity,
+		keyspace.FamilyNodeInventory,
+		keyspace.FamilyHostPort,
+		keyspace.FamilyTenantNetwork,
+		keyspace.FamilySubnetLease,
+		keyspace.FamilyCIDRQuarantine,
 	}
 
 	for i := range 4000 {
@@ -1114,6 +1624,17 @@ func TestProperties(t *testing.T) {
 			if strings.HasPrefix(abs, keyspace.TenantsPrefix) || strings.HasPrefix(abs, keyspace.NodesPrefix) || abs == keyspace.EvictionBudgetKey {
 				t.Fatalf("iter %d: node health key %q overlaps other /sys/ shape", i, abs)
 			}
+		case keyspace.FamilyLeader, keyspace.FamilyGateReplica, keyspace.FamilyCABundle,
+			keyspace.FamilyCASigner, keyspace.FamilyCSR, keyspace.FamilyJoinToken,
+			keyspace.FamilyNodeIdentity, keyspace.FamilyPolicy, keyspace.FamilyPolicyEntity,
+			keyspace.FamilyNodeInventory, keyspace.FamilyHostPort, keyspace.FamilyTenantNetwork,
+			keyspace.FamilySubnetLease, keyspace.FamilyCIDRQuarantine:
+			if !strings.HasPrefix(abs, "/sys/") || strings.HasPrefix(abs, "/t/") || strings.HasPrefix(abs, "/x/") {
+				t.Fatalf("iter %d: sys key %q has wrong top-level prefix", i, abs)
+			}
+			if _, err := k.Rel(); !errors.Is(err, keyspace.ErrInvalid) {
+				t.Fatalf("iter %d: sys family %d Rel() error = %v, want ErrInvalid", i, fam, err)
+			}
 		}
 	}
 
@@ -1122,6 +1643,20 @@ func TestProperties(t *testing.T) {
 		keyspace.FamilyNode,
 		keyspace.FamilyEvictionBudget,
 		keyspace.FamilyNodeHealth,
+		keyspace.FamilyLeader,
+		keyspace.FamilyGateReplica,
+		keyspace.FamilyCABundle,
+		keyspace.FamilyCASigner,
+		keyspace.FamilyCSR,
+		keyspace.FamilyJoinToken,
+		keyspace.FamilyNodeIdentity,
+		keyspace.FamilyPolicy,
+		keyspace.FamilyPolicyEntity,
+		keyspace.FamilyNodeInventory,
+		keyspace.FamilyHostPort,
+		keyspace.FamilyTenantNetwork,
+		keyspace.FamilySubnetLease,
+		keyspace.FamilyCIDRQuarantine,
 	}
 	for range 200 {
 		keys := make([]string, len(sysFamilies))
@@ -1235,6 +1770,22 @@ func TestSingleByteMutations(t *testing.T) {
 		"/sys/nodes/node-1.rack-a",
 		"/sys/node-health/node-1.rack-a",
 		keyspace.EvictionBudgetKey,
+		"/sys/leaders/reconciler/heartbeat",
+		"/sys/leaders/scheduler/term",
+		"/sys/gate-replicas/gate-1",
+		keyspace.CABundleKey,
+		"/sys/ca/signers/signer-1",
+		"/sys/csr/csr-1",
+		"/sys/join-tokens/ab12cd",
+		"/sys/node-identities/node-1.rack-a",
+		"/sys/policies/default-allow",
+		"/sys/policy-entities/admins",
+		"/sys/node-inventory/node-1.rack-a",
+		"/sys/host-ports/node-1.rack-a/tcp/8080",
+		"/sys/tenant-networks/acme",
+		"/sys/subnet-leases/node-1.rack-a/acme",
+		"/sys/cidr-quarantine/v4/10.20.0.0_16",
+		"/sys/cidr-quarantine/v6/fd000010000000000000000000000000_48",
 	}
 	hostile := []byte{'/', '.', '%', 0x00, 'A', '_', 0xff, '-', ' ', 'z', '0', 0x7f}
 

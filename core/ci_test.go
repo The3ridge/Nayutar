@@ -165,8 +165,22 @@ func TestLkalJobDecodesTheDevelopmentDeclaration(t *testing.T) {
 	if job == "" {
 		t.Fatal("ci.yml has no lkal job")
 	}
+	lkalVersion := ""
+	for line := range strings.SplitSeq(readRepoFile(t, "go.mod"), "\n") {
+		trimmed := strings.TrimSpace(line)
+		trimmed = strings.TrimSpace(strings.TrimPrefix(trimmed, "require "))
+		if rest, ok := strings.CutPrefix(trimmed, "github.com/Kaikei-e/LKAL "); ok {
+			if fields := strings.Fields(rest); len(fields) > 0 {
+				lkalVersion = fields[0]
+				break
+			}
+		}
+	}
+	if lkalVersion == "" {
+		t.Fatal("go.mod does not require github.com/Kaikei-e/LKAL")
+	}
 	for _, needle := range []string{
-		"go install github.com/Kaikei-e/LKAL/cmd/lkal@v0.3.0",
+		"go install github.com/Kaikei-e/LKAL/cmd/lkal@" + lkalVersion,
 		"lkal schema check",
 		"lkal check --schema",
 		"name: Decode the development etcd declaration",
@@ -838,14 +852,14 @@ func TestStoreChecksRunAgainstPinnedEtcd(t *testing.T) {
 			}
 		}
 	}
-	if !strings.Contains(job, "go vet -tags etcd ./core/store/... ./core/liveness/... ./core/nodehealth/... ./core/resource/... ./core/wire/... ./core/controller/...\n") {
-		t.Error("store-etcd job must run go vet with the etcd tag on the store, liveness, nodehealth, resource, wire and controller packages")
+	if !strings.Contains(job, "go vet -tags etcd ./core/store/... ./core/liveness/... ./core/nodehealth/... ./core/resource/... ./core/wire/... ./core/controller/... ./core/ca/... ./core/hostport/... ./core/leader/...\n") {
+		t.Error("store-etcd job must run go vet with the etcd tag on the store, liveness, nodehealth, resource, wire, controller, ca, hostport and leader packages")
 	}
 	if strings.Contains(job, "go test -count=1 -tags etcd ") {
 		t.Error("store-etcd job must run a single -race test invocation rather than duplicating non-race and -race runs")
 	}
-	if !strings.Contains(job, "go test -race -count=1 -tags etcd ./core/store/... ./core/liveness/ ./core/nodehealth/... ./core/resource/ ./core/wire/ ./core/controller/\n") {
-		t.Error("store-etcd job must run the store, liveness, nodehealth, resource, wire and controller tests with -race and the etcd tag")
+	if !strings.Contains(job, "go test -race -count=1 -tags etcd ./core/store/... ./core/liveness/ ./core/nodehealth/... ./core/resource/ ./core/wire/... ./core/controller/ ./core/ca/... ./core/hostport/... ./core/leader/...\n") {
+		t.Error("store-etcd job must run the store, liveness, nodehealth, resource, wire, controller, ca, hostport and leader tests with -race and the etcd tag")
 	}
 	if !strings.Contains(drt, `-tags "drt etcd" ./core/drt/etcddrt`) {
 		t.Error("drt workflow must run the etcd differential tests in ./core/drt/etcddrt")

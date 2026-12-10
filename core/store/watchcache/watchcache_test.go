@@ -1317,3 +1317,62 @@ func TestConfig(t *testing.T) {
 		})
 	}
 }
+
+func TestSecretEvictionConcurrentWatch(t *testing.T) {
+	opts := memstoreOpts()
+	opts.cfg.MinEvents = 1
+	opts.cfg.MinAge = time.Millisecond
+	opts.cfg.MaxEvents = 4
+	runScenario(t, opts, func(t *testing.T) {
+		s := memstore.New()
+		src := newTestSource(s)
+		c := mustNewCache(t, src, "o/core/secret/", opts.cfg)
+		waitReadyTimeout(t, c, opts.timeout)
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		w, err := c.Watch(ctx, "o/core/secret/", watchcache.WatchOptions{})
+		if err != nil {
+			t.Fatalf("Watch: %v", err)
+		}
+
+		const writes = 64
+		doneWrite := make(chan struct{})
+		go func() {
+			defer close(doneWrite)
+			for i := 1; i <= writes; i++ {
+				mustTxn(t, s, putOp("o/core/secret/s1", fmt.Sprintf("secret-val-%03d", i)))
+				runtime.Gosched()
+			}
+		}()
+
+		wantFinal := fmt.Sprintf("secret-val-%03d", writes)
+		for {
+			ev, ok := nextEvent(t, w, opts.timeout)
+			if !ok {
+				if !errors.Is(w.Err(), watchcache.ErrTooOld) {
+					t.Fatalf("watch ended with unexpected err: %v", w.Err())
+				}
+				break
+			}
+			if ev.Type == watchcache.EventPut {
+				if !bytes.HasPrefix(ev.Value, []byte("secret-val-")) {
+					t.Fatalf("corrupted secret watch payload: %q", ev.Value)
+				}
+				if string(ev.Value) == wantFinal {
+					break
+				}
+			}
+		}
+
+		<-doneWrite
+		kv, _, err := c.Get(ctx, "o/core/secret/s1", 0)
+		if err != nil {
+			t.Fatalf("Get latest secret: %v", err)
+		}
+		if string(kv.Value) != wantFinal {
+			t.Fatalf("Get latest secret = %q, want %q", kv.Value, wantFinal)
+		}
+	})
+}

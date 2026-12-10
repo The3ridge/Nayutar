@@ -31,11 +31,35 @@ func TestConstants(t *testing.T) {
 	if identity.MinUnitIDLen != 26 {
 		t.Fatalf("MinUnitIDLen = %d, want 26", identity.MinUnitIDLen)
 	}
+	if identity.MaxGateIDLen != 333 {
+		t.Fatalf("MaxGateIDLen = %d, want 333", identity.MaxGateIDLen)
+	}
+	if identity.MaxControllerIDLen != 339 {
+		t.Fatalf("MaxControllerIDLen = %d, want 339", identity.MaxControllerIDLen)
+	}
+	if identity.MaxSchedulerIDLen != 338 {
+		t.Fatalf("MaxSchedulerIDLen = %d, want 338", identity.MaxSchedulerIDLen)
+	}
+	if identity.MaxLiveIDLen != 333 {
+		t.Fatalf("MaxLiveIDLen = %d, want 333", identity.MaxLiveIDLen)
+	}
+	if identity.MaxNodeIDLen != 333 {
+		t.Fatalf("MaxNodeIDLen = %d, want 333", identity.MaxNodeIDLen)
+	}
+	if identity.MaxUserIDLen != 523 {
+		t.Fatalf("MaxUserIDLen = %d, want 523", identity.MaxUserIDLen)
+	}
 	if identity.MaxUnitIDLen != 594 {
 		t.Fatalf("MaxUnitIDLen = %d, want 594", identity.MaxUnitIDLen)
 	}
-	if identity.PrincipalTypeUnit != "Nayutar::Unit" {
-		t.Fatalf("PrincipalTypeUnit = %q, want %q", identity.PrincipalTypeUnit, "Nayutar::Unit")
+	if identity.PrincipalTypeGate != "Nayutar::Gate" ||
+		identity.PrincipalTypeController != "Nayutar::Controller" ||
+		identity.PrincipalTypeScheduler != "Nayutar::Scheduler" ||
+		identity.PrincipalTypeLive != "Nayutar::Live" ||
+		identity.PrincipalTypeNode != "Nayutar::Node" ||
+		identity.PrincipalTypeUser != "Nayutar::User" ||
+		identity.PrincipalTypeUnit != "Nayutar::Unit" {
+		t.Fatalf("unexpected principal type constants")
 	}
 	if identity.EntityTypeTenant != "Nayutar::Tenant" {
 		t.Fatalf("EntityTypeTenant = %q, want %q", identity.EntityTypeTenant, "Nayutar::Tenant")
@@ -43,11 +67,23 @@ func TestConstants(t *testing.T) {
 	if identity.KindUnknown != 0 || identity.KindUnit != 1 {
 		t.Fatalf("Kind values = (%d, %d), want (0, 1)", identity.KindUnknown, identity.KindUnit)
 	}
-	if identity.KindUnit.String() != "unit" {
-		t.Fatalf("KindUnit.String() = %q, want %q", identity.KindUnit.String(), "unit")
+	kindNames := []struct {
+		k    identity.Kind
+		want string
+	}{
+		{identity.KindUnknown, "unknown"},
+		{identity.KindUnit, "unit"},
+		{identity.KindGate, "gate"},
+		{identity.KindController, "controller"},
+		{identity.KindScheduler, "scheduler"},
+		{identity.KindLive, "live"},
+		{identity.KindNode, "node"},
+		{identity.KindUser, "user"},
 	}
-	if identity.KindUnknown.String() != "unknown" {
-		t.Fatalf("KindUnknown.String() = %q, want %q", identity.KindUnknown.String(), "unknown")
+	for _, tc := range kindNames {
+		if tc.k.String() != tc.want {
+			t.Fatalf("Kind(%d).String() = %q, want %q", tc.k, tc.k.String(), tc.want)
+		}
 	}
 }
 
@@ -132,9 +168,9 @@ func TestZeroID(t *testing.T) {
 	if id.Kind() != identity.KindUnknown {
 		t.Fatalf("zero ID.Kind() = %v, want KindUnknown", id.Kind())
 	}
-	if id.Tenant() != "" || id.Unit() != "" || id.Path() != "" || id.String() != "" || id.ActorID() != "" {
-		t.Fatalf("zero ID accessors non-empty: tenant=%q unit=%q path=%q string=%q actor=%q",
-			id.Tenant(), id.Unit(), id.Path(), id.String(), id.ActorID())
+	if id.Tenant() != "" || id.Unit() != "" || id.Instance() != "" || id.Controller() != "" || id.Scheduler() != "" || id.Node() != "" || id.User() != "" || id.Path() != "" || id.String() != "" || id.ActorID() != "" {
+		t.Fatalf("zero ID accessors non-empty: tenant=%q unit=%q instance=%q controller=%q scheduler=%q node=%q user=%q path=%q string=%q actor=%q",
+			id.Tenant(), id.Unit(), id.Instance(), id.Controller(), id.Scheduler(), id.Node(), id.User(), id.Path(), id.String(), id.ActorID())
 	}
 	if p := id.Principal(); p != (identity.Principal{}) {
 		t.Fatalf("zero ID.Principal() = %+v, want zero", p)
@@ -404,11 +440,23 @@ func TestParseEdgeCasesAndPrecedence(t *testing.T) {
 		{"foreign td 2048 bytes valid syntax", foreign2048, td, identity.ErrForeignTrustDomain},
 		{"foreign td 255 bytes valid syntax", "spiffe://" + strings.Repeat("b", 255) + "/tenant/acme/unit/web", td, identity.ErrForeignTrustDomain},
 
-		// Step 4: Kind namespace (reserved first segments, empty path, extra/missing segments, case-sensitive literals).
+		// Step 4: Kind namespace (empty path, extra/missing segments, unknown kinds, case-sensitive literals).
 		{"empty path same td", "spiffe://cluster.local", td, identity.ErrUnknownKind},
-		{"reserved controller", "spiffe://cluster.local/controller/workload", td, identity.ErrUnknownKind},
-		{"reserved node", "spiffe://cluster.local/node/n1", td, identity.ErrUnknownKind},
-		{"reserved user", "spiffe://cluster.local/user/alice", td, identity.ErrUnknownKind},
+		{"unknown kind system", "spiffe://cluster.local/system/admin", td, identity.ErrUnknownKind},
+		{"unit without tenant", "spiffe://cluster.local/unit/web", td, identity.ErrUnknownKind},
+		{"uppercase Gate literal", "spiffe://cluster.local/Gate/g1", td, identity.ErrUnknownKind},
+		{"uppercase Controller literal", "spiffe://cluster.local/Controller/workload", td, identity.ErrUnknownKind},
+		{"uppercase Scheduler literal", "spiffe://cluster.local/Scheduler/default", td, identity.ErrUnknownKind},
+		{"uppercase Live literal", "spiffe://cluster.local/Live/l1", td, identity.ErrUnknownKind},
+		{"uppercase Node literal", "spiffe://cluster.local/Node/n1", td, identity.ErrUnknownKind},
+		{"uppercase User literal", "spiffe://cluster.local/User/alice", td, identity.ErrUnknownKind},
+		{"missing gate instance", "spiffe://cluster.local/gate", td, identity.ErrUnknownKind},
+		{"extra segment after gate", "spiffe://cluster.local/gate/g1/extra", td, identity.ErrUnknownKind},
+		{"extra segment after controller", "spiffe://cluster.local/controller/workload/extra", td, identity.ErrUnknownKind},
+		{"extra segment after scheduler", "spiffe://cluster.local/scheduler/default/extra", td, identity.ErrUnknownKind},
+		{"extra segment after live", "spiffe://cluster.local/live/l1/extra", td, identity.ErrUnknownKind},
+		{"extra segment after node", "spiffe://cluster.local/node/n1/extra", td, identity.ErrUnknownKind},
+		{"extra segment after user", "spiffe://cluster.local/user/alice/extra", td, identity.ErrUnknownKind},
 		{"tenant subkind controller", "spiffe://cluster.local/tenant/acme/controller/x", td, identity.ErrUnknownKind},
 		{"tenant subkind user", "spiffe://cluster.local/tenant/acme/user/alice", td, identity.ErrUnknownKind},
 		{"tenant subkind invalid tenant still unknown kind", "spiffe://cluster.local/tenant/Acme/controller/x", td, identity.ErrUnknownKind},
@@ -421,7 +469,25 @@ func TestParseEdgeCasesAndPrecedence(t *testing.T) {
 		{"unreserved first segment", "spiffe://cluster.local/other/acme/unit/web", td, identity.ErrUnknownKind},
 		{"2048 bytes same td unknown kind", seg2048, td, identity.ErrUnknownKind},
 
-		// Step 5: Tenant validation beats unit validation.
+		// Step 5: Kind-specific parameter validation.
+		{"gate 64 bytes", "spiffe://cluster.local/gate/" + strings.Repeat("a", 64), td, identity.ErrInvalidGate},
+		{"gate with dot", "spiffe://cluster.local/gate/a.b", td, identity.ErrInvalidGate},
+		{"gate uppercase", "spiffe://cluster.local/gate/Gate1", td, identity.ErrInvalidGate},
+		{"controller reserved unit-placement", "spiffe://cluster.local/controller/unit-placement", td, identity.ErrInvalidController},
+		{"controller reserved live", "spiffe://cluster.local/controller/live", td, identity.ErrInvalidController},
+		{"controller 64 bytes", "spiffe://cluster.local/controller/" + strings.Repeat("a", 64), td, identity.ErrInvalidController},
+		{"controller with dot", "spiffe://cluster.local/controller/a.b", td, identity.ErrInvalidController},
+		{"scheduler 64 bytes", "spiffe://cluster.local/scheduler/" + strings.Repeat("a", 64), td, identity.ErrInvalidScheduler},
+		{"scheduler with dot", "spiffe://cluster.local/scheduler/a.b", td, identity.ErrInvalidScheduler},
+		{"live 64 bytes", "spiffe://cluster.local/live/" + strings.Repeat("a", 64), td, identity.ErrInvalidLive},
+		{"live with dot", "spiffe://cluster.local/live/a.b", td, identity.ErrInvalidLive},
+		{"node 64 bytes", "spiffe://cluster.local/node/" + strings.Repeat("a", 64), td, identity.ErrInvalidNode},
+		{"node with dot", "spiffe://cluster.local/node/node.1", td, identity.ErrInvalidNode},
+		{"user 254 bytes", "spiffe://cluster.local/user/" + strings.Repeat("a", 254), td, identity.ErrInvalidUser},
+		{"user uppercase", "spiffe://cluster.local/user/Alice", td, identity.ErrInvalidUser},
+		{"user double dot", "spiffe://cluster.local/user/a..b", td, identity.ErrInvalidUser},
+
+		// Step 5 (unit): Tenant validation beats unit validation.
 		{"uppercase tenant beats bad unit", "spiffe://cluster.local/tenant/Acme/unit/Bad_Unit", td, identity.ErrInvalidTenant},
 		{"tenant 64 bytes", "spiffe://cluster.local/tenant/" + strings.Repeat("a", 64) + "/unit/web", td, identity.ErrInvalidTenant},
 		{"tenant with dot", "spiffe://cluster.local/tenant/a.b/unit/web", td, identity.ErrInvalidTenant},
@@ -479,12 +545,17 @@ func TestFromPrincipalPrecedence(t *testing.T) {
 		{"empty type and id", identity.Principal{}, td, identity.ErrInvalidPrincipal},
 		{"empty type with valid id", identity.Principal{Type: "", ID: validURI}, td, identity.ErrInvalidPrincipal},
 		{"unit type with empty id", identity.Principal{Type: identity.PrincipalTypeUnit, ID: ""}, td, identity.ErrInvalidPrincipal},
-		{"unknown type with empty id prefers invalid principal", identity.Principal{Type: "Nayutar::User", ID: ""}, td, identity.ErrInvalidPrincipal},
-		{"unknown type with non-empty id", identity.Principal{Type: "Nayutar::User", ID: "alice"}, td, identity.ErrUnknownKind},
+		{"unknown type with empty id prefers invalid principal", identity.Principal{Type: "Nayutar::Group", ID: ""}, td, identity.ErrInvalidPrincipal},
+		{"unknown type with non-empty id", identity.Principal{Type: "Nayutar::Group", ID: "ops"}, td, identity.ErrUnknownKind},
+		{"user type with non-spiffe id", identity.Principal{Type: identity.PrincipalTypeUser, ID: "alice"}, td, identity.ErrInvalidSyntax},
 		{"wrong case unit type", identity.Principal{Type: "nayutar::unit", ID: validURI}, td, identity.ErrUnknownKind},
 		{"unit type with bad syntax", identity.Principal{Type: identity.PrincipalTypeUnit, ID: "SPIFFE://cluster.local/tenant/acme/unit/web"}, td, identity.ErrInvalidSyntax},
 		{"unit type with foreign td", identity.Principal{Type: identity.PrincipalTypeUnit, ID: "spiffe://other.local/tenant/acme/unit/web"}, td, identity.ErrForeignTrustDomain},
-		{"unit type with unknown kind path", identity.Principal{Type: identity.PrincipalTypeUnit, ID: "spiffe://cluster.local/node/n1"}, td, identity.ErrUnknownKind},
+		{"unit type with unknown kind path", identity.Principal{Type: identity.PrincipalTypeUnit, ID: "spiffe://cluster.local/other/n1"}, td, identity.ErrUnknownKind},
+		{"unit type with node path mismatch", identity.Principal{Type: identity.PrincipalTypeUnit, ID: "spiffe://cluster.local/node/n1"}, td, identity.ErrInvalidPrincipal},
+		{"controller type with scheduler path mismatch", identity.Principal{Type: identity.PrincipalTypeController, ID: "spiffe://cluster.local/scheduler/default"}, td, identity.ErrInvalidPrincipal},
+		{"controller type with reserved unit-placement", identity.Principal{Type: identity.PrincipalTypeController, ID: "spiffe://cluster.local/controller/unit-placement"}, td, identity.ErrInvalidController},
+		{"controller type with reserved live", identity.Principal{Type: identity.PrincipalTypeController, ID: "spiffe://cluster.local/controller/live"}, td, identity.ErrInvalidController},
 		{"unit type with bad tenant", identity.Principal{Type: identity.PrincipalTypeUnit, ID: "spiffe://cluster.local/tenant/Acme/unit/web"}, td, identity.ErrInvalidTenant},
 		{"unit type with bad unit", identity.Principal{Type: identity.PrincipalTypeUnit, ID: "spiffe://cluster.local/tenant/acme/unit/Web"}, td, identity.ErrInvalidUnit},
 	}
@@ -567,5 +638,241 @@ func TestIsReservedPrincipalType(t *testing.T) {
 		if got := identity.IsReservedPrincipalType(tc.typ); got != tc.want {
 			t.Errorf("IsReservedPrincipalType(%q) = %v, want %v", tc.typ, got, tc.want)
 		}
+	}
+}
+
+func TestNonUnitKindsConstructorsAccessorsAndBijection(t *testing.T) {
+	td := mustTD(t, "cluster.local")
+	tdMax := mustTD(t, strings.Repeat("t", identity.MaxTrustDomainLen))
+	maxLabel := strings.Repeat("a", 63)
+	maxSub := strings.Repeat("a", 63) + "." + strings.Repeat("b", 63) + "." + strings.Repeat("c", 63) + "." + strings.Repeat("d", 61)
+
+	cases := []struct {
+		name           string
+		build          func(identity.TrustDomain) (identity.ID, error)
+		buildMax       func(identity.TrustDomain) (identity.ID, error)
+		kind           identity.Kind
+		wantPath       string
+		wantPType      string
+		wantActor      string
+		wantMaxLen     int
+		wantInstance   string
+		wantController string
+		wantScheduler  string
+		wantNode       string
+		wantUser       string
+	}{
+		{
+			name:         "gate",
+			build:        func(d identity.TrustDomain) (identity.ID, error) { return identity.NewGate(d, "gate-0") },
+			buildMax:     func(d identity.TrustDomain) (identity.ID, error) { return identity.NewGate(d, maxLabel) },
+			kind:         identity.KindGate,
+			wantPath:     "/gate/gate-0",
+			wantPType:    identity.PrincipalTypeGate,
+			wantActor:    "",
+			wantMaxLen:   identity.MaxGateIDLen,
+			wantInstance: "gate-0",
+		},
+		{
+			name:           "controller",
+			build:          func(d identity.TrustDomain) (identity.ID, error) { return identity.NewController(d, "workload") },
+			buildMax:       func(d identity.TrustDomain) (identity.ID, error) { return identity.NewController(d, maxLabel) },
+			kind:           identity.KindController,
+			wantPath:       "/controller/workload",
+			wantPType:      identity.PrincipalTypeController,
+			wantActor:      "controller:workload",
+			wantMaxLen:     identity.MaxControllerIDLen,
+			wantController: "workload",
+		},
+		{
+			name:          "scheduler-default",
+			build:         func(d identity.TrustDomain) (identity.ID, error) { return identity.NewScheduler(d, "default") },
+			buildMax:      func(d identity.TrustDomain) (identity.ID, error) { return identity.NewScheduler(d, maxLabel) },
+			kind:          identity.KindScheduler,
+			wantPath:      "/scheduler/default",
+			wantPType:     identity.PrincipalTypeScheduler,
+			wantActor:     "controller:unit-placement",
+			wantMaxLen:    identity.MaxSchedulerIDLen,
+			wantScheduler: "default",
+		},
+		{
+			name:          "scheduler-custom-still-maps-unit-placement",
+			build:         func(d identity.TrustDomain) (identity.ID, error) { return identity.NewScheduler(d, "gpu") },
+			buildMax:      func(d identity.TrustDomain) (identity.ID, error) { return identity.NewScheduler(d, maxLabel) },
+			kind:          identity.KindScheduler,
+			wantPath:      "/scheduler/gpu",
+			wantPType:     identity.PrincipalTypeScheduler,
+			wantActor:     "controller:unit-placement",
+			wantMaxLen:    identity.MaxSchedulerIDLen,
+			wantScheduler: "gpu",
+		},
+		{
+			name:         "live",
+			build:        func(d identity.TrustDomain) (identity.ID, error) { return identity.NewLive(d, "live-0") },
+			buildMax:     func(d identity.TrustDomain) (identity.ID, error) { return identity.NewLive(d, maxLabel) },
+			kind:         identity.KindLive,
+			wantPath:     "/live/live-0",
+			wantPType:    identity.PrincipalTypeLive,
+			wantActor:    "",
+			wantMaxLen:   identity.MaxLiveIDLen,
+			wantInstance: "live-0",
+		},
+		{
+			name:       "node",
+			build:      func(d identity.TrustDomain) (identity.ID, error) { return identity.NewNode(d, "worker-1") },
+			buildMax:   func(d identity.TrustDomain) (identity.ID, error) { return identity.NewNode(d, maxLabel) },
+			kind:       identity.KindNode,
+			wantPath:   "/node/worker-1",
+			wantPType:  identity.PrincipalTypeNode,
+			wantActor:  "node:worker-1",
+			wantMaxLen: identity.MaxNodeIDLen,
+			wantNode:   "worker-1",
+		},
+		{
+			name:       "user",
+			build:      func(d identity.TrustDomain) (identity.ID, error) { return identity.NewUser(d, "admin.ops") },
+			buildMax:   func(d identity.TrustDomain) (identity.ID, error) { return identity.NewUser(d, maxSub) },
+			kind:       identity.KindUser,
+			wantPath:   "/user/admin.ops",
+			wantPType:  identity.PrincipalTypeUser,
+			wantActor:  "user:admin.ops",
+			wantMaxLen: identity.MaxUserIDLen,
+			wantUser:   "admin.ops",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			id, err := tc.build(td)
+			if err != nil {
+				t.Fatalf("build error: %v", err)
+			}
+			if id.IsZero() || id.Kind() != tc.kind || id.TrustDomain() != td {
+				t.Fatalf("unexpected id metadata: %+v", id)
+			}
+			if id.Path() != tc.wantPath {
+				t.Fatalf("Path = %q, want %q", id.Path(), tc.wantPath)
+			}
+			wantURI := "spiffe://cluster.local" + tc.wantPath
+			if id.String() != wantURI {
+				t.Fatalf("String = %q, want %q", id.String(), wantURI)
+			}
+			if id.ActorID() != tc.wantActor {
+				t.Fatalf("ActorID = %q, want %q", id.ActorID(), tc.wantActor)
+			}
+			if strings.HasPrefix(id.ActorID(), "spiffe://") {
+				t.Fatalf("non-unit ActorID must not start with spiffe://: %q", id.ActorID())
+			}
+			if tc.wantActor != "" {
+				if err := ownership.ValidateActorID(ownership.ActorID(id.ActorID())); err != nil {
+					t.Fatalf("ValidateActorID(%q) = %v", id.ActorID(), err)
+				}
+			}
+			if id.Tenant() != "" || id.Unit() != "" ||
+				id.Instance() != tc.wantInstance ||
+				id.Controller() != tc.wantController ||
+				id.Scheduler() != tc.wantScheduler ||
+				id.Node() != tc.wantNode ||
+				id.User() != tc.wantUser {
+				t.Fatalf("accessors mismatch: tenant=%q unit=%q inst=%q ctrl=%q sched=%q node=%q user=%q",
+					id.Tenant(), id.Unit(), id.Instance(), id.Controller(), id.Scheduler(), id.Node(), id.User())
+			}
+			if id.IsTenantScoped() {
+				t.Fatal("non-unit IsTenantScoped = true, want false")
+			}
+			if err := id.CheckTenant("acme"); err != nil {
+				t.Fatalf("CheckTenant(acme) = %v, want nil", err)
+			}
+			if err := id.CheckTenant("Bad"); !errors.Is(err, identity.ErrInvalidTenant) {
+				t.Fatalf("CheckTenant(Bad) = %v, want ErrInvalidTenant", err)
+			}
+
+			parsed, err := identity.Parse(wantURI, td)
+			if err != nil || parsed != id {
+				t.Fatalf("Parse round trip = (%+v, %v), want %+v", parsed, err, id)
+			}
+			p := id.Principal()
+			if p.Type != tc.wantPType || p.ID != wantURI {
+				t.Fatalf("Principal = %+v, want {%q, %q}", p, tc.wantPType, wantURI)
+			}
+			fromP, err := identity.FromPrincipal(p, td)
+			if err != nil || fromP != id {
+				t.Fatalf("FromPrincipal round trip = (%+v, %v), want %+v", fromP, err, id)
+			}
+
+			idMax, err := tc.buildMax(tdMax)
+			if err != nil {
+				t.Fatalf("buildMax error: %v", err)
+			}
+			if len(idMax.String()) != tc.wantMaxLen {
+				t.Fatalf("len(max %s URI) = %d, want %d", tc.name, len(idMax.String()), tc.wantMaxLen)
+			}
+		})
+	}
+}
+
+func TestReservedControllerNamesAndNearMisses(t *testing.T) {
+	td := mustTD(t, "cluster.local")
+	var zeroTD identity.TrustDomain
+
+	for _, reserved := range []string{"unit-placement", "live"} {
+		if _, err := identity.NewController(td, reserved); !errors.Is(err, identity.ErrInvalidController) {
+			t.Fatalf("NewController(%q) = %v, want ErrInvalidController", reserved, err)
+		}
+		if _, err := identity.Parse("spiffe://cluster.local/controller/"+reserved, td); !errors.Is(err, identity.ErrInvalidController) {
+			t.Fatalf("Parse(/controller/%s) = %v, want ErrInvalidController", reserved, err)
+		}
+		if _, err := identity.NewController(zeroTD, reserved); !errors.Is(err, identity.ErrInvalidTrustDomain) {
+			t.Fatalf("NewController(zeroTD, %q) = %v, want ErrInvalidTrustDomain", reserved, err)
+		}
+		// Reserved controller names remain valid for other kinds.
+		if _, err := identity.NewGate(td, reserved); err != nil {
+			t.Fatalf("NewGate(%q) unexpected error: %v", reserved, err)
+		}
+		if _, err := identity.NewScheduler(td, reserved); err != nil {
+			t.Fatalf("NewScheduler(%q) unexpected error: %v", reserved, err)
+		}
+		if _, err := identity.NewLive(td, reserved); err != nil {
+			t.Fatalf("NewLive(%q) unexpected error: %v", reserved, err)
+		}
+		if _, err := identity.NewNode(td, reserved); err != nil {
+			t.Fatalf("NewNode(%q) unexpected error: %v", reserved, err)
+		}
+		if _, err := identity.NewUser(td, reserved); err != nil {
+			t.Fatalf("NewUser(%q) unexpected error: %v", reserved, err)
+		}
+		if _, err := identity.NewUnit(td, reserved, reserved); err != nil {
+			t.Fatalf("NewUnit(%q, %q) unexpected error: %v", reserved, reserved, err)
+		}
+	}
+
+	for _, nearMiss := range []string{"unit-placement-1", "my-unit-placement", "live-0", "alive", "workload", "job", "endpoints", "volume", "subnet-ipam"} {
+		id, err := identity.NewController(td, nearMiss)
+		if err != nil {
+			t.Fatalf("NewController(%q) unexpected error: %v", nearMiss, err)
+		}
+		if id.ActorID() != "controller:"+nearMiss {
+			t.Fatalf("Controller(%q).ActorID() = %q", nearMiss, id.ActorID())
+		}
+	}
+
+	// Constructor validation errors for non-unit kinds.
+	if _, err := identity.NewGate(zeroTD, "g1"); !errors.Is(err, identity.ErrInvalidTrustDomain) {
+		t.Fatalf("NewGate zeroTD: %v", err)
+	}
+	if _, err := identity.NewGate(td, "g.1"); !errors.Is(err, identity.ErrInvalidGate) {
+		t.Fatalf("NewGate dot: %v", err)
+	}
+	if _, err := identity.NewScheduler(td, strings.Repeat("s", 64)); !errors.Is(err, identity.ErrInvalidScheduler) {
+		t.Fatalf("NewScheduler 64B: %v", err)
+	}
+	if _, err := identity.NewLive(td, "Live"); !errors.Is(err, identity.ErrInvalidLive) {
+		t.Fatalf("NewLive upper: %v", err)
+	}
+	if _, err := identity.NewNode(td, "node.1"); !errors.Is(err, identity.ErrInvalidNode) {
+		t.Fatalf("NewNode dot: %v", err)
+	}
+	if _, err := identity.NewUser(td, strings.Repeat("u", 254)); !errors.Is(err, identity.ErrInvalidUser) {
+		t.Fatalf("NewUser 254B: %v", err)
 	}
 }

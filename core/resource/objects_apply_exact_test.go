@@ -43,7 +43,7 @@ func checkObjectsApplyExact(t *testing.T, newStore func(*testing.T) tenant.Store
 			case wlCtrl:
 				return "controller:workload", work.WorkloadUnitScope(), nil
 			case plCtrl:
-				return "controller:placement", work.PlacementUnitScope(), nil
+				return "controller:unit-placement", work.PlacementUnitScope(), nil
 			}
 		}
 		return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
@@ -420,8 +420,8 @@ spec {
 				if err != nil {
 					t.Fatalf("Explain: %v", err)
 				}
-				if lf := findLeafEntry(t, exp, "spec/placement/node"); lf.Owner != "controller:placement" {
-					t.Fatalf("spec/placement/node owner = %q, want controller:placement", lf.Owner)
+				if lf := findLeafEntry(t, exp, "spec/placement/node"); lf.Owner != "controller:unit-placement" {
+					t.Fatalf("spec/placement/node owner = %q, want controller:unit-placement", lf.Owner)
 				}
 			})
 		}

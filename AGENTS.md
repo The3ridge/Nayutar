@@ -16,19 +16,21 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
   - G0〜G1 単一 etcd v3.6 クラスタ（3 台）：ADR 0005→0020（0019 置換）
   - テナント最上位キー空間：ADR 0006→0022
   - watch キャッシュ：ADR 0007→0023
-  - ノード死活監視：ADR 0008→0024
+  - ノード死活監視：ADR 0008→0024・0091
+  - ノード健全性・cordon：ADR 0092
   - リソース封筒：ADR 0009→0025
+  - ワークロード主体・SPIFFE ID：ADR 0093
   - 参照検査・逆参照索引：ADR 0010→0026（`Binding` 解決と読み取り制限は Export/`Binding` ADR）
-  - LKAL v0.3 スキーマ検査・既定値補完・作成時 `meta` 検証：ADR 0027・0088（`/x/` 保存は Export/`Binding` ADR）
+  - LKAL v0.3 スキーマ検査・既定値補完・作成時 `meta` 検証：ADR 0027・0088・0095・0101（`/x/` 保存は Export/`Binding` ADR）
   - 順序付きレコード集合（`core/resource/orderedset`）：ADR 0011→0028
   - HTTP/2 LKAL-JSON ワイヤ層（`core/wire`）・2 入口 Patch/Diff（`core/resource/patch`）：ADR 0012→0029（CBOR は G2）
-  - 葉パス所有権（`core/resource/ownership`）・10 入口書き込み契約（`K502`/`ErrReadFailed`/不在版競合/`CreateOnly`）：ADR 0013→0030・0052
-  - containerd v2.3 直接駆動・CNI・netns（`core/node`・`cmd/lk-node`）：ADR 0014→0031（CSI Node は後続）
+  - 葉パス所有権（`core/resource/ownership`）・10 入口書き込み契約（`K502`/`ErrReadFailed`/不在版競合/`CreateOnly`）：ADR 0013→0030・0052・0094・0104
+  - containerd v2.3 直接駆動・CNI・netns（`core/node`・`cmd/lk-node`）：ADR 0014→0031・0097・0098（CSI Node は後続）
   - シミュレーション境界 4 IF・決定論的イベントキュー（`core/sim`・`clustersim`）：ADR 0015→0032
-  - 既定拒否 `nftables` ネットワークポリシー・テナント別ブリッジ（`core/netpol`・`core/node`）：ADR 0016→0033・0034（G2 で `cilium/ebpf` 比較）
-  - 最小ワークロード種別（`core/work`：`workload`・`unit`・`secret`・`configmap`、59B 名上限）：ADR 0037・0071・0088
-  - コントローラ SDK（`core/controller`：`InScope`・3 類失敗処理・5 入口 RoC・`RunnerCore`・`KindCasConflict`）：ADR 0051・0069（`InScope` はクライアント境界限定、製品実行系未配線、実 etcd 試験は CI で実行）
-  - Lean 4 時相核・2 層 ESR 強化モデル 19 保護定理・`esr` DRT（`spec/Nayutar/{Temporal,Esr}.lean`）および `clustersim` 実行時検証（`core/sim/clustersim`）：ADR 0039・0053〜0057・0062〜0067・0070〜0074（ADR 0066 の rank/述語 `esr` DRT 実照合は CI/`lake` 待ち；ADR 0046 決定 2(e) の `ClassifyWriteError` 統合と置換 ADR まで強い主張は名乗らず）
+  - 既定拒否 `nftables` ネットワークポリシー・テナント別ブリッジ（`core/netpol`・`core/node`）：ADR 0016→0033・0034・0100（G2 で `cilium/ebpf` 比較）
+  - 最小ワークロード種別（`core/work`：`workload`・`unit`・`secret`・`configmap`、59B 名上限）：ADR 0037・0071・0088・0096
+  - コントローラ SDK（`core/controller`：`InScope`・3 類失敗処理・5 入口 RoC・`RunnerCore`・`KindCasConflict`）：ADR 0051・0069・0102（`InScope` はクライアント境界限定、製品実行系未配線、実 etcd 試験は CI で実行）
+  - Lean 4 時相核・2 層 ESR 強化モデル 19 保護定理・`esr` DRT（`spec/Nayutar/{Temporal,Esr}.lean`）および `clustersim` 実行時検証（`core/sim/clustersim`）：ADR 0039・0053〜0057・0062〜0067・0070〜0074・0103・0105（ADR 0066 の rank/述語 `esr` DRT 実照合は CI/`lake` 待ち；ADR 0046 決定 2(e) の `ClassifyWriteError` 統合と置換 ADR まで強い主張は名乗らず）
   - KRM ↔ LKAL パス写像変換・Lean モデル・DRT（`core/k8smap`・`K8sMap.lean`）：ADR 0040・0047
   - `Statements/` 推移的 import 閉包の保護同期・ハーネス配線検査（`core/theoremguard.go`・`cmd/nayutar-harness`）：ADR 0042・0049・0087
   - CI 重複排除・並列化（`core/drt/etcddrt` 等）・テスト専用キャッシュ：ADR 0043・0044

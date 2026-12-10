@@ -1,0 +1,21 @@
+@lkal "0.1"
+
+lkal-schema = "0.3"
+id = "nayutar:sys/gate-replica/0.1"
+version = "0.1.0"
+doc = "Schema for /sys/gate-replicas/<instance> (closed watch-cache revision heartbeat)."
+
+root {
+  field "closedRev" {
+    type = .int
+    required = true
+    min = 0
+    max = 9007199254740991
+  }
+  field "updatedAtMs" {
+    type = .int
+    required = true
+    min = 0
+    max = 9007199254740991
+  }
+}

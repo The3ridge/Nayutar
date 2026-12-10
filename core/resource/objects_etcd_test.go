@@ -129,6 +129,8 @@ func TestEtcdObjectsQuorumLossReturnsK502(t *testing.T) {
 		if !paused.CompareAndSwap(false, true) {
 			return nil
 		}
+		// Cut member 2's peer links synchronously before stopping the majority so Raft cannot commit in the SIGSTOP window.
+		etcdCluster.IsolateMember(2)
 		if err := etcdCluster.PauseMember(0); err != nil {
 			return err
 		}
@@ -138,24 +140,40 @@ func TestEtcdObjectsQuorumLossReturnsK502(t *testing.T) {
 		if !paused.Load() {
 			return
 		}
+		etcdCluster.HealPartition()
 		_ = etcdCluster.ResumeMember(0)
 		_ = etcdCluster.ResumeMember(1)
 		recoverCtx, recoverCancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer recoverCancel()
-		for recoverCtx.Err() == nil {
-			allOK := true
-			for i := range etcdtest.Members {
-				if _, err := etcdCluster.MemberRevision(recoverCtx, i); err != nil {
-					allOK = false
+		for i, ep := range etcdCluster.Endpoints {
+			cl, err := clientv3.New(clientv3.Config{
+				Endpoints:   []string{ep},
+				DialTimeout: 5 * time.Second,
+				Logger:      zap.NewNop(),
+			})
+			if err != nil {
+				t.Errorf("dial member %d for recovery check: %v", i, err)
+				continue
+			}
+			s := etcdstore.New(cl)
+			var lastErr error
+			healthy := false
+			for recoverCtx.Err() == nil {
+				callCtx, callCancel := context.WithTimeout(recoverCtx, 2*time.Second)
+				_, err := s.CurrentRev(callCtx)
+				callCancel()
+				if err == nil {
+					healthy = true
 					break
 				}
+				lastErr = err
+				time.Sleep(100 * time.Millisecond)
 			}
-			if allOK {
-				return
+			_ = cl.Close()
+			if !healthy {
+				t.Errorf("member %d did not answer linearizable CurrentRev after resuming: %v", i, lastErr)
 			}
-			time.Sleep(100 * time.Millisecond)
 		}
-		t.Errorf("etcd cluster did not recover quorum after resuming members")
 	})
 
 	// 1. Induce majority loss after Apply's pre-Txn reads succeed and immediately before Store.Txn runs -> K502.

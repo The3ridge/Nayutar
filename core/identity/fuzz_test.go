@@ -16,8 +16,8 @@ func checkAcceptedInvariants(t *testing.T, id identity.ID, td identity.TrustDoma
 	if got != wantRaw {
 		t.Fatalf("non-canonical acceptance: Parse(%q) formatted as %q", wantRaw, got)
 	}
-	if len(got) < identity.MinUnitIDLen || len(got) > identity.MaxUnitIDLen || len(got) > identity.MaxIDLen {
-		t.Fatalf("accepted ID length %d out of bounds for %q", len(got), got)
+	if len(got) > identity.MaxIDLen {
+		t.Fatalf("accepted ID length %d exceeds MaxIDLen for %q", len(got), got)
 	}
 	reparsed, err := identity.Parse(got, id.TrustDomain())
 	if err != nil {
@@ -26,25 +26,89 @@ func checkAcceptedInvariants(t *testing.T, id identity.ID, td identity.TrustDoma
 	if reparsed != id {
 		t.Fatalf("Parse round trip mismatch: got %+v, want %+v", reparsed, id)
 	}
-	rebuilt, err := identity.NewUnit(td, id.Tenant(), id.Unit())
+
+	var rebuilt identity.ID
+	var maxLen int
+	switch id.Kind() {
+	case identity.KindUnit:
+		maxLen = identity.MaxUnitIDLen
+		if len(got) < identity.MinUnitIDLen {
+			t.Fatalf("accepted unit ID length %d below MinUnitIDLen for %q", len(got), got)
+		}
+		rebuilt, err = identity.NewUnit(td, id.Tenant(), id.Unit())
+	case identity.KindGate:
+		maxLen = identity.MaxGateIDLen
+		rebuilt, err = identity.NewGate(td, id.Instance())
+	case identity.KindController:
+		maxLen = identity.MaxControllerIDLen
+		rebuilt, err = identity.NewController(td, id.Controller())
+	case identity.KindScheduler:
+		maxLen = identity.MaxSchedulerIDLen
+		rebuilt, err = identity.NewScheduler(td, id.Scheduler())
+	case identity.KindLive:
+		maxLen = identity.MaxLiveIDLen
+		rebuilt, err = identity.NewLive(td, id.Instance())
+	case identity.KindNode:
+		maxLen = identity.MaxNodeIDLen
+		rebuilt, err = identity.NewNode(td, id.Node())
+	case identity.KindUser:
+		maxLen = identity.MaxUserIDLen
+		rebuilt, err = identity.NewUser(td, id.User())
+	default:
+		t.Fatalf("accepted unknown kind %v", id.Kind())
+	}
+	if len(got) > maxLen {
+		t.Fatalf("accepted %s ID length %d exceeds %d for %q", id.Kind(), len(got), maxLen, got)
+	}
 	if err != nil || rebuilt != id {
-		t.Fatalf("NewUnit round trip mismatch: got (%+v, %v), want %+v", rebuilt, err, id)
+		t.Fatalf("constructor round trip mismatch for %s: got (%+v, %v), want %+v", id.Kind(), rebuilt, err, id)
 	}
 	fromP, err := identity.FromPrincipal(id.Principal(), td)
 	if err != nil || fromP != id {
 		t.Fatalf("FromPrincipal(id.Principal(), td) mismatch: got (%+v, %v), want %+v", fromP, err, id)
 	}
-	if err := ownership.ValidateActorID(ownership.ActorID(id.ActorID())); err != nil {
-		t.Fatalf("ownership.ValidateActorID(%q) failed: %v", id.ActorID(), err)
+
+	actor := id.ActorID()
+	if id.Kind() == identity.KindGate || id.Kind() == identity.KindLive {
+		if actor != "" {
+			t.Fatalf("%s must have empty ActorID, got %q", id.Kind(), actor)
+		}
+	} else {
+		if id.Kind() != identity.KindUnit && len(actor) >= 9 && actor[:9] == "spiffe://" {
+			t.Fatalf("non-unit %s returned spiffe:// ActorID %q", id.Kind(), actor)
+		}
+		if err := ownership.ValidateActorID(ownership.ActorID(actor)); err != nil {
+			t.Fatalf("ownership.ValidateActorID(%q) failed: %v", actor, err)
+		}
 	}
-	if err := id.CheckTenant(id.Tenant()); err != nil {
-		t.Fatalf("id.CheckTenant(id.Tenant()) failed: %v", err)
+	if id.Kind() == identity.KindUnit {
+		if !id.IsTenantScoped() {
+			t.Fatal("KindUnit must be tenant-scoped")
+		}
+		if err := id.CheckTenant(id.Tenant()); err != nil {
+			t.Fatalf("id.CheckTenant(id.Tenant()) failed: %v", err)
+		}
+	} else {
+		if id.IsTenantScoped() {
+			t.Fatalf("non-unit %s must not be tenant-scoped", id.Kind())
+		}
+		if err := id.CheckTenant("acme"); err != nil {
+			t.Fatalf("non-unit CheckTenant(acme) failed: %v", err)
+		}
 	}
 }
 
 func FuzzParse(f *testing.F) {
 	f.Add("spiffe://cluster.local/tenant/acme/unit/web-0", "cluster.local")
 	f.Add("spiffe://a/tenant/a/unit/a", "a")
+	f.Add("spiffe://cluster.local/gate/gate-0", "cluster.local")
+	f.Add("spiffe://cluster.local/controller/workload", "cluster.local")
+	f.Add("spiffe://cluster.local/controller/unit-placement", "cluster.local")
+	f.Add("spiffe://cluster.local/controller/live", "cluster.local")
+	f.Add("spiffe://cluster.local/scheduler/default", "cluster.local")
+	f.Add("spiffe://cluster.local/live/live-0", "cluster.local")
+	f.Add("spiffe://cluster.local/node/node-0", "cluster.local")
+	f.Add("spiffe://cluster.local/user/admin.ops", "cluster.local")
 	f.Add("SPIFFE://cluster.local/tenant/acme/unit/web-0", "cluster.local")
 	f.Add("spiffe://other.local/tenant/acme/unit/web-0", "cluster.local")
 	f.Add("spiffe://cluster.local/controller/wl", "cluster.local")
@@ -103,7 +167,16 @@ func FuzzNewUnitRoundTrip(f *testing.F) {
 
 func FuzzPrincipalRoundTrip(f *testing.F) {
 	f.Add("Nayutar::Unit", "spiffe://cluster.local/tenant/acme/unit/web-0", "cluster.local")
+	f.Add("Nayutar::Gate", "spiffe://cluster.local/gate/gate-0", "cluster.local")
+	f.Add("Nayutar::Controller", "spiffe://cluster.local/controller/workload", "cluster.local")
+	f.Add("Nayutar::Controller", "spiffe://cluster.local/controller/unit-placement", "cluster.local")
+	f.Add("Nayutar::Controller", "spiffe://cluster.local/controller/live", "cluster.local")
+	f.Add("Nayutar::Scheduler", "spiffe://cluster.local/scheduler/default", "cluster.local")
+	f.Add("Nayutar::Live", "spiffe://cluster.local/live/live-0", "cluster.local")
+	f.Add("Nayutar::Node", "spiffe://cluster.local/node/node-0", "cluster.local")
+	f.Add("Nayutar::User", "spiffe://cluster.local/user/admin", "cluster.local")
 	f.Add("Nayutar::User", "alice", "cluster.local")
+	f.Add("Nayutar::Unit", "spiffe://cluster.local/node/node-0", "cluster.local")
 	f.Add("", "spiffe://cluster.local/tenant/acme/unit/web-0", "cluster.local")
 	f.Add("Nayutar::Unit", "", "cluster.local")
 	f.Add("Nayutar::Unit", "spiffe://cluster.local/tenant/acme/unit/\xff", "cluster.local")

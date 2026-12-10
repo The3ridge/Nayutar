@@ -61,7 +61,7 @@ func TestWireApplyExactHTTP2RoundTrip(t *testing.T) {
 						case wlPrincipal:
 							return "controller:workload", work.WorkloadUnitScope(), nil
 						case plPrincipal:
-							return "controller:placement", work.PlacementUnitScope(), nil
+							return "controller:unit-placement", work.PlacementUnitScope(), nil
 						case noDelPrincipal:
 							return "User:nodelete", ownership.RootScope(ownership.PermSet | ownership.PermOwn), nil
 						}

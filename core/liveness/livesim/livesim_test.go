@@ -300,6 +300,52 @@ func checkNodeProbeFailures(st livesim.Stats, stopTimes map[string]int64, minRep
 	return nil
 }
 
+func checkFailureDomainProbeRequests(
+	before, after livesim.Stats,
+	nodes []livesim.NodeConfig,
+	targets map[string]int64,
+	depth, maxDomainProbers, wantWitnessProbers int,
+) error {
+	topoByNode := make(map[string][]string, len(nodes))
+	for _, n := range nodes {
+		topoByNode[n.Name] = n.Topology
+	}
+	names := make([]string, 0, len(targets))
+	for node := range targets {
+		names = append(names, node)
+	}
+	slices.Sort(names)
+	for _, node := range names {
+		rounds := after.RoundsOpened[node] - before.RoundsOpened[node]
+		if rounds < 1 {
+			return fmt.Errorf("target node %s opened %d rounds after fault, want >= 1", node, rounds)
+		}
+		targetDomain := liveness.FailureDomain(topoByNode[node], depth)
+		sameDomain := 0
+		crossDomain := 0
+		for prober, afterCount := range after.NodeProbeRequests[node] {
+			delta := afterCount - before.NodeProbeRequests[node][prober]
+			if delta == 0 {
+				continue
+			}
+			if slices.Equal(liveness.FailureDomain(topoByNode[prober], depth), targetDomain) {
+				sameDomain += delta
+			} else {
+				crossDomain += delta
+			}
+		}
+		if wantCross := wantWitnessProbers * rounds; crossDomain != wantCross {
+			return fmt.Errorf("target node %s had %d cross-domain probe requests over %d rounds at depth %d, want %d (same-domain=%d)",
+				node, crossDomain, rounds, depth, wantCross, sameDomain)
+		}
+		if maxSame := maxDomainProbers * rounds; sameDomain > maxSame {
+			return fmt.Errorf("target node %s had %d same-domain probe requests over %d rounds at depth %d, want <= %d",
+				node, sameDomain, rounds, depth, maxSame)
+		}
+	}
+	return nil
+}
+
 func checkNoSuspendedAggregators(st livesim.Stats, aggs []string) error {
 	for _, agg := range aggs {
 		if got := st.SuspendedTime[agg]; got > 0 {
@@ -2083,6 +2129,31 @@ func TestSelfScenarioCheckersRejectPlantedViolations(t *testing.T) {
 		}
 	})
 
+	t.Run("failure_domain_probe_requests_depth_mismatch", func(t *testing.T) {
+		nodes := []livesim.NodeConfig{
+			{Name: "n0", Topology: []string{"zone-0", "rack-0", "nvlink-0"}},
+			{Name: "n1", Topology: []string{"zone-0", "rack-0", "nvlink-1"}},
+			{Name: "n2", Topology: []string{"zone-0", "rack-1", "nvlink-0"}},
+		}
+		targets := map[string]int64{"n0": 100}
+		// Depth collapsed to 1: only 2 cross-rack domain probers instead of 3 witness probers.
+		tooFewCross := livesim.Stats{
+			RoundsOpened:      map[string]int{"n0": 1},
+			NodeProbeRequests: map[string]map[string]int{"n0": {"n2": 2}},
+		}
+		if err := checkFailureDomainProbeRequests(livesim.Stats{}, tooFewCross, nodes, targets, 2, 2, 3); err == nil {
+			t.Fatal("expected checkFailureDomainProbeRequests to fail when cross-domain probes < witness count")
+		}
+		// Full-path depth: same-rack nvlink-1 node counted as witness causes too many same-domain probes.
+		tooManySame := livesim.Stats{
+			RoundsOpened:      map[string]int{"n0": 1},
+			NodeProbeRequests: map[string]map[string]int{"n0": {"n1": 3, "n2": 3}},
+		}
+		if err := checkFailureDomainProbeRequests(livesim.Stats{}, tooManySame, nodes, targets, 2, 2, 3); err == nil {
+			t.Fatal("expected checkFailureDomainProbeRequests to fail when same-domain probes exceed domain prober cap")
+		}
+	})
+
 	t.Run("unexpected_suspended_aggregator", func(t *testing.T) {
 		st := livesim.Stats{SuspendedTime: map[string]int64{"agg-0": 500}}
 		if err := checkNoSuspendedAggregators(st, []string{"agg-0", "agg-1"}); err == nil {
@@ -2219,6 +2290,7 @@ func TestMultiLevelFailureDomainDepthRackOutage(t *testing.T) {
 			}
 			mustReadyBy(t, sim, cfg, 20_000, "TestMultiLevelFailureDomainDepthRackOutage")
 
+			stBefore := sim.Stats()
 			stopAt := sim.Now()
 			stopTimes := make(map[string]int64, 10)
 			for _, n := range cfg.Nodes {
@@ -2233,6 +2305,9 @@ func TestMultiLevelFailureDomainDepthRackOutage(t *testing.T) {
 
 			st := sim.Stats()
 			if err := checkNoSuspendedAggregators(st, cfg.Aggregators); err != nil {
+				failSeed(t, "TestMultiLevelFailureDomainDepthRackOutage", seed, err.Error())
+			}
+			if err := checkFailureDomainProbeRequests(stBefore, st, cfg.Nodes, stopTimes, det.FailureDomainDepth, det.DomainProbers, det.WitnessProbers); err != nil {
 				failSeed(t, "TestMultiLevelFailureDomainDepthRackOutage", seed, err.Error())
 			}
 			if err := checkNodeProbeFailures(st, stopTimes, 1); err != nil {
@@ -2263,6 +2338,135 @@ func TestMultiLevelFailureDomainDepthRackOutage(t *testing.T) {
 		maxLat, p99Lat := latencyStats(allLatencies)
 		t.Logf("TestMultiLevelFailureDomainDepthRackOutage: seeds=%d notready_confirmations=%d max_latency_ms=%d p99_latency_ms=%d sim_time_ms=%d",
 			len(seedList), confirmations, maxLat, p99Lat, totalSimTime)
+	})
+}
+
+func TestFailureDomainDepthControlsWitnessSelection(t *testing.T) {
+	t.Parallel()
+	newWitnessOnlySim := func(t *testing.T, nodes []livesim.NodeConfig, depth int) (*livesim.Sim, livesim.Config) {
+		t.Helper()
+		cfg := livesim.DefaultConfig(1)
+		cfg.Aggregators = []string{"agg-0", "agg-1", "agg-2"}
+		cfg.Nodes = nodes
+		cfg.Loss = 0
+		det := detector.DefaultConfig("agg-0", nil)
+		det.PeerProbers = 0
+		det.DomainProbers = 0
+		det.WitnessProbers = 3
+		det.FailureDomainDepth = depth
+		cfg.Detector = &det
+		sim, err := livesim.New(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		mustReadyBy(t, sim, cfg, 20_000, t.Name())
+		return sim, cfg
+	}
+
+	multiLevelNodes := []livesim.NodeConfig{
+		{Name: "node-00", Topology: []string{"zone-0", "rack-0", "nvlink-0"}},
+		{Name: "node-01", Topology: []string{"zone-0", "rack-0", "nvlink-1"}},
+		{Name: "node-02", Topology: []string{"zone-0", "rack-0", "nvlink-1"}},
+		{Name: "node-03", Topology: []string{"zone-0", "rack-0", "nvlink-1"}},
+		{Name: "node-10", Topology: []string{"zone-0", "rack-1", "nvlink-0"}},
+		{Name: "node-11", Topology: []string{"zone-0", "rack-1", "nvlink-0"}},
+		{Name: "node-12", Topology: []string{"zone-0", "rack-1", "nvlink-0"}},
+	}
+
+	t.Run("depth_2_merges_nvlinks_and_picks_cross_rack_witnesses", func(t *testing.T) {
+		t.Parallel()
+		sim, cfg := newWitnessOnlySim(t, multiLevelNodes, 2)
+		stBefore := sim.Stats()
+		faultAt := sim.Now()
+		setNodeAggCuts(sim, "node-00", cfg.Aggregators, true)
+		n0 := liveness.Addr{ID: "node-00", Node: true}
+		for _, peer := range []string{"node-10", "node-11", "node-12"} {
+			p := liveness.Addr{ID: peer, Node: true}
+			sim.Cut(n0, p)
+			sim.Cut(p, n0)
+		}
+		sim.RunUntil(faultAt + 45_000)
+
+		targets := map[string]int64{"node-00": faultAt}
+		st := sim.Stats()
+		if err := checkFailureDomainProbeRequests(stBefore, st, cfg.Nodes, targets, 2, 0, 3); err != nil {
+			t.Fatal(err)
+		}
+		if err := checkNodeProbeFailures(st, targets, 1); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkStoppedDetection(sim.Writes(), targets, 30_000); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("depth_2_matches_root_prefix_not_local_segment", func(t *testing.T) {
+		t.Parallel()
+		nodes := []livesim.NodeConfig{
+			{Name: "node-00", Topology: []string{"zone-0", "rack-0", "nvlink-0"}},
+			{Name: "node-10", Topology: []string{"zone-1", "rack-0", "nvlink-0"}},
+			{Name: "node-11", Topology: []string{"zone-1", "rack-0", "nvlink-0"}},
+			{Name: "node-12", Topology: []string{"zone-1", "rack-0", "nvlink-0"}},
+		}
+		sim, cfg := newWitnessOnlySim(t, nodes, 2)
+		stBefore := sim.Stats()
+		stopAt := sim.Now()
+		sim.StopNode("node-00")
+		sim.RunUntil(stopAt + 45_000)
+
+		targets := map[string]int64{"node-00": stopAt}
+		st := sim.Stats()
+		if err := checkFailureDomainProbeRequests(stBefore, st, cfg.Nodes, targets, 2, 0, 3); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkStoppedDetection(sim.Writes(), targets, 30_000); err != nil {
+			t.Fatal(err)
+		}
+	})
+
+	t.Run("depth_1_collapses_racks_within_zone", func(t *testing.T) {
+		t.Parallel()
+		sim, cfg := newWitnessOnlySim(t, multiLevelNodes, 1)
+		readyAt := snapshotStates(sim, cfg.Nodes)
+		stBefore := sim.Stats()
+		stopAt := sim.Now()
+		sim.StopNode("node-00")
+		sim.RunUntil(stopAt + 45_000)
+
+		st := sim.Stats()
+		if rounds := st.RoundsOpened["node-00"] - stBefore.RoundsOpened["node-00"]; rounds < 1 {
+			t.Fatalf("expected >= 1 round opened for node-00, got %d", rounds)
+		}
+		if got := st.NodeProbeResultsFailed["node-00"]; got != 0 {
+			t.Fatalf("depth=1 had %d failed witness probes inside single zone, want 0", got)
+		}
+		if err := checkNoFalseNotReady(sim.Writes(), readyAt, snapshotStates(sim, cfg.Nodes)); err != nil {
+			t.Fatalf("depth=1 unexpectedly confirmed NotReady with no cross-zone witnesses: %v", err)
+		}
+	})
+
+	t.Run("depth_0_uses_full_path", func(t *testing.T) {
+		t.Parallel()
+		nodes := []livesim.NodeConfig{
+			{Name: "node-00", Topology: []string{"zone-0", "rack-0", "nvlink-0"}},
+			{Name: "node-01", Topology: []string{"zone-0", "rack-0", "nvlink-1"}},
+			{Name: "node-02", Topology: []string{"zone-0", "rack-0", "nvlink-1"}},
+			{Name: "node-03", Topology: []string{"zone-0", "rack-0", "nvlink-1"}},
+		}
+		sim, cfg := newWitnessOnlySim(t, nodes, 0)
+		stBefore := sim.Stats()
+		stopAt := sim.Now()
+		sim.StopNode("node-00")
+		sim.RunUntil(stopAt + 45_000)
+
+		targets := map[string]int64{"node-00": stopAt}
+		st := sim.Stats()
+		if err := checkFailureDomainProbeRequests(stBefore, st, cfg.Nodes, targets, 0, 0, 3); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := checkStoppedDetection(sim.Writes(), targets, 30_000); err != nil {
+			t.Fatal(err)
+		}
 	})
 }
 

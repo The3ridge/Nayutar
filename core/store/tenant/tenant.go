@@ -110,7 +110,7 @@ func (v *view) Txn(ctx context.Context, cmps []store.Cmp, ops []store.Op) (bool,
 		if errors.Is(err, store.ErrNotFound) {
 			return false, 0, fmt.Errorf("%w: %s", ErrFenced, v.fenceKey)
 		}
-		return false, 0, err
+		return false, 0, fmt.Errorf("%w: %s: %w", ErrFenceReadFailed, v.fenceKey, err)
 	}
 	if kv.ModRev != v.fenceModRev {
 		return false, 0, fmt.Errorf("%w: %s mod revision %d differs from %d", ErrFenced, v.fenceKey, kv.ModRev, v.fenceModRev)

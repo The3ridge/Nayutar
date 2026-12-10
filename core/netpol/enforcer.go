@@ -15,6 +15,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/Kaikei-e/Nayutar/core/hostport"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 )
 
@@ -259,10 +260,11 @@ func (r *ExecNftRunner) ExecBatch(ctx context.Context, script string) error {
 
 // Enforcer compiles PolicyBundles and submits atomic nftables batches via an NftRunner.
 type Enforcer struct {
-	runner  NftRunner
-	sysctl  sim.Disk
-	mu      sync.Mutex
-	applied *CompiledPolicy
+	runner           NftRunner
+	sysctl           sim.Disk
+	mu               sync.Mutex
+	applied          *CompiledPolicy
+	appliedHostPorts []hostport.HostPortBinding
 }
 
 // NewEnforcer constructs an Enforcer backed by runner. sysctl must serve BridgeNetfilterSysctls
@@ -303,6 +305,46 @@ func CheckBridgeNetfilter(d sim.Disk) error {
 	return nil
 }
 
+func validateTenantBridgeName(bridge string) error {
+	if !strings.HasPrefix(bridge, TenantBridgePrefix) || len(bridge) != len(TenantBridgePrefix)+11 {
+		return fmt.Errorf("netpol: invalid tenant bridge name %q", bridge)
+	}
+	for i := len(TenantBridgePrefix); i < len(bridge); i++ {
+		c := bridge[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return fmt.Errorf("netpol: invalid tenant bridge name %q", bridge)
+		}
+	}
+	return nil
+}
+
+// RouteLocalnetSysctl returns the route_localnet sysctl path relative to SysctlNetDir for a validated tenant bridge.
+func RouteLocalnetSysctl(bridge string) (string, error) {
+	if err := validateTenantBridgeName(bridge); err != nil {
+		return "", err
+	}
+	return "ipv4/conf/" + bridge + "/route_localnet", nil
+}
+
+// SetBridgeRouteLocalnet toggles net.ipv4.conf.<bridge>.route_localnet for a validated tenant bridge only.
+func SetBridgeRouteLocalnet(d sim.Disk, bridge string, enabled bool) error {
+	if d == nil {
+		return errors.New("netpol: sysctl disk must be non-nil")
+	}
+	rel, err := RouteLocalnetSysctl(bridge)
+	if err != nil {
+		return err
+	}
+	val := []byte("0\n")
+	if enabled {
+		val = []byte("1\n")
+	}
+	if err := d.WriteFile(rel, val, 0o644); err != nil {
+		return fmt.Errorf("netpol: write sysctl net.%s: %w", strings.ReplaceAll(rel, "/", "."), err)
+	}
+	return nil
+}
+
 // Apply validates, compiles, and atomically enforces bundle. Invalid bundles fail closed without invoking runner.
 func (e *Enforcer) Apply(ctx context.Context, bundle PolicyBundle) (*CompiledPolicy, error) {
 	cp, cerr := Compile(bundle)
@@ -310,6 +352,18 @@ func (e *Enforcer) Apply(ctx context.Context, bundle PolicyBundle) (*CompiledPol
 		return nil, cerr
 	}
 	if err := e.ApplyCompiled(ctx, cp); err != nil {
+		return nil, err
+	}
+	return cp, nil
+}
+
+// ApplyWithHostPorts compiles bundle and atomically enforces it with hp in a single nft batch.
+func (e *Enforcer) ApplyWithHostPorts(ctx context.Context, bundle PolicyBundle, hp HostPortConfig) (*CompiledPolicy, error) {
+	cp, cerr := Compile(bundle)
+	if cerr != nil {
+		return nil, cerr
+	}
+	if err := e.ApplyCompiledWithHostPorts(ctx, cp, hp); err != nil {
 		return nil, err
 	}
 	return cp, nil
@@ -330,6 +384,27 @@ func (e *Enforcer) ApplyCompiled(ctx context.Context, cp *CompiledPolicy) error 
 	}
 	e.mu.Lock()
 	e.applied = verified.Clone()
+	e.appliedHostPorts = nil
+	e.mu.Unlock()
+	return nil
+}
+
+// ApplyCompiledWithHostPorts re-validates cp and hp, renders, and atomically applies the combined batch.
+func (e *Enforcer) ApplyCompiledWithHostPorts(ctx context.Context, cp *CompiledPolicy, hp HostPortConfig) error {
+	verified, bindings, err := verifyDeployableWithHostPorts(cp, hp)
+	if err != nil {
+		return err
+	}
+	if err := CheckBridgeNetfilter(e.sysctl); err != nil {
+		return err
+	}
+	script := renderVerifiedWithHostPorts(verified, bindings)
+	if err := e.runner.ExecBatch(ctx, script); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.applied = verified.Clone()
+	e.appliedHostPorts = slices.Clone(bindings)
 	e.mu.Unlock()
 	return nil
 }
@@ -341,6 +416,7 @@ func (e *Enforcer) Teardown(ctx context.Context) error {
 	}
 	e.mu.Lock()
 	e.applied = nil
+	e.appliedHostPorts = nil
 	e.mu.Unlock()
 	return nil
 }
@@ -350,6 +426,13 @@ func (e *Enforcer) Applied() *CompiledPolicy {
 	e.mu.Lock()
 	defer e.mu.Unlock()
 	return e.applied.Clone()
+}
+
+// AppliedHostPorts returns a defensive copy of the last host-port bindings applied by e.
+func (e *Enforcer) AppliedHostPorts() []hostport.HostPortBinding {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return slices.Clone(e.appliedHostPorts)
 }
 
 func sanitizeDiagnostic(raw string) string {

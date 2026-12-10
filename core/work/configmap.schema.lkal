@@ -10,6 +10,19 @@ root {
     type = .record
     field "data" {
       type = .map
+      min-entries = 1
+      max-entries = 256
+      key {
+        min-length = 1
+        max-length = 253
+        pattern = "[A-Za-z0-9._-]+"
+      }
+      value { type = .string }
+    }
+    field "binaryData" {
+      type = .map
+      min-entries = 1
+      max-entries = 256
       key {
         min-length = 1
         max-length = 253

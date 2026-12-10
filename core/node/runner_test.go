@@ -5,6 +5,7 @@ import (
 	"errors"
 	"reflect"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -12,6 +13,7 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/node"
 	"github.com/Kaikei-e/Nayutar/core/node/lifecycle"
 	"github.com/Kaikei-e/Nayutar/core/node/nodesim"
+	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/work"
 )
 
@@ -81,6 +83,28 @@ func (r *waitErrRuntime) StartTask(_ context.Context, _ string) (<-chan node.Exi
 	ch <- node.ExitResult{ExitCode: 255, Err: r.waitErr}
 	close(ch)
 	return ch, nil
+}
+
+type abortableDeleteRuntime struct {
+	node.Runtime
+	abort atomic.Bool
+}
+
+func (r *abortableDeleteRuntime) DeleteTask(ctx context.Context, containerID string) error {
+	if r.abort.Load() {
+		return nil
+	}
+	return r.Runtime.DeleteTask(ctx, containerID)
+}
+
+func deleteTaskTimes(world *nodesim.World) []int64 {
+	var times []int64
+	for _, op := range world.Ops() {
+		if op.Op == "delete_task" {
+			times = append(times, op.TimeMs)
+		}
+	}
+	return times
 }
 
 func TestNewRunnerValidation(t *testing.T) {
@@ -1111,5 +1135,117 @@ func TestRunnerDeleteTaskRetryExhaustionAndStartLeak(t *testing.T) {
 				t.Fatalf("ops =\n%v\nwant\n%v", got, wantOps)
 			}
 		})
+	})
+}
+
+func TestRunnerDeleteTaskRetriesUseInjectedClock(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		clk := sim.NewFakeClock(sim.DefaultEpoch)
+		f := nodesim.DefaultFaults()
+		f.FailDeleteTask = true
+		f.FailDeleteTaskTransientCount = lifecycle.DefaultDeleteTaskMaxRetries
+		f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+			return nodesim.TaskScript{RunDuration: 50 * time.Millisecond, ExitCode: 0}
+		}
+		world := nodesim.NewWorld(clk, 2, f)
+		rt := &abortableDeleteRuntime{Runtime: world}
+		r, err := node.NewRunner(node.RunnerConfig{
+			Unit:    testUnit(lifecycle.RestartNever),
+			Runtime: rt,
+			Netns:   world,
+			CNI:     world,
+			Clock:   clk,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+
+		type runResult struct {
+			st  lifecycle.State
+			err error
+		}
+		ctx, cancel := context.WithCancel(context.Background())
+		done := make(chan runResult, 1)
+		finished := false
+		defer func() {
+			if !finished {
+				rt.abort.Store(true)
+				clk.Advance(time.Hour)
+				cancel()
+				<-done
+			}
+			cancel()
+		}()
+
+		go func() {
+			st, runErr := r.Run(ctx)
+			done <- runResult{st: st, err: runErr}
+		}()
+
+		synctest.Wait()
+		if got := len(deleteTaskTimes(world)); got != 0 {
+			t.Fatalf("delete_task attempts before task exit = %d, want 0", got)
+		}
+		if got := clk.PendingTimers(); got != 1 {
+			t.Fatalf("FakeClock pending timers while task running = %d, want 1", got)
+		}
+
+		clk.Advance(50 * time.Millisecond)
+		synctest.Wait()
+
+		wantBackoffs := []time.Duration{
+			100 * time.Millisecond,
+			200 * time.Millisecond,
+			400 * time.Millisecond,
+			800 * time.Millisecond,
+		}
+		for i, delay := range wantBackoffs {
+			wantAttempts := i + 1
+			if got := len(deleteTaskTimes(world)); got != wantAttempts {
+				t.Fatalf("before backoff %d (%v): delete_task attempts = %d, want %d", i, delay, got, wantAttempts)
+			}
+			if got := clk.PendingTimers(); got != 1 {
+				t.Fatalf("before backoff %d (%v): FakeClock pending timers = %d, want 1", i, delay, got)
+			}
+			select {
+			case res := <-done:
+				t.Fatalf("Runner exited early before backoff %d: st=%+v err=%v", i, res.st, res.err)
+			default:
+			}
+
+			clk.Advance(delay - time.Millisecond)
+			synctest.Wait()
+			if got := len(deleteTaskTimes(world)); got != wantAttempts {
+				t.Fatalf("after %v (< %v): delete_task attempts = %d, want %d", delay-time.Millisecond, delay, got, wantAttempts)
+			}
+			if got := clk.PendingTimers(); got != 1 {
+				t.Fatalf("after %v (< %v): FakeClock pending timers = %d, want 1", delay-time.Millisecond, delay, got)
+			}
+
+			clk.Advance(time.Millisecond)
+			synctest.Wait()
+			if got := len(deleteTaskTimes(world)); got != wantAttempts+1 {
+				t.Fatalf("after %v: delete_task attempts = %d, want %d", delay, got, wantAttempts+1)
+			}
+		}
+
+		res := <-done
+		finished = true
+		if res.err == nil {
+			t.Fatal("expected non-nil aggregated cleanup error after transient DeleteTask failures")
+		}
+		if res.st.Phase != lifecycle.PhaseStopped || res.st.Failed || !res.st.ResourcesEmpty() || res.st.CleanupErrors != lifecycle.DefaultDeleteTaskMaxRetries {
+			t.Fatalf("unexpected final state: %+v", res.st)
+		}
+		if got := clk.PendingTimers(); got != 0 {
+			t.Fatalf("FakeClock pending timers after Run = %d, want 0", got)
+		}
+		if err := world.AssertClean(); err != nil {
+			t.Fatal(err)
+		}
+		wantTimes := []int64{50, 150, 350, 750, 1550}
+		if got := deleteTaskTimes(world); !reflect.DeepEqual(got, wantTimes) {
+			t.Fatalf("delete_task times = %v, want %v", got, wantTimes)
+		}
 	})
 }

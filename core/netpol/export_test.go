@@ -26,8 +26,13 @@ func CheckNftBinFacts(path string, mode fs.FileMode, uid, trustedUID uint32, dir
 }
 
 const (
-	GuardForwardChain = guardForwardChain
-	GuardInputChain   = guardInputChain
+	GuardForwardChain    = guardForwardChain
+	GuardInputChain      = guardInputChain
+	ForwardDispatchChain = forwardDispatchChain
+	HostPortInChain      = hostPortInChain
+	NatPreroutingChain   = natPreroutingChain
+	NatOutputChain       = natOutputChain
+	NatPostroutingChain  = natPostroutingChain
 )
 
 func BundleSchemaSource() []byte {

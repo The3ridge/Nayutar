@@ -15,6 +15,7 @@ import (
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/identity"
+	"github.com/Kaikei-e/Nayutar/core/leader"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/envelope"
 	"github.com/Kaikei-e/Nayutar/core/resource/ownership"
@@ -34,6 +35,16 @@ const (
 	DefaultMaxListLimit = 1000
 )
 
+type LeaderTermSource interface {
+	CurrentTerm(ctx context.Context, principal identity.Principal) (leader.Role, int64, error)
+}
+
+type LeaderTermSourceFunc func(ctx context.Context, principal identity.Principal) (leader.Role, int64, error)
+
+func (f LeaderTermSourceFunc) CurrentTerm(ctx context.Context, principal identity.Principal) (leader.Role, int64, error) {
+	return f(ctx, principal)
+}
+
 // Config configures a wire Handler.
 type Config struct {
 	Registry         *tenant.Registry
@@ -44,6 +55,8 @@ type Config struct {
 	ScopeResolver    resource.ScopeResolver
 	Authenticate     func(*http.Request) (identity.Principal, error)
 	DefaultPrincipal identity.Principal
+	LeaderTermSource LeaderTermSource
+	Root             tenant.Store
 	Now              func() time.Time
 	Rand             io.Reader
 	MaxBodyBytes     int64
@@ -60,6 +73,8 @@ type Handler struct {
 	scopeResolver    resource.ScopeResolver
 	authenticate     func(*http.Request) (identity.Principal, error)
 	defaultPrincipal identity.Principal
+	leaderTermSource LeaderTermSource
+	root             tenant.Store
 	now              func() time.Time
 	rand             io.Reader
 	maxBodyBytes     int64
@@ -68,11 +83,21 @@ type Handler struct {
 
 // New constructs a Handler from cfg.
 func New(cfg Config) (*Handler, error) {
-	if cfg.Registry == nil {
+	if cfg.Registry != nil && cfg.Root != nil {
+		return nil, errors.New("wire: set Registry or Root, not both")
+	}
+	if cfg.Registry == nil && cfg.Root == nil {
 		return nil, errors.New("wire: nil tenant registry")
 	}
 	if cfg.Caches == nil {
 		return nil, errors.New("wire: nil watchcache manager")
+	}
+	if cfg.LeaderTermSource != nil && cfg.Root == nil {
+		return nil, errors.New("wire: LeaderTermSource requires Root")
+	}
+	registry := cfg.Registry
+	if cfg.Root != nil {
+		registry = tenant.NewRegistry(cfg.Root)
 	}
 	if cfg.MaxBodyBytes < 0 {
 		return nil, errors.New("wire: negative MaxBodyBytes")
@@ -106,7 +131,7 @@ func New(cfg Config) (*Handler, error) {
 		randReader = sim.RandReader(sim.CryptoRand())
 	}
 	return &Handler{
-		registry:         cfg.Registry,
+		registry:         registry,
 		caches:           cfg.Caches,
 		trustDomain:      cfg.TrustDomain,
 		schemas:          clonedSchemas,
@@ -114,6 +139,8 @@ func New(cfg Config) (*Handler, error) {
 		scopeResolver:    cfg.ScopeResolver,
 		authenticate:     cfg.Authenticate,
 		defaultPrincipal: cfg.DefaultPrincipal,
+		leaderTermSource: cfg.LeaderTermSource,
+		root:             cfg.Root,
 		now:              nowFn,
 		rand:             randReader,
 		maxBodyBytes:     maxBody,
@@ -280,9 +307,24 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	headerTerm, hasTermHeader, termSyntaxErr := h.parseLeaderTermHeader(r)
+	if termSyntaxErr != nil {
+		h.writeError(w, termSyntaxErr)
+		return
+	}
+
 	if err := h.authorizePrincipal(principal, route.tenant); err != nil {
 		h.writeError(w, err)
 		return
+	}
+
+	fence, termErr := h.checkLeaderTerm(r, principal, headerTerm, hasTermHeader)
+	if termErr != nil {
+		h.writeError(w, termErr)
+		return
+	}
+	if fence.role != "" {
+		r = r.WithContext(context.WithValue(r.Context(), termFenceKey{}, fence))
 	}
 
 	query, err := parseStrictQuery(r.URL.RawQuery)
@@ -376,6 +418,117 @@ func (h *Handler) authorizePrincipal(principal identity.Principal, routeTenant s
 			Kind:    KindForbidden,
 			Status:  http.StatusForbidden,
 			Message: "forbidden",
+		}
+	}
+	return nil
+}
+
+func (h *Handler) parseLeaderTermHeader(r *http.Request) (int64, bool, *Error) {
+	if h.leaderTermSource == nil {
+		return 0, false, nil
+	}
+	rawVals := r.Header.Values(HeaderLeaderTerm)
+	if len(rawVals) == 0 {
+		return 0, false, nil
+	}
+	if r.Method == http.MethodGet {
+		return 0, false, &Error{
+			Kind:    KindBadRequest,
+			Status:  http.StatusBadRequest,
+			Path:    HeaderLeaderTerm,
+			Message: "Nayutar-Leader-Term header is not allowed on read requests",
+		}
+	}
+	termRev, err := leader.ParseLeaderTermHeader(rawVals)
+	if err != nil {
+		return 0, false, &Error{
+			Kind:    KindBadRequest,
+			Status:  http.StatusBadRequest,
+			Path:    HeaderLeaderTerm,
+			Message: "invalid Nayutar-Leader-Term header",
+		}
+	}
+	return termRev, true, nil
+}
+
+func leaderTermPath(role leader.Role) string {
+	if role == "" {
+		return ""
+	}
+	if k, err := leader.TermKey(role); err == nil {
+		return k
+	}
+	return ""
+}
+
+type termFenceKey struct{}
+
+type termFence struct {
+	role leader.Role
+	term int64
+}
+
+func (h *Handler) checkLeaderTerm(r *http.Request, principal identity.Principal, headerTerm int64, hasHeader bool) (termFence, *Error) {
+	if h.leaderTermSource == nil || r.Method == http.MethodGet {
+		return termFence{}, nil
+	}
+	var role leader.Role
+	if err := h.checkLeaderTermHeader(r, principal, headerTerm, hasHeader, &role); err != nil {
+		return termFence{}, err
+	}
+	if role == "" {
+		return termFence{}, nil
+	}
+	return termFence{role: role, term: headerTerm}, nil
+}
+
+func (h *Handler) checkLeaderTermHeader(r *http.Request, principal identity.Principal, headerTerm int64, hasHeader bool, roleOut *leader.Role) *Error {
+	role, currentTerm, err := h.leaderTermSource.CurrentTerm(r.Context(), principal)
+	*roleOut = role
+	if err != nil {
+		if errors.Is(err, leader.ErrStaleTerm) {
+			if !hasHeader && role != "" {
+				return &Error{
+					Kind:    KindBadRequest,
+					Status:  http.StatusBadRequest,
+					Path:    HeaderLeaderTerm,
+					Message: "missing required Nayutar-Leader-Term header",
+				}
+			}
+			return &Error{
+				Kind:    KindStaleTerm,
+				Status:  http.StatusPreconditionFailed,
+				Path:    leaderTermPath(role),
+				Message: "leader term is stale",
+			}
+		}
+		return mapBackendError(wrapWireReadErr(err))
+	}
+	if role == "" {
+		if hasHeader {
+			return &Error{
+				Kind:    KindForbidden,
+				Status:  http.StatusForbidden,
+				Path:    HeaderLeaderTerm,
+				Message: "Nayutar-Leader-Term header is not allowed for this principal",
+			}
+		}
+		return nil
+	}
+	if !hasHeader {
+		return &Error{
+			Kind:    KindBadRequest,
+			Status:  http.StatusBadRequest,
+			Path:    HeaderLeaderTerm,
+			Message: "missing required Nayutar-Leader-Term header",
+		}
+	}
+	if currentTerm < 1 || headerTerm != currentTerm {
+		return &Error{
+			Kind:    KindStaleTerm,
+			Status:  http.StatusPreconditionFailed,
+			Path:    leaderTermPath(role),
+			Message: "leader term is stale",
 		}
 	}
 	return nil
@@ -575,7 +728,8 @@ func wrapWireReadErr(err error) error {
 	if err == nil {
 		return nil
 	}
-	if errors.Is(err, watchcache.ErrTooOld) ||
+	if errors.Is(err, leader.ErrStaleTerm) ||
+		errors.Is(err, watchcache.ErrTooOld) ||
 		errors.Is(err, watchcache.ErrNotReady) ||
 		errors.Is(err, watchcache.ErrClosed) ||
 		errors.Is(err, store.ErrCompacted) ||
@@ -634,10 +788,20 @@ func (h *Handler) openReadCache(ctx context.Context, route parsedRoute) (*watchc
 	return cache, nil
 }
 
-func (h *Handler) openWriteObjects(ctx context.Context, tenantName string) (*resource.Objects, *Error) {
-	view, err := h.registry.View(ctx, tenantName)
+func (h *Handler) openWriteObjects(ctx context.Context, tenantName string) (*resource.Objects, func(error) error, *Error) {
+	registry := h.registry
+	settle := func(err error) error { return err }
+	if fence, ok := ctx.Value(termFenceKey{}).(termFence); ok {
+		fenced, err := leader.Fence(ctx, h.root, fence.role, fence.term)
+		if err != nil {
+			return nil, nil, mapBackendError(err)
+		}
+		registry = tenant.NewRegistry(fenced)
+		settle = func(err error) error { return fenced.Settle(ctx, err) }
+	}
+	view, err := registry.View(ctx, tenantName)
 	if err != nil {
-		return nil, mapBackendError(wrapWriteTenantReadErr(err))
+		return nil, nil, mapBackendError(settle(wrapWriteTenantReadErr(err)))
 	}
 	return resource.NewObjects(view, resource.Config{
 		Now:           h.now,
@@ -647,7 +811,7 @@ func (h *Handler) openWriteObjects(ctx context.Context, tenantName string) (*res
 		Schemas:       h.schemas,
 		Authorizer:    h.authorizer,
 		ScopeResolver: h.scopeResolver,
-	}), nil
+	}), settle, nil
 }
 
 func decodeJSONError(err error) *Error {
@@ -732,13 +896,13 @@ func (h *Handler) handleCreate(w http.ResponseWriter, r *http.Request, route par
 		})
 		return
 	}
-	objects, werr := h.openWriteObjects(r.Context(), route.tenant)
+	objects, settle, werr := h.openWriteObjects(r.Context(), route.tenant)
 	if werr != nil {
 		h.writeError(w, werr)
 		return
 	}
 	created, err := objects.Create(r.Context(), principal, cand)
-	if err != nil {
+	if err = settle(err); err != nil {
 		h.writeError(w, mapBackendError(err))
 		return
 	}
@@ -1095,13 +1259,13 @@ func (h *Handler) handleUpdateEntrance(
 		})
 		return
 	}
-	objects, werr := h.openWriteObjects(r.Context(), route.tenant)
+	objects, settle, werr := h.openWriteObjects(r.Context(), route.tenant)
 	if werr != nil {
 		h.writeError(w, werr)
 		return
 	}
 	updated, err := apply(objects, cand)
-	if err != nil {
+	if err = settle(err); err != nil {
 		h.writeError(w, mapBackendError(err))
 		return
 	}
@@ -1164,13 +1328,13 @@ func (h *Handler) handlePatchEntrance(
 		})
 		return
 	}
-	objects, werr := h.openWriteObjects(r.Context(), route.tenant)
+	objects, settle, werr := h.openWriteObjects(r.Context(), route.tenant)
 	if werr != nil {
 		h.writeError(w, werr)
 		return
 	}
 	updated, err := apply(objects, ops)
-	if err != nil {
+	if err = settle(err); err != nil {
 		h.writeError(w, mapBackendError(err))
 		return
 	}
@@ -1214,12 +1378,12 @@ func (h *Handler) handleDelete(w http.ResponseWriter, r *http.Request, route par
 		})
 		return
 	}
-	objects, werr := h.openWriteObjects(r.Context(), route.tenant)
+	objects, settle, werr := h.openWriteObjects(r.Context(), route.tenant)
 	if werr != nil {
 		h.writeError(w, werr)
 		return
 	}
-	if err := objects.Delete(r.Context(), route.object(), revVal); err != nil {
+	if err := settle(objects.Delete(r.Context(), route.object(), revVal)); err != nil {
 		h.writeError(w, mapBackendError(err))
 		return
 	}
@@ -1332,7 +1496,7 @@ func (h *Handler) handleApplyOrPrune(
 		})
 		return
 	}
-	objects, werr := h.openWriteObjects(r.Context(), route.tenant)
+	objects, settle, werr := h.openWriteObjects(r.Context(), route.tenant)
 	if werr != nil {
 		h.writeError(w, werr)
 		return
@@ -1354,7 +1518,7 @@ func (h *Handler) handleApplyOrPrune(
 		h.writeError(w, internalWireError())
 		return
 	}
-	if err != nil {
+	if err = settle(err); err != nil {
 		h.writeError(w, mapBackendError(err))
 		return
 	}
@@ -1394,7 +1558,7 @@ func (h *Handler) handleExplain(w http.ResponseWriter, r *http.Request, route pa
 		})
 		return
 	}
-	objects, werr := h.openWriteObjects(r.Context(), route.tenant)
+	objects, _, werr := h.openWriteObjects(r.Context(), route.tenant)
 	if werr != nil {
 		h.writeError(w, werr)
 		return
@@ -1446,7 +1610,7 @@ func (h *Handler) handleResolve(
 		})
 		return
 	}
-	objects, werr := h.openWriteObjects(r.Context(), route.tenant)
+	objects, settle, werr := h.openWriteObjects(r.Context(), route.tenant)
 	if werr != nil {
 		h.writeError(w, werr)
 		return
@@ -1457,7 +1621,7 @@ func (h *Handler) handleResolve(
 	} else {
 		res, err = objects.Release(r.Context(), principal, route.object(), opts)
 	}
-	if err != nil {
+	if err = settle(err); err != nil {
 		h.writeError(w, mapBackendError(err))
 		return
 	}

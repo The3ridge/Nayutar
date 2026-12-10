@@ -132,9 +132,17 @@ func init() {
 	if err != nil {
 		panic("work: embedded secret.schema.lkal failed to compile: " + err.Error())
 	}
+	compiledSecretSchema, err = compiledSecretSchema.WithSpecValidator(ValidateSecretSpec)
+	if err != nil {
+		panic("work: failed to bind secret spec validator: " + err.Error())
+	}
 	compiledConfigMapSchema, err = resource.CompileKindSchema("configmap.schema.lkal", configmapSchemaBytes)
 	if err != nil {
 		panic("work: embedded configmap.schema.lkal failed to compile: " + err.Error())
+	}
+	compiledConfigMapSchema, err = compiledConfigMapSchema.WithSpecValidator(ValidateConfigMapSpec)
+	if err != nil {
+		panic("work: failed to bind configmap spec validator: " + err.Error())
 	}
 	compiledUnitTemplateSchema, err = compileUnitTemplateSubschema("workload.schema.lkal", workloadSchemaBytes)
 	if err != nil {
@@ -294,15 +302,52 @@ type Condition struct {
 	Since  string
 }
 
+// EnvRef is the typed representation of def "env-ref".
+type EnvRef struct {
+	Ref      string
+	Key      string
+	Optional *bool
+}
+
+// ProjectedItem is the typed representation of def "projected-item".
+type ProjectedItem struct {
+	Ref  string
+	Key  string
+	Path string
+	Mode string
+	UID  *int64
+	GID  *int64
+}
+
+// ProjectedMount is the typed representation of def "projected-mount".
+type ProjectedMount struct {
+	Destination string
+	DefaultMode string
+	UID         *int64
+	GID         *int64
+	Items       map[string]ProjectedItem
+}
+
+// ContainerPort is the typed representation of def "container-port".
+type ContainerPort struct {
+	ContainerPort int64
+	Protocol      string
+	HostPort      *int64
+	HostIP        string
+}
+
 // ContainerSpec is the typed representation of def "container-spec".
 type ContainerSpec struct {
-	Order      int64
-	Image      string
-	Command    []string
-	Args       []string
-	Env        map[string]string
-	Mounts     map[string]Mount
-	WorkingDir string
+	Order           int64
+	Image           string
+	Command         []string
+	Args            []string
+	Env             map[string]string
+	EnvRefs         map[string]EnvRef
+	Mounts          map[string]Mount
+	ProjectedMounts map[string]ProjectedMount
+	Ports           map[string]ContainerPort
+	WorkingDir      string
 }
 
 // OrderedContainer pairs a container name with its ContainerSpec in ascending Order.
@@ -448,12 +493,14 @@ type UnitStatus struct {
 
 // SecretSpec is the typed representation of core/secret spec.
 type SecretSpec struct {
-	Data map[string]string
+	Data       map[string]string
+	BinaryData map[string]string
 }
 
 // ConfigMapSpec is the typed representation of core/configmap spec.
 type ConfigMapSpec struct {
-	Data map[string]string
+	Data       map[string]string
+	BinaryData map[string]string
 }
 
 // OrderedContainers validates container count, names, and order uniqueness, returning
@@ -501,6 +548,13 @@ func EncodeContainerSpec(c ContainerSpec) (lkal.Record, error) {
 	if len(c.Env) > 0 {
 		fields = append(fields, lkal.Field{Key: "env", Value: encodeStringMap(c.Env)})
 	}
+	if len(c.EnvRefs) > 0 {
+		erRec, err := encodeEnvRefs(c.EnvRefs)
+		if err != nil {
+			return lkal.Record{}, err
+		}
+		fields = append(fields, lkal.Field{Key: "envRefs", Value: erRec})
+	}
 	if len(c.Mounts) > 0 {
 		mountKeys := sortedKeys(c.Mounts)
 		mountFields := make([]lkal.Field, 0, len(mountKeys))
@@ -522,6 +576,20 @@ func EncodeContainerSpec(c ContainerSpec) (lkal.Record, error) {
 			mountFields = append(mountFields, lkal.Field{Key: k, Value: lkal.Record{Fields: mf}})
 		}
 		fields = append(fields, lkal.Field{Key: "mounts", Value: lkal.Record{Fields: mountFields}})
+	}
+	if len(c.ProjectedMounts) > 0 {
+		pmRec, err := encodeProjectedMounts(c.ProjectedMounts)
+		if err != nil {
+			return lkal.Record{}, err
+		}
+		fields = append(fields, lkal.Field{Key: "projectedMounts", Value: pmRec})
+	}
+	if len(c.Ports) > 0 {
+		portsRec, err := encodeContainerPorts(c.Ports)
+		if err != nil {
+			return lkal.Record{}, err
+		}
+		fields = append(fields, lkal.Field{Key: "ports", Value: portsRec})
 	}
 	if c.WorkingDir != "" {
 		fields = append(fields, lkal.Field{Key: "workingDir", Value: lkal.String(c.WorkingDir)})
@@ -591,6 +659,12 @@ func decodeContainerSpecBody(prefix string, order int64, body lkal.Record) (Cont
 				return ContainerSpec{}, err
 			}
 			out.Env = em
+		case "envRefs":
+			er, err := decodeEnvRefs(prefix, fld.Value)
+			if err != nil {
+				return ContainerSpec{}, err
+			}
+			out.EnvRefs = er
 		case "mounts":
 			mRec, ok := fld.Value.(lkal.Record)
 			if !ok {
@@ -610,6 +684,18 @@ func decodeContainerSpecBody(prefix string, order int64, body lkal.Record) (Cont
 					out.Mounts[mf.Key] = m
 				}
 			}
+		case "projectedMounts":
+			pm, err := decodeProjectedMounts(prefix, fld.Value)
+			if err != nil {
+				return ContainerSpec{}, err
+			}
+			out.ProjectedMounts = pm
+		case "ports":
+			ports, err := decodeContainerPorts(prefix, fld.Value)
+			if err != nil {
+				return ContainerSpec{}, err
+			}
+			out.Ports = ports
 		case "workingDir":
 			s, ok := fld.Value.(lkal.String)
 			if !ok || string(s) == "" {
@@ -1507,54 +1593,441 @@ func decodeContainerStatuses(val lkal.Value) (map[string]ContainerStatus, error)
 
 // EncodeSecretSpec encodes s as a deterministic core/secret spec record.
 func EncodeSecretSpec(s SecretSpec) (lkal.Record, error) {
-	return encodeDataSpec(s.Data), nil
+	return encodeDataSpec(s.Data, s.BinaryData), nil
 }
 
 // DecodeSecretSpec decodes a core/secret spec record.
 // It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeSecretSpec(rec lkal.Record) (SecretSpec, error) {
-	data, err := decodeDataSpec("secret", rec)
+	data, binData, err := decodeDataSpec("secret", rec)
 	if err != nil {
 		return SecretSpec{}, err
 	}
-	return SecretSpec{Data: data}, nil
+	return SecretSpec{Data: data, BinaryData: binData}, nil
 }
 
 // EncodeConfigMapSpec encodes s as a deterministic core/configmap spec record.
 func EncodeConfigMapSpec(s ConfigMapSpec) (lkal.Record, error) {
-	return encodeDataSpec(s.Data), nil
+	return encodeDataSpec(s.Data, s.BinaryData), nil
 }
 
 // DecodeConfigMapSpec decodes a core/configmap spec record.
 // It is an internal decoder that assumes rec has already passed compiled-schema validation.
 func DecodeConfigMapSpec(rec lkal.Record) (ConfigMapSpec, error) {
-	data, err := decodeDataSpec("configmap", rec)
+	data, binData, err := decodeDataSpec("configmap", rec)
 	if err != nil {
 		return ConfigMapSpec{}, err
 	}
-	return ConfigMapSpec{Data: data}, nil
+	return ConfigMapSpec{Data: data, BinaryData: binData}, nil
 }
 
-func encodeDataSpec(data map[string]string) lkal.Record {
-	if len(data) == 0 {
+func encodeDataSpec(data, binaryData map[string]string) lkal.Record {
+	var fields []lkal.Field
+	if len(data) > 0 {
+		fields = append(fields, lkal.Field{Key: "data", Value: encodeStringMap(data)})
+	}
+	if len(binaryData) > 0 {
+		fields = append(fields, lkal.Field{Key: "binaryData", Value: encodeStringMap(binaryData)})
+	}
+	if len(fields) == 0 {
 		return lkal.Record{}
 	}
-	return lkal.Record{Fields: []lkal.Field{
-		{Key: "data", Value: encodeStringMap(data)},
-	}}
+	return lkal.Record{Fields: fields}
 }
 
-func decodeDataSpec(kind string, rec lkal.Record) (map[string]string, error) {
-	var out map[string]string
+func decodeDataSpec(kind string, rec lkal.Record) (map[string]string, map[string]string, error) {
+	var (
+		data       map[string]string
+		binaryData map[string]string
+		hasData    bool
+		hasBin     bool
+	)
 	for _, fld := range rec.Fields {
-		if fld.Key != "data" {
-			return nil, fmt.Errorf("work: unknown %s spec field %q", kind, fld.Key)
+		switch fld.Key {
+		case "data":
+			if hasData {
+				return nil, nil, fmt.Errorf("work: duplicate %s spec field %q", kind, fld.Key)
+			}
+			m, err := decodeStringMap(kind+" spec.data", fld.Value)
+			if err != nil {
+				return nil, nil, err
+			}
+			data = m
+			hasData = true
+		case "binaryData":
+			if hasBin {
+				return nil, nil, fmt.Errorf("work: duplicate %s spec field %q", kind, fld.Key)
+			}
+			m, err := decodeStringMap(kind+" spec.binaryData", fld.Value)
+			if err != nil {
+				return nil, nil, err
+			}
+			binaryData = m
+			hasBin = true
+		default:
+			return nil, nil, fmt.Errorf("work: unknown %s spec field %q", kind, fld.Key)
 		}
-		m, err := decodeStringMap(kind+" spec.data", fld.Value)
-		if err != nil {
-			return nil, err
+	}
+	return data, binaryData, nil
+}
+
+func encodeEnvRefs(m map[string]EnvRef) (lkal.Record, error) {
+	keys := sortedKeys(m)
+	fields := make([]lkal.Field, 0, len(keys))
+	for _, k := range keys {
+		er := m[k]
+		if er.Ref == "" || er.Key == "" {
+			return lkal.Record{}, fmt.Errorf("work: envRefs.%s requires non-empty ref and key", k)
 		}
-		out = m
+		ef := []lkal.Field{
+			{Key: "ref", Value: lkal.String(er.Ref)},
+			{Key: "key", Value: lkal.String(er.Key)},
+		}
+		if er.Optional != nil {
+			ef = append(ef, lkal.Field{Key: "optional", Value: lkal.Bool(*er.Optional)})
+		}
+		fields = append(fields, lkal.Field{Key: k, Value: lkal.Record{Fields: ef}})
+	}
+	return lkal.Record{Fields: fields}, nil
+}
+
+func decodeEnvRefs(prefix string, val lkal.Value) (map[string]EnvRef, error) {
+	rec, ok := val.(lkal.Record)
+	if !ok {
+		return nil, fmt.Errorf("work: %s.envRefs must be a record", prefix)
+	}
+	if len(rec.Fields) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]EnvRef, len(rec.Fields))
+	for _, fld := range rec.Fields {
+		entry, ok := fld.Value.(lkal.Record)
+		if !ok {
+			return nil, fmt.Errorf("work: %s.envRefs.%s must be a record", prefix, fld.Key)
+		}
+		var (
+			er     EnvRef
+			hasRef bool
+			hasKey bool
+		)
+		for _, ef := range entry.Fields {
+			switch ef.Key {
+			case "ref":
+				s, ok := ef.Value.(lkal.String)
+				if !ok || string(s) == "" {
+					return nil, fmt.Errorf("work: %s.envRefs.%s.ref must be a non-empty string", prefix, fld.Key)
+				}
+				er.Ref = string(s)
+				hasRef = true
+			case "key":
+				s, ok := ef.Value.(lkal.String)
+				if !ok || string(s) == "" {
+					return nil, fmt.Errorf("work: %s.envRefs.%s.key must be a non-empty string", prefix, fld.Key)
+				}
+				er.Key = string(s)
+				hasKey = true
+			case "optional":
+				b, ok := ef.Value.(lkal.Bool)
+				if !ok {
+					return nil, fmt.Errorf("work: %s.envRefs.%s.optional must be a bool", prefix, fld.Key)
+				}
+				v := bool(b)
+				er.Optional = &v
+			default:
+				return nil, fmt.Errorf("work: unknown %s.envRefs.%s field %q", prefix, fld.Key, ef.Key)
+			}
+		}
+		if !hasRef || !hasKey {
+			return nil, fmt.Errorf("work: %s.envRefs.%s requires ref and key", prefix, fld.Key)
+		}
+		out[fld.Key] = er
+	}
+	return out, nil
+}
+
+func encodeProjectedMounts(m map[string]ProjectedMount) (lkal.Record, error) {
+	keys := sortedKeys(m)
+	fields := make([]lkal.Field, 0, len(keys))
+	for _, k := range keys {
+		pm := m[k]
+		if pm.Destination == "" {
+			return lkal.Record{}, fmt.Errorf("work: projectedMounts.%s requires non-empty destination", k)
+		}
+		if len(pm.Items) == 0 {
+			return lkal.Record{}, fmt.Errorf("work: projectedMounts.%s requires non-empty items", k)
+		}
+		pmf := []lkal.Field{
+			{Key: "destination", Value: lkal.String(pm.Destination)},
+		}
+		if pm.DefaultMode != "" {
+			pmf = append(pmf, lkal.Field{Key: "defaultMode", Value: lkal.String(pm.DefaultMode)})
+		}
+		if pm.UID != nil {
+			pmf = append(pmf, lkal.Field{Key: "uid", Value: lkal.Int(*pm.UID)})
+		}
+		if pm.GID != nil {
+			pmf = append(pmf, lkal.Field{Key: "gid", Value: lkal.Int(*pm.GID)})
+		}
+		itemKeys := sortedKeys(pm.Items)
+		itemFields := make([]lkal.Field, 0, len(itemKeys))
+		for _, ik := range itemKeys {
+			it := pm.Items[ik]
+			if it.Ref == "" || it.Key == "" || it.Path == "" {
+				return lkal.Record{}, fmt.Errorf("work: projectedMounts.%s.items.%s requires ref, key, and path", k, ik)
+			}
+			itf := []lkal.Field{
+				{Key: "ref", Value: lkal.String(it.Ref)},
+				{Key: "key", Value: lkal.String(it.Key)},
+				{Key: "path", Value: lkal.String(it.Path)},
+			}
+			if it.Mode != "" {
+				itf = append(itf, lkal.Field{Key: "mode", Value: lkal.String(it.Mode)})
+			}
+			if it.UID != nil {
+				itf = append(itf, lkal.Field{Key: "uid", Value: lkal.Int(*it.UID)})
+			}
+			if it.GID != nil {
+				itf = append(itf, lkal.Field{Key: "gid", Value: lkal.Int(*it.GID)})
+			}
+			itemFields = append(itemFields, lkal.Field{Key: ik, Value: lkal.Record{Fields: itf}})
+		}
+		pmf = append(pmf, lkal.Field{Key: "items", Value: lkal.Record{Fields: itemFields}})
+		fields = append(fields, lkal.Field{Key: k, Value: lkal.Record{Fields: pmf}})
+	}
+	return lkal.Record{Fields: fields}, nil
+}
+
+func decodeProjectedMounts(prefix string, val lkal.Value) (map[string]ProjectedMount, error) {
+	rec, ok := val.(lkal.Record)
+	if !ok {
+		return nil, fmt.Errorf("work: %s.projectedMounts must be a record", prefix)
+	}
+	if len(rec.Fields) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]ProjectedMount, len(rec.Fields))
+	for _, fld := range rec.Fields {
+		entry, ok := fld.Value.(lkal.Record)
+		if !ok {
+			return nil, fmt.Errorf("work: %s.projectedMounts.%s must be a record", prefix, fld.Key)
+		}
+		var (
+			pm       ProjectedMount
+			hasDest  bool
+			hasItems bool
+		)
+		for _, pf := range entry.Fields {
+			switch pf.Key {
+			case "destination":
+				s, ok := pf.Value.(lkal.String)
+				if !ok || string(s) == "" {
+					return nil, fmt.Errorf("work: %s.projectedMounts.%s.destination must be a non-empty string", prefix, fld.Key)
+				}
+				pm.Destination = string(s)
+				hasDest = true
+			case "defaultMode":
+				s, ok := pf.Value.(lkal.String)
+				if !ok || string(s) == "" {
+					return nil, fmt.Errorf("work: %s.projectedMounts.%s.defaultMode must be a non-empty string", prefix, fld.Key)
+				}
+				pm.DefaultMode = string(s)
+			case "uid":
+				v, ok := pf.Value.(lkal.Int)
+				if !ok {
+					return nil, fmt.Errorf("work: %s.projectedMounts.%s.uid must be an int", prefix, fld.Key)
+				}
+				n := int64(v)
+				pm.UID = &n
+			case "gid":
+				v, ok := pf.Value.(lkal.Int)
+				if !ok {
+					return nil, fmt.Errorf("work: %s.projectedMounts.%s.gid must be an int", prefix, fld.Key)
+				}
+				n := int64(v)
+				pm.GID = &n
+			case "items":
+				items, err := decodeProjectedItems(prefix+".projectedMounts."+fld.Key, pf.Value)
+				if err != nil {
+					return nil, err
+				}
+				if len(items) == 0 {
+					return nil, fmt.Errorf("work: %s.projectedMounts.%s.items must be non-empty", prefix, fld.Key)
+				}
+				pm.Items = items
+				hasItems = true
+			default:
+				return nil, fmt.Errorf("work: unknown %s.projectedMounts.%s field %q", prefix, fld.Key, pf.Key)
+			}
+		}
+		if !hasDest || !hasItems {
+			return nil, fmt.Errorf("work: %s.projectedMounts.%s requires destination and items", prefix, fld.Key)
+		}
+		out[fld.Key] = pm
+	}
+	return out, nil
+}
+
+func decodeProjectedItems(prefix string, val lkal.Value) (map[string]ProjectedItem, error) {
+	rec, ok := val.(lkal.Record)
+	if !ok {
+		return nil, fmt.Errorf("work: %s.items must be a record", prefix)
+	}
+	out := make(map[string]ProjectedItem, len(rec.Fields))
+	for _, fld := range rec.Fields {
+		entry, ok := fld.Value.(lkal.Record)
+		if !ok {
+			return nil, fmt.Errorf("work: %s.items.%s must be a record", prefix, fld.Key)
+		}
+		var (
+			it      ProjectedItem
+			hasRef  bool
+			hasKey  bool
+			hasPath bool
+		)
+		for _, itf := range entry.Fields {
+			switch itf.Key {
+			case "ref":
+				s, ok := itf.Value.(lkal.String)
+				if !ok || string(s) == "" {
+					return nil, fmt.Errorf("work: %s.items.%s.ref must be a non-empty string", prefix, fld.Key)
+				}
+				it.Ref = string(s)
+				hasRef = true
+			case "key":
+				s, ok := itf.Value.(lkal.String)
+				if !ok || string(s) == "" {
+					return nil, fmt.Errorf("work: %s.items.%s.key must be a non-empty string", prefix, fld.Key)
+				}
+				it.Key = string(s)
+				hasKey = true
+			case "path":
+				s, ok := itf.Value.(lkal.String)
+				if !ok || string(s) == "" {
+					return nil, fmt.Errorf("work: %s.items.%s.path must be a non-empty string", prefix, fld.Key)
+				}
+				it.Path = string(s)
+				hasPath = true
+			case "mode":
+				s, ok := itf.Value.(lkal.String)
+				if !ok || string(s) == "" {
+					return nil, fmt.Errorf("work: %s.items.%s.mode must be a non-empty string", prefix, fld.Key)
+				}
+				it.Mode = string(s)
+			case "uid":
+				v, ok := itf.Value.(lkal.Int)
+				if !ok {
+					return nil, fmt.Errorf("work: %s.items.%s.uid must be an int", prefix, fld.Key)
+				}
+				n := int64(v)
+				it.UID = &n
+			case "gid":
+				v, ok := itf.Value.(lkal.Int)
+				if !ok {
+					return nil, fmt.Errorf("work: %s.items.%s.gid must be an int", prefix, fld.Key)
+				}
+				n := int64(v)
+				it.GID = &n
+			default:
+				return nil, fmt.Errorf("work: unknown %s.items.%s field %q", prefix, fld.Key, itf.Key)
+			}
+		}
+		if !hasRef || !hasKey || !hasPath {
+			return nil, fmt.Errorf("work: %s.items.%s requires ref, key, and path", prefix, fld.Key)
+		}
+		out[fld.Key] = it
+	}
+	return out, nil
+}
+
+func encodeContainerPorts(m map[string]ContainerPort) (lkal.Record, error) {
+	keys := sortedKeys(m)
+	fields := make([]lkal.Field, 0, len(keys))
+	for _, k := range keys {
+		p := m[k]
+		if p.ContainerPort < 1 || p.ContainerPort > 65535 {
+			return lkal.Record{}, fmt.Errorf("work: ports.%s.containerPort %d must be in 1..65535", k, p.ContainerPort)
+		}
+		pf := []lkal.Field{
+			{Key: "containerPort", Value: lkal.Int(p.ContainerPort)},
+		}
+		if p.Protocol != "" {
+			switch p.Protocol {
+			case "tcp", "udp":
+				pf = append(pf, lkal.Field{Key: "protocol", Value: lkal.Enum(p.Protocol)})
+			default:
+				return lkal.Record{}, fmt.Errorf("work: ports.%s has invalid protocol %q", k, p.Protocol)
+			}
+		}
+		if p.HostPort != nil {
+			pf = append(pf, lkal.Field{Key: "hostPort", Value: lkal.Int(*p.HostPort)})
+		}
+		if p.HostIP != "" {
+			pf = append(pf, lkal.Field{Key: "hostIP", Value: lkal.String(p.HostIP)})
+		}
+		fields = append(fields, lkal.Field{Key: k, Value: lkal.Record{Fields: pf}})
+	}
+	return lkal.Record{Fields: fields}, nil
+}
+
+func decodeContainerPorts(prefix string, val lkal.Value) (map[string]ContainerPort, error) {
+	rec, ok := val.(lkal.Record)
+	if !ok {
+		return nil, fmt.Errorf("work: %s.ports must be a record", prefix)
+	}
+	if len(rec.Fields) == 0 {
+		return nil, nil
+	}
+	out := make(map[string]ContainerPort, len(rec.Fields))
+	for _, fld := range rec.Fields {
+		entry, ok := fld.Value.(lkal.Record)
+		if !ok {
+			return nil, fmt.Errorf("work: %s.ports.%s must be a record", prefix, fld.Key)
+		}
+		var (
+			p       ContainerPort
+			hasPort bool
+		)
+		for _, pf := range entry.Fields {
+			switch pf.Key {
+			case "containerPort":
+				v, ok := pf.Value.(lkal.Int)
+				if !ok {
+					return nil, fmt.Errorf("work: %s.ports.%s.containerPort must be an int", prefix, fld.Key)
+				}
+				p.ContainerPort = int64(v)
+				hasPort = true
+			case "protocol":
+				e, ok := pf.Value.(lkal.Enum)
+				if !ok {
+					return nil, fmt.Errorf("work: %s.ports.%s.protocol must be an enum", prefix, fld.Key)
+				}
+				switch string(e) {
+				case "tcp", "udp":
+					p.Protocol = string(e)
+				default:
+					return nil, fmt.Errorf("work: unknown %s.ports.%s.protocol %q", prefix, fld.Key, string(e))
+				}
+			case "hostPort":
+				v, ok := pf.Value.(lkal.Int)
+				if !ok {
+					return nil, fmt.Errorf("work: %s.ports.%s.hostPort must be an int", prefix, fld.Key)
+				}
+				n := int64(v)
+				p.HostPort = &n
+			case "hostIP":
+				s, ok := pf.Value.(lkal.String)
+				if !ok || string(s) == "" {
+					return nil, fmt.Errorf("work: %s.ports.%s.hostIP must be a non-empty string", prefix, fld.Key)
+				}
+				p.HostIP = string(s)
+			default:
+				return nil, fmt.Errorf("work: unknown %s.ports.%s field %q", prefix, fld.Key, pf.Key)
+			}
+		}
+		if !hasPort {
+			return nil, fmt.Errorf("work: %s.ports.%s missing required field containerPort", prefix, fld.Key)
+		}
+		out[fld.Key] = p
 	}
 	return out, nil
 }

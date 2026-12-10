@@ -40,6 +40,7 @@ type Client struct {
 	hc               *http.Client
 	MaxResponseBytes int64
 	BeforeRequest    func(*http.Request)
+	LeaderTerm       func() int64
 }
 
 // NewClient constructs a Client using hc against baseURL.
@@ -87,6 +88,11 @@ func (c *Client) newRequest(ctx context.Context, method, path string, query url.
 	req.Header.Set("Accept", MediaTypeResource)
 	if contentType != "" {
 		req.Header.Set("Content-Type", contentType)
+	}
+	if c.LeaderTerm != nil && method != http.MethodGet {
+		if term := c.LeaderTerm(); term > 0 {
+			req.Header.Set(HeaderLeaderTerm, strconv.FormatInt(term, 10))
+		}
 	}
 	if c.BeforeRequest != nil {
 		c.BeforeRequest(req)

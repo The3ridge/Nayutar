@@ -1198,6 +1198,136 @@ func TestEffectiveJitterFreeBoundsMatrix(t *testing.T) {
 	}
 }
 
+func TestRunEvaluatedControllerSimUntriggeredPlanNoSlack(t *testing.T) {
+	unitObj := func(name string) keyspace.Object {
+		return keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: name}
+	}
+	web0 := unitObj("web-0")
+	unitKind := clustersim.KindKey{Tenant: "alpha", Group: work.GroupWork, Kind: work.KindUnit}
+
+	makeCfg := func(plan *clustersim.PerturbationPlan, suppress bool) clustersim.ControllerSimConfig {
+		return clustersim.ControllerSimConfig{
+			Seed:   21,
+			Tenant: "alpha",
+			Nodes:  []string{"node-0"},
+			Controllers: []clustersim.ControllerSpec{
+				{Name: "wl-a", Role: clustersim.RoleWorkload, Tenant: "alpha"},
+				{Name: "wl-b", Role: clustersim.RoleWorkload, Tenant: "alpha"},
+				{Name: clustersim.ControllerPlacement, Role: clustersim.RolePlacement, Tenant: "alpha"},
+			},
+			JitterFree:     true,
+			NodeTickMs:     -1,
+			ResyncInterval: -1,
+			QuiescenceMs:   200,
+			AdminWrites: []clustersim.AdminWrite{
+				{AtMs: 1, Kind: clustersim.AdminCreateWorkload, Name: "web", Workload: work.WorkloadSpec{Replicas: 1, Template: singleContainerTpl("img:v1")}},
+				{AtMs: 100, Kind: clustersim.AdminUpdateWorkload, Name: "web", Workload: work.WorkloadSpec{Replicas: 0, Template: singleContainerTpl("img:v1")}},
+			},
+			LifecycleEvents: []clustersim.ControllerLifecycleEvent{
+				{AtMs: 50, Controller: "wl-a", Kind: clustersim.LifecycleCrash},
+				{AtMs: 51, Controller: "wl-a", Kind: clustersim.LifecycleRestart},
+			},
+			Plan: plan,
+			Mutations: clustersim.ControllerSimMutations{
+				ExtraDeleteCreateOnRestart: true,
+				SuppressPerturbations:      suppress,
+			},
+		}
+	}
+
+	unmatchedPlan := &clustersim.PerturbationPlan{
+		Name:       "unobserved/wl-b/work.nayutar/unit/never-matches/create-delete/test",
+		Family:     clustersim.PerturbationUnobserved,
+		Controller: "wl-b",
+		Kind:       unitKind,
+		Object:     unitObj("never-matches"),
+		Trigger: clustersim.ContentMatcher{
+			Object:       unitObj("never-matches"),
+			BeforeExists: false,
+			AfterExists:  true,
+		},
+		Cancel: clustersim.CancelMatcher{
+			Object:   unitObj("never-matches"),
+			OnDelete: true,
+		},
+	}
+	matchingPlan := &clustersim.PerturbationPlan{
+		Name:       "unobserved/wl-b/work.nayutar/unit/web-0/create-delete/test",
+		Family:     clustersim.PerturbationUnobserved,
+		Controller: "wl-b",
+		Kind:       unitKind,
+		Object:     web0,
+		Trigger: clustersim.ContentMatcher{
+			Object:       web0,
+			BeforeExists: false,
+			AfterExists:  true,
+		},
+		Cancel: clustersim.CancelMatcher{
+			Object:   web0,
+			OnDelete: true,
+		},
+	}
+
+	probeCfg := makeCfg(unmatchedPlan, false)
+	base := clustersim.ComputeScriptBounds(probeCfg.AdminWrites)
+	if got := base[web0]; got != (clustersim.ObjectOpBound{MaxCreates: 1, MaxDeletes: 1}) {
+		t.Fatalf("base[web-0] = %+v, want {1 1}", got)
+	}
+	for _, p := range []*clustersim.PerturbationPlan{unmatchedPlan, matchingPlan} {
+		eff := clustersim.EffectiveJitterFreeBounds(base, probeCfg.AdminWrites, probeCfg.Controllers, probeCfg.Tenant, p)
+		if got := eff[web0]; got != (clustersim.ObjectOpBound{MaxCreates: 2, MaxDeletes: 2}) {
+			t.Fatalf("effective[web-0] for %s = %+v, want {2 2}", p.Name, got)
+		}
+	}
+
+	wantObs := clustersim.ObjectOpCount{Creates: 2, Deletes: 2}
+	wantViol := clustersim.BoundViolation{
+		Object:     web0,
+		Creates:    2,
+		MaxCreates: 1,
+		Deletes:    2,
+		MaxDeletes: 1,
+	}
+
+	cases := []struct {
+		name          string
+		plan          *clustersim.PerturbationPlan
+		suppress      bool
+		wantTriggered bool
+	}{
+		{"unmatched_trigger", unmatchedPlan, false, false},
+		{"suppressed_matching_plan", matchingPlan, true, false},
+		{"triggered_matching_plan", matchingPlan, false, true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			ev, err := clustersim.RunEvaluatedControllerSim(makeCfg(tc.plan, tc.suppress), clustersim.EvalOptions{
+				Scenario:              "adr0105-triggered-gate/" + tc.name,
+				CheckJitterFreeBounds: true,
+			})
+			if err != nil {
+				t.Fatalf("RunEvaluatedControllerSim: %v", err)
+			}
+			if ev.Sim.Perturbation.Triggered != tc.wantTriggered {
+				t.Fatalf("Triggered = %v, want %v (outcome=%+v)", ev.Sim.Perturbation.Triggered, tc.wantTriggered, ev.Sim.Perturbation)
+			}
+			if got := ev.Sim.ObservedBounds[web0]; got != wantObs {
+				t.Fatalf("observed[web-0] = %+v, want %+v", got, wantObs)
+			}
+			if tc.wantTriggered {
+				if len(ev.BoundViolations) != 0 || ev.Err != nil {
+					t.Fatalf("expected triggered plan to allow +1/+1 slack, got viols=%v err=%v", ev.BoundViolations, ev.Err)
+				}
+				return
+			}
+			if len(ev.BoundViolations) != 1 || ev.BoundViolations[0] != wantViol || ev.Err == nil {
+				t.Fatalf("expected strict bound violation %+v on untriggered plan, got viols=%+v err=%v", wantViol, ev.BoundViolations, ev.Err)
+			}
+		})
+	}
+}
+
 func TestCtrlCorePeriodicResyncAndNodeTick(t *testing.T) {
 	// Node periodic tick transitions placed unit to PhaseRunning without charging RecoveryCtrlEvents when idle.
 	cfg := clustersim.ControllerSimConfig{

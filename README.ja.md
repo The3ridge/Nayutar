@@ -49,6 +49,7 @@ import (
 	"log"
 
 	lkal "github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
@@ -57,7 +58,7 @@ import (
 
 // A schema says what a kind of resource may contain.
 const workloadSchema = `@lkal "0.1"
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 
 root {
   field "spec" {
@@ -70,7 +71,7 @@ root {
 `
 
 const secretSchema = `@lkal "0.1"
-lkal-schema = "0.2"
+lkal-schema = "0.3"
 
 root {
   field "spec" {
@@ -116,7 +117,7 @@ func main() {
 		},
 		Authorizer: allowAll{},
 	})
-	alice := refs.Principal{Type: "User", ID: "alice"}
+	alice := identity.Principal{Type: "User", ID: "alice"}
 
 	// A reference to an object that does not exist is rejected.
 	_, err = objects.Create(ctx, alice, parse(fmt.Sprintf(workload, "missing")))
@@ -274,14 +275,14 @@ go test -tags drt ./core/drt/...
 | watch キャッシュ | 読み取り、リビジョン指定のスナップショット、watch をメモリから返します。キャッシュはテナントと kind の組ごとに 1 つです。 | [`core/store/watchcache`](core/store/watchcache) |
 | ノードの死活監視 | メモリに持った心拍から故障したノードを検知し、確定した状態の変化だけをストアに書きます。 | [`core/liveness`](core/liveness) |
 | リソースの封筒と Patch | すべてのリソースの形（`meta`・`spec`・`status`）を固定し、意図の書き込みと状態の書き込みを分け、両方の入口に対するパス単位の Patch と Diff を備えます。 | [`core/resource/envelope`](core/resource/envelope)、[`core/resource/patch`](core/resource/patch) |
-| kind のスキーマと順序付き集合 | LKAL v0.2 スキーマで kind ごとに内容を検査（作成経路限定の `meta` 部分スキーマ検査 `KindSchema.validateMeta` を含む）し、既定値を補い、参照の規則を導き、順序付きレコード集合（`order` 葉）を検査します。 | [`core/resource`](core/resource)、[`core/resource/orderedset`](core/resource/orderedset) |
+| kind のスキーマと順序付き集合 | LKAL v0.3 スキーマで kind ごとに内容を検査（作成経路限定の `meta` 部分スキーマ検査 `KindSchema.validateMeta` を含む）し、既定値を補い、参照の規則を導き、順序付きレコード集合（`order` 葉）を検査します。 | [`core/resource`](core/resource)、[`core/resource/orderedset`](core/resource/orderedset) |
 | 参照の検査 | 追加された参照（および任意の Cedar ポリシー）を書き込み時に検査し、オブジェクト本体および逆参照索引と同じトランザクションで書きます。 | [`core/resource/refs`](core/resource/refs)、[`core/resource/refcedar`](core/resource/refcedar) |
 | 葉パス所有権と書き込み契約 | 葉パスごとの所有権を圧縮トライとして `/t/<tenant>/own/...` に格納し、本体・所有権・逆参照を 1 回の CAS トランザクションで更新します（`apply`・`prune`・`adopt`・`release`・`explain`）。全 10 書き込み入口で失敗した `Txn` を結果不明 `K502`（`store.ErrTooLarge`・`store.ErrInvalidArgument`・`tenant.ErrFenced` の 3 除外あり）、`Txn` 前の読み取り失敗を `ErrReadFailed`、対象不在の版付き `Apply`/`Prune` を版競合として返し、`Apply` に `CreateOnly` 前提を備えます（[ADR 0052](docs/ADR/0052-extend-object-writes-with-indeterminate-outcomes-on-every-entrance-a-revision-conflict-for-absent-targets-and-a-create-only-apply-precondition.md)、`accepted`）。 | [`core/resource/ownership`](core/resource/ownership)、[`core/resource`](core/resource) |
 | HTTP/2 ワイヤ層 | リソース、Patch、所有権サブリソースの読み書きと watch を、単一行 LKAL-JSON の HTTP/2（`h2` と prior-knowledge `h2c`）で扱うハンドラと Go クライアントです。`K502` をコード付き HTTP 503、`ErrReadFailed` をコードなし HTTP 503、対象不在の版付き `Apply`/`Prune` や `createOnly` 衝突を HTTP 409 `casConflict` に写します。 | [`core/wire`](core/wire) |
 | ノードのコンテナ実行 | CRI と `PodSandbox` を使わず containerd v2.3（LTS 系列）を直接駆動し、Linux `netns` と CNI プラグインの連鎖を管理し、失敗時は逆順（LIFO）で解放します。 | [`core/node`](core/node)、[`cmd/lk-node`](cmd/lk-node) |
 | 既定拒否のネットワークポリシー | `br_netfilter` に頼らずテナント別ブリッジ（`nbr-*`）でテナントを分け、異テナント間は送信・受信の双方向許可を求め、`nft -f -` で `nftables` の規則（送信元・ブリッジ族・ホスト入力のガードを含む）を原子的に適用します。 | [`core/netpol`](core/netpol) |
 | シミュレーション境界 | 時計・通信・ディスク・乱数を `core/sim` のインターフェースに通し（AST 検査で強制）、決定論的イベントキューで複数サブシステムの障害シナリオを再生します。 | [`core/sim`](core/sim)、[`core/sim/clustersim`](core/sim/clustersim) |
-| ワークロード種別 | `workload`・`unit`・`secret`・`configmap` の最小 LKAL v0.2 スキーマ（派生 unit 名が 63 バイトのノードユニット ID 上限に収まるよう `workload.schema.lkal` に作成経路限定の 59 バイト `meta/name` 上限を含む；[ADR 0071](docs/ADR/0071-bound-workload-names-to-59-bytes-so-that-every-derived-unit-name-is-a-valid-node-unit-id-and-object-name.md)・[ADR 0088](docs/ADR/0088-enforce-kind-level-meta-schema-validation-on-creation-and-apply-max-length-59-to-workload-meta-name.md)、`accepted`）を定義し、親所有部分木と配置部分木を分離してノード定義へ写像します。 | [`core/work`](core/work) |
+| ワークロード種別 | `workload`・`unit`・`secret`・`configmap` の最小 LKAL v0.3 スキーマ（派生 unit 名が 63 バイトのノードユニット ID 上限に収まるよう `workload.schema.lkal` に作成経路限定の 59 バイト `meta/name` 上限を含む；[ADR 0071](docs/ADR/0071-bound-workload-names-to-59-bytes-so-that-every-derived-unit-name-is-a-valid-node-unit-id-and-object-name.md)・[ADR 0088](docs/ADR/0088-enforce-kind-level-meta-schema-validation-on-creation-and-apply-max-length-59-to-workload-meta-name.md)、`accepted`）を定義し、親所有部分木と配置部分木を分離してノード定義へ写像します。 | [`core/work`](core/work) |
 | コントローラ SDK | Go の `specRank` 単調性性質試験を備えた 2 層の純粋調整核（`workload`・`placement`）、クライアント境界限定の fail-closed な `InScope`（深いコピーと `RefSourceKinds`）、読み取り失敗と分離した 3 類の書き込み失敗処理（版競合／結果不明 `K502`／fail-closed）、依存入力の再評価と `CreateOnly` を備えた 5 入口 RoC、キーごとの指数バックオフ再投入と定期再同期を担う同期的な `RunnerCore`、および純粋核による status 理由記録つきの fail-closed 継続実行を備えます（[ADR 0051](docs/ADR/0051-redefine-the-controller-sdk-contract-with-client-side-scoping-three-class-write-failure-handling-with-requeue-and-a-stated-progress-assumption.md)・[ADR 0069](docs/ADR/0069-factor-the-controller-runner-s-enqueue-mapping-per-key-step-and-requeue-decision-into-a-synchronous-part-shared-by-the-production-runner-and-the-clustersim-harness.md)、`accepted`；製品実行ファイルには未配線）。 | [`core/controller`](core/controller) |
 | KRM ↔ LKAL 変換 | Kubernetes v1.37 の 5 種別の KRM と Nayutar 封筒を純粋に往復変換し、strict モードでは暗黙の損失を拒否、oracle モードでは破棄欄を記録します。 | [`core/k8smap`](core/k8smap) |
 

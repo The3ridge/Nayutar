@@ -890,7 +890,7 @@ var productionEffectAdapters = map[string]exemption{
 	"core/sim/queue.go":                          {reason: "reads the seed environment variables", keys: names("os.Getenv")},
 	"core/sim/rand.go":                           {reason: "wraps the deterministic generator behind Rand", keys: names("import:math/rand/v2")},
 	"core/store/etcdstore/etcdstore.go":          {reason: "the etcd adapter dials the real etcd cluster", keys: names("import:go.etcd.io/etcd/client/v3")},
-	"core/store/etcdstore/etcdtest/etcdtest.go":  {reason: "spawns and polls real etcd processes for the integration harness", keys: names("context.WithTimeout", "import:go.etcd.io/etcd/client/v3", "import:os/exec", "net.Listen", "os.Getenv", "os.Getpid", "os.MkdirAll", "os.MkdirTemp", "os.OpenFile", "os.RemoveAll", "os.TempDir", "syscall.Flock", "syscall.LOCK_EX", "syscall.LOCK_NB", "time.Now", "time.Sleep")},
+	"core/store/etcdstore/etcdtest/etcdtest.go":  {reason: "spawns and polls real etcd processes for the integration harness", keys: names("context.WithTimeout", "import:go.etcd.io/etcd/client/v3", "import:os/exec", "net.Listen", "os.Getenv", "os.Getpid", "os.MkdirAll", "os.MkdirTemp", "os.OpenFile", "os.ReadDir", "os.ReadFile", "os.RemoveAll", "os.TempDir", "syscall.Flock", "syscall.LOCK_EX", "syscall.LOCK_NB", "time.Now", "time.Sleep")},
 	"core/store/etcdstore/etcdtest/peerproxy.go": {reason: "falls back to a real loopback proxy when no sim.Net is injected", keys: names("net.Dialer", "net.Listen")},
 	"core/store/storetest/contract.go":           {reason: "shared harness also driven by real-time etcd callers", keys: names("context.WithTimeout", "import:math/rand/v2", "time.After", "time.NewTicker", "time.Now")},
 	"core/store/storetest/cotenancy.go":          {reason: "measures real latency against real stores", keys: names("time.NewTicker", "time.NewTimer", "time.Now", "time.Since")},
@@ -927,7 +927,7 @@ var realTimeTestFiles = map[string]exemption{
 	"core/sim/clustersim/clustersim_test.go":       {reason: "reads the seed environment variables", keys: names("os.Getenv")},
 	"core/sim/sim_test.go":                         {reason: "tests the production Clock, Rand and RootedDisk implementations against t.TempDir; a setup literal stored in a map runs only inside a bubble, which cannot be shown syntactically", keys: names("core/sim.CryptoRand", "core/sim.NewRootedDisk", "core/sim.RealClock", "os.MkdirAll", "os.Symlink", "os.WriteFile", "time.Sleep")},
 	"core/store/etcdstore/errtext_test.go":         {reason: "hang-guard deadline on an in-process gRPC call; the file imports the real clients but only over a bufconn listener", keys: names("context.WithTimeout", "import:go.etcd.io/etcd/client/v3", "import:google.golang.org/grpc")},
-	"core/store/etcdstore/etcdtest/etcdtest.go":    {reason: "spawns and polls real etcd processes for the integration harness", keys: names("context.WithTimeout", "import:go.etcd.io/etcd/client/v3", "net.Listen", "os.Getenv", "os.Getpid", "os.MkdirAll", "os.MkdirTemp", "os.OpenFile", "os.RemoveAll", "os.TempDir", "time.Sleep")},
+	"core/store/etcdstore/etcdtest/etcdtest.go":    {reason: "spawns and polls real etcd processes for the integration harness", keys: names("context.WithTimeout", "import:go.etcd.io/etcd/client/v3", "net.Listen", "os.Getenv", "os.Getpid", "os.MkdirAll", "os.MkdirTemp", "os.OpenFile", "os.ReadDir", "os.ReadFile", "os.RemoveAll", "os.TempDir", "time.Sleep")},
 	"core/store/etcdstore/etcdtest/peerproxy.go":   {reason: "falls back to a real loopback proxy when no sim.Net is injected", keys: names("net.Dialer", "net.Listen")},
 	"core/store/storetest/contract.go":             {reason: "shared harness also driven by real-time etcd callers", keys: names("context.WithTimeout", "time.After", "time.NewTicker")},
 	"core/store/storetest/cotenancy.go":            {reason: "measures real latency and busy-loops, so it cannot run in a bubble", keys: names("time.NewTicker", "time.NewTimer")},
@@ -1426,6 +1426,7 @@ var controllerPureCoreFiles = []string{
 	"core/controller/workload.go",
 	"core/controller/placement.go",
 	"core/controller/rank.go",
+	"core/work/nodestatus.go",
 }
 
 var controllerPureCoreBannedImports = names(

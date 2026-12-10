@@ -11,19 +11,31 @@ import (
 )
 
 const (
-	Scheme            = "spiffe"
-	MaxIDLen          = 2048
-	MaxTrustDomainLen = 255
-	MinUnitIDLen      = 26
-	MaxUnitIDLen      = 594
-	PrincipalTypeUnit = "Nayutar::Unit"
-	EntityTypeTenant  = "Nayutar::Tenant"
+	Scheme                  = "spiffe"
+	MaxIDLen                = 2048
+	MaxTrustDomainLen       = 255
+	MinUnitIDLen            = 26
+	MaxGateIDLen            = 333
+	MaxControllerIDLen      = 339
+	MaxSchedulerIDLen       = 338
+	MaxLiveIDLen            = 333
+	MaxNodeIDLen            = 333
+	MaxUserIDLen            = 523
+	MaxUnitIDLen            = 594
+	PrincipalTypeGate       = "Nayutar::Gate"
+	PrincipalTypeController = "Nayutar::Controller"
+	PrincipalTypeScheduler  = "Nayutar::Scheduler"
+	PrincipalTypeLive       = "Nayutar::Live"
+	PrincipalTypeNode       = "Nayutar::Node"
+	PrincipalTypeUser       = "Nayutar::User"
+	PrincipalTypeUnit       = "Nayutar::Unit"
+	EntityTypeTenant        = "Nayutar::Tenant"
 )
 
 const (
 	schemePrefix           = Scheme + "://"
 	nayutarNamespacePrefix = "Nayutar::"
-	provisionalUserType    = "Nayutar::User"
+	schedulerActorID       = "controller:unit-placement"
 )
 
 // IsReservedPrincipalType reports whether typ is in the Nayutar:: namespace
@@ -32,7 +44,7 @@ func IsReservedPrincipalType(typ string) bool {
 	if !strings.HasPrefix(typ, nayutarNamespacePrefix) {
 		return false
 	}
-	return typ != PrincipalTypeUnit && typ != provisionalUserType
+	return typ != PrincipalTypeUnit && typ != PrincipalTypeUser
 }
 
 var (
@@ -40,6 +52,12 @@ var (
 	ErrInvalidSyntax      = errors.New("identity: invalid SPIFFE ID syntax")
 	ErrForeignTrustDomain = errors.New("identity: foreign trust domain")
 	ErrUnknownKind        = errors.New("identity: unknown identity kind")
+	ErrInvalidGate        = errors.New("identity: invalid gate")
+	ErrInvalidController  = errors.New("identity: invalid controller")
+	ErrInvalidScheduler   = errors.New("identity: invalid scheduler")
+	ErrInvalidLive        = errors.New("identity: invalid live")
+	ErrInvalidNode        = errors.New("identity: invalid node")
+	ErrInvalidUser        = errors.New("identity: invalid user")
 	ErrInvalidTenant      = errors.New("identity: invalid tenant")
 	ErrInvalidUnit        = errors.New("identity: invalid unit")
 	ErrInvalidPrincipal   = errors.New("identity: invalid principal")
@@ -73,8 +91,14 @@ func (td TrustDomain) IsZero() bool {
 type Kind uint8
 
 const (
-	KindUnknown Kind = 0
-	KindUnit    Kind = 1
+	KindUnknown    Kind = 0
+	KindUnit       Kind = 1
+	KindGate       Kind = 2
+	KindController Kind = 3
+	KindScheduler  Kind = 4
+	KindLive       Kind = 5
+	KindNode       Kind = 6
+	KindUser       Kind = 7
 )
 
 // String returns the canonical lowercase name of k.
@@ -82,6 +106,18 @@ func (k Kind) String() string {
 	switch k {
 	case KindUnit:
 		return "unit"
+	case KindGate:
+		return "gate"
+	case KindController:
+		return "controller"
+	case KindScheduler:
+		return "scheduler"
+	case KindLive:
+		return "live"
+	case KindNode:
+		return "node"
+	case KindUser:
+		return "user"
 	default:
 		return "unknown"
 	}
@@ -93,12 +129,111 @@ type Principal struct {
 	ID   string
 }
 
-// ID is a validated canonical workload SPIFFE identity.
+// ID is a validated canonical SPIFFE identity.
 type ID struct {
 	td     TrustDomain
 	kind   Kind
 	tenant string
 	unit   string
+	name   string
+}
+
+func isReservedControllerName(name string) bool {
+	return name == "unit-placement" || name == "live"
+}
+
+func isKnownPrincipalType(typ string) bool {
+	switch typ {
+	case PrincipalTypeGate,
+		PrincipalTypeController,
+		PrincipalTypeScheduler,
+		PrincipalTypeLive,
+		PrincipalTypeNode,
+		PrincipalTypeUser,
+		PrincipalTypeUnit:
+		return true
+	default:
+		return false
+	}
+}
+
+func newLabelID(td TrustDomain, kind Kind, name string, invalidErr error) (ID, error) {
+	if err := validateTrustDomain(td); err != nil {
+		return ID{}, err
+	}
+	if err := keyspace.ValidateTenant(name); err != nil {
+		return ID{}, fmt.Errorf("%w: %v", invalidErr, err)
+	}
+	id := ID{
+		td:   td,
+		kind: kind,
+		name: name,
+	}
+	if len(id.String()) > MaxIDLen {
+		return ID{}, fmt.Errorf("%w: length %d exceeds %d", ErrInvalidSyntax, len(id.String()), MaxIDLen)
+	}
+	return id, nil
+}
+
+// NewGate constructs a canonical gate SPIFFE ID after validating all parts.
+func NewGate(td TrustDomain, instance string) (ID, error) {
+	return newLabelID(td, KindGate, instance, ErrInvalidGate)
+}
+
+// NewController constructs a canonical controller SPIFFE ID after validating all parts.
+func NewController(td TrustDomain, name string) (ID, error) {
+	if err := validateTrustDomain(td); err != nil {
+		return ID{}, err
+	}
+	if err := keyspace.ValidateTenant(name); err != nil {
+		return ID{}, fmt.Errorf("%w: %v", ErrInvalidController, err)
+	}
+	if isReservedControllerName(name) {
+		return ID{}, fmt.Errorf("%w: reserved controller name %q", ErrInvalidController, name)
+	}
+	id := ID{
+		td:   td,
+		kind: KindController,
+		name: name,
+	}
+	if len(id.String()) > MaxIDLen {
+		return ID{}, fmt.Errorf("%w: length %d exceeds %d", ErrInvalidSyntax, len(id.String()), MaxIDLen)
+	}
+	return id, nil
+}
+
+// NewScheduler constructs a canonical scheduler SPIFFE ID after validating all parts.
+func NewScheduler(td TrustDomain, name string) (ID, error) {
+	return newLabelID(td, KindScheduler, name, ErrInvalidScheduler)
+}
+
+// NewLive constructs a canonical live SPIFFE ID after validating all parts.
+func NewLive(td TrustDomain, instance string) (ID, error) {
+	return newLabelID(td, KindLive, instance, ErrInvalidLive)
+}
+
+// NewNode constructs a canonical node SPIFFE ID after validating all parts.
+func NewNode(td TrustDomain, node string) (ID, error) {
+	return newLabelID(td, KindNode, node, ErrInvalidNode)
+}
+
+// NewUser constructs a canonical user SPIFFE ID after validating all parts.
+func NewUser(td TrustDomain, user string) (ID, error) {
+	if err := validateTrustDomain(td); err != nil {
+		return ID{}, err
+	}
+	if err := keyspace.ValidateName(user); err != nil {
+		return ID{}, fmt.Errorf("%w: %v", ErrInvalidUser, err)
+	}
+	id := ID{
+		td:   td,
+		kind: KindUser,
+		name: user,
+	}
+	if len(id.String()) > MaxIDLen {
+		return ID{}, fmt.Errorf("%w: length %d exceeds %d", ErrInvalidSyntax, len(id.String()), MaxIDLen)
+	}
+	return id, nil
 }
 
 // NewUnit constructs a canonical unit SPIFFE ID after validating all parts.
@@ -175,21 +310,64 @@ func Parse(raw string, expectedTD TrustDomain) (ID, error) {
 	if tdStr != expectedTD.raw {
 		return ID{}, fmt.Errorf("%w: trust domain %q does not match expected %q", ErrForeignTrustDomain, tdStr, expectedTD.raw)
 	}
-	if len(segments) != 4 || segments[0] != "tenant" || segments[2] != "unit" {
+	switch len(segments) {
+	case 2:
+		switch segments[0] {
+		case "gate":
+			if err := keyspace.ValidateTenant(segments[1]); err != nil {
+				return ID{}, fmt.Errorf("%w: %v", ErrInvalidGate, err)
+			}
+			return ID{td: expectedTD, kind: KindGate, name: segments[1]}, nil
+		case "controller":
+			if err := keyspace.ValidateTenant(segments[1]); err != nil {
+				return ID{}, fmt.Errorf("%w: %v", ErrInvalidController, err)
+			}
+			if isReservedControllerName(segments[1]) {
+				return ID{}, fmt.Errorf("%w: reserved controller name %q", ErrInvalidController, segments[1])
+			}
+			return ID{td: expectedTD, kind: KindController, name: segments[1]}, nil
+		case "scheduler":
+			if err := keyspace.ValidateTenant(segments[1]); err != nil {
+				return ID{}, fmt.Errorf("%w: %v", ErrInvalidScheduler, err)
+			}
+			return ID{td: expectedTD, kind: KindScheduler, name: segments[1]}, nil
+		case "live":
+			if err := keyspace.ValidateTenant(segments[1]); err != nil {
+				return ID{}, fmt.Errorf("%w: %v", ErrInvalidLive, err)
+			}
+			return ID{td: expectedTD, kind: KindLive, name: segments[1]}, nil
+		case "node":
+			if err := keyspace.ValidateTenant(segments[1]); err != nil {
+				return ID{}, fmt.Errorf("%w: %v", ErrInvalidNode, err)
+			}
+			return ID{td: expectedTD, kind: KindNode, name: segments[1]}, nil
+		case "user":
+			if err := keyspace.ValidateName(segments[1]); err != nil {
+				return ID{}, fmt.Errorf("%w: %v", ErrInvalidUser, err)
+			}
+			return ID{td: expectedTD, kind: KindUser, name: segments[1]}, nil
+		default:
+			return ID{}, fmt.Errorf("%w: unsupported path shape", ErrUnknownKind)
+		}
+	case 4:
+		if segments[0] != "tenant" || segments[2] != "unit" {
+			return ID{}, fmt.Errorf("%w: unsupported path shape", ErrUnknownKind)
+		}
+		if err := keyspace.ValidateTenant(segments[1]); err != nil {
+			return ID{}, fmt.Errorf("%w: %v", ErrInvalidTenant, err)
+		}
+		if err := keyspace.ValidateName(segments[3]); err != nil {
+			return ID{}, fmt.Errorf("%w: %v", ErrInvalidUnit, err)
+		}
+		return ID{
+			td:     expectedTD,
+			kind:   KindUnit,
+			tenant: segments[1],
+			unit:   segments[3],
+		}, nil
+	default:
 		return ID{}, fmt.Errorf("%w: unsupported path shape", ErrUnknownKind)
 	}
-	if err := keyspace.ValidateTenant(segments[1]); err != nil {
-		return ID{}, fmt.Errorf("%w: %v", ErrInvalidTenant, err)
-	}
-	if err := keyspace.ValidateName(segments[3]); err != nil {
-		return ID{}, fmt.Errorf("%w: %v", ErrInvalidUnit, err)
-	}
-	return ID{
-		td:     expectedTD,
-		kind:   KindUnit,
-		tenant: segments[1],
-		unit:   segments[3],
-	}, nil
 }
 
 // FromPrincipal maps a Cedar Principal back to its canonical ID under expectedTD.
@@ -200,10 +378,17 @@ func FromPrincipal(p Principal, expectedTD TrustDomain) (ID, error) {
 	if p.Type == "" || p.ID == "" {
 		return ID{}, fmt.Errorf("%w: principal type and ID must be non-empty", ErrInvalidPrincipal)
 	}
-	if p.Type != PrincipalTypeUnit {
+	if !isKnownPrincipalType(p.Type) {
 		return ID{}, fmt.Errorf("%w: unsupported principal type %q", ErrUnknownKind, p.Type)
 	}
-	return Parse(p.ID, expectedTD)
+	id, err := Parse(p.ID, expectedTD)
+	if err != nil {
+		return ID{}, err
+	}
+	if id.Principal() != p {
+		return ID{}, fmt.Errorf("%w: principal type %q does not match SPIFFE ID kind %q", ErrInvalidPrincipal, p.Type, id.kind)
+	}
+	return id, nil
 }
 
 // IsZero reports whether id is the unset zero value.
@@ -221,44 +406,139 @@ func (id ID) Kind() Kind {
 	return id.kind
 }
 
-// Tenant returns the identity's tenant name.
+// Tenant returns the identity's tenant name, or "" for non-unit identities.
 func (id ID) Tenant() string {
 	return id.tenant
 }
 
-// Unit returns the identity's unit name.
+// Unit returns the identity's unit name, or "" for non-unit identities.
 func (id ID) Unit() string {
 	return id.unit
 }
 
+// Instance returns the instance label for KindGate and KindLive, or "" otherwise.
+func (id ID) Instance() string {
+	if id.kind == KindGate || id.kind == KindLive {
+		return id.name
+	}
+	return ""
+}
+
+// Controller returns the controller name for KindController, or "" otherwise.
+func (id ID) Controller() string {
+	if id.kind == KindController {
+		return id.name
+	}
+	return ""
+}
+
+// Scheduler returns the scheduler name for KindScheduler, or "" otherwise.
+func (id ID) Scheduler() string {
+	if id.kind == KindScheduler {
+		return id.name
+	}
+	return ""
+}
+
+// Node returns the node name for KindNode, or "" otherwise.
+func (id ID) Node() string {
+	if id.kind == KindNode {
+		return id.name
+	}
+	return ""
+}
+
+// User returns the user name for KindUser, or "" otherwise.
+func (id ID) User() string {
+	if id.kind == KindUser {
+		return id.name
+	}
+	return ""
+}
+
 // Path returns the canonical SPIFFE path, or "" for the zero value.
 func (id ID) Path() string {
-	if id.IsZero() || id.kind != KindUnit {
+	if id.IsZero() {
 		return ""
 	}
-	return "/tenant/" + id.tenant + "/unit/" + id.unit
+	switch id.kind {
+	case KindUnit:
+		return "/tenant/" + id.tenant + "/unit/" + id.unit
+	case KindGate:
+		return "/gate/" + id.name
+	case KindController:
+		return "/controller/" + id.name
+	case KindScheduler:
+		return "/scheduler/" + id.name
+	case KindLive:
+		return "/live/" + id.name
+	case KindNode:
+		return "/node/" + id.name
+	case KindUser:
+		return "/user/" + id.name
+	default:
+		return ""
+	}
 }
 
 // String returns the canonical SPIFFE URI, or "" for the zero value.
 func (id ID) String() string {
-	if id.IsZero() || id.kind != KindUnit {
+	p := id.Path()
+	if p == "" {
 		return ""
 	}
-	return schemePrefix + id.td.raw + id.Path()
+	return schemePrefix + id.td.raw + p
 }
 
-// ActorID returns the ownership ActorID string, equal to the canonical SPIFFE URI.
+// ActorID returns the ownership ActorID mapped from id, or "" for KindGate, KindLive, and zero values.
 func (id ID) ActorID() string {
-	return id.String()
+	if id.IsZero() {
+		return ""
+	}
+	switch id.kind {
+	case KindUnit:
+		return id.String()
+	case KindGate, KindLive:
+		return ""
+	case KindController:
+		return "controller:" + id.name
+	case KindScheduler:
+		return schedulerActorID
+	case KindNode:
+		return "node:" + id.name
+	case KindUser:
+		return "user:" + id.name
+	default:
+		return ""
+	}
 }
 
 // Principal returns the one-to-one Cedar Principal for id, or the zero Principal if id is zero.
 func (id ID) Principal() Principal {
-	if id.IsZero() || id.kind != KindUnit {
+	if id.IsZero() {
+		return Principal{}
+	}
+	var typ string
+	switch id.kind {
+	case KindUnit:
+		typ = PrincipalTypeUnit
+	case KindGate:
+		typ = PrincipalTypeGate
+	case KindController:
+		typ = PrincipalTypeController
+	case KindScheduler:
+		typ = PrincipalTypeScheduler
+	case KindLive:
+		typ = PrincipalTypeLive
+	case KindNode:
+		typ = PrincipalTypeNode
+	case KindUser:
+		typ = PrincipalTypeUser
+	default:
 		return Principal{}
 	}
 	return Principal{
-		Type: PrincipalTypeUnit,
+		Type: typ,
 		ID:   id.String(),
 	}
 }

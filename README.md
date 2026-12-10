@@ -49,6 +49,7 @@ import (
 	"log"
 
 	lkal "github.com/Kaikei-e/LKAL"
+	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/resource"
 	"github.com/Kaikei-e/Nayutar/core/resource/refs"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
@@ -116,7 +117,7 @@ func main() {
 		},
 		Authorizer: allowAll{},
 	})
-	alice := refs.Principal{Type: "User", ID: "alice"}
+	alice := identity.Principal{Type: "User", ID: "alice"}
 
 	// A reference to an object that does not exist is rejected.
 	_, err = objects.Create(ctx, alice, parse(fmt.Sprintf(workload, "missing")))
