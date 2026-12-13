@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"container/heap"
 	"context"
 	"errors"
 	"fmt"
@@ -29,6 +30,9 @@ const (
 	relistPageSize      = 512
 	maxRelistRangeRetry = 3
 )
+
+// ErrAlreadyRun is returned when Controller.Run is invoked more than once.
+var ErrAlreadyRun = errors.New("controller: runner already started")
 
 // WorkQueue is a deduplicating FIFO work queue with dirty-while-processing tracking
 // and context-aware blocking Get (no wall-clock timers or sleeps).
@@ -300,14 +304,19 @@ func (rc *RunnerCore) Step(ctx context.Context) StepResult {
 	return rc.ProcessKey(ctx, key)
 }
 
-func (rc *RunnerCore) handleStaleTerm(err error) bool {
+func (rc *RunnerCore) handleStaleTerm(err error) {
 	if err == nil || !errors.Is(err, leader.ErrStaleTerm) {
-		return false
+		return
 	}
 	if rc.onStaleTerm != nil {
 		rc.onStaleTerm()
 	}
-	return true
+}
+
+func (rc *RunnerCore) resetAttempts(key string) {
+	rc.mu.Lock()
+	delete(rc.attempts, key)
+	rc.mu.Unlock()
 }
 
 // ProcessKey runs Reconcile for a dequeued key, calls WorkQueue.Done strictly after
@@ -315,7 +324,9 @@ func (rc *RunnerCore) handleStaleTerm(err error) bool {
 func (rc *RunnerCore) ProcessKey(ctx context.Context, key string) StepResult {
 	err := rc.reconcile(ctx, key)
 	rc.queue.Done(key)
-	if rc.handleStaleTerm(err) {
+	if err != nil && errors.Is(err, leader.ErrStaleTerm) {
+		rc.resetAttempts(key)
+		rc.handleStaleTerm(err)
 		if rc.onError != nil {
 			rc.onError(key, err)
 		}
@@ -345,11 +356,8 @@ func (rc *RunnerCore) ProcessKey(ctx context.Context, key string) StepResult {
 func (rc *RunnerCore) DecideRequeue(key string, err error) (bool, time.Duration) {
 	rc.mu.Lock()
 	defer rc.mu.Unlock()
-	if err == nil {
+	if err == nil || !ShouldRequeueError(err) {
 		delete(rc.attempts, key)
-		return false, 0
-	}
-	if !ShouldRequeueError(err) {
 		return false, 0
 	}
 	attempt := rc.attempts[key]
@@ -431,8 +439,13 @@ type Controller struct {
 	watchBackoff   time.Duration
 	resyncInterval time.Duration
 	resyncKeys     func(ctx context.Context) ([]string, error)
+	onStaleTerm    func()
+
+	staleMu     sync.Mutex
+	beforeStale func()
 
 	core        *RunnerCore
+	started     atomic.Bool
 	relistCount atomic.Int64
 }
 
@@ -452,17 +465,6 @@ func NewController(cfg RunnerConfig) (*Controller, error) {
 	if rnd == nil {
 		rnd = sim.NewDetRand(cfg.Client.randUint64())
 	}
-	core, err := NewRunnerCore(RunnerCoreConfig{
-		Reconcile:       cfg.Reconcile,
-		Rand:            rnd,
-		RequeueDelay:    cfg.RequeueDelay,
-		RequeueMaxDelay: cfg.RequeueMaxDelay,
-		OnError:         cfg.OnError,
-		OnStaleTerm:     cfg.OnStaleTerm,
-	})
-	if err != nil {
-		return nil, err
-	}
 	watchBackoff := cfg.WatchBackoff
 	if watchBackoff <= 0 {
 		watchBackoff = defaultWatchBackoff
@@ -473,15 +475,46 @@ func NewController(cfg RunnerConfig) (*Controller, error) {
 	} else if resyncInterval < 0 {
 		resyncInterval = 0
 	}
-	return &Controller{
+	c := &Controller{
 		client:         cfg.Client,
 		watches:        slices.Clone(cfg.Watches),
 		clock:          clk,
 		watchBackoff:   watchBackoff,
 		resyncInterval: resyncInterval,
 		resyncKeys:     cfg.ResyncKeys,
-		core:           core,
-	}, nil
+		onStaleTerm:    cfg.OnStaleTerm,
+	}
+	core, err := NewRunnerCore(RunnerCoreConfig{
+		Reconcile:       cfg.Reconcile,
+		Rand:            rnd,
+		RequeueDelay:    cfg.RequeueDelay,
+		RequeueMaxDelay: cfg.RequeueMaxDelay,
+		OnError:         cfg.OnError,
+		OnStaleTerm:     c.handleStaleTermHook,
+	})
+	if err != nil {
+		return nil, err
+	}
+	c.core = core
+	return c, nil
+}
+
+func (c *Controller) setBeforeStale(fn func()) {
+	c.staleMu.Lock()
+	c.beforeStale = fn
+	c.staleMu.Unlock()
+}
+
+func (c *Controller) handleStaleTermHook() {
+	c.staleMu.Lock()
+	before := c.beforeStale
+	c.staleMu.Unlock()
+	if before != nil {
+		before()
+	}
+	if c.onStaleTerm != nil {
+		c.onStaleTerm()
+	}
 }
 
 // Core returns the synchronous RunnerCore underlying this Controller.
@@ -504,9 +537,13 @@ func (c *Controller) ReconcileOnce(ctx context.Context, key string) error {
 	return err
 }
 
-// Run verifies all watch sources through InScope, starts watch, resync, and worker loops,
-// and blocks until ctx is canceled and all goroutines exit cleanly.
+// Run verifies all watch sources through InScope, starts watch, resync, requeue, and worker loops,
+// and blocks until ctx ends or reconciliation observes leader.ErrStaleTerm and all goroutines exit cleanly.
+// Run is single-use and returns ErrAlreadyRun on any subsequent invocation.
 func (c *Controller) Run(ctx context.Context) error {
+	if !c.started.CompareAndSwap(false, true) {
+		return fmt.Errorf("controller: Run cannot be called more than once: %w", ErrAlreadyRun)
+	}
 	for _, ws := range c.watches {
 		if ws.Cache == nil {
 			return fmt.Errorf("controller: watch source %s/%s has nil cache", ws.Group, ws.Kind)
@@ -519,8 +556,27 @@ func (c *Controller) Run(ctx context.Context) error {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	var (
+		callerEndedBeforeStale atomic.Bool
+		staleErr               error
+	)
+	// Sample caller ctx before OnStaleTerm runs so a hook that cancels ctx does not mask ErrStaleTerm.
+	c.setBeforeStale(func() {
+		if ctx.Err() != nil {
+			callerEndedBeforeStale.Store(true)
+		}
+	})
+	defer c.setBeforeStale(nil)
+
+	delay := newRequeueScheduler(c.clock, c.core.Enqueue)
+
 	var wg sync.WaitGroup
-	var requeueWG sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		delay.run(runCtx)
+	}()
+
 	for i, ws := range c.watches {
 		wg.Add(1)
 		go func(idx int, src WatchSource) {
@@ -540,17 +596,23 @@ func (c *Controller) Run(ctx context.Context) error {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		c.runWorker(runCtx, &requeueWG)
+		c.runWorker(runCtx, delay, func(err error) {
+			staleErr = err
+			cancel()
+		})
 	}()
 
-	<-ctx.Done()
+	<-runCtx.Done()
+	cancel()
 	c.core.Queue().ShutDown()
 	wg.Wait()
-	requeueWG.Wait()
+	if staleErr != nil && !callerEndedBeforeStale.Load() {
+		return staleErr
+	}
 	return ctx.Err()
 }
 
-func (c *Controller) runWorker(ctx context.Context, requeueWG *sync.WaitGroup) {
+func (c *Controller) runWorker(ctx context.Context, delay *requeueScheduler, onStale func(error)) {
 	for {
 		if ctx.Err() != nil {
 			return
@@ -561,28 +623,289 @@ func (c *Controller) runWorker(ctx context.Context, requeueWG *sync.WaitGroup) {
 		}
 		res := c.core.ProcessKey(ctx, key)
 		if errors.Is(res.Err, leader.ErrStaleTerm) {
+			onStale(res.Err)
 			return
 		}
 		if res.Requeue && ctx.Err() == nil {
-			requeueWG.Add(1)
-			go func(k string, d time.Duration) {
-				defer requeueWG.Done()
-				select {
-				case <-c.clock.After(d):
-					c.core.Enqueue(k)
-				case <-ctx.Done():
-				}
-			}(res.Key, res.Delay)
+			delay.Schedule(res.Key, res.Delay)
+		} else {
+			delay.Cancel(res.Key)
 		}
 	}
 }
 
 func (c *Controller) runResync(ctx context.Context) {
 	for {
+		if ctx.Err() != nil {
+			return
+		}
 		delay := c.core.NextResyncDelay(c.resyncInterval)
+		if !waitClock(ctx, c.clock, delay) {
+			return
+		}
+		c.resyncAll(ctx)
+	}
+}
+
+type afterTimer struct {
+	ch <-chan time.Time
+}
+
+func (t afterTimer) C() <-chan time.Time { return t.ch }
+func (t afterTimer) Stop() bool          { return false }
+
+func newClockTimer(clk sim.Clock, d time.Duration) sim.Timer {
+	if tc, ok := clk.(sim.TimerClock); ok {
+		return tc.NewTimer(d)
+	}
+	return afterTimer{ch: clk.After(d)}
+}
+
+func waitClock(ctx context.Context, clk sim.Clock, d time.Duration) bool {
+	if ctx.Err() != nil {
+		return false
+	}
+	tm := newClockTimer(clk, d)
+	defer tm.Stop()
+	select {
+	case <-tm.C():
+		return ctx.Err() == nil
+	case <-ctx.Done():
+		return false
+	}
+}
+
+type delayedKey struct {
+	key      string
+	deadline time.Time
+	seq      uint64
+	index    int
+}
+
+type delayedKeyHeap []*delayedKey
+
+func (h delayedKeyHeap) Len() int { return len(h) }
+
+func (h delayedKeyHeap) Less(i, j int) bool {
+	if !h[i].deadline.Equal(h[j].deadline) {
+		return h[i].deadline.Before(h[j].deadline)
+	}
+	return h[i].seq < h[j].seq
+}
+
+func (h delayedKeyHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+
+func (h *delayedKeyHeap) Push(x any) {
+	item := x.(*delayedKey)
+	item.index = len(*h)
+	*h = append(*h, item)
+}
+
+func (h *delayedKeyHeap) Pop() any {
+	old := *h
+	n := len(old)
+	item := old[n-1]
+	old[n-1] = nil
+	item.index = -1
+	*h = old[:n-1]
+	return item
+}
+
+type requeueScheduler struct {
+	clock   sim.Clock
+	enqueue func(string)
+
+	mu      sync.Mutex
+	closed  bool
+	nextSeq uint64
+	byKey   map[string]*delayedKey
+	heap    delayedKeyHeap
+	wake    chan struct{}
+}
+
+func newRequeueScheduler(clock sim.Clock, enqueue func(string)) *requeueScheduler {
+	return &requeueScheduler{
+		clock:   clock,
+		enqueue: enqueue,
+		byKey:   make(map[string]*delayedKey),
+		wake:    make(chan struct{}, 1),
+	}
+}
+
+func (s *requeueScheduler) signalWakeLocked() {
+	select {
+	case s.wake <- struct{}{}:
+	default:
+	}
+}
+
+func (s *requeueScheduler) Schedule(key string, d time.Duration) {
+	if d <= 0 {
+		s.mu.Lock()
+		if s.closed {
+			s.mu.Unlock()
+			return
+		}
+		if item, ok := s.byKey[key]; ok {
+			wasHead := item.index == 0
+			heap.Remove(&s.heap, item.index)
+			delete(s.byKey, key)
+			if wasHead {
+				s.signalWakeLocked()
+			}
+		}
+		s.mu.Unlock()
+		s.enqueue(key)
+		return
+	}
+	deadline := s.clock.Now().Add(d)
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	if item, exists := s.byKey[key]; exists {
+		if !deadline.Before(item.deadline) {
+			s.mu.Unlock()
+			return
+		}
+		item.deadline = deadline
+		heap.Fix(&s.heap, item.index)
+		if item.index == 0 {
+			s.signalWakeLocked()
+		}
+		s.mu.Unlock()
+		return
+	}
+	s.nextSeq++
+	item := &delayedKey{
+		key:      key,
+		deadline: deadline,
+		seq:      s.nextSeq,
+	}
+	s.byKey[key] = item
+	heap.Push(&s.heap, item)
+	if item.index == 0 {
+		s.signalWakeLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *requeueScheduler) Cancel(key string) {
+	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		return
+	}
+	item, ok := s.byKey[key]
+	if !ok {
+		s.mu.Unlock()
+		return
+	}
+	wasHead := item.index == 0
+	heap.Remove(&s.heap, item.index)
+	delete(s.byKey, key)
+	if wasHead {
+		s.signalWakeLocked()
+	}
+	s.mu.Unlock()
+}
+
+func (s *requeueScheduler) popDue(now time.Time) ([]string, time.Time, bool) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var due []string
+	for len(s.heap) > 0 && !s.heap[0].deadline.After(now) {
+		item := heap.Pop(&s.heap).(*delayedKey)
+		delete(s.byKey, item.key)
+		due = append(due, item.key)
+	}
+	if len(s.heap) > 0 {
+		return due, s.heap[0].deadline, true
+	}
+	return due, time.Time{}, false
+}
+
+func (s *requeueScheduler) close() {
+	s.mu.Lock()
+	s.closed = true
+	clear(s.byKey)
+	clear(s.heap)
+	s.heap = nil
+	s.mu.Unlock()
+}
+
+func (s *requeueScheduler) run(ctx context.Context) {
+	var (
+		activeTimer    sim.Timer
+		activeDeadline time.Time
+		firedDeadline  time.Time
+	)
+	stopTimer := func() {
+		if activeTimer != nil {
+			activeTimer.Stop()
+			activeTimer = nil
+			activeDeadline = time.Time{}
+		}
+	}
+	defer func() {
+		stopTimer()
+		s.close()
+	}()
+
+	for {
+		if ctx.Err() != nil {
+			return
+		}
+
+		now := s.clock.Now()
+		if firedDeadline.After(now) {
+			now = firedDeadline
+		}
+		firedDeadline = time.Time{}
+
+		due, nextDeadline, hasNext := s.popDue(now)
+		for _, k := range due {
+			if ctx.Err() != nil {
+				return
+			}
+			s.enqueue(k)
+		}
+
+		if !hasNext {
+			stopTimer()
+			select {
+			case <-s.wake:
+			case <-ctx.Done():
+				return
+			}
+			continue
+		}
+
+		waitDur := nextDeadline.Sub(s.clock.Now())
+		if waitDur <= 0 {
+			continue
+		}
+
+		if activeTimer == nil || !activeDeadline.Equal(nextDeadline) {
+			stopTimer()
+			activeTimer = newClockTimer(s.clock, waitDur)
+			activeDeadline = nextDeadline
+		}
+
 		select {
-		case <-c.clock.After(delay):
-			c.resyncAll(ctx)
+		case firedAt := <-activeTimer.C():
+			firedDeadline = activeDeadline
+			if firedAt.After(firedDeadline) {
+				firedDeadline = firedAt
+			}
+			activeTimer = nil
+			activeDeadline = time.Time{}
+		case <-s.wake:
 		case <-ctx.Done():
 			return
 		}
@@ -644,9 +967,7 @@ func (c *Controller) runWatch(ctx context.Context, srcIdx int, src WatchSource) 
 				continue
 			}
 			c.core.ReportError(prefix, err)
-			select {
-			case <-c.clock.After(c.watchBackoff):
-			case <-ctx.Done():
+			if !waitClock(ctx, c.clock, c.watchBackoff) {
 				return
 			}
 			continue
@@ -688,9 +1009,7 @@ func (c *Controller) runWatch(ctx context.Context, srcIdx int, src WatchSource) 
 			lastRev = 0
 			needRelist = true
 			relistRecovery = true
-			select {
-			case <-c.clock.After(c.watchBackoff):
-			case <-ctx.Done():
+			if !waitClock(ctx, c.clock, c.watchBackoff) {
 				return
 			}
 			continue
@@ -711,9 +1030,7 @@ func (c *Controller) runWatch(ctx context.Context, srcIdx int, src WatchSource) 
 			lastRev = 0
 		}
 		c.core.ReportError(prefix, wErr)
-		select {
-		case <-c.clock.After(c.watchBackoff):
-		case <-ctx.Done():
+		if !waitClock(ctx, c.clock, c.watchBackoff) {
 			return
 		}
 	}

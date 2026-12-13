@@ -9,8 +9,10 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
+	"slices"
 	"sync"
 	"time"
 )
@@ -198,10 +200,11 @@ func (realClock) NewTimer(d time.Duration) Timer         { return realTimer{t: t
 // RealClock returns a Clock backed by the Go standard library time package.
 func RealClock() Clock { return realClock{} }
 
-// Net abstracts stream connection dialing and listening.
+// Net abstracts stream connection dialing, listening, and local interface address inspection.
 type Net interface {
 	DialContext(ctx context.Context, network, address string) (net.Conn, error)
 	Listen(network, address string) (net.Listener, error)
+	InterfaceAddrs() ([]netip.Addr, error)
 }
 
 type realNet struct {
@@ -215,6 +218,41 @@ func (n *realNet) DialContext(ctx context.Context, network, address string) (net
 
 func (n *realNet) Listen(network, address string) (net.Listener, error) {
 	return n.listen.Listen(context.Background(), network, address)
+}
+
+func (n *realNet) InterfaceAddrs() ([]netip.Addr, error) {
+	ifaces, err := net.Interfaces()
+	if err != nil {
+		return nil, err
+	}
+	var out []netip.Addr
+	for _, ifi := range ifaces {
+		if ifi.Flags&net.FlagUp == 0 {
+			continue
+		}
+		addrs, err := ifi.Addrs()
+		if err != nil {
+			return nil, err
+		}
+		for _, a := range addrs {
+			var ip net.IP
+			switch v := a.(type) {
+			case *net.IPNet:
+				ip = v.IP
+			case *net.IPAddr:
+				ip = v.IP
+			default:
+				continue
+			}
+			addr, ok := netip.AddrFromSlice(ip)
+			if !ok {
+				continue
+			}
+			out = append(out, addr.WithZone("").Unmap())
+		}
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return slices.Compact(out), nil
 }
 
 // RealNet returns a Net backed by the OS TCP/Unix network stack.

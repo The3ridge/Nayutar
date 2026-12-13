@@ -83,7 +83,11 @@ func startFenceEnv(t *testing.T) (*testEnv, *raceStore, int64) {
 			return identity.Principal{Type: "Controller", ID: "workload"}, nil
 		},
 		scopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
-			return ownership.ActorID("controller:" + p.ID), ownership.RootScope(ownership.PermAll), nil
+			actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+			if err != nil {
+				return "", ownership.Scope{}, err
+			}
+			return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 		},
 		leaderTermSource: wire.LeaderTermSourceFunc(func(context.Context, identity.Principal) (leader.Role, int64, error) {
 			return leader.RoleReconciler, term, nil
@@ -778,7 +782,11 @@ func TestTenantFenceReadFailureAfterFailedTxnWire(t *testing.T) {
 							return identity.Principal{Type: "User", ID: "alice"}, nil
 						},
 						scopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
-							return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
+							actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+							if err != nil {
+								return "", ownership.Scope{}, err
+							}
+							return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 						},
 					})
 				}

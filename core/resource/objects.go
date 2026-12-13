@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"io"
 	"maps"
-	"strings"
 	"time"
 
 	"github.com/Kaikei-e/LKAL"
@@ -38,8 +37,6 @@ const (
 	placeholderTenant   = "t"
 	deleteBackRefBatch  = 64
 	defaultListPageSize = 512
-	anonymousActorID    = ownership.ActorID("system:anonymous")
-	spiffeActorPrefix   = identity.Scheme + "://"
 )
 
 // ScopeResolver binds an authenticated principal and target object to a server-side
@@ -48,6 +45,10 @@ type ScopeResolver func(principal identity.Principal, obj keyspace.Object) (owne
 
 // SpecValidator validates kind-specific semantic invariants on a completed candidate spec record.
 type SpecValidator func(spec lkal.Record) error
+
+// SpecTransitionValidator validates kind-specific semantic invariants across an existing-object
+// EntranceSpec mutation from oldSpec to nextSpec (such as post-creation field immutability).
+type SpecTransitionValidator func(oldSpec, nextSpec lkal.Record) error
 
 // Config configures clock, randomness, tenant identity, per-kind LKAL v0.3 schemas
 // (including any bound semantic spec validators), reference authorization, and leaf-path
@@ -147,33 +148,36 @@ func policyDeniedError(detail string) *ownership.Error {
 	}
 }
 
-func (o *Objects) checkPrincipal(principal identity.Principal) (identity.ID, bool, error) {
+func (o *Objects) checkPrincipal(principal identity.Principal) (string, error) {
 	if identity.IsReservedPrincipalType(principal.Type) {
-		return identity.ID{}, false, policyDeniedError("reserved principal type rejected")
+		return "", policyDeniedError("reserved principal type rejected")
 	}
 	if principal.Type == identity.PrincipalTypeUnit {
 		id, err := identity.FromPrincipal(principal, o.trustDomain)
 		if err != nil {
-			return identity.ID{}, false, policyDeniedError("unit principal rejected")
+			return "", policyDeniedError("principal rejected")
 		}
 		if err := id.CheckTenant(o.tenant); err != nil {
-			return identity.ID{}, false, policyDeniedError("unit principal tenant mismatch")
+			return "", policyDeniedError("unit principal tenant mismatch")
 		}
-		return id, true, nil
+		return id.ActorID(), nil
 	}
-	if principal.Type != "" && principal.ID != "" && strings.HasPrefix(principal.Type+":"+principal.ID, spiffeActorPrefix) {
-		return identity.ID{}, false, policyDeniedError("spiffe actor ID reserved for unit principal")
+	defaultActor, err := identity.DefaultActorID(principal, o.trustDomain)
+	if err != nil {
+		return "", policyDeniedError("principal rejected")
 	}
-	return identity.ID{}, false, nil
+	return defaultActor, nil
 }
 
 func (o *Objects) resolveOwnership(principal identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
-	unitID, isUnit, err := o.checkPrincipal(principal)
+	defaultActor, err := o.checkPrincipal(principal)
 	if err != nil {
 		return "", ownership.Scope{}, err
 	}
+	var actor ownership.ActorID
+	var sc ownership.Scope
 	if o.scopeResolver != nil {
-		actor, sc, err := o.scopeResolver(principal, obj)
+		actor, sc, err = o.scopeResolver(principal, obj)
 		if err != nil {
 			var oe *ownership.Error
 			if errors.As(err, &oe) {
@@ -181,27 +185,20 @@ func (o *Objects) resolveOwnership(principal identity.Principal, obj keyspace.Ob
 			}
 			return "", ownership.Scope{}, policyDeniedError("ownership scope denied")
 		}
-		if strings.HasPrefix(string(actor), spiffeActorPrefix) && (!isUnit || string(actor) != unitID.ActorID()) {
-			return "", ownership.Scope{}, policyDeniedError("spiffe actor ID reserved for matching unit principal")
-		}
-		if err := ownership.ValidateActorID(actor); err != nil {
-			return "", ownership.Scope{}, err
-		}
-		if err := sc.Validate(); err != nil {
-			return "", ownership.Scope{}, err
-		}
-		return actor, sc, nil
-	}
-	actor := anonymousActorID
-	if isUnit {
-		actor = ownership.ActorID(unitID.ActorID())
-	} else if principal.Type != "" && principal.ID != "" {
-		actor = ownership.ActorID(principal.Type + ":" + principal.ID)
+	} else {
+		actor = ownership.ActorID(defaultActor)
+		sc = ownership.RootScope(ownership.PermRegular)
 	}
 	if err := ownership.ValidateActorID(actor); err != nil {
 		return "", ownership.Scope{}, err
 	}
-	return actor, ownership.RootScope(ownership.PermRegular), nil
+	if err := identity.ValidateActorBinding(principal, o.trustDomain, string(actor)); err != nil {
+		return "", ownership.Scope{}, policyDeniedError("actor ID does not match principal")
+	}
+	if err := sc.Validate(); err != nil {
+		return "", ownership.Scope{}, err
+	}
+	return actor, sc, nil
 }
 
 func (o *Objects) lookupKindSchema(obj keyspace.Object) (*KindSchema, error) {
@@ -328,6 +325,27 @@ func (o *Objects) readOwnership(ctx context.Context, ownKey string, stored lkal.
 		return ownership.State{}, 0, nil, fmt.Errorf("%w: %s: %v", ErrCorrupt, ownKey, err)
 	}
 	return st, kv.ModRev, kv.Value, nil
+}
+
+func (o *Objects) classifyCreateTxnFailure(ctx context.Context, key, ownKey string, existsIsErr bool) error {
+	_, snapRev, getErr := o.st.Get(ctx, key, 0)
+	if getErr == nil {
+		if existsIsErr {
+			return fmt.Errorf("%w: %s", ErrExists, key)
+		}
+		return nil
+	}
+	if !errors.Is(getErr, store.ErrNotFound) {
+		return wrapReadErr("get "+key, false, getErr)
+	}
+	// Pin the ownership check to snapRev so a concurrent create after the object read cannot look orphaned.
+	if _, _, ownErr := o.st.Get(ctx, ownKey, snapRev); ownErr != nil {
+		if errors.Is(ownErr, store.ErrNotFound) {
+			return nil
+		}
+		return wrapReadErr("get "+ownKey, false, ownErr)
+	}
+	return fmt.Errorf("%w: %s: orphaned ownership record", ErrCorrupt, ownKey)
 }
 
 func canonicalize(candidate lkal.Record) (lkal.Record, error) {
@@ -648,28 +666,33 @@ func (o *Objects) Create(ctx context.Context, principal identity.Principal, cand
 		return lkal.Record{}, mapTxnErr("create "+key, err)
 	}
 	if !ok {
-		if _, _, getErr := o.st.Get(ctx, key, 0); getErr != nil {
-			if errors.Is(getErr, store.ErrNotFound) {
-				return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
-			}
-			return lkal.Record{}, fmt.Errorf("%w: create %s: %w", ErrReadFailed, key, getErr)
+		if err := o.classifyCreateTxnFailure(ctx, key, ownKey, true); err != nil {
+			return lkal.Record{}, err
 		}
-		return lkal.Record{}, fmt.Errorf("%w: %s", ErrExists, key)
+		return lkal.Record{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 	}
 	return envelope.WithRevision(doc, int64(rev)), nil
 }
 
 // Get reads the stored envelope for obj and attaches its current mod revision.
 func (o *Objects) Get(ctx context.Context, obj keyspace.Object) (lkal.Record, error) {
+	doc, _, err := o.GetWithRev(ctx, obj)
+	return doc, err
+}
+
+// GetWithRev reads the stored envelope for obj linearly, returning the decoded envelope
+// with meta/revision attached and the store snapshot revision at which the read executed.
+// When obj does not exist, ErrNotFound is returned together with the store revision proving absence.
+func (o *Objects) GetWithRev(ctx context.Context, obj keyspace.Object) (lkal.Record, store.Rev, error) {
 	key, err := objectKey(obj)
 	if err != nil {
-		return lkal.Record{}, err
+		return lkal.Record{}, 0, err
 	}
-	doc, modRev, _, err := o.readStored(ctx, obj, key, 0)
+	doc, modRev, snapRev, err := o.readStored(ctx, obj, key, 0)
 	if err != nil {
-		return lkal.Record{}, err
+		return lkal.Record{}, snapRev, err
 	}
-	return envelope.WithRevision(doc, int64(modRev)), nil
+	return envelope.WithRevision(doc, int64(modRev)), snapRev, nil
 }
 
 // ListOptions configures a snapshot or paginated List call.
@@ -800,6 +823,9 @@ func (o *Objects) Update(ctx context.Context, principal identity.Principal, cand
 		return lkal.Record{}, err
 	}
 	if err := ks.validateSpecSemantics(next); err != nil {
+		return lkal.Record{}, err
+	}
+	if err := ks.validateSpecTransition(old, next); err != nil {
 		return lkal.Record{}, err
 	}
 	checkedOwn, err := ownership.CheckUpdate(actor, sc, old, oldOwn, stripped)
@@ -970,6 +996,9 @@ func (o *Objects) Patch(ctx context.Context, principal identity.Principal, obj k
 		return lkal.Record{}, err
 	}
 	if err := ks.validateSpecSemantics(next); err != nil {
+		return lkal.Record{}, err
+	}
+	if err := ks.validateSpecTransition(old, next); err != nil {
 		return lkal.Record{}, err
 	}
 	checkedOwn, err := ownership.CheckPatch(actor, sc, old, oldOwn, stripped)
@@ -1403,6 +1432,9 @@ func (o *Objects) applyCreate(
 		return ApplyResult{}, mapTxnErr(mode.String()+" "+key, err)
 	}
 	if !ok {
+		if err := o.classifyCreateTxnFailure(ctx, key, ownKey, false); err != nil {
+			return ApplyResult{}, err
+		}
 		return ApplyResult{}, &envelope.Error{Kind: envelope.ErrConflict, Path: RevisionPath, Detail: "concurrent modification"}
 	}
 	return ApplyResult{
@@ -1484,6 +1516,9 @@ func (o *Objects) applyExisting(
 		return ApplyResult{}, err
 	}
 	if err := ks.validateSpecSemantics(next); err != nil {
+		return ApplyResult{}, err
+	}
+	if err := ks.validateSpecTransition(old, next); err != nil {
 		return ApplyResult{}, err
 	}
 	nextOwn := ownership.MarkCompletedDefaults(planRes.NextState, stripped, next)

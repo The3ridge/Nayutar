@@ -231,11 +231,11 @@ func assertUnused(t *testing.T, ctx context.Context, st store.Store, id string) 
 	}
 }
 
-func runConsumeV2Scenarios(t *testing.T, newStore func(t *testing.T) store.Store) {
+func runConsumeV2Scenarios(t *testing.T, newStore func(t *testing.T) ca.SignerStore) {
 	ctx := context.Background()
 	creator := "spiffe://cluster.local/user/admin"
 	td := mustTD(t, "cluster.local")
-	setup := func(seed uint64) (store.Store, ca.SignerMaterial, ca.SignerMaterial, sim.Rand) {
+	setup := func(seed uint64) (ca.SignerStore, ca.SignerMaterial, ca.SignerMaterial, sim.Rand) {
 		st := newStore(t)
 		root, inter1, rng := mustPKI(t, td, seed, baseTime)
 		if _, _, err := ca.InitCA(ctx, st, td, root, inter1); err != nil {
@@ -349,5 +349,9 @@ func runConsumeV2Scenarios(t *testing.T, newStore func(t *testing.T) store.Store
 }
 
 func TestConsumeJoinTokenV2BundleBinding(t *testing.T) {
-	runConsumeV2Scenarios(t, func(*testing.T) store.Store { return memstore.New() })
+	var seed uint64 = 350
+	runConsumeV2Scenarios(t, func(t *testing.T) ca.SignerStore {
+		seed += 2
+		return mustEncryptedStore(t, memstore.New(), seed, nil)
+	})
 }

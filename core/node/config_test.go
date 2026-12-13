@@ -253,9 +253,10 @@ unit {
       A_KEY = "first"
     }
     mounts "data" {
-      source = "/var/lib/data"
+      source = "tmpfs"
       destination = "/data"
-      options = ["rbind", "ro"]
+      type = "tmpfs"
+      options = ["ro"]
     }
   }
 }
@@ -303,8 +304,8 @@ unit {
 	if !reflect.DeepEqual(cfg.Unit.Containers[0].Env, wantEnv) {
 		t.Fatalf("env = %v, want %v", cfg.Unit.Containers[0].Env, wantEnv)
 	}
-	if len(cfg.Unit.Containers[0].Mounts) != 1 || cfg.Unit.Containers[0].Mounts[0].Type != "bind" {
-		t.Fatalf("mount default type not applied: %+v", cfg.Unit.Containers[0].Mounts)
+	if len(cfg.Unit.Containers[0].Mounts) != 1 || cfg.Unit.Containers[0].Mounts[0].Type != "tmpfs" {
+		t.Fatalf("mount not decoded: %+v", cfg.Unit.Containers[0].Mounts)
 	}
 	wantCDI := []string{"nayutar.test/gpu=dev0", "vendor.io/pci=0000:01:00.0"}
 	if !reflect.DeepEqual(cfg.Unit.Containers[1].CDIDevices, wantCDI) {
@@ -711,6 +712,7 @@ unit {
   }
 }`,
 			wantErr: "clean absolute path",
+			wantIs:  node.ErrMountPolicyDenied,
 		},
 		{
 			name: "root_mount_destination",
@@ -726,6 +728,7 @@ unit {
   }
 }`,
 			wantErr: "must not be root",
+			wantIs:  node.ErrMountPolicyDenied,
 		},
 		{
 			name: "unclean_mount_destination",
@@ -741,6 +744,7 @@ unit {
   }
 }`,
 			wantErr: "clean absolute path",
+			wantIs:  node.ErrMountPolicyDenied,
 		},
 		{
 			name: "relative_bind_source",
@@ -755,7 +759,8 @@ unit {
     mounts "m0" { source = "rel/src", destination = "/data" }
   }
 }`,
-			wantErr: "clean absolute path for bind mount",
+			wantErr: "clean absolute path",
+			wantIs:  node.ErrMountPolicyDenied,
 		},
 		{
 			name: "unclean_bind_source",
@@ -770,7 +775,8 @@ unit {
     mounts "m0" { source = "/tmp/../etc", destination = "/data" }
   }
 }`,
-			wantErr: "clean absolute path for bind mount",
+			wantErr: "clean absolute path",
+			wantIs:  node.ErrMountPolicyDenied,
 		},
 		{
 			name: "relative_working_dir",
@@ -1940,6 +1946,328 @@ healthListen { addr = "127.0.0.1:15000" }
 			}
 			if !strings.Contains(err.Error(), tc.wantErr) {
 				t.Fatalf("error %q does not contain %q", err.Error(), tc.wantErr)
+			}
+		})
+	}
+}
+
+func TestDecodeConfigMountPolicy(t *testing.T) {
+	t.Run("omitted_mount_policy_is_nil_and_denies_bind", func(t *testing.T) {
+		okSrc := `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+unit {
+  id = "u1"
+  containers "app" {
+    order = 10
+    image = "img:1"
+    mounts "scratch" {
+      source = "tmpfs"
+      destination = "/scratch"
+      type = "tmpfs"
+    }
+  }
+}
+`
+		cfg, err := node.DecodeConfig("omitted-tmpfs.lkal", []byte(okSrc))
+		if err != nil {
+			t.Fatalf("DecodeConfig omitted mountPolicy with tmpfs failed: %v", err)
+		}
+		if cfg.MountPolicy != nil {
+			t.Fatalf("MountPolicy = %+v, want nil when omitted", cfg.MountPolicy)
+		}
+
+		bindSrc := `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+netpol { policyFile = "/etc/nayutar/netpol.lkal" }
+unit {
+  id = "u1"
+  tenant = "alpha"
+  containers "app" {
+    order = 10
+    image = "img:1"
+    mounts "data" {
+      source = "/srv/tenants/alpha/data"
+      destination = "/data"
+    }
+  }
+}
+`
+		if _, err := node.DecodeConfig("omitted-bind.lkal", []byte(bindSrc)); !errors.Is(err, node.ErrMountPolicyDenied) {
+			t.Fatalf("omitted mountPolicy bind err = %v, want ErrMountPolicyDenied", err)
+		}
+	})
+
+	t.Run("explicit_allowlist_and_allowTmpfs_false", func(t *testing.T) {
+		src := `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+netpol { policyFile = "/etc/nayutar/netpol.lkal" }
+mountPolicy {
+  allowTmpfs = false
+  allowedHostPaths "alpha-data" {
+    pathPrefix = "/srv/tenants/alpha"
+    tenant = "alpha"
+  }
+  allowedHostPaths "beta-data" {
+    pathPrefix = "/srv/tenants/beta"
+    tenant = "beta"
+    readOnly = false
+    allowExec = true
+  }
+}
+unit {
+  id = "u1"
+  tenant = "alpha"
+  containers "app" {
+    order = 10
+    image = "img:1"
+    mounts "data" {
+      source = "/srv/tenants/alpha/sub"
+      destination = "/data"
+      options = ["ro"]
+    }
+  }
+}
+`
+		cfg, err := node.DecodeConfig("explicit-policy.lkal", []byte(src))
+		if err != nil {
+			t.Fatalf("DecodeConfig explicit mountPolicy failed: %v", err)
+		}
+		if cfg.MountPolicy == nil {
+			t.Fatal("MountPolicy = nil, want non-nil")
+		}
+		if cfg.MountPolicy.AllowTmpfs {
+			t.Fatal("AllowTmpfs = true, want false")
+		}
+		if cfg.MountPolicy.DefaultTmpfsSizeBytes != node.DefaultTmpfsSizeBytes ||
+			cfg.MountPolicy.MaxTmpfsSizeBytes != node.DefaultMaxTmpfsBytes {
+			t.Fatalf("unexpected tmpfs defaults: %+v", cfg.MountPolicy)
+		}
+		alphaEntry := cfg.MountPolicy.AllowedHostPaths["alpha-data"]
+		if alphaEntry.PathPrefix != "/srv/tenants/alpha" || alphaEntry.Tenant != "alpha" || !alphaEntry.ReadOnly || alphaEntry.AllowExec {
+			t.Fatalf("unexpected alpha-data entry: %+v", alphaEntry)
+		}
+		betaEntry := cfg.MountPolicy.AllowedHostPaths["beta-data"]
+		if betaEntry.ReadOnly || !betaEntry.AllowExec {
+			t.Fatalf("unexpected beta-data entry: %+v", betaEntry)
+		}
+		// Declared mounts keep declared options and default type = "bind" so downstream EvaluateMounts can re-validate them.
+		if cfg.Unit.Containers[0].Mounts[0].Type != "bind" {
+			t.Fatalf("decoded mount default type = %q, want bind", cfg.Unit.Containers[0].Mounts[0].Type)
+		}
+		if !reflect.DeepEqual(cfg.Unit.Containers[0].Mounts[0].Options, []string{"ro"}) {
+			t.Fatalf("decoded mount options = %v, want [ro]", cfg.Unit.Containers[0].Mounts[0].Options)
+		}
+	})
+
+	rejectCases := []struct {
+		name    string
+		src     string
+		wantIs  error
+		wantErr string
+	}{
+		{
+			name: "cross_tenant_identical_prefix",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+mountPolicy {
+  allowedHostPaths "a" { pathPrefix = "/srv/shared", tenant = "alpha" }
+  allowedHostPaths "b" { pathPrefix = "/srv/shared", tenant = "beta" }
+}
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "cross_tenant_parent_child_prefix",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+mountPolicy {
+  allowedHostPaths "a" { pathPrefix = "/srv/data", tenant = "alpha" }
+  allowedHostPaths "b" { pathPrefix = "/srv/data/sub", tenant = "beta" }
+}
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "forbidden_host_system_prefix_etc",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+mountPolicy {
+  allowedHostPaths "a" { pathPrefix = "/etc/app", tenant = "alpha" }
+}
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "forbidden_host_system_prefix_var_lib_containerd",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+mountPolicy {
+  allowedHostPaths "a" { pathPrefix = "/var/lib/containerd/sub", tenant = "alpha" }
+}
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "overlaps_containerd_socket_parent_dir",
+			src: `@lkal "0.1"
+containerd { socket = "/srv/ctr/containerd.sock" }
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+mountPolicy {
+  allowedHostPaths "a" { pathPrefix = "/srv/ctr/data", tenant = "alpha" }
+}
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "overlaps_cni_binDir",
+			src: `@lkal "0.1"
+containerd {}
+cni { binDir = "/opt/cni/bin", ranges "r0" { subnet = "10.88.0.0/24" } }
+mountPolicy {
+  allowedHostPaths "a" { pathPrefix = "/opt/cni", tenant = "alpha" }
+}
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "overlaps_cni_dataDir",
+			src: `@lkal "0.1"
+containerd {}
+cni { dataDir = "/srv/cni-data", ranges "r0" { subnet = "10.88.0.0/24" } }
+mountPolicy {
+  allowedHostPaths "a" { pathPrefix = "/srv/cni-data/sub", tenant = "alpha" }
+}
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "overlaps_cdi_specDirs",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+cdi { specDirs = ["/srv/cdi"] }
+mountPolicy {
+  allowedHostPaths "a" { pathPrefix = "/srv/cdi/sub", tenant = "alpha" }
+}
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "path_boundary_srv_a_does_not_match_srv_ab",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+netpol { policyFile = "/etc/nayutar/netpol.lkal" }
+mountPolicy {
+  allowedHostPaths "a" { pathPrefix = "/srv/a", tenant = "alpha" }
+}
+unit {
+  id = "u1"
+  tenant = "alpha"
+  containers "app" {
+    order = 10
+    image = "img:1"
+    mounts "d" { source = "/srv/ab", destination = "/data" }
+  }
+}`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "untenanted_unit_bind_rejected",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+mountPolicy {
+  allowedHostPaths "a" { pathPrefix = "/srv/a", tenant = "alpha" }
+}
+unit {
+  id = "u1"
+  containers "app" {
+    order = 10
+    image = "img:1"
+    mounts "d" { source = "/srv/a/x", destination = "/data" }
+  }
+}`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "default_tmpfs_size_gt_max_rejected",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+mountPolicy {
+  defaultTmpfsSizeBytes = 134217728
+  maxTmpfsSizeBytes = 67108864
+}
+unit { id = "u1", containers "app" { order = 10, image = "img:1" } }`,
+			wantErr: "L504",
+		},
+		{
+			name: "overlapping_mount_destinations_rejected",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+unit {
+  id = "u1"
+  containers "app" {
+    order = 10
+    image = "img:1"
+    mounts "parent" { source = "tmpfs", destination = "/data", type = "tmpfs" }
+    mounts "child" { source = "tmpfs", destination = "/data/sub", type = "tmpfs" }
+  }
+}`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+		{
+			name: "disallowed_mount_type_proc_rejected_by_schema",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+unit {
+  id = "u1"
+  containers "app" {
+    order = 10
+    image = "img:1"
+    mounts "bad" { source = "proc", destination = "/myp", type = "proc" }
+  }
+}`,
+			wantErr: "L505",
+		},
+		{
+			name: "unclean_mount_destination_returns_ErrMountPolicyDenied",
+			src: `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.88.0.0/24" } }
+unit {
+  id = "u1"
+  containers "app" {
+    order = 10
+    image = "img:1"
+    mounts "m0" { source = "tmpfs", destination = "/data/../x", type = "tmpfs" }
+  }
+}`,
+			wantIs: node.ErrMountPolicyDenied,
+		},
+	}
+
+	for _, tc := range rejectCases {
+		t.Run(tc.name, func(t *testing.T) {
+			_, err := node.DecodeConfig(tc.name+".lkal", []byte(tc.src))
+			if err == nil {
+				t.Fatalf("DecodeConfig unexpectedly succeeded for %s", tc.name)
+			}
+			if tc.wantIs != nil && !errors.Is(err, tc.wantIs) {
+				t.Fatalf("err = %v, want errors.Is(_, %v)", err, tc.wantIs)
+			}
+			if tc.wantErr != "" && !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("err = %q, want substring %q", err.Error(), tc.wantErr)
 			}
 		})
 	}

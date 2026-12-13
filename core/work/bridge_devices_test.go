@@ -1,13 +1,17 @@
 package work_test
 
 import (
+	"context"
 	"errors"
 	"reflect"
 	"slices"
+	"syscall"
 	"testing"
+	"time"
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/node"
+	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/work"
 )
 
@@ -986,5 +990,154 @@ spec {
 				t.Fatalf("err = %v, want errors.Is(_, %v)", err, tc.wantErr)
 			}
 		})
+	}
+}
+
+type tenantCaptureRuntime struct {
+	policy *node.MountPolicy
+	specs  []node.ContainerSpec
+}
+
+func (r *tenantCaptureRuntime) EnsureImage(context.Context, string) error { return nil }
+func (r *tenantCaptureRuntime) CreateContainer(_ context.Context, spec node.ContainerSpec) error {
+	r.specs = append(r.specs, spec)
+	if _, err := node.EvaluateMounts(r.policy, spec.Tenant, spec.Mounts); err != nil {
+		return err
+	}
+	return nil
+}
+func (r *tenantCaptureRuntime) StartTask(context.Context, string) (<-chan node.ExitResult, error) {
+	ch := make(chan node.ExitResult, 1)
+	ch <- node.ExitResult{ExitCode: 0}
+	return ch, nil
+}
+func (r *tenantCaptureRuntime) SignalTask(context.Context, string, syscall.Signal) error { return nil }
+func (r *tenantCaptureRuntime) DeleteTask(context.Context, string) error                 { return nil }
+func (r *tenantCaptureRuntime) DeleteContainer(context.Context, string) error            { return nil }
+
+type noopNetns struct{}
+
+func (noopNetns) Create(context.Context, string) (string, error) { return "/run/netns/test", nil }
+func (noopNetns) Remove(context.Context, string) error           { return nil }
+
+type noopCNI struct{}
+
+func (noopCNI) Count() int { return 2 }
+func (noopCNI) Add(context.Context, int, string, string, []byte) ([]byte, error) {
+	return []byte(`{}`), nil
+}
+func (noopCNI) Del(context.Context, int, string, string, []byte) error { return nil }
+
+func TestToNodeUnitWithDevicesTenant(t *testing.T) {
+	const validSrc = `@lkal "0.1"
+spec {
+  restart = .never
+  containers {
+    app {
+      order = 10
+      image = "img:1"
+      mounts {
+        data { source = "/srv/tenant-a/data", destination = "/data", options = ["ro"] }
+      }
+    }
+    helper {
+      order = 20
+      image = "img:2"
+      mounts {
+        cache { source = "tmpfs", destination = "/cache", type = "tmpfs", options = ["size=1048576"] }
+      }
+    }
+  }
+}
+`
+	spec := parseUnitSpecRecord(t, validSrc)
+
+	// Empty or invalid tenant is rejected fail-closed.
+	for _, badTenant := range []string{"", "BAD_TENANT", "tenant/a"} {
+		if _, err := work.ToNodeUnitWithDevices(badTenant, "u-0", "node-a", spec, nil); err == nil {
+			t.Fatalf("ToNodeUnitWithDevices(%q) succeeded, want error", badTenant)
+		}
+	}
+
+	// Valid call sets UnitSpec.Tenant and forwards it to node.ContainerSpec.Tenant via Runner.
+	unitSpec, err := work.ToNodeUnitWithDevices("tenant-a", "u-0", "node-a", spec, nil)
+	if err != nil {
+		t.Fatalf("ToNodeUnitWithDevices: %v", err)
+	}
+	if unitSpec.Tenant != "tenant-a" {
+		t.Fatalf("UnitSpec.Tenant = %q, want tenant-a", unitSpec.Tenant)
+	}
+
+	policy := &node.MountPolicy{
+		AllowedHostPaths: map[string]node.AllowedHostPath{
+			"a-data": {PathPrefix: "/srv/tenant-a", Tenant: "tenant-a", ReadOnly: true},
+		},
+		AllowTmpfs: true,
+	}
+	rt := &tenantCaptureRuntime{policy: policy}
+	runner, err := node.NewRunner(node.RunnerConfig{
+		Unit:    unitSpec,
+		Runtime: rt,
+		Netns:   noopNetns{},
+		CNI:     noopCNI{},
+		Clock:   sim.NewFakeClock(time.Unix(0, 0)),
+	})
+	if err != nil {
+		t.Fatalf("node.NewRunner: %v", err)
+	}
+	if _, err := runner.Run(context.Background()); err != nil {
+		t.Fatalf("runner.Run(tenant-a): %v", err)
+	}
+	if len(rt.specs) != 2 {
+		t.Fatalf("captured ContainerSpecs = %d, want 2", len(rt.specs))
+	}
+	for i, cs := range rt.specs {
+		if cs.Tenant != "tenant-a" {
+			t.Fatalf("ContainerSpec[%d].Tenant = %q, want tenant-a", i, cs.Tenant)
+		}
+	}
+
+	// Different tenant using tenant-a's host path is rejected by node.EvaluateMounts via ContainerSpec.Tenant.
+	unitB, err := work.ToNodeUnitWithDevices("tenant-b", "u-0", "node-a", spec, nil)
+	if err != nil {
+		t.Fatalf("ToNodeUnitWithDevices(tenant-b): %v", err)
+	}
+	if unitB.Tenant != "tenant-b" {
+		t.Fatalf("UnitSpec.Tenant = %q, want tenant-b", unitB.Tenant)
+	}
+	rtB := &tenantCaptureRuntime{policy: policy}
+	runnerB, err := node.NewRunner(node.RunnerConfig{
+		Unit:    unitB,
+		Runtime: rtB,
+		Netns:   noopNetns{},
+		CNI:     noopCNI{},
+		Clock:   sim.NewFakeClock(time.Unix(0, 0)),
+	})
+	if err != nil {
+		t.Fatalf("node.NewRunner(tenant-b): %v", err)
+	}
+	if _, err := runnerB.Run(context.Background()); !errors.Is(err, node.ErrMountPolicyDenied) {
+		t.Fatalf("runner.Run(tenant-b) err = %v, want ErrMountPolicyDenied", err)
+	}
+	if len(rtB.specs) != 1 || rtB.specs[0].Tenant != "tenant-b" {
+		t.Fatalf("tenant-b captured specs = %+v, want single spec with Tenant=tenant-b", rtB.specs)
+	}
+
+	// Forbidden mount in ToNodeUnitWithDevices is rejected with ErrInvalidMountSpec.
+	const badMountSrc = `@lkal "0.1"
+spec {
+  containers {
+    app {
+      order = 10
+      image = "img:1"
+      mounts {
+        bad { source = "/etc/passwd", destination = "/cfg" }
+      }
+    }
+  }
+}
+`
+	if _, err := work.ToNodeUnitWithDevices("tenant-a", "u-0", "node-a", parseUnitSpecRecord(t, badMountSrc), nil); !errors.Is(err, work.ErrInvalidMountSpec) {
+		t.Fatalf("ToNodeUnitWithDevices(forbidden mount) err = %v, want ErrInvalidMountSpec", err)
 	}
 }

@@ -272,36 +272,174 @@ func valueToObserved(v lkal.Value) Observed {
 	return Observed{Kind: ObsOpaque, Reason: "non-representable value"}
 }
 
-func setLeafInDoc(doc lkal.Record, p Path, v lkal.Value) (lkal.Record, error) {
-	next, err := setAtRec(doc, p, cloneValue(v), p)
-	if err != nil {
-		return lkal.Record{}, err
-	}
-	return next, nil
+func newDocIndex(doc lkal.Record) *docIndex {
+	return &docIndex{rec: doc}
 }
 
-func setAtRec(rec lkal.Record, segs []string, val lkal.Value, full Path) (lkal.Record, error) {
+type docIndex struct {
+	rec    lkal.Record
+	fields map[string]lkal.Value
+	sub    map[string]*docIndex
+}
+
+func (d *docIndex) find(key string) (lkal.Value, *docIndex, bool) {
+	if d.fields == nil {
+		d.fields = make(map[string]lkal.Value, len(d.rec.Fields))
+		for _, f := range d.rec.Fields {
+			if _, exists := d.fields[f.Key]; !exists {
+				d.fields[f.Key] = f.Value
+			}
+		}
+	}
+	val, found := d.fields[key]
+	if !found {
+		return nil, nil, false
+	}
+	subRec, isRec := val.(lkal.Record)
+	if !isRec {
+		return val, nil, true
+	}
+	if d.sub == nil {
+		d.sub = make(map[string]*docIndex)
+	}
+	child := d.sub[key]
+	if child == nil {
+		child = &docIndex{rec: subRec}
+		d.sub[key] = child
+	}
+	return val, child, true
+}
+
+func (d *docIndex) inspectPath(p Path) (Observed, []AncestorObs) {
+	if len(p) == 0 {
+		return Observed{Kind: ObsRecord}, nil
+	}
+	ancs := make([]AncestorObs, 0, len(p)-1)
+	cur := d
+	for i := range len(p) - 1 {
+		ancPath := p[:i+1].Clone()
+		if cur == nil {
+			ancs = append(ancs, AncestorObs{Path: ancPath, Observed: Observed{Kind: ObsAbsent}})
+			continue
+		}
+		val, next, found := cur.find(p[i])
+		if !found {
+			cur = nil
+			ancs = append(ancs, AncestorObs{Path: ancPath, Observed: Observed{Kind: ObsAbsent}})
+			continue
+		}
+		obs := valueToObserved(val)
+		ancs = append(ancs, AncestorObs{Path: ancPath, Observed: obs})
+		if obs.Kind == ObsRecord {
+			cur = next
+		} else {
+			cur = nil
+		}
+	}
+
+	if cur == nil {
+		return Observed{Kind: ObsAbsent}, ancs
+	}
+	val, _, found := cur.find(p[len(p)-1])
+	if !found {
+		return Observed{Kind: ObsAbsent}, ancs
+	}
+	return valueToObserved(val), ancs
+}
+
+type recEditor struct {
+	fields []lkal.Field
+	index  map[string]int
+	hasDup bool
+	sub    map[string]*recEditor
+}
+
+func newRecEditor(rec lkal.Record) *recEditor {
+	return &recEditor{fields: rec.Fields}
+}
+
+func (r *recEditor) ensureIndex() {
+	if r.index != nil {
+		return
+	}
+	r.index = make(map[string]int, len(r.fields))
+	for i, f := range r.fields {
+		if _, exists := r.index[f.Key]; exists {
+			r.hasDup = true
+		} else {
+			r.index[f.Key] = i
+		}
+	}
+}
+
+func (r *recEditor) setLeaf(p Path, v lkal.Value) error {
+	return r.setAt(p, cloneValue(v), p)
+}
+
+func (r *recEditor) setAt(segs []string, val lkal.Value, full Path) error {
+	r.ensureIndex()
 	k := segs[0]
 	if len(segs) == 1 {
-		return upsertField(rec, k, val), nil
+		delete(r.sub, k)
+		r.upsert(k, val)
+		return nil
 	}
-	existing, found := findField(rec, k)
+	idx, found := r.index[k]
 	if !found {
-		sub, err := setAtRec(lkal.Record{}, segs[1:], val, full)
-		if err != nil {
-			return lkal.Record{}, err
+		child := &recEditor{}
+		if err := child.setAt(segs[1:], val, full); err != nil {
+			return err
 		}
-		return upsertField(rec, k, sub), nil
+		if r.sub == nil {
+			r.sub = make(map[string]*recEditor)
+		}
+		r.sub[k] = child
+		r.upsert(k, lkal.Record{})
+		return nil
 	}
-	subRec, isRec := existing.(lkal.Record)
-	if !isRec {
-		return lkal.Record{}, newError(CodeStructureConflict, full, fmt.Sprintf("ancestor %q is not a record", k), "")
+	var child *recEditor
+	if r.sub != nil {
+		child = r.sub[k]
 	}
-	sub, err := setAtRec(subRec, segs[1:], val, full)
-	if err != nil {
-		return lkal.Record{}, err
+	if child == nil {
+		subRec, isRec := r.fields[idx].Value.(lkal.Record)
+		if !isRec {
+			return newError(CodeStructureConflict, full, fmt.Sprintf("ancestor %q is not a record", k), "")
+		}
+		child = newRecEditor(subRec)
+		if r.sub == nil {
+			r.sub = make(map[string]*recEditor)
+		}
+		r.sub[k] = child
 	}
-	return upsertField(rec, k, sub), nil
+	return child.setAt(segs[1:], val, full)
+}
+
+func (r *recEditor) upsert(k string, val lkal.Value) {
+	if idx, found := r.index[k]; found {
+		if !r.hasDup {
+			r.fields[idx].Value = val
+			return
+		}
+		for i := range r.fields {
+			if r.fields[i].Key == k {
+				r.fields[i].Value = val
+			}
+		}
+		return
+	}
+	r.index[k] = len(r.fields)
+	r.fields = append(r.fields, lkal.Field{Key: k, Value: val})
+}
+
+func (r *recEditor) build() lkal.Record {
+	for k, child := range r.sub {
+		r.upsert(k, child.build())
+	}
+	if len(r.fields) == 0 {
+		return lkal.Record{}
+	}
+	return lkal.Record{Fields: r.fields}
 }
 
 // deleteLeafPruneInDoc deletes leaf p from doc and prunes emptied (or defaulted-only) intermediate

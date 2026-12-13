@@ -92,19 +92,21 @@ func (ctrlAllowAllRefs) Authorize(refs.Request) bool { return true }
 
 // ControllerScopeResolver binds the standard simulation principals to ownership actor IDs and scopes.
 func ControllerScopeResolver(p identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+	actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+	if err != nil {
+		return "", ownership.Scope{}, err
+	}
 	switch p {
-	case PrincipalAdmin:
-		return "User:admin", ownership.RootScope(ownership.PermAll), nil
-	case PrincipalRogue:
-		return "User:rogue", ownership.RootScope(ownership.PermAll), nil
+	case PrincipalAdmin, PrincipalRogue:
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 	case PrincipalWorkload:
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
-			return "ServiceAccount:workload", work.WorkloadUnitScope(), nil
+			return ownership.ActorID(actor), work.WorkloadUnitScope(), nil
 		}
-		return "ServiceAccount:workload", ownership.RootScope(ownership.PermRegular), nil
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermRegular), nil
 	case PrincipalPlacement:
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
-			return "controller:unit-placement", work.PlacementUnitScope(), nil
+			return ownership.ActorID(actor), work.PlacementUnitScope(), nil
 		}
 		return "", ownership.Scope{}, errors.New("unit-placement only writes unit objects")
 	default:
@@ -574,6 +576,7 @@ type ControllerSimMutations struct {
 	DisableResync                    bool
 	ExtraDeleteCreateOnRestart       bool
 	WorsenSpecRankInRecovery         bool
+	SkipAbsentWorkloadGC             bool
 }
 
 func resolveControllerMutations(m ControllerSimMutations) ControllerSimMutations {
@@ -955,6 +958,17 @@ func NewControllerHarness(cfg ControllerSimConfig) (*ControllerHarness, error) {
 		}
 		if _, dup := h.specByName[norm.Name]; dup {
 			return nil, fmt.Errorf("clustersim: duplicate controller name %q", norm.Name)
+		}
+		if norm.Role == RoleWorkload && h.muts.SkipAbsentWorkloadGC {
+			inner := norm.Reconcile
+			norm.Reconcile = func(rctx context.Context, client *controller.ScopedClient, tn, key string) error {
+				wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: key}
+				_, exists, gerr := client.Get(rctx, tn, wlObj)
+				if gerr != nil || !exists {
+					return gerr
+				}
+				return inner(rctx, client, tn, key)
+			}
 		}
 		h.specs[i] = norm
 		h.specByName[norm.Name] = i
@@ -2495,7 +2509,14 @@ func (h *ControllerHarness) executeAdminWrite(w AdminWrite) error {
 
 	case AdminApplyUnit:
 		obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: w.Name}
-		spec, err := work.EncodeUnitSpec(w.Unit)
+		unitSpec := w.Unit
+		if len(unitSpec.Owner) == 2 && unitSpec.Owner[0] == work.QualifiedWorkload && unitSpec.OwnerUID == "" {
+			wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: unitSpec.Owner[1]}
+			if wlDoc, gerr := h.objs.Get(h.ctx, wlObj); gerr == nil {
+				unitSpec.OwnerUID = controller.EnvelopeUID(wlDoc)
+			}
+		}
+		spec, err := work.EncodeUnitSpec(unitSpec)
 		if err != nil {
 			return err
 		}
@@ -2886,6 +2907,76 @@ func (w *ctrlBackendWrapper) Get(ctx context.Context, tenantName string, obj key
 		return lkal.Record{}, false, perr
 	}
 	return doc, exists, err
+}
+
+func (w *ctrlBackendWrapper) GetLinearizable(ctx context.Context, tenantName string, obj keyspace.Object, minRev store.Rev) (lkal.Record, bool, store.Rev, error) {
+	var (
+		doc     lkal.Record
+		exists  bool
+		readRev store.Rev
+		err     error
+	)
+	target := formatObject(obj)
+	if perr := w.parkAndRun(false, "read:get", target, func() {
+		if w.inReRead && ((obj.Group == w.retryTarget.Group && obj.Kind == w.retryTarget.Kind && obj != w.retryTarget) || (obj == w.retryTarget && w.reReadTargetFetched)) {
+			w.propagatePlacementAbortedRetryInputs()
+			w.clearReRead()
+		}
+		isReRead := w.inReRead
+		readClass := "first"
+		if isReRead {
+			readClass = "reread"
+		}
+		if w.h.isPartitioned(w.inst.spec.Name) {
+			err = fmt.Errorf("%w: %w", resource.ErrReadFailed, errPartitioned)
+			if isReRead {
+				w.clearReRead()
+			}
+			w.recordReadEvent("read:get", target, readClass, "err:read")
+			return
+		}
+		if w.h.canInjectFault() && w.h.rollPermille(w.h.cfg.Faults.ReadErrPermille) {
+			w.h.injectedFaults++
+			err = fmt.Errorf("%w: injected read error", resource.ErrReadFailed)
+			if isReRead {
+				w.clearReRead()
+			}
+			w.recordReadEvent("read:get", target, readClass, "err:injected")
+			return
+		}
+
+		storeRev, _ := w.h.rawView.CurrentRev(ctx)
+		doc, exists, readRev, err = w.h.baseBackend.GetLinearizable(ctx, tenantName, obj, minRev)
+		if err != nil {
+			if isReRead {
+				w.clearReRead()
+			}
+			w.recordReadEvent("read:get", target, readClass, "err:read")
+			return
+		}
+		w.activeInputs().Objects[obj] = RecordedObjectInput{
+			Object:         obj,
+			Exists:         exists,
+			Doc:            cloneLKALRecord(doc),
+			ReadRev:        readRev,
+			StoreRevAtRead: storeRev,
+			FromSnapshot:   false,
+		}
+		if isReRead {
+			if obj == w.retryTarget {
+				w.reReadTargetFetched = true
+				if !exists && w.retryOp != "apply" {
+					w.clearReRead()
+				}
+			} else {
+				w.reReadObjects[obj] = true
+			}
+		}
+		w.recordReadEvent("read:get", target, readClass, readBoolOutcome(exists))
+	}); perr != nil {
+		return lkal.Record{}, false, 0, perr
+	}
+	return doc, exists, readRev, err
 }
 
 func (w *ctrlBackendWrapper) List(ctx context.Context, tenantName, group, kind string, opts resource.ListOptions) (resource.ListResult, error) {

@@ -19,6 +19,7 @@ const (
 // DesiredWorkload is the frozen desired workload state used by convergence rank and predicates.
 type DesiredWorkload struct {
 	Name       string
+	UID        string
 	Generation int64
 	Spec       work.WorkloadSpec
 }
@@ -59,16 +60,25 @@ func NodeCandidatesEqual(a, b []work.NodeCandidate) bool {
 	return slices.Equal(a, b)
 }
 
-// WorkloadSpecRank computes 2 * (absentDesiredCount + sum_u leafDiffCount(desiredSpec, u.Spec) + surplusCount)
+// WorkloadSpecRank computes 2 * (absentDesiredCount + sum_u leafDiffCount(desiredSpec, u.Spec) + surplusCount + staleOwnerCount)
 // projected onto CollectOwnedUnits(desired.Name, units). Negative Replicas is clamped to 0.
+// Current-incarnation owned units (u.Spec.OwnerUID == desired.UID) contribute to absentDesired/leafDiff/surplus;
+// stale-incarnation units (u.Spec.OwnerUID != desired.UID) contribute to staleOwnerCount.
 // Callers must pass schema-default-completed (store-originated or schema.Complete'd) templates;
 // uncompleted Devices/DeviceTopology or future defaulted fields are compared verbatim as opaque
 // (path, val) leaf pairs without default normalization.
 func WorkloadSpecRank(desired DesiredWorkload, units []UnitItem) int {
-	owned := CollectOwnedUnits(desired.Name, units)
-	byName := make(map[string]UnitItem, len(owned))
-	for _, u := range owned {
-		byName[u.Name] = u
+	allOwned := CollectOwnedUnits(desired.Name, units)
+	currentOwned := make([]UnitItem, 0, len(allOwned))
+	byName := make(map[string]UnitItem, len(allOwned))
+	staleCount := 0
+	for _, u := range allOwned {
+		if u.Spec.OwnerUID == desired.UID {
+			currentOwned = append(currentOwned, u)
+			byName[u.Name] = u
+		} else {
+			staleCount++
+		}
 	}
 	replicas := clampNonNegReplicas(desired.Spec.Replicas)
 	desiredSpec := work.UnitSpecFromTemplate(
@@ -77,6 +87,7 @@ func WorkloadSpecRank(desired DesiredWorkload, units []UnitItem) int {
 		desired.Spec.Refs,
 		nil,
 	)
+	desiredSpec.OwnerUID = desired.UID
 	desiredNames := make(map[string]struct{}, replicas)
 	absentDesired := 0
 	leafDiffs := 0
@@ -91,17 +102,31 @@ func WorkloadSpecRank(desired DesiredWorkload, units []UnitItem) int {
 		leafDiffs += leafDiffCount(desiredSpec, u.Spec)
 	}
 	surplus := 0
-	for _, u := range owned {
+	for _, u := range currentOwned {
 		if _, keep := desiredNames[u.Name]; !keep {
 			surplus++
 		}
 	}
-	return 2 * (absentDesired + leafDiffs + surplus)
+	return 2 * (absentDesired + leafDiffs + surplus + staleCount)
+}
+
+// AbsentWorkloadSpecRank computes 2 * |{u in CollectOwnedUnits(workloadName, units)}|,
+// measuring remaining orphan units for a deleted workload.
+func AbsentWorkloadSpecRank(workloadName string, units []UnitItem) int {
+	return 2 * len(CollectOwnedUnits(workloadName, units))
+}
+
+// ProjectedAbsentWorkloadMatched reports whether no unit referencing workloadName remains.
+func ProjectedAbsentWorkloadMatched(workloadName string, units []UnitItem) bool {
+	return AbsentWorkloadSpecRank(workloadName, units) == 0
 }
 
 func leafDiffCount(desired, current work.UnitSpec) int {
 	diff := 0
 	if !slices.Equal(desired.Owner, current.Owner) {
+		diff++
+	}
+	if desired.OwnerUID != current.OwnerUID {
 		diff++
 	}
 	if effRuntimeClass(desired.RuntimeClass) != effRuntimeClass(current.RuntimeClass) {
@@ -331,14 +356,21 @@ func opaqueRecordLeafDiff(desired, current lkal.Record) int {
 }
 
 // WorkloadStatusBad returns 0 when wl.Status matches the baseline workload reconciler's
-// desired status over CollectOwnedUnits(wl.Name, units), and 1 otherwise.
-// Negative Replicas is clamped to 0.
+// desired status over current-incarnation owned units (with stale-UID orphans counted as specChanged),
+// and 1 otherwise. Negative Replicas is clamped to 0.
 func WorkloadStatusBad(tenant string, wl WorkloadItem, units []UnitItem) int {
 	_ = tenant
-	owned := CollectOwnedUnits(wl.Name, units)
-	byName := make(map[string]UnitItem, len(owned))
-	for _, u := range owned {
-		byName[u.Name] = u
+	allOwned := CollectOwnedUnits(wl.Name, units)
+	owned := make([]UnitItem, 0, len(allOwned))
+	byName := make(map[string]UnitItem, len(allOwned))
+	staleCount := 0
+	for _, u := range allOwned {
+		if u.Spec.OwnerUID == wl.UID {
+			owned = append(owned, u)
+			byName[u.Name] = u
+		} else {
+			staleCount++
+		}
 	}
 	replicas := clampNonNegReplicas(wl.Spec.Replicas)
 	desiredSpec := work.UnitSpecFromTemplate(
@@ -347,8 +379,9 @@ func WorkloadStatusBad(tenant string, wl WorkloadItem, units []UnitItem) int {
 		wl.Spec.Refs,
 		nil,
 	)
+	desiredSpec.OwnerUID = wl.UID
 	desiredNames := make(map[string]struct{}, replicas)
-	specChanged := false
+	specChanged := staleCount > 0
 	var readyCount int64
 	for i := range replicas {
 		name := UnitName(wl.Name, i)
@@ -412,6 +445,9 @@ func ProjectedWorkloadStoreWellFormed(expectedTenant, expectedWorkloadName strin
 	if tenant != expectedTenant || wl.Name != expectedWorkloadName {
 		return false
 	}
+	if wl.UID == "" {
+		return false
+	}
 	if wl.Revision < 1 || wl.Revision > storeRev {
 		return false
 	}
@@ -428,6 +464,9 @@ func ProjectedWorkloadStoreWellFormed(expectedTenant, expectedWorkloadName strin
 			return false
 		}
 		seen[u.Name] = struct{}{}
+		if u.UID == "" {
+			return false
+		}
 		if u.Revision < 1 || u.Revision > storeRev {
 			return false
 		}
@@ -448,6 +487,7 @@ func ProjectedWorkloadMatched(expectedTenant string, storeRev int64, tenant stri
 		return false
 	}
 	return wl.Name == desired.Name &&
+		wl.UID == desired.UID &&
 		wl.Generation == desired.Generation &&
 		WorkloadSpecsEqual(wl.Spec, desired.Spec) &&
 		WorkloadRank(tenant, desired, wl, units) == 0

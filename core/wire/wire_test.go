@@ -2140,6 +2140,137 @@ func TestWireRejectsReservedNayutarPrincipals(t *testing.T) {
 	})
 }
 
+func TestWireRejectsMalformedAndSpoofedPrincipals(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		td, err := identity.ParseTrustDomain("cluster.local")
+		if err != nil {
+			t.Fatalf("ParseTrustDomain: %v", err)
+		}
+
+		var mu sync.Mutex
+		currentPrincipal := identity.Principal{Type: "Nayutar::User", ID: "admin"}
+		setPrincipal := func(p identity.Principal) {
+			mu.Lock()
+			currentPrincipal = p
+			mu.Unlock()
+		}
+
+		env := startTestEnv(t, envOpts{
+			trustDomain: td,
+			authFn: func(*http.Request) (identity.Principal, error) {
+				mu.Lock()
+				defer mu.Unlock()
+				return currentPrincipal, nil
+			},
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		if err := env.reg.Register(ctx, "alpha"); err != nil {
+			t.Fatalf("register alpha: %v", err)
+		}
+		obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: "workload", Name: "svc"}
+		created, err := env.client.Create(ctx, "alpha", keyspace.CoreGroup, "workload", workloadDoc("svc", 2))
+		if err != nil {
+			t.Fatalf("seed Create: %v", err)
+		}
+		exp, err := env.client.Explain(ctx, "alpha", obj, 0)
+		if err != nil {
+			t.Fatalf("seed Explain: %v", err)
+		}
+		rev := docRev(t, created)
+
+		assertForbidden := func(label string, err error) {
+			t.Helper()
+			var we *wire.Error
+			if !errors.As(err, &we) || we.Status != http.StatusForbidden || we.Kind != wire.KindForbidden || !errors.Is(err, wire.ErrForbidden) {
+				t.Fatalf("%s err = %v, want 403 *wire.Error(KindForbidden)", label, err)
+			}
+		}
+
+		bad := []struct {
+			name string
+			p    identity.Principal
+		}{
+			{"half-empty-type", identity.Principal{Type: "", ID: "alice"}},
+			{"half-empty-id", identity.Principal{Type: "User", ID: ""}},
+			{"spiffe-spoof-non-unit", identity.Principal{Type: "spiffe", ID: "//cluster.local/tenant/alpha/unit/web"}},
+			{"invalid-spiffe-user-foreign-td", identity.Principal{Type: identity.PrincipalTypeUser, ID: "spiffe://other.local/user/alice"}},
+			{"invalid-spiffe-user-wrong-kind", identity.Principal{Type: identity.PrincipalTypeUser, ID: "spiffe://cluster.local/node/n1"}},
+			{"invalid-spiffe-user-syntax", identity.Principal{Type: identity.PrincipalTypeUser, ID: "spiffe://cluster.local/user/Bad_User"}},
+			{"hash-in-id", identity.Principal{Type: "User", ID: "alice#fm"}},
+		}
+
+		for _, tc := range bad {
+			setPrincipal(tc.p)
+			_, err = env.client.Get(ctx, "alpha", obj, 0)
+			assertForbidden("Get("+tc.name+")", err)
+
+			_, err = env.client.List(ctx, "alpha", keyspace.CoreGroup, "workload", resource.ListOptions{})
+			assertForbidden("List("+tc.name+")", err)
+
+			_, err = env.client.Watch(ctx, "alpha", keyspace.CoreGroup, "workload", wire.WatchOptions{})
+			assertForbidden("Watch("+tc.name+")", err)
+
+			_, err = env.client.Explain(ctx, "alpha", obj, 0)
+			assertForbidden("Explain("+tc.name+")", err)
+
+			_, err = env.client.Create(ctx, "alpha", keyspace.CoreGroup, "workload", workloadDoc("other", 1))
+			assertForbidden("Create("+tc.name+")", err)
+
+			updDoc := rec(
+				fld("meta", rec(fld("kind", lkal.String("workload")), fld("name", lkal.String("svc")), fld("revision", lkal.Int(rev)))),
+				fld("spec", rec(fld("replicas", lkal.Int(3)))),
+			)
+			_, err = env.client.Update(ctx, "alpha", obj, updDoc)
+			assertForbidden("Update("+tc.name+")", err)
+
+			_, err = env.client.Patch(ctx, "alpha", obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(3)}})
+			assertForbidden("Patch("+tc.name+")", err)
+
+			_, err = env.client.Apply(ctx, "alpha", obj, workloadDoc("svc", 3), resource.ApplyOptions{})
+			assertForbidden("Apply("+tc.name+")", err)
+
+			_, err = env.client.ApplyExact(ctx, "alpha", obj, workloadDoc("svc", 3), resource.ApplyOptions{})
+			assertForbidden("ApplyExact("+tc.name+")", err)
+
+			_, err = env.client.Prune(ctx, "alpha", obj, workloadDoc("svc", 2), resource.ApplyOptions{})
+			assertForbidden("Prune("+tc.name+")", err)
+
+			resolveOpts := resource.ResolveOptions{
+				Path:             "spec/replicas",
+				Expect:           exp.Leaves[0].Expect,
+				ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+			}
+			_, err = env.client.Adopt(ctx, "alpha", obj, resolveOpts)
+			assertForbidden("Adopt("+tc.name+")", err)
+
+			_, err = env.client.Release(ctx, "alpha", obj, resolveOpts)
+			assertForbidden("Release("+tc.name+")", err)
+		}
+
+		// Valid SPIFFE Nayutar::User succeeds with TrustDomain configured and fails closed when TrustDomain is unset.
+		spiffeUser, err := identity.NewUser(td, "alice")
+		if err != nil {
+			t.Fatal(err)
+		}
+		setPrincipal(spiffeUser.Principal())
+		if _, err := env.client.Get(ctx, "alpha", obj, 0); err != nil {
+			t.Fatalf("valid SPIFFE user Get: %v", err)
+		}
+		unsetEnv := startTestEnv(t, envOpts{
+			authFn: func(*http.Request) (identity.Principal, error) {
+				return spiffeUser.Principal(), nil
+			},
+		})
+		if err := unsetEnv.reg.Register(ctx, "alpha"); err != nil {
+			t.Fatalf("register alpha on unsetEnv: %v", err)
+		}
+		_, err = unsetEnv.client.List(ctx, "alpha", keyspace.CoreGroup, "workload", resource.ListOptions{})
+		assertForbidden("List(unset TrustDomain, spiffe user)", err)
+	})
+}
+
 func docRev(t *testing.T, doc lkal.Record) int64 {
 	t.Helper()
 	for _, fl := range doc.Fields {

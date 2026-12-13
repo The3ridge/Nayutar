@@ -6,10 +6,11 @@ open Nayutar.Liveness
 
 namespace Nayutar.Drt.Liveness
 
-/-- Wire operation for the `liveness` DRT suite, including the standalone `budget` op. -/
+/-- Wire operation for the `liveness` DRT suite, including the standalone `budget` and `budget_limit` ops. -/
 inductive DrtOp where
   | detector (op : Op)
   | budget (granted : List Nat) (now : Nat) (window : Nat) (limit : Nat)
+  | budgetLimit (totalNodes : Nat) (percent : Nat)
 
 /-- Parsed test case for the `liveness` DRT suite. -/
 structure Case where
@@ -40,6 +41,7 @@ structure Step where
   nodes : List NodeSnapshot := []
   granted : List Nat := []
   ok : Bool := false
+  limit : Nat := 0
 
 private def str (j : Json) (field : String) : Except String String := do
   (← j.getObjVal? field).getStr?
@@ -131,6 +133,8 @@ private def parseOp (j : Json) : Except String DrtOp := do
   | "budget" =>
     let granted ← list j "granted" (fun elem => elem.getNat?)
     return .budget granted (← nat j "now") (← nat j "window") (← nat j "limit")
+  | "budget_limit" =>
+    return .budgetLimit (← nat j "total_nodes") (← nat j "percent")
   | other => throw s!"unknown op: {other}"
 
 /-- Parse one JSON line into a `liveness` DRT `Case`. -/
@@ -174,6 +178,8 @@ private def drtStep (cfg : Config) (s : State) : DrtOp → Step × State
   | .budget granted now window limit =>
     let (granted', ok') := Budget.grant granted now window limit
     ({ suspended := s.suspended, nodes := snapshotNodes s, granted := granted', ok := ok' }, s)
+  | .budgetLimit totalNodes percent =>
+    ({ suspended := s.suspended, nodes := snapshotNodes s, limit := Budget.limit totalNodes percent }, s)
 
 /-- Run every operation in `c` and return the step results in order. -/
 def run (c : Case) : List Step :=
@@ -227,7 +233,8 @@ private def stepToJson (out : Step) : Json :=
     ("suspended", toJson out.suspended),
     ("nodes", Json.arr (out.nodes.map nodeToJson).toArray),
     ("granted", Json.arr (out.granted.map toJson).toArray),
-    ("ok", toJson out.ok)
+    ("ok", toJson out.ok),
+    ("limit", toJson out.limit)
   ]
 
 /-- Evaluate `c` and render the DRT output JSON object. -/

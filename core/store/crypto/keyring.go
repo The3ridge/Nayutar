@@ -75,8 +75,11 @@ type LocalKeyRing struct {
 var _ KeyWrapper = (*LocalKeyRing)(nil)
 
 // NewLocalKeyRing constructs a LocalKeyRing with defensive copies of all 32-byte keys.
-// A nil rng defaults to sim.CryptoRand().
-func NewLocalKeyRing(primaryKekID string, keys map[string][]byte, rng sim.Rand) (*LocalKeyRing, error) {
+func NewLocalKeyRing(primaryKekID string, keys map[string][]byte) (*LocalKeyRing, error) {
+	return newLocalKeyRingWithRand(primaryKekID, keys, sim.CryptoRand())
+}
+
+func newLocalKeyRingWithRand(primaryKekID string, keys map[string][]byte, rng sim.Rand) (*LocalKeyRing, error) {
 	if err := ValidateKeyID(primaryKekID); err != nil {
 		return nil, err
 	}
@@ -121,7 +124,11 @@ func NewLocalKeyRing(primaryKekID string, keys map[string][]byte, rng sim.Rand) 
 // LoadKeyRing loads, permission-checks, and schema-validates an LKAL keyring file via disk.
 // It fails closed on non-regular files, group/other or special mode bits, schema or base64 errors,
 // key lengths other than 32 bytes, or any mismatch with primaryKekID being the sole primary entry.
-func LoadKeyRing(disk sim.Disk, path, primaryKekID string, rng sim.Rand) (*LocalKeyRing, error) {
+func LoadKeyRing(disk sim.Disk, path, primaryKekID string) (*LocalKeyRing, error) {
+	return loadKeyRingWithRand(disk, path, primaryKekID, sim.CryptoRand())
+}
+
+func loadKeyRingWithRand(disk sim.Disk, path, primaryKekID string, rng sim.Rand) (*LocalKeyRing, error) {
 	if disk == nil {
 		return nil, fmt.Errorf("%w: nil disk", ErrInvalidOption)
 	}
@@ -230,7 +237,7 @@ func LoadKeyRing(disk sim.Disk, path, primaryKekID string, rng sim.Rand) (*Local
 		return nil, fmt.Errorf("%w: requested primary KEK %q does not match keyring primary %q", ErrInvalidKeyRing, primaryKekID, foundPrimary)
 	}
 
-	return NewLocalKeyRing(primaryKekID, rawKeys, rng)
+	return newLocalKeyRingWithRand(primaryKekID, rawKeys, rng)
 }
 
 // PrimaryKeyID returns the identifier of the primary KEK used for new writes.

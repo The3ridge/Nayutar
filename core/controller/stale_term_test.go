@@ -195,11 +195,12 @@ func TestIsReadFailureAndPostIndeterminateExcludeJoinedStaleTerm(t *testing.T) {
 
 			ctx := context.Background()
 			cl := newTestCluster(t, "acme", 710)
-			if _, err := cl.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v1", nil)); err != nil {
+			wlDoc, err := cl.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v1", nil))
+			if err != nil {
 				t.Fatalf("create workload: %v", err)
 			}
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}
-			uDoc, err := cl.objects.Create(ctx, pAdmin, makeUnitEnv("web-0", "web", "app:v1"))
+			uDoc, err := cl.objects.Create(ctx, pAdmin, makeUnitEnv("web-0", "web", controller.EnvelopeUID(wlDoc), "app:v1"))
 			if err != nil {
 				t.Fatalf("create unit: %v", err)
 			}
@@ -248,12 +249,13 @@ func TestIsReadFailureAndPostIndeterminateExcludeJoinedStaleTerm(t *testing.T) {
 	}
 }
 
-func makeUnitEnv(name, owner, image string) lkal.Record {
+func makeUnitEnv(name, owner, ownerUID, image string) lkal.Record {
 	uSpec := work.UnitSpec{
 		Containers: singleContainerTemplate(image).Containers,
 	}
 	if owner != "" {
 		uSpec.Owner = lkal.Ref{work.QualifiedWorkload, owner}
+		uSpec.OwnerUID = ownerUID
 	}
 	spec, err := work.EncodeUnitSpec(uSpec)
 	if err != nil {
@@ -286,7 +288,7 @@ func TestRoCEntrancesShortCircuitOnStaleTerm(t *testing.T) {
 				t.Fatalf("create workload: %v", err)
 			}
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}
-			uDoc, err := cl.objects.Create(ctx, pAdmin, makeUnitEnv("web-0", "web", "app:v1"))
+			uDoc, err := cl.objects.Create(ctx, pAdmin, makeUnitEnv("web-0", "web", controller.EnvelopeUID(wlDoc), "app:v1"))
 			if err != nil {
 				t.Fatalf("create unit: %v", err)
 			}
@@ -410,7 +412,7 @@ func TestExecuteReconcileShortCircuitsOnStaleTerm(t *testing.T) {
 		ctx := context.Background()
 		cl := newTestCluster(t, "acme", 703)
 		cl.addReadyNode(t, "node-a")
-		if _, err := cl.objects.Create(ctx, pAdmin, makeUnitEnv("u1", "", "app:v1")); err != nil {
+		if _, err := cl.objects.Create(ctx, pAdmin, makeUnitEnv("u1", "", "", "app:v1")); err != nil {
 			t.Fatalf("create unit: %v", err)
 		}
 
@@ -528,8 +530,11 @@ func TestRunnerCoreAndControllerOnStaleTerm(t *testing.T) {
 			ctrl.Enqueue("k3")
 
 			runErr := ctrl.Run(ctx)
-			if !errors.Is(runErr, context.Canceled) {
-				t.Fatalf("Controller.Run = %v, want context.Canceled", runErr)
+			if !errors.Is(runErr, leader.ErrStaleTerm) {
+				t.Fatalf("Controller.Run = %v, want leader.ErrStaleTerm", runErr)
+			}
+			if !errors.Is(ctx.Err(), context.Canceled) {
+				t.Fatalf("caller ctx.Err() = %v, want context.Canceled", ctx.Err())
 			}
 			if got := staleCalls.Load(); got != 1 {
 				t.Fatalf("OnStaleTerm calls = %d, want 1", got)
@@ -587,9 +592,11 @@ func TestRunnerCoreAndControllerOnStaleTerm(t *testing.T) {
 			}()
 			<-done
 			synctest.Wait()
-			cancel()
-			if runErr := <-errCh; !errors.Is(runErr, context.Canceled) {
-				t.Fatalf("Controller.Run = %v, want context.Canceled", runErr)
+			if runErr := <-errCh; !errors.Is(runErr, leader.ErrStaleTerm) {
+				t.Fatalf("Controller.Run = %v, want leader.ErrStaleTerm", runErr)
+			}
+			if ctx.Err() != nil {
+				t.Fatalf("caller ctx.Err() = %v, want nil", ctx.Err())
 			}
 			if got := staleCalls.Load(); got != 1 {
 				t.Fatalf("OnStaleTerm calls = %d, want 1", got)

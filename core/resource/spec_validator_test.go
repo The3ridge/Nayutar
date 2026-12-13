@@ -217,6 +217,30 @@ func withUIDAndRev(t *testing.T, doc lkal.Record, existing lkal.Record) lkal.Rec
 	return lkal.Record{Fields: out}
 }
 
+func envelopeUID(t *testing.T, doc lkal.Record) string {
+	t.Helper()
+	for _, f := range doc.Fields {
+		if f.Key != "meta" {
+			continue
+		}
+		meta, ok := f.Value.(lkal.Record)
+		if !ok {
+			break
+		}
+		for _, mf := range meta.Fields {
+			if mf.Key == "uid" {
+				uid, ok := mf.Value.(lkal.String)
+				if !ok || string(uid) == "" {
+					t.Fatalf("meta/uid is not a non-empty string: %T (%v)", mf.Value, mf.Value)
+				}
+				return string(uid)
+			}
+		}
+	}
+	t.Fatal("missing meta/uid in envelope")
+	return ""
+}
+
 func withLabel(doc lkal.Record, k, v string) lkal.Record {
 	out := make([]lkal.Field, len(doc.Fields))
 	copy(out, doc.Fields)
@@ -473,6 +497,7 @@ func TestSpecValidatorAllowsLegitimateParentWorkloadWriteWithChildPlacementDevic
 	}
 	parentUnitScope := ownership.MustNewScope(
 		mustExact("owner"),
+		mustExact("ownerUid"),
 		mustSubtree("containers"),
 		mustExact("runtimeClass"),
 		mustExact("restart"),
@@ -486,15 +511,19 @@ func TestSpecValidatorAllowsLegitimateParentWorkloadWriteWithChildPlacementDevic
 	)
 
 	resolver := func(p identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+		actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+		if err != nil {
+			return "", ownership.Scope{}, err
+		}
 		if obj.Kind == work.KindUnit {
 			switch p.ID {
 			case "workload":
-				return "controller:workload", parentUnitScope, nil
+				return ownership.ActorID(actor), parentUnitScope, nil
 			case "placement":
-				return "controller:unit-placement", work.PlacementUnitScope(), nil
+				return ownership.ActorID(actor), work.PlacementUnitScope(), nil
 			}
 		}
-		return ownership.ActorID("controller:" + p.ID), ownership.RootScope(ownership.PermRegular), nil
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermRegular), nil
 	}
 
 	objs := newValidatedWorkObjects(t, newTenantView(t), resolver)
@@ -527,6 +556,7 @@ spec {
 	if err != nil {
 		t.Fatalf("create workload: %v", err)
 	}
+	wlUID := envelopeUID(t, wlCreated)
 
 	unitDoc := parseEnvelopeDoc(t, `@lkal "0.1"
 meta {
@@ -536,6 +566,7 @@ meta {
 }
 spec {
   owner = &workload.work.nayutar/app
+  ownerUid = "`+wlUID+`"
   containers {
     a {
       order = 10
@@ -611,6 +642,7 @@ meta {
 }
 spec {
   owner = &workload.work.nayutar/app
+  ownerUid = "`+wlUID+`"
   containers {
     a {
       order = 10
@@ -656,7 +688,11 @@ func TestSpecValidatorInvocationAndReadExclusion(t *testing.T) {
 		Schemas:    schemas,
 		Authorizer: allowAllWorkAuth{},
 		ScopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
-			return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
+			actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+			if err != nil {
+				return "", ownership.Scope{}, err
+			}
+			return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 		},
 	})
 
@@ -832,6 +868,33 @@ root {
 	}
 	if _, err := stripped.WithSpecValidator(noop); err != nil {
 		t.Fatalf("re-binding stripped copy failed: %v", err)
+	}
+
+	noopTransition := func(lkal.Record, lkal.Record) error { return nil }
+	if _, err := nilSchema.WithSpecTransitionValidator(noopTransition); err == nil {
+		t.Fatal("nil KindSchema WithSpecTransitionValidator succeeded, want error")
+	}
+	if _, err := (&resource.KindSchema{}).WithSpecTransitionValidator(noopTransition); err == nil {
+		t.Fatal("zero KindSchema WithSpecTransitionValidator succeeded, want error")
+	}
+	if _, err := fresh.WithSpecTransitionValidator(nil); err == nil {
+		t.Fatal("WithSpecTransitionValidator(nil) succeeded, want error")
+	}
+	if _, err := work.UnitSchema().WithSpecTransitionValidator(noopTransition); err == nil {
+		t.Fatal("overwrite bound UnitSchema transition validator succeeded, want error")
+	}
+	boundT, err := base.WithSpecTransitionValidator(noopTransition)
+	if err != nil {
+		t.Fatalf("bind transition validator on fresh KindSchema: %v", err)
+	}
+	if boundT == base {
+		t.Fatal("WithSpecTransitionValidator returned receiver instead of a copy")
+	}
+	if _, err := boundT.WithSpecTransitionValidator(noopTransition); err == nil {
+		t.Fatal("re-binding bound transition validator succeeded, want error")
+	}
+	if _, err := stripped.WithSpecTransitionValidator(noopTransition); err != nil {
+		t.Fatalf("re-binding transition validator on stripped copy failed: %v", err)
 	}
 
 	// Nil KindSchema in Config.Schemas still fails closed with refs.ErrInternal.

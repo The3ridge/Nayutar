@@ -118,17 +118,19 @@ func adr0052Config() (resource.Config, identity.Principal, identity.Principal, i
 	limited := identity.Principal{Type: "ServiceAccount", ID: "limited"}
 
 	resolver := func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+		actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+		if err != nil {
+			return "", ownership.Scope{}, err
+		}
 		switch p {
-		case alice:
-			return "User:alice", ownership.RootScope(ownership.PermAll), nil
-		case bob:
-			return "User:bob", ownership.RootScope(ownership.PermAll), nil
+		case alice, bob:
+			return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 		case limited:
 			rule, err := ownership.NewExactRule(ownership.Path{"spec", "replicas"}, ownership.PermSet|ownership.PermDelete|ownership.PermOwn)
 			if err != nil {
 				return "", ownership.Scope{}, err
 			}
-			return "ServiceAccount:limited", ownership.MustNewScope(rule), nil
+			return ownership.ActorID(actor), ownership.MustNewScope(rule), nil
 		default:
 			return "", ownership.Scope{}, errors.New("unknown principal")
 		}

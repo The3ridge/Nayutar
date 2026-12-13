@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -51,23 +52,25 @@ type livenessRankedEntry struct {
 }
 
 type livenessOp struct {
-	Op        string
-	Now       int64
-	Node      string
-	State     string
-	Since     int64
-	Topology  []string
-	Evictable bool
-	ModRev    int64
-	From      string
-	FromNode  bool
-	Round     uint64
-	Suspect   bool
-	Alive     bool
-	OK        bool
-	Granted   []int64
-	Window    int64
-	Limit     int
+	Op         string
+	Now        int64
+	Node       string
+	State      string
+	Since      int64
+	Topology   []string
+	Evictable  bool
+	ModRev     int64
+	From       string
+	FromNode   bool
+	Round      uint64
+	Suspect    bool
+	Alive      bool
+	OK         bool
+	Granted    []int64
+	Window     int64
+	Limit      int
+	TotalNodes int
+	Percent    int
 }
 
 func (o livenessOp) MarshalJSON() ([]byte, error) {
@@ -138,6 +141,12 @@ func (o livenessOp) MarshalJSON() ([]byte, error) {
 			Window  int64   `json:"window"`
 			Limit   int     `json:"limit"`
 		}{o.Op, granted, o.Now, o.Window, o.Limit})
+	case "budget_limit":
+		return json.Marshal(struct {
+			Op         string `json:"op"`
+			TotalNodes int    `json:"total_nodes"`
+			Percent    int    `json:"percent"`
+		}{o.Op, o.TotalNodes, o.Percent})
 	default:
 		return nil, fmt.Errorf("unknown op %q", o.Op)
 	}
@@ -183,6 +192,7 @@ type livenessStep struct {
 	Nodes     []livenessNodeSnapshot `json:"nodes"`
 	Granted   []int64                `json:"granted"`
 	OK        bool                   `json:"ok"`
+	Limit     int                    `json:"limit"`
 }
 
 type livenessResult struct {
@@ -549,22 +559,67 @@ func genLivenessTime(rng *rand.Rand, monoNow int64, cfg livenessConfig, forceSte
 	return nextMono, nextMono
 }
 
+const maxBudgetTimestamp int64 = (1 << 53) - 1
+
 func genLivenessBudgetOp(rng *rand.Rand) livenessOp {
-	window := rng.Int64N(101)
+	var window, now int64
+	large := chance(rng, 30)
+	if large {
+		switch rng.IntN(4) {
+		case 0:
+			now = maxBudgetTimestamp
+		case 1:
+			now = maxBudgetTimestamp - rng.Int64N(1000)
+		case 2:
+			now = rng.Int64N(100)
+		default:
+			now = rng.Int64N(maxBudgetTimestamp + 1)
+		}
+		switch rng.IntN(5) {
+		case 0:
+			window = 0
+		case 1:
+			window = 60000
+		case 2:
+			window = maxBudgetTimestamp
+		case 3:
+			window = maxBudgetTimestamp - rng.Int64N(1000)
+		default:
+			window = rng.Int64N(maxBudgetTimestamp + 1)
+		}
+	} else {
+		window = rng.Int64N(101)
+		now = rng.Int64N(201)
+	}
 	limit := rng.IntN(4)
-	now := rng.Int64N(201)
 	count := rng.IntN(8)
 	granted := make([]int64, 0, count)
+	cutoff := now - window
 	for range count {
 		switch rng.IntN(5) {
 		case 0:
-			granted = append(granted, max(int64(0), now-window))
+			granted = append(granted, max(int64(0), cutoff))
 		case 1:
-			granted = append(granted, max(int64(0), now-window+1))
+			v := max(int64(0), cutoff)
+			if v < maxBudgetTimestamp {
+				v++
+			}
+			granted = append(granted, v)
 		case 2:
 			granted = append(granted, now)
 		default:
-			granted = append(granted, rng.Int64N(221))
+			if large {
+				switch rng.IntN(3) {
+				case 0:
+					granted = append(granted, maxBudgetTimestamp)
+				case 1:
+					granted = append(granted, 0)
+				default:
+					granted = append(granted, rng.Int64N(maxBudgetTimestamp+1))
+				}
+			} else {
+				granted = append(granted, rng.Int64N(221))
+			}
 		}
 	}
 	if chance(rng, 50) {
@@ -580,6 +635,51 @@ func genLivenessBudgetOp(rng *rand.Rand) livenessOp {
 		Now:     now,
 		Window:  window,
 		Limit:   limit,
+	}
+}
+
+func genLivenessBudgetLimitOp(rng *rand.Rand) livenessOp {
+	var totalNodes, percent int
+	switch r := rng.IntN(100); {
+	case r < 10:
+		if chance(rng, 50) {
+			totalNodes = 0
+			percent = rng.IntN(1000)
+		} else {
+			totalNodes = rng.IntN(1000)
+			percent = 0
+		}
+	case r < 45:
+		totalNodes = rng.IntN(500)
+		percent = rng.IntN(105)
+	case r < 75:
+		if chance(rng, 25) {
+			percent = 1
+		} else {
+			percent = 1 + rng.IntN(100)
+		}
+		maxNodes := math.MaxInt / percent
+		switch rng.IntN(3) {
+		case 0:
+			totalNodes = maxNodes
+		case 1:
+			totalNodes = max(0, maxNodes-rng.IntN(200))
+		default:
+			totalNodes = rng.IntN(maxNodes)
+		}
+	default:
+		percent = 1 + rng.IntN(1<<30)
+		maxNodes := math.MaxInt / percent
+		if chance(rng, 30) {
+			totalNodes = maxNodes
+		} else {
+			totalNodes = rng.IntN(maxNodes)
+		}
+	}
+	return livenessOp{
+		Op:         "budget_limit",
+		TotalNodes: totalNodes,
+		Percent:    percent,
 	}
 }
 
@@ -1284,7 +1384,11 @@ func generateLivenessCases(seed uint64, n int) []livenessCase {
 					}
 
 				default:
-					op = genLivenessBudgetOp(rng)
+					if chance(rng, 50) {
+						op = genLivenessBudgetOp(rng)
+					} else {
+						op = genLivenessBudgetLimitOp(rng)
+					}
 				}
 			}
 
@@ -1514,6 +1618,8 @@ type livenessHooks struct {
 	budgetOverReportsOKTrue       bool
 	budgetKeepsWindowBoundary     bool
 	budgetAppendsNowAtEnd         bool
+	budgetLimitNaiveOverflow      bool
+	budgetLimitFloors             bool
 	okAfterFailIgnored            bool
 	aliveAfterVoteIgnored         bool
 	hbNotResetNextRoundAt         bool
@@ -1574,7 +1680,7 @@ func applyLivenessOp(core *detector.Core, o livenessOp, hooks livenessHooks, sha
 		Nodes:   []livenessNodeSnapshot{},
 		Granted: []int64{},
 	}
-	if shadow != nil && o.Op != "budget" && o.Now > shadow.now {
+	if shadow != nil && o.Op != "budget" && o.Op != "budget_limit" && o.Now > shadow.now {
 		shadow.now = o.Now
 	}
 
@@ -2013,6 +2119,23 @@ func applyLivenessOp(core *detector.Core, o livenessOp, hooks livenessHooks, sha
 			step.Granted = next
 		}
 		step.OK = ok
+	case "budget_limit":
+		switch {
+		case hooks.budgetLimitNaiveOverflow:
+			if o.TotalNodes <= 0 || o.Percent <= 0 {
+				step.Limit = 1
+			} else {
+				step.Limit = max(1, (o.TotalNodes*o.Percent+99)/100)
+			}
+		case hooks.budgetLimitFloors:
+			if o.TotalNodes <= 0 || o.Percent <= 0 {
+				step.Limit = 1
+			} else {
+				step.Limit = max(1, (o.TotalNodes*o.Percent)/100)
+			}
+		default:
+			step.Limit = budget.Limit(o.TotalNodes, o.Percent)
+		}
 	default:
 		return nil, step, fmt.Errorf("unknown op %q", o.Op)
 	}
@@ -2232,7 +2355,7 @@ func decodeLivenessResult(line []byte) (livenessResult, error) {
 }
 
 func decodeLivenessStep(raw json.RawMessage) (livenessStep, error) {
-	obj, err := decodeObject(raw, "status", "actions", "suspended", "nodes", "granted", "ok")
+	obj, err := decodeObject(raw, "status", "actions", "suspended", "nodes", "granted", "ok", "limit")
 	if err != nil {
 		return livenessStep{}, err
 	}
@@ -2254,6 +2377,9 @@ func decodeLivenessStep(raw json.RawMessage) (livenessStep, error) {
 	}
 	if step.OK, err = decodeBool(obj["ok"]); err != nil {
 		return livenessStep{}, fmt.Errorf("ok: %w", err)
+	}
+	if step.Limit, err = decodeNonNegInt(obj["limit"]); err != nil {
+		return livenessStep{}, fmt.Errorf("limit: %w", err)
 	}
 
 	var rawActions, rawNodes, rawGranted []json.RawMessage
@@ -2383,6 +2509,8 @@ func compareLivenessResult(want, got livenessResult) string {
 			return fmt.Sprintf("%s.granted len mismatch: lean=%d go=%d", at, len(w.Granted), len(g.Granted))
 		case w.OK != g.OK:
 			return fmt.Sprintf("%s.ok mismatch: lean=%v go=%v", at, w.OK, g.OK)
+		case w.Limit != g.Limit:
+			return fmt.Sprintf("%s.limit mismatch: lean=%d go=%d", at, w.Limit, g.Limit)
 		}
 		for j := range w.Actions {
 			wa, ga := w.Actions[j], g.Actions[j]
@@ -2543,7 +2671,7 @@ func TestLivenessGeneratorCoverage(t *testing.T) {
 		detCfg := toDetectorConfig(tc)
 
 		for j, o := range tc.Ops {
-			if o.Now > monoNow && o.Op != "budget" {
+			if o.Now > monoNow && o.Op != "budget" && o.Op != "budget_limit" {
 				monoNow = o.Now
 			}
 			s := res.Steps[j]
@@ -2766,6 +2894,14 @@ func TestLivenessGeneratorCoverage(t *testing.T) {
 				} else {
 					seen["budget/ok=false"]++
 				}
+				if o.Now >= 1<<52 || o.Window >= 1<<52 {
+					seen["budget/large-timestamp"]++
+				}
+			case "budget_limit":
+				seen["budget_limit/exercised"]++
+				if o.TotalNodes > 0 && o.Percent > 0 && o.TotalNodes*o.Percent > math.MaxInt-99 {
+					seen["budget_limit/near-max-int"]++
+				}
 			}
 			prevNodes = currNodes
 		}
@@ -2811,6 +2947,9 @@ func TestLivenessGeneratorCoverage(t *testing.T) {
 		"heartbeat/resets-backoff",
 		"budget/ok=true",
 		"budget/ok=false",
+		"budget/large-timestamp",
+		"budget_limit/exercised",
+		"budget_limit/near-max-int",
 		"window/dropped-oldest",
 	}
 	for _, item := range required {
@@ -2850,6 +2989,7 @@ func TestLivenessComparisonDetectsEveryFieldMutation(t *testing.T) {
 			}
 			assertDetects("flip-suspended", orig, func(r *livenessResult) { r.Steps[j].Suspended = !r.Steps[j].Suspended })
 			assertDetects("flip-ok", orig, func(r *livenessResult) { r.Steps[j].OK = !r.Steps[j].OK })
+			assertDetects("limit+1", orig, func(r *livenessResult) { r.Steps[j].Limit++ })
 			assertDetects("actions-append", orig, func(r *livenessResult) {
 				r.Steps[j].Actions = append(r.Steps[j].Actions, livenessAction{Kind: "vote", Node: "z"})
 			})
@@ -2934,7 +3074,7 @@ func TestLivenessComparisonDetectsEveryFieldMutation(t *testing.T) {
 	for _, kind := range []string{
 		"id+1", "drop-last-step", "append-duplicate-last-step",
 		"status-set", "status-cleared", "status-changed",
-		"flip-suspended", "flip-ok",
+		"flip-suspended", "flip-ok", "limit+1",
 		"actions-append", "actions-drop-last", "actions-swap",
 		"action-kind", "action-to", "action-to_node", "action-node", "action-round+1", "action-suspect", "action-alive", "action-mod_rev+1",
 		"nodes-append", "nodes-drop-last", "nodes-swap",
@@ -2947,7 +3087,7 @@ func TestLivenessComparisonDetectsEveryFieldMutation(t *testing.T) {
 		}
 	}
 
-	const emptyStep = `{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false}`
+	const emptyStep = `{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}`
 	var raw map[string]any
 	if err := json.Unmarshal(leanLines[0], &raw); err != nil {
 		t.Fatal(err)
@@ -2969,42 +3109,46 @@ func TestLivenessComparisonDetectsEveryFieldMutation(t *testing.T) {
 		{"array instead of object", `[]`},
 		{"trailing object", `{"id":0,"steps":[]} {"id":1,"steps":[]}`},
 		{"empty step object", `{"id":0,"steps":[{}]}`},
-		{"unknown step field", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false,"extra":1}]}`},
-		{"missing ok", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[]}]}`},
-		{"uppercase step keys", `{"id":0,"steps":[{"Status":"","Actions":[],"Suspended":false,"Nodes":[],"Granted":[],"OK":false}]}`},
-		{"unknown status", `{"id":0,"steps":[{"status":"bad","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
-		{"null status", `{"id":0,"steps":[{"status":null,"actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
-		{"null actions", `{"id":0,"steps":[{"status":"","actions":null,"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
-		{"null suspended", `{"id":0,"steps":[{"status":"","actions":[],"suspended":null,"nodes":[],"granted":[],"ok":false}]}`},
-		{"null nodes", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":null,"granted":[],"ok":false}]}`},
-		{"null granted", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":null,"ok":false}]}`},
-		{"null ok", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":null}]}`},
-		{"action missing alive", `{"id":0,"steps":[{"status":"","actions":[{"kind":"vote","to":"a","to_node":false,"node":"n1","round":1,"suspect":false,"mod_rev":0}],"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
-		{"action missing mod_rev", `{"id":0,"steps":[{"status":"","actions":[{"kind":"vote","to":"a","to_node":false,"node":"n1","round":1,"suspect":false,"alive":false}],"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
-		{"action extra field", `{"id":0,"steps":[{"status":"","actions":[{"kind":"vote","to":"a","to_node":false,"node":"n1","round":1,"suspect":false,"alive":false,"mod_rev":0,"extra":1}],"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
-		{"action unknown kind", `{"id":0,"steps":[{"status":"","actions":[{"kind":"explode","to":"a","to_node":false,"node":"n1","round":1,"suspect":false,"alive":false,"mod_rev":0}],"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
-		{"action negative round", `{"id":0,"steps":[{"status":"","actions":[{"kind":"vote","to":"a","to_node":false,"node":"n1","round":-1,"suspect":false,"alive":false,"mod_rev":0}],"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
-		{"action negative mod_rev", `{"id":0,"steps":[{"status":"","actions":[{"kind":"propose_ready","to":"","to_node":false,"node":"n1","round":0,"suspect":false,"alive":false,"mod_rev":-1}],"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
-		{"action null alive", `{"id":0,"steps":[{"status":"","actions":[{"kind":"vote","to":"a","to_node":false,"node":"n1","round":1,"suspect":false,"alive":null,"mod_rev":0}],"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
-		{"node missing heard", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node missing backoff", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node missing next_round_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node missing next_ready_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node missing next_evict_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node missing not_ready_since", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node missing doubted", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0}],"granted":[],"ok":false}]}`},
-		{"node null doubted", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":null}],"granted":[],"ok":false}]}`},
-		{"node extra field", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false,"extra":1}],"granted":[],"ok":false}]}`},
-		{"node negative streak", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":-1,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node negative backoff", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":-1,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node negative next_round_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":-1,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node negative next_ready_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":-1,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node negative next_evict_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":-1,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node negative not_ready_since", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":-1,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"node float samples", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":1.5,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false}]}`},
-		{"granted negative element", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[-1],"ok":false}]}`},
-		{"granted float element", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[1.5],"ok":false}]}`},
-		{"granted null element", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[null],"ok":false}]}`},
+		{"unknown step field", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0,"extra":1}]}`},
+		{"missing ok", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"limit":0}]}`},
+		{"missing limit", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false}]}`},
+		{"uppercase step keys", `{"id":0,"steps":[{"Status":"","Actions":[],"Suspended":false,"Nodes":[],"Granted":[],"OK":false,"Limit":0}]}`},
+		{"unknown status", `{"id":0,"steps":[{"status":"bad","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"null status", `{"id":0,"steps":[{"status":null,"actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"null actions", `{"id":0,"steps":[{"status":"","actions":null,"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"null suspended", `{"id":0,"steps":[{"status":"","actions":[],"suspended":null,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"null nodes", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":null,"granted":[],"ok":false,"limit":0}]}`},
+		{"null granted", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":null,"ok":false,"limit":0}]}`},
+		{"null ok", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":null,"limit":0}]}`},
+		{"null limit", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":null}]}`},
+		{"negative limit", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":-1}]}`},
+		{"float limit", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":1.5}]}`},
+		{"action missing alive", `{"id":0,"steps":[{"status":"","actions":[{"kind":"vote","to":"a","to_node":false,"node":"n1","round":1,"suspect":false,"mod_rev":0}],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"action missing mod_rev", `{"id":0,"steps":[{"status":"","actions":[{"kind":"vote","to":"a","to_node":false,"node":"n1","round":1,"suspect":false,"alive":false}],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"action extra field", `{"id":0,"steps":[{"status":"","actions":[{"kind":"vote","to":"a","to_node":false,"node":"n1","round":1,"suspect":false,"alive":false,"mod_rev":0,"extra":1}],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"action unknown kind", `{"id":0,"steps":[{"status":"","actions":[{"kind":"explode","to":"a","to_node":false,"node":"n1","round":1,"suspect":false,"alive":false,"mod_rev":0}],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"action negative round", `{"id":0,"steps":[{"status":"","actions":[{"kind":"vote","to":"a","to_node":false,"node":"n1","round":-1,"suspect":false,"alive":false,"mod_rev":0}],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"action negative mod_rev", `{"id":0,"steps":[{"status":"","actions":[{"kind":"propose_ready","to":"","to_node":false,"node":"n1","round":0,"suspect":false,"alive":false,"mod_rev":-1}],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"action null alive", `{"id":0,"steps":[{"status":"","actions":[{"kind":"vote","to":"a","to_node":false,"node":"n1","round":1,"suspect":false,"alive":null,"mod_rev":0}],"suspended":false,"nodes":[],"granted":[],"ok":false,"limit":0}]}`},
+		{"node missing heard", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node missing backoff", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node missing next_round_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node missing next_ready_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node missing next_evict_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node missing not_ready_since", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node missing doubted", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node null doubted", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":null}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node extra field", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false,"extra":1}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node negative streak", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":-1,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node negative backoff", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":-1,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node negative next_round_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":-1,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node negative next_ready_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":-1,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node negative next_evict_at", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":-1,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node negative not_ready_since", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":2,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":-1,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"node float samples", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[{"node":"n1","streak":0,"round":0,"samples":1.5,"last":0,"backoff":0,"heard":false,"next_round_at":0,"next_ready_at":0,"next_evict_at":0,"not_ready_since":0,"doubted":false}],"granted":[],"ok":false,"limit":0}]}`},
+		{"granted negative element", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[-1],"ok":false,"limit":0}]}`},
+		{"granted float element", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[1.5],"ok":false,"limit":0}]}`},
+		{"granted null element", `{"id":0,"steps":[{"status":"","actions":[],"suspended":false,"nodes":[],"granted":[null],"ok":false,"limit":0}]}`},
 	}
 	for _, tc := range invalidLines {
 		if _, err := decodeLivenessResult([]byte(tc.line)); err == nil {
@@ -3012,7 +3156,7 @@ func TestLivenessComparisonDetectsEveryFieldMutation(t *testing.T) {
 		}
 	}
 
-	valid := `{"id":3,"steps":[` + emptyStep + `,{"status":"accepted","actions":[{"kind":"probe_request","to":"n2","to_node":true,"node":"n1","round":2,"suspect":false,"alive":false,"mod_rev":5}],"suspended":true,"nodes":[{"node":"n1","streak":1,"round":2,"samples":3,"last":100,"backoff":2,"heard":true,"next_round_at":500,"next_ready_at":600,"next_evict_at":700,"not_ready_since":50,"doubted":true}],"granted":[10,20],"ok":true}]}`
+	valid := `{"id":3,"steps":[` + emptyStep + `,{"status":"accepted","actions":[{"kind":"probe_request","to":"n2","to_node":true,"node":"n1","round":2,"suspect":false,"alive":false,"mod_rev":5}],"suspended":true,"nodes":[{"node":"n1","streak":1,"round":2,"samples":3,"last":100,"backoff":2,"heard":true,"next_round_at":500,"next_ready_at":600,"next_evict_at":700,"not_ready_since":50,"doubted":true}],"granted":[10,20],"ok":true,"limit":5}]}`
 	got, err := decodeLivenessResult([]byte(valid))
 	if err != nil {
 		t.Fatalf("decodeLivenessResult(%s): %v", valid, err)
@@ -3033,6 +3177,7 @@ func TestLivenessComparisonDetectsEveryFieldMutation(t *testing.T) {
 				}},
 				Granted: []int64{10, 20},
 				OK:      true,
+				Limit:   5,
 			},
 		},
 	}
@@ -3075,6 +3220,8 @@ func TestLivenessDRTCatchesBrokenImplementations(t *testing.T) {
 		{"budget reports ok=true when over limit", livenessHooks{budgetOverReportsOKTrue: true}},
 		{"budget treats e >= now-window as kept", livenessHooks{budgetKeepsWindowBoundary: true}},
 		{"budget appends now at end instead of ascending", livenessHooks{budgetAppendsNowAtEnd: true}},
+		{"budget limit overflows naive numerator", livenessHooks{budgetLimitNaiveOverflow: true}},
+		{"budget limit floors instead of ceiling", livenessHooks{budgetLimitFloors: true}},
 		{"ok after fail ignored", livenessHooks{okAfterFailIgnored: true}},
 		{"alive after vote ignored", livenessHooks{aliveAfterVoteIgnored: true}},
 		{"heartbeat not resetting nextRoundAt", livenessHooks{hbNotResetNextRoundAt: true}},
@@ -3130,6 +3277,8 @@ func TestLivenessModelRejectsMalformedCase(t *testing.T) {
 		`{"op":"tick","now":-1}`,
 		`{"op":"vote_received","now":0,"from":"b","node":"n1","round":1,"suspect":true}`,
 		`{"op":"budget","granted":[1],"now":0,"window":10,"limit":"1"}`,
+		`{"op":"budget_limit","total_nodes":-1,"percent":1}`,
+		`{"op":"budget_limit","total_nodes":10,"percent":"1"}`,
 	} {
 		bad := prefix + badOp + `]}`
 		cases := [][]byte{[]byte(valid), []byte(bad)}

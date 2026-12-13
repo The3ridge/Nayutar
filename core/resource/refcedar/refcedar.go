@@ -33,17 +33,21 @@ var _ refs.Authorizer = (*Authorizer)(nil)
 
 // New returns an Authorizer configured with policies, entities, and a mandatory trust domain.
 // A nil policies argument is treated as an empty policy set.
-// It rejects a zero or invalid trust domain, any Nayutar::Object entity or reference,
-// malformed or transitively nested Nayutar::Tenant entities, invalid or contradictory
-// Nayutar::Unit entities (including any transitive foreign Nayutar::Tenant ancestor),
-// and any entity having a Nayutar::Unit parent.
+// It rejects a zero or invalid trust domain, mismatched map keys and entity UIDs,
+// any Nayutar::Object entity or reference, malformed Nayutar::Tenant entities,
+// any non-Nayutar::Unit entity having a direct or transitive Nayutar::Tenant ancestor,
+// invalid or contradictory Nayutar::Unit entities (including any transitive foreign
+// Nayutar::Tenant ancestor), and any entity having a Nayutar::Unit parent.
 func New(policies *cedar.PolicySet, entities cedar.EntityMap, trustDomain identity.TrustDomain) (*Authorizer, error) {
 	if _, err := identity.ParseTrustDomain(trustDomain.String()); err != nil {
 		return nil, fmt.Errorf("refcedar: %w", err)
 	}
 	cloned := entities.Clone()
 	for uid, ent := range cloned {
-		if uid.Type == objectEntityType || ent.UID.Type == objectEntityType {
+		if uid != ent.UID {
+			return nil, fmt.Errorf("refcedar: entity key %s does not match entity UID %s", uid, ent.UID)
+		}
+		if uid.Type == objectEntityType {
 			return nil, fmt.Errorf("refcedar: entities must not contain %s (%s)", objectEntityType, uid)
 		}
 		for parent := range ent.Parents.All() {
@@ -60,22 +64,16 @@ func New(policies *cedar.PolicySet, entities cedar.EntityMap, trustDomain identi
 		if bad, ok := findObjectUID(ent.Tags); ok {
 			return nil, fmt.Errorf("refcedar: entity %s tags must not contain %s (%s)", uid, objectEntityType, bad)
 		}
-		if uid.Type == tenantEntityType || ent.UID.Type == tenantEntityType {
-			if uid != ent.UID {
-				return nil, fmt.Errorf("refcedar: %s key %s does not match entity UID %s", tenantEntityType, uid, ent.UID)
-			}
+		if uid.Type == tenantEntityType {
 			if err := keyspace.ValidateTenant(string(uid.ID)); err != nil {
 				return nil, fmt.Errorf("refcedar: invalid %s ID %q: %w", tenantEntityType, uid.ID, err)
 			}
-			if err := validateTransitiveTenants(cloned, uid, ""); err != nil {
-				return nil, err
-			}
 		}
-		if uid.Type == unitEntityType || ent.UID.Type == unitEntityType {
-			if uid != ent.UID {
-				return nil, fmt.Errorf("refcedar: %s key %s does not match entity UID %s", unitEntityType, uid, ent.UID)
-			}
-			parsedID, err := identity.Parse(string(uid.ID), trustDomain)
+		if uid.Type == unitEntityType {
+			parsedID, err := identity.FromPrincipal(identity.Principal{
+				Type: identity.PrincipalTypeUnit,
+				ID:   string(uid.ID),
+			}, trustDomain)
 			if err != nil {
 				return nil, fmt.Errorf("refcedar: invalid %s %s: %w", unitEntityType, uid, err)
 			}
@@ -83,6 +81,10 @@ func New(policies *cedar.PolicySet, entities cedar.EntityMap, trustDomain identi
 				return nil, err
 			}
 			if err := validateUnitStaticAttributes(uid, ent.Attributes, parsedID); err != nil {
+				return nil, err
+			}
+		} else {
+			if err := validateTransitiveTenants(cloned, uid, ""); err != nil {
 				return nil, err
 			}
 		}

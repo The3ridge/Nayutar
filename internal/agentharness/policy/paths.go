@@ -29,7 +29,33 @@ var (
 		{"spec", "lean-toolchain"},
 	}
 	fixtureTree = []string{"spec", "Nayutar", "Fixture"}
+
+	trustRootTrees = [][]string{
+		{"internal", "agentharness"},
+		{"cmd", "nayutar-harness"},
+		{"scripts", "agent-harness"},
+		{"scripts", "tests"},
+		{".github"},
+		{"cmd", "check-protected-theorems"},
+	}
+	trustRootFiles = [][]string{
+		{".claude", "settings.json"},
+		{".claude", "settings.local.json"},
+		{".codex", "hooks.json"},
+		{".agents", "hooks.json"},
+		{"core", "theoremguard.go"},
+		{"core", "theoremguard_test.go"},
+		{"core", "theoremguard_fuzz_test.go"},
+		{"core", "doc.go"},
+		{"core", "ci_test.go"},
+	}
 )
+
+func isProtectedTrustRootRel(rel string) bool {
+	parts := splitPath(rel)
+	return slices.ContainsFunc(trustRootFiles, func(f []string) bool { return endsWith(parts, f) }) ||
+		slices.ContainsFunc(trustRootTrees, func(t []string) bool { return contains(parts, t) })
+}
 
 func endsWith(parts, tail []string) bool {
 	return len(parts) >= len(tail) && slices.Equal(parts[len(parts)-len(tail):], tail)
@@ -163,7 +189,10 @@ func (e *Env) CheckEditPath(raw string) string {
 	if msg := checkNameAndDirs(splitPath(normpath(raw)), raw); msg != "" {
 		return msg
 	}
-	lexical := e.lexicalAbs(raw)
+	lexical, ok := e.lexicalAbsStrict(raw)
+	if !ok {
+		return fmt.Sprintf("Blocked edit to %s: target path could not be safely resolved.", raw)
+	}
 	target, err := e.realpath(lexical)
 	if err != nil {
 		return fmt.Sprintf("Blocked edit to %s: target path could not be safely resolved.", raw)
@@ -197,6 +226,18 @@ func (e *Env) CheckEditPath(raw string) string {
 			return fmt.Sprintf("Blocked edit to %s: it lies inside the kisage trust boundary (%s). "+
 				"Change the declaration in config/dev.lkal and reconcile with kisage_plan and "+
 				"kisage_apply; drift and ownership conflicts go to the user.", raw, root)
+		}
+	}
+	for _, root := range roots {
+		for _, candidate := range candidates {
+			if candidate != root && inside(candidate, root) {
+				rel := strings.TrimPrefix(strings.TrimPrefix(candidate, root), "/")
+				if isProtectedTrustRootRel(rel) {
+					return fmt.Sprintf("Blocked edit to %s: %s is part of the user-owned agent harness, "+
+						"hook wiring, CI workflow, or theorem-guard trust root. "+
+						"Ask the user to apply changes to this file instead of editing it directly.", raw, rel)
+				}
+			}
 		}
 	}
 	for _, root := range roots {

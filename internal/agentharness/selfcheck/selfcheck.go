@@ -4,6 +4,8 @@
 package selfcheck
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -23,6 +25,7 @@ const (
 	CodexHooksRel     = ".codex/hooks.json"
 	AgyHooksRel       = ".agents/hooks.json"
 	CodeownersRel     = ".github/CODEOWNERS"
+	SourceManifestRel = "scripts/agent-harness/sources.sha256"
 
 	MaxClaudeMDLines     = 200
 	MaxAgentsMDBytes     = 32768
@@ -70,6 +73,64 @@ var (
 		"Edit(spec/lakefile.lean)",
 		"Edit(spec/lake-manifest.json)",
 		"Edit(spec/lean-toolchain)",
+		"Edit(internal/agentharness/**)",
+		"Edit(cmd/nayutar-harness/**)",
+		"Edit(scripts/agent-harness/**)",
+		"Edit(scripts/tests/**)",
+		"Edit(.claude/settings.json)",
+		"Edit(.claude/settings.local.json)",
+		"Edit(.codex/hooks.json)",
+		"Edit(.agents/hooks.json)",
+		"Edit(.github/**)",
+		"Edit(core/theoremguard.go)",
+		"Edit(core/theoremguard_test.go)",
+		"Edit(core/theoremguard_fuzz_test.go)",
+		"Edit(core/doc.go)",
+		"Edit(core/ci_test.go)",
+		"Edit(cmd/check-protected-theorems/**)",
+	}
+
+	// TrustRootCodeownersPaths lists representative paths across all four
+	// trust-root protection groups that .github/CODEOWNERS must cover.
+	TrustRootCodeownersPaths = []string{
+		".agents/hooks.json",
+		".claude/settings.json",
+		".claude/settings.local.json",
+		".codex/hooks.json",
+		".github/CODEOWNERS",
+		".github/dependabot.yml",
+		".github/workflows/ci.yml",
+		"cmd/check-protected-theorems/main.go",
+		"cmd/nayutar-harness/main.go",
+		"core/ci_test.go",
+		"core/doc.go",
+		"core/theoremguard.go",
+		"core/theoremguard_fuzz_test.go",
+		"core/theoremguard_test.go",
+		"internal/agentharness/policy/paths.go",
+		"scripts/agent-harness/nayutar-harness",
+		"scripts/agent-harness/sources.sha256",
+		"scripts/tests/test-agent-harness.py",
+	}
+
+	manifestHexRE  = regexp.MustCompile(`^[0-9a-f]{64}$`)
+	manifestPathRE = regexp.MustCompile(`^[A-Za-z0-9._/-]+$`)
+
+	manifestGoDirs = []string{
+		"cmd/nayutar-harness",
+		"internal/agentharness",
+	}
+
+	manifestRequiredCoreFiles = []string{
+		"core/doc.go",
+		"core/theoremguard.go",
+	}
+
+	manifestForbiddenBasenames = map[string]bool{
+		"go.mod":      true,
+		"go.sum":      true,
+		"go.work":     true,
+		"go.work.sum": true,
 	}
 )
 
@@ -142,7 +203,7 @@ var requiredPostHooks = map[string][]hookRequirement{
 			pyScript:  "post_edit_checks.py",
 			pythonCmd: `python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/post_edit_checks.py"`,
 			goCmd:     `"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook post-edit || exit 2`,
-			tools:     []string{"Edit", "MultiEdit", "Write"},
+			tools:     []string{"Edit", "MultiEdit", "Write", "NotebookEdit"},
 		},
 	},
 	CodexHooksRel: {
@@ -230,14 +291,17 @@ func FormatHookMessage(findings []Finding, meta Meta) string {
 	)
 }
 
-// Run executes all self-check rules (H1-H10 plus agy hook wiring) against env.
+// Run executes all self-check rules (H1-H11 plus agy hook wiring) against env.
 func Run(env Env) ([]Finding, Meta) {
 	var findings []Finding
 
-	claudeHooks, claudeData, claudeOK := checkHookFile(env, ClaudeSettingsRel, &findings)
-	codexHooks, _, _ := checkHookFile(env, CodexHooksRel, &findings)
+	claudeHooks, claudeData, claudeOK, claudeUsesGo := checkHookFile(env, ClaudeSettingsRel, &findings)
+	codexHooks, _, _, codexUsesGo := checkHookFile(env, CodexHooksRel, &findings)
 	agyHooks := checkAgyWiring(env, &findings)
 	checkProtectedModelClosureSync(env, claudeData, claudeOK, &findings)
+	if claudeUsesGo || codexUsesGo || lexists(env.FS, joinPath(env.Root, agy.Launcher)) {
+		checkSourceManifest(env, &findings)
+	}
 
 	ruleCount := checkRules(env, &findings)
 	agentsText := checkRootInstructions(env, &findings)
@@ -592,7 +656,7 @@ func normalizeEditDenyRule(rule string) string {
 
 // checkHookFile implements H1, H2, H3, H4, and static H9 checks for
 // .claude/settings.json and .codex/hooks.json.
-func checkHookFile(env Env, relLabel string, findings *[]Finding) (int, []byte, bool) {
+func checkHookFile(env Env, relLabel string, findings *[]Finding) (int, []byte, bool, bool) {
 	p := joinPath(env.Root, relLabel)
 	if !isFile(env.FS, p) {
 		*findings = append(*findings, Finding{
@@ -600,7 +664,7 @@ func checkHookFile(env Env, relLabel string, findings *[]Finding) (int, []byte, 
 			Path:    relLabel,
 			Message: relLabel + " is missing",
 		})
-		return 0, nil, false
+		return 0, nil, false, false
 	}
 	data, err := env.FS.ReadFile(p)
 	if err != nil {
@@ -609,7 +673,7 @@ func checkHookFile(env Env, relLabel string, findings *[]Finding) (int, []byte, 
 			Path:    relLabel,
 			Message: fmt.Sprintf("could not parse hook config: %v", err),
 		})
-		return 0, nil, false
+		return 0, nil, false, false
 	}
 	var rawCfg any
 	if err := json.Unmarshal(data, &rawCfg); err != nil {
@@ -618,7 +682,7 @@ func checkHookFile(env Env, relLabel string, findings *[]Finding) (int, []byte, 
 			Path:    relLabel,
 			Message: fmt.Sprintf("could not parse hook config: %v", err),
 		})
-		return 0, nil, false
+		return 0, nil, false, false
 	}
 	cfg, ok := rawCfg.(map[string]any)
 	if !ok {
@@ -627,7 +691,7 @@ func checkHookFile(env Env, relLabel string, findings *[]Finding) (int, []byte, 
 			Path:    relLabel,
 			Message: "missing 'hooks' object",
 		})
-		return 0, nil, false
+		return 0, nil, false, false
 	}
 	hooksMap, ok := cfg["hooks"].(map[string]any)
 	if !ok {
@@ -636,7 +700,7 @@ func checkHookFile(env Env, relLabel string, findings *[]Finding) (int, []byte, 
 			Path:    relLabel,
 			Message: "missing 'hooks' object",
 		})
-		return 0, nil, false
+		return 0, nil, false, false
 	}
 
 	isClaude := relLabel == ClaudeSettingsRel
@@ -804,7 +868,7 @@ func checkHookFile(env Env, relLabel string, findings *[]Finding) (int, []byte, 
 		})
 	}
 
-	return total, data, true
+	return total, data, true, usesGoLauncher
 }
 
 func hasSpecProject(env Env) bool {
@@ -819,40 +883,44 @@ func hasSpecProject(env Env) bool {
 // checkProtectedModelClosureSync implements dynamic H9 coverage checks by
 // delegating deny and CODEOWNERS matching to core/theoremguard.go.
 func checkProtectedModelClosureSync(env Env, claudeData []byte, claudeOK bool, findings *[]Finding) {
-	if !hasSpecProject(env) {
-		return
-	}
-	if env.Closure == nil {
-		*findings = append(*findings, Finding{
-			ID:      "H9",
-			Path:    "spec/Nayutar/Statements.lean",
-			Message: "could not compute protected model closure: closure provider is not configured",
-		})
-		return
-	}
-	models, err := env.Closure(env.Root)
-	if err != nil {
-		*findings = append(*findings, Finding{
-			ID:      "H9",
-			Path:    "spec/Nayutar/Statements.lean",
-			Message: fmt.Sprintf("could not compute protected model closure: %v", err),
-		})
-		return
-	}
-	sortedModels := slices.Clone(models)
-	slices.Sort(sortedModels)
-
-	if claudeOK {
-		for _, denyErr := range core.CheckClaudeSettingsProtectionBytes(claudeData, sortedModels) {
+	hasSpec := hasSpecProject(env)
+	var sortedModels []string
+	if hasSpec {
+		if env.Closure == nil {
 			*findings = append(*findings, Finding{
 				ID:      "H9",
-				Path:    ClaudeSettingsRel,
-				Message: denyErr.Error(),
+				Path:    "spec/Nayutar/Statements.lean",
+				Message: "could not compute protected model closure: closure provider is not configured",
 			})
+		} else {
+			models, err := env.Closure(env.Root)
+			if err != nil {
+				*findings = append(*findings, Finding{
+					ID:      "H9",
+					Path:    "spec/Nayutar/Statements.lean",
+					Message: fmt.Sprintf("could not compute protected model closure: %v", err),
+				})
+			} else {
+				sortedModels = slices.Clone(models)
+				slices.Sort(sortedModels)
+
+				if claudeOK {
+					for _, denyErr := range core.CheckClaudeSettingsProtectionBytes(claudeData, sortedModels) {
+						*findings = append(*findings, Finding{
+							ID:      "H9",
+							Path:    ClaudeSettingsRel,
+							Message: denyErr.Error(),
+						})
+					}
+				}
+			}
 		}
 	}
 
 	coPath := joinPath(env.Root, CodeownersRel)
+	if !hasSpec && !isFile(env.FS, coPath) {
+		return
+	}
 	if !isFile(env.FS, coPath) {
 		*findings = append(*findings, Finding{
 			ID:      "H9",
@@ -870,12 +938,208 @@ func checkProtectedModelClosureSync(env Env, claudeData []byte, claudeOK bool, f
 		})
 		return
 	}
-	for _, coErr := range core.CheckCodeownersProtectionBytes(coData, sortedModels) {
+	targets := append(slices.Clone(sortedModels), TrustRootCodeownersPaths...)
+	slices.Sort(targets)
+	targets = slices.Compact(targets)
+	for _, coErr := range core.CheckCodeownersProtectionBytes(coData, targets) {
 		*findings = append(*findings, Finding{
 			ID:      "H9",
 			Path:    CodeownersRel,
 			Message: coErr.Error(),
 		})
+	}
+}
+
+func isRegularFile(fsys FS, p string) bool {
+	info, err := fsys.Stat(p)
+	return err == nil && info.Mode().IsRegular()
+}
+
+func isValidManifestRelPath(rel string) bool {
+	if rel == "" || !manifestPathRE.MatchString(rel) {
+		return false
+	}
+	if strings.HasPrefix(rel, "/") || strings.HasSuffix(rel, "/") {
+		return false
+	}
+	if strings.Contains(rel, "//") || strings.Contains(rel, "..") {
+		return false
+	}
+	if strings.Contains("/"+rel+"/", "/./") {
+		return false
+	}
+	return !manifestForbiddenBasenames[path.Base(rel)]
+}
+
+// checkSourceManifest implements H11: when Go launcher wiring is active,
+// scripts/agent-harness/sources.sha256 must exist, parse strictly, match the
+// SHA-256 of every listed source, and cover every non-test Go file under the
+// harness build packages.
+func checkSourceManifest(env Env, findings *[]Finding) {
+	manifestPath := joinPath(env.Root, SourceManifestRel)
+	if !lexists(env.FS, manifestPath) {
+		*findings = append(*findings, Finding{
+			ID:      "H11",
+			Path:    SourceManifestRel,
+			Message: SourceManifestRel + " is missing",
+		})
+		return
+	}
+	if isSymlink(env.FS, manifestPath) || !isRegularFile(env.FS, manifestPath) {
+		*findings = append(*findings, Finding{
+			ID:      "H11",
+			Path:    SourceManifestRel,
+			Message: SourceManifestRel + " must be a regular file",
+		})
+		return
+	}
+	raw, err := env.FS.ReadFile(manifestPath)
+	if err != nil || !utf8.Valid(raw) {
+		*findings = append(*findings, Finding{
+			ID:      "H11",
+			Path:    SourceManifestRel,
+			Message: "could not read " + SourceManifestRel,
+		})
+		return
+	}
+	body := strings.TrimSuffix(string(raw), "\n")
+	if body == "" {
+		*findings = append(*findings, Finding{
+			ID:      "H11",
+			Path:    SourceManifestRel,
+			Message: SourceManifestRel + " is empty",
+		})
+		return
+	}
+
+	type manifestEntry struct {
+		hex string
+		rel string
+	}
+	var entries []manifestEntry
+	manifestSet := map[string]bool{}
+	prevRel := ""
+	for idx, line := range strings.Split(body, "\n") {
+		lineNo := idx + 1
+		if len(line) < 67 || line[64:66] != "  " {
+			*findings = append(*findings, Finding{
+				ID:      "H11",
+				Path:    SourceManifestRel,
+				Message: fmt.Sprintf("invalid manifest entry on line %d", lineNo),
+			})
+			return
+		}
+		hexDigest := line[:64]
+		rel := line[66:]
+		if !manifestHexRE.MatchString(hexDigest) || !isValidManifestRelPath(rel) {
+			*findings = append(*findings, Finding{
+				ID:      "H11",
+				Path:    SourceManifestRel,
+				Message: fmt.Sprintf("invalid manifest entry on line %d", lineNo),
+			})
+			return
+		}
+		if prevRel != "" && rel <= prevRel {
+			*findings = append(*findings, Finding{
+				ID:      "H11",
+				Path:    SourceManifestRel,
+				Message: fmt.Sprintf("manifest entry on line %d is not strictly sorted: '%s'", lineNo, rel),
+			})
+			return
+		}
+		prevRel = rel
+		entries = append(entries, manifestEntry{hex: hexDigest, rel: rel})
+		manifestSet[rel] = true
+	}
+
+	for _, entry := range entries {
+		target := joinPath(env.Root, entry.rel)
+		if !lexists(env.FS, target) {
+			*findings = append(*findings, Finding{
+				ID:      "H11",
+				Path:    entry.rel,
+				Message: fmt.Sprintf("listed in %s but missing", SourceManifestRel),
+			})
+			continue
+		}
+		if isSymlink(env.FS, target) || !isRegularFile(env.FS, target) {
+			*findings = append(*findings, Finding{
+				ID:      "H11",
+				Path:    entry.rel,
+				Message: fmt.Sprintf("listed in %s but not a regular file", SourceManifestRel),
+			})
+			continue
+		}
+		fileData, err := env.FS.ReadFile(target)
+		if err != nil {
+			*findings = append(*findings, Finding{
+				ID:      "H11",
+				Path:    entry.rel,
+				Message: fmt.Sprintf("listed in %s but unreadable", SourceManifestRel),
+			})
+			continue
+		}
+		sum := sha256.Sum256(fileData)
+		if hex.EncodeToString(sum[:]) != entry.hex {
+			*findings = append(*findings, Finding{
+				ID:      "H11",
+				Path:    entry.rel,
+				Message: fmt.Sprintf("SHA-256 mismatch against %s", SourceManifestRel),
+			})
+		}
+	}
+
+	requiredSet := map[string]bool{}
+	for _, rel := range manifestRequiredCoreFiles {
+		requiredSet[rel] = true
+	}
+	var walkGoDir func(relDir string)
+	walkGoDir = func(relDir string) {
+		absDir := joinPath(env.Root, relDir)
+		info, err := env.FS.Lstat(absDir)
+		if err != nil || info.Mode()&fs.ModeSymlink != 0 || !info.IsDir() {
+			return
+		}
+		dirEntries, err := env.FS.ReadDir(absDir)
+		if err != nil {
+			return
+		}
+		names := make([]string, 0, len(dirEntries))
+		for _, e := range dirEntries {
+			names = append(names, e.Name())
+		}
+		slices.Sort(names)
+		for _, name := range names {
+			childRel := relDir + "/" + name
+			childAbs := joinPath(env.Root, childRel)
+			cinfo, err := env.FS.Lstat(childAbs)
+			if err != nil {
+				continue
+			}
+			if cinfo.Mode()&fs.ModeSymlink == 0 && cinfo.IsDir() {
+				walkGoDir(childRel)
+			} else if strings.HasSuffix(name, ".go") && !strings.HasSuffix(name, "_test.go") {
+				requiredSet[childRel] = true
+			}
+		}
+	}
+	for _, dirRel := range manifestGoDirs {
+		walkGoDir(dirRel)
+	}
+
+	required := make([]string, 0, len(requiredSet))
+	for rel := range requiredSet {
+		required = append(required, rel)
+	}
+	slices.Sort(required)
+	for _, rel := range required {
+		if !manifestSet[rel] {
+			*findings = append(*findings, Finding{
+				ID:      "H11",
+				Path:    rel,
+				Message: fmt.Sprintf("missing from %s", SourceManifestRel),
+			})
+		}
 	}
 }
 

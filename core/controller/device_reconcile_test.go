@@ -42,8 +42,8 @@ func mustFieldRecord(t *testing.T, rec lkal.Record, key string) lkal.Record {
 func TestWorkloadUnitScopeElevenRulesAndDisjointness(t *testing.T) {
 	wlUnitScope := work.WorkloadUnitScope()
 	rules := wlUnitScope.Rules()
-	if len(rules) != 11 {
-		t.Fatalf("WorkloadUnitScope rule count = %d, want 11: %+v", len(rules), rules)
+	if len(rules) != 12 {
+		t.Fatalf("WorkloadUnitScope rule count = %d, want 12: %+v", len(rules), rules)
 	}
 	want := []struct {
 		prefix ownership.Path
@@ -60,6 +60,7 @@ func TestWorkloadUnitScopeElevenRulesAndDisjointness(t *testing.T) {
 		{ownership.Path{"spec", "devices"}, ownership.MatchSubtree},
 		{ownership.Path{"spec", "deviceTopology"}, ownership.MatchSubtree},
 		{ownership.Path{"spec", "refs"}, ownership.MatchSubtree},
+		{ownership.Path{"spec", "ownerUid"}, ownership.MatchExact},
 	}
 	for i, w := range want {
 		got := rules[i]
@@ -195,9 +196,11 @@ nvlink {
 	}
 
 	acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
-		Tenant: "acme",
-		Workload: controller.WorkloadItem{
+		Tenant:       "acme",
+		WorkloadName: "trainer",
+		Workload: &controller.WorkloadItem{
 			Name:       "trainer",
+			UID:        "11111111-1111-4111-8111-111111111111",
 			Generation: 1,
 			Revision:   1,
 			Spec: work.WorkloadSpec{
@@ -408,19 +411,23 @@ gpu1 { class = "gpu", container = "sidecar" }
 
 			curUnit := controller.UnitItem{
 				Name:       "app-0",
+				UID:        "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 				Generation: 1,
 				Revision:   5,
 				Spec: work.UnitSpec{
 					Owner:          ownerRef,
+					OwnerUID:       "11111111-1111-4111-8111-111111111111",
 					Containers:     containers,
 					Devices:        curDevRec,
 					DeviceTopology: curTopoRec,
 				},
 			}
 			acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
-				Tenant: "acme",
-				Workload: controller.WorkloadItem{
+				Tenant:       "acme",
+				WorkloadName: "app",
+				Workload: &controller.WorkloadItem{
 					Name:       "app",
+					UID:        "11111111-1111-4111-8111-111111111111",
 					Generation: 2,
 					Revision:   6,
 					Spec: work.WorkloadSpec{
@@ -759,7 +766,7 @@ nvlink { requests = ["gpu2", "gpu1"], relation = .same, level = .numa }
 		if !controller.TemplateEquivalent(wlItem.Spec.Template, uItem.Spec.UnitTemplate()) {
 			t.Fatalf("unit template did not converge: got %+v, want %+v", uItem.Spec.UnitTemplate(), wlItem.Spec.Template)
 		}
-		if r := controller.WorkloadSpecRank(controller.DesiredWorkload{Name: wlItem.Name, Generation: wlItem.Generation, Spec: wlItem.Spec}, []controller.UnitItem{uItem}); r != 0 {
+		if r := controller.WorkloadSpecRank(controller.DesiredWorkload{Name: wlItem.Name, UID: wlItem.UID, Generation: wlItem.Generation, Spec: wlItem.Spec}, []controller.UnitItem{uItem}); r != 0 {
 			t.Fatalf("WorkloadSpecRank after 1-step rename = %d, want 0", r)
 		}
 	})
@@ -846,7 +853,7 @@ nvlink { requests = ["gpu2", "gpu1"], relation = .same, level = .numa }
 		}
 		wlAfter, _ := tc.objects.Get(ctx, wlObj)
 		wlItem, _ := controller.DecodeWorkloadItem(wlAfter)
-		if r := controller.WorkloadSpecRank(controller.DesiredWorkload{Name: wlItem.Name, Generation: wlItem.Generation, Spec: wlItem.Spec}, []controller.UnitItem{uItem}); r != 0 {
+		if r := controller.WorkloadSpecRank(controller.DesiredWorkload{Name: wlItem.Name, UID: wlItem.UID, Generation: wlItem.Generation, Spec: wlItem.Spec}, []controller.UnitItem{uItem}); r != 0 {
 			t.Fatalf("WorkloadSpecRank after 1-step container rename = %d, want 0", r)
 		}
 	})

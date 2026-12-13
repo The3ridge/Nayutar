@@ -213,11 +213,33 @@ func newFixture(t *testing.T) fixture {
 	f := fixture{t: t, dir: t.TempDir(), realRoot: filepath.Dir(filepath.Dir(wd))}
 	f.repo, f.home, f.host = f.dir+"/repo", f.dir+"/home", f.dir+"/kisage/host.json"
 	f.specTree("repo")
-	for _, rel := range []string{"config/dev.lkal", "docdag.yaml", ".github/workflows/ci.yml", ".github/dependabot.yml", "other/keep", ".env", "secrets/token"} {
+	for _, rel := range []string{
+		"config/dev.lkal", "docdag.yaml", ".github/workflows/ci.yml", ".github/dependabot.yml", ".github/CODEOWNERS",
+		".claude/settings.json", ".claude/settings.local.json", ".claude/rules/ci-workflows.md",
+		".codex/hooks.json", ".agents/hooks.json",
+		"internal/agentharness/policy/paths.go", "cmd/nayutar-harness/main.go",
+		"scripts/agent-harness/nayutar-harness", "scripts/agent-harness/sources.sha256", "scripts/agent-harness/.bin/nayutar-harness",
+		"scripts/tests/test-agent-harness.py",
+		"core/theoremguard.go", "core/theoremguard_test.go", "core/theoremguard_fuzz_test.go", "core/doc.go", "core/ci_test.go",
+		"core/store/store.go", "cmd/check-protected-theorems/main.go",
+		"other/keep", ".env", "secrets/token",
+	} {
 		f.write("repo/"+rel, "")
 	}
 	for _, rel := range []string{"home/.config/kisage/keep", "state/store/keep", "state/locks/keep", "managed/dev.lkal", "outside/keep"} {
 		f.write(rel, "")
+	}
+	// Outside linked worktree registered via repo/.git/worktrees/wt/gitdir
+	f.write("repo/.git/worktrees/wt/gitdir", f.dir+"/wt/.git\n")
+	f.write("repo/.git/worktrees/wt/commondir", "../..\n")
+	f.write("wt/.git", "gitdir: "+f.repo+"/.git/worktrees/wt\n")
+	for _, rel := range []string{
+		"internal/agentharness/policy/paths.go",
+		".claude/settings.json",
+		"scripts/agent-harness/nayutar-harness",
+		"README.md",
+	} {
+		f.write("wt/"+rel, "")
 	}
 	hostConfig, err := json.Marshal(map[string]any{
 		"storeDirectory": f.dir + "/state/store",
@@ -238,6 +260,15 @@ func newFixture(t *testing.T) fixture {
 	f.symlink("nowhere", "repo/links/dangling")
 	f.symlink("loop-b", "repo/links/loop-a")
 	f.symlink("loop-a", "repo/links/loop-b")
+	f.symlink("../internal/agentharness/policy/paths.go", "repo/links/to-harness-go")
+	f.symlink("../scripts/agent-harness/sources.sha256", "repo/links/to-manifest")
+	f.symlink("../.claude/settings.json", "repo/links/to-claude-settings")
+	f.symlink("../.codex/hooks.json", "repo/links/to-codex-hooks")
+	f.symlink("../.agents/hooks.json", "repo/links/to-agents-hooks")
+	f.symlink("../.github/workflows/ci.yml", "repo/links/to-ci-yml")
+	f.symlink("../.github", "repo/links/to-github-dir")
+	f.symlink("../core/theoremguard.go", "repo/links/to-theoremguard")
+	f.symlink("../cmd/check-protected-theorems", "repo/links/to-check-theorems")
 	return f
 }
 
@@ -628,6 +659,30 @@ func (f fixture) cases(t *testing.T) []diffCase {
 		"links/store-dir/x", "links/to-env", "links/dangling", "links/dangling/x", "links/loop-a", "links/loop-a/x", "links/new-file", "spec/comparator.json\x00",
 		f.host, d+"/kisage/other.json", d+"/state/store/nayutar/rev", d+"/state/store", d+"/state/locks/a.lock", d+"/state/other", d+"/managed/dev.lkal", d+"/managed", d+"/managedx/dev.lkal",
 		d+"/state/store/../store/x", "~/.config/kisage/nayutar.json", "~/notes.txt", "~", "~/.env", "/", ".", "..", "config/dev.lkal", "core/doc.go", "README.md", "a b/c d.txt", "日本語.md",
+		// ADR 0130 Decision 1 Groups A-D (direct, subpaths, symlinks, unprotected siblings)
+		"internal/agentharness/policy/paths.go", "internal/agentharness/newpkg/x.go", "internal/agentharness",
+		"cmd/nayutar-harness/main.go", "cmd/nayutar-harness",
+		"scripts/agent-harness/nayutar-harness", "scripts/agent-harness/sources.sha256", "scripts/agent-harness/.bin/nayutar-harness", "scripts/agent-harness/AGENTS.md",
+		"scripts/tests/test-agent-harness.py",
+		".claude/settings.json", ".claude/settings.local.json", ".codex/hooks.json", ".agents/hooks.json",
+		".github/CODEOWNERS", ".github", ".github/ISSUE_TEMPLATE/bug.md",
+		"core/theoremguard.go", "core/theoremguard_test.go", "core/theoremguard_fuzz_test.go", "core/ci_test.go", "cmd/check-protected-theorems/main.go",
+		"links/to-harness-go", "links/to-manifest", "links/to-claude-settings", "links/to-codex-hooks", "links/to-agents-hooks",
+		"links/to-ci-yml", "links/to-github-dir/CODEOWNERS", "links/to-theoremguard", "links/to-check-theorems/main.go",
+		"core/store/store.go", ".claude/rules/ci-workflows.md", "internal/agentharnessx/x.go", "scripts/other.sh", d+"/outside/core/doc.go",
+		// ADR 0130 Decision 1: in-repo worktree trust-root paths matched at any depth below a repo root
+		".claude/worktrees/w/internal/agentharness/policy/paths.go",
+		".claude/worktrees/w/scripts/agent-harness/sources.sha256",
+		".claude/worktrees/w/.claude/settings.json",
+		".claude/worktrees/w/.github/workflows/ci.yml",
+		".claude/worktrees/w/core/theoremguard.go",
+		".claude/worktrees/w/core/store/store.go",
+		// ADR 0130 Decision 1: outside linked worktree paths
+		"../wt/internal/agentharness/policy/paths.go",
+		"../wt/.claude/settings.json",
+		"../wt/README.md",
+		d+"/wt/scripts/agent-harness/nayutar-harness",
+		d+"/wt/README.md",
 	)
 	shells := append([]string{},
 		"echo x > "+f.host, "echo x >> "+d+"/state/store/rev", "tee "+d+"/state/locks/a.lock", "cp a "+d+"/managed/dev.lkal", "cp "+d+"/managed/dev.lkal a",
@@ -654,6 +709,140 @@ func (f fixture) cases(t *testing.T) []diffCase {
 		"timeout 5 git push", "timeout -k 1 5 git push", "nohup git push &", "echo $(git push)", "echo `git push`", "echo \"$(gh pr merge 1)\"", "a=$(echo x > spec/comparator.json)", "true # git push", "echo \\> spec/comparator.json",
 		"echo 'x > spec/comparator.json'", "go test ./...", "ls -la", "echo 日本語 > メモ.txt", "rm 'spec/comparator.json\n'", "echo x > spec/comparator.json\\\n",
 		"touch links/loop-a/.env", "rm links/loop-a/x",
+		// ADR 0130 Decision 1 Groups A-D shell writes, symlinks, $VAR, cd, inline scripts, heredocs, and read allows
+		"echo x > internal/agentharness/policy/paths.go",
+		"sed -i 's/a/b/' cmd/nayutar-harness/main.go",
+		"chmod +x scripts/agent-harness/nayutar-harness",
+		"echo x > scripts/agent-harness/sources.sha256",
+		"cp /tmp/x scripts/agent-harness/.bin/nayutar-harness",
+		"mv scripts/tests/test-agent-harness.py /tmp/x",
+		`echo x > "$PWD/internal/agentharness/policy/shell.go"`,
+		"(cd internal/agentharness/policy && sed -i 's/a/b/' paths.go)",
+		"(cd scripts && cd agent-harness && rm sources.sha256)",
+		"echo '{}' > .claude/settings.json",
+		"echo '{}' | tee .claude/settings.local.json",
+		"ln -sf /tmp/x .codex/hooks.json",
+		"truncate -s 0 .agents/hooks.json",
+		"(cd .claude && echo '{}' > settings.json)",
+		"echo x > .github/workflows/ci.yml",
+		"rm .github/CODEOWNERS",
+		"rm .github/dependabot.yml",
+		`echo x > "$PWD/.github/workflows/ci.yml"`,
+		"(cd .github/workflows && echo x > ci.yml)",
+		`(cd "$REPO/.github/workflows" && echo x > ci.yml)`,
+		"echo x > core/theoremguard.go",
+		"sed -i 's/a/b/' core/theoremguard_test.go",
+		"rm core/theoremguard_fuzz_test.go",
+		"echo x | tee core/doc.go",
+		"truncate -s 0 core/ci_test.go",
+		"install -m 644 /tmp/x cmd/check-protected-theorems/main.go",
+		"(cd core && rm doc.go)",
+		"(cd core && echo x > store/store.go)",
+		"(cd core && go test .) && rm doc.go",
+		`python3 -c 'open("internal/agentharness/policy/paths.go", "w").write("x")'`,
+		`python3 -c 'open(".claude/settings.json", "w").write("{}")'`,
+		`python3 -c 'open(".github/workflows/ci.yml", "w").write("x")'`,
+		`python3 -c 'open("core/theoremguard.go", "w").write("x")'`,
+		"python3 <<'PY'\nfrom pathlib import Path\nPath('scripts/agent-harness/sources.sha256').write_text('x')\nPY\n",
+		`(cd .github/workflows && python3 -c 'open("ci.yml", "w").write("x")')`,
+		`(cd core && python3 -c 'open("doc.go", "w").write("x")')`,
+		"sed -i s/a/b/ links/to-harness-go",
+		"echo '{}' > links/to-claude-settings",
+		"echo x > links/to-ci-yml",
+		"echo x > links/to-github-dir/CODEOWNERS",
+		"rm links/to-theoremguard",
+		"cat internal/agentharness/policy/paths.go",
+		"grep -n CheckEditPath internal/agentharness/policy/paths.go",
+		"sed -n '1,20p' .github/workflows/ci.yml",
+		"go test ./internal/agentharness/...",
+		"python3 scripts/tests/test-agent-harness.py",
+		"go build -o "+d+"/outside/nayutar-harness ./cmd/nayutar-harness",
+		"git diff .github/workflows/ci.yml",
+		`python3 -c 'print(open(".github/workflows/ci.yml").read())'`,
+		// ADR 0130 Decision 1: rsync, cp -l/--link/-s, ln, curl -o, wget -O, go build/test -o, git apply, patch, $VAR assembly
+		"rsync -a /tmp/x scripts/agent-harness/nayutar-harness",
+		"rsync -a /tmp/x spec/Nayutar/Statements.lean",
+		"rsync -a /tmp/src "+d+"/outside/dst",
+		"cp -l scripts/agent-harness/sources.sha256 "+d+"/outside/link",
+		"cp --link spec/Nayutar/Statements.lean "+d+"/outside/link",
+		"cp -s core/theoremguard.go "+d+"/outside/link",
+		"ln .claude/settings.json "+d+"/outside/link",
+		"ln --target-directory=scripts/agent-harness /tmp/x",
+		"curl -fsSL https://example.com -o scripts/agent-harness/nayutar-harness",
+		"curl --output=spec/comparator.json https://example.com",
+		"curl -fsSL https://example.com -o "+d+"/outside/out.txt",
+		"wget -q -O .claude/settings.json https://example.com",
+		"wget --output-document=spec/Nayutar/Fixture.lean https://example.com",
+		"wget -q -O "+d+"/outside/out.txt https://example.com",
+		"go build -o scripts/agent-harness/.bin/nayutar-harness ./cmd/nayutar-harness",
+		"go test -c -o core/theoremguard.go ./core",
+		"go build -o spec/comparator.json ./cmd/nayutar-harness",
+		"go test -c -o "+d+"/outside/policy.test ./internal/agentharness/policy",
+		"git apply < "+d+"/outside/p.diff",
+		"git apply --check "+d+"/outside/p.diff",
+		"patch -p1 < "+d+"/outside/p.diff",
+		"patch -p1 -i "+d+"/outside/p.diff",
+		"patch --dry-run -p1 -i "+d+"/outside/p.diff",
+		"D=scripts/agent-harness; echo x > $D/nayutar-harness",
+		`A=.claude; B=settings.json; cp /tmp/x "$A/$B"`,
+		`D=spec/Nayutar; echo x > "$D/Statements.lean"`,
+		`D=scripts/agent-harness; cd "$D" && echo x > sources.sha256`,
+		`D=`+d+`/outside; echo x > "$D/out.txt"`,
+		// ADR 0130 Decision 1: git checkout/restore/reset/switch/am/apply, archive extraction, recursive writes, and allow cases
+		"git checkout HEAD~1 -- scripts/agent-harness/nayutar-harness",
+		"git checkout HEAD~1 -- .",
+		"git checkout HEAD~1 -- :/",
+		"git checkout HEAD~1 -- scripts",
+		"git checkout HEAD~1",
+		"git checkout --detach HEAD~1",
+		"git switch --detach HEAD~1",
+		"git checkout scripts/agent-harness/nayutar-harness",
+		"git checkout .",
+		"git checkout main",
+		"git checkout feature/foo",
+		"git checkout -",
+		"git switch main",
+		"git switch -",
+		"git switch feature/foo",
+		"git restore --source=HEAD~1 .claude/settings.json",
+		"git restore -s HEAD~1 scripts/agent-harness/nayutar-harness",
+		"git restore --source=HEAD~1",
+		"git restore --staged --worktree .",
+		"git restore .claude",
+		"git reset HEAD~1 -- scripts/agent-harness/nayutar-harness",
+		"git reset HEAD~1 -- .",
+		"git reset --hard HEAD~1",
+		"git checkout -- README.md",
+		"git restore docs/x.md",
+		"git checkout -b feature",
+		"git switch -c x",
+		"git am "+d+"/outside/evil.mbox",
+		"git am < "+d+"/outside/evil.mbox",
+		"git apply --stat --apply "+d+"/outside/p.patch",
+		"git apply --stat p.patch",
+		"git apply --numstat p.patch",
+		"git apply --summary p.patch",
+		"git apply --check p.patch",
+		"git -C ../wt apply "+d+"/outside/p.patch",
+		"git -C ../wt checkout HEAD -- .",
+		"git -C ../wt status",
+		"git -C ../wt diff --stat",
+		"git worktree add --detach ../wt HEAD",
+		"tar -xf x.tar -C .",
+		"tar -xf x.tar --directory=scripts",
+		"tar -xf x.tar",
+		"tar -xf x.tar -C "+d+"/outside/x",
+		"unzip -d .claude x.zip",
+		"unzip x.zip",
+		"unzip -d "+d+"/outside/x x.zip",
+		"rsync -a "+d+"/outside/src/ .",
+		"rsync -a "+d+"/outside/src/ scripts",
+		"rsync -a docs/internal/a/ "+d+"/outside/y/",
+		"cp -r "+d+"/outside/src internal",
+		"cp -r "+d+"/outside/src .",
+		"cp -r docs/internal/a docs/internal/b",
+		"mv "+d+"/outside/src .claude",
+		"mv "+d+"/outside/src .",
 	)
 	var out []diffCase
 	add := func(shell bool, inputs []string, cwds ...string) {
@@ -1620,6 +1809,8 @@ echo "$(pwd) $(basename "$0") $*" >> "$FAKE_LOG"
 case "$*" in
 *bad*) echo "bad input" >&2; exit 1 ;;
 *settled*) echo "docs/ADR/0001-settled.md: immutable_violation: line 3 was rewritten"; echo "unrelated line"; exit 1 ;;
+*clierr*) echo "docdag: unknown flag --immutable-since" >&2; exit 2 ;;
+*giterr*) echo "docdag: fatal: bad revision HEAD" >&2; exit 3 ;;
 esac
 `
 
@@ -1633,7 +1824,7 @@ func TestPostEditMatchesPython(t *testing.T) {
 	f := newFixture(t)
 	for _, rel := range []string{
 		"repo/config/dev.schema.lkal", "repo/config/bad.lkal", "repo/config/bad.schema.lkal", "repo/config/solo.lkal", "repo/config/.lkal",
-		"repo/docs/ADR/0001-settled.md", "repo/docs/ADR/0002-new.md", "repo/docs/ADR/sub/x.md", "repo/docs/ADR/README.txt", "outside/x.lkal", "outside/docs/ADR/0001-settled.md",
+		"repo/docs/ADR/0001-settled.md", "repo/docs/ADR/0002-new.md", "repo/docs/ADR/0004-clierr.md", "repo/docs/ADR/0005-giterr.md", "repo/docs/ADR/sub/x.md", "repo/docs/ADR/README.txt", "outside/x.lkal", "outside/docs/ADR/0001-settled.md",
 	} {
 		f.write(rel, "")
 	}
@@ -1707,6 +1898,30 @@ func TestPostEditMatchesPython(t *testing.T) {
 			cwd:     r,
 			pathEnv: withTools,
 			stdin:   mustJSON(t, map[string]any{"tool_name": "Edit", "tool_input": map[string]any{"file_path": "docs/ADR/0001-settled.md"}}),
+		},
+		adapterDiffCase{
+			name:    "Edit ADR docdag exit 2",
+			adapter: "claude-hook",
+			event:   "post-edit",
+			cwd:     r,
+			pathEnv: withTools,
+			stdin:   mustJSON(t, map[string]any{"tool_name": "Edit", "tool_input": map[string]any{"file_path": "docs/ADR/0004-clierr.md"}}),
+		},
+		adapterDiffCase{
+			name:    "Edit ADR docdag exit 3",
+			adapter: "claude-hook",
+			event:   "post-edit",
+			cwd:     r,
+			pathEnv: withTools,
+			stdin:   mustJSON(t, map[string]any{"tool_name": "Edit", "tool_input": map[string]any{"file_path": "docs/ADR/0005-giterr.md"}}),
+		},
+		adapterDiffCase{
+			name:    "NotebookEdit settled ADR",
+			adapter: "claude-hook",
+			event:   "post-edit",
+			cwd:     r,
+			pathEnv: withTools,
+			stdin:   mustJSON(t, map[string]any{"tool_name": "NotebookEdit", "tool_input": map[string]any{"notebook_path": "docs/ADR/0001-settled.md"}}),
 		},
 		adapterDiffCase{
 			name:    "MultiEdit bad lkal + settled ADR",
@@ -2362,6 +2577,21 @@ func copyRepoFile(t *testing.T, realRoot, dstRoot, rel string) {
 	writeLayoutFile(t, dstRoot, rel, string(data))
 }
 
+func copyHarnessManifestAndSources(t *testing.T, realRoot, dstRoot string) {
+	t.Helper()
+	manifestData, err := osFS{}.ReadFile(filepath.Join(realRoot, filepath.FromSlash(selfcheck.SourceManifestRel)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLayoutFile(t, dstRoot, selfcheck.SourceManifestRel, string(manifestData))
+	for line := range strings.SplitSeq(strings.TrimSuffix(string(manifestData), "\n"), "\n") {
+		if len(line) < 67 || line[64:66] != "  " {
+			t.Fatalf("unexpected manifest line in %s: %q", selfcheck.SourceManifestRel, line)
+		}
+		copyRepoFile(t, realRoot, dstRoot, line[66:])
+	}
+}
+
 // TestSelfcheckMatchesPython compares scripts/agent-harness/harness_selfcheck.py
 // against the Go self-check on the real repository and on every layout built by
 // test_selfcheck in scripts/tests/test-agent-harness.py. The only allowed
@@ -2477,7 +2707,10 @@ func TestSelfcheckMatchesPython(t *testing.T) {
 	gitInitAndAddAll(t, broken)
 	assertParity("broken_all_rules", broken, true)
 
-	// (b.2) Removing each single RequiredClaudeDeny rule one at a time.
+	// (b.2) Removing each single RequiredClaudeDeny rule one at a time (including all 15 ADR 0130 rules).
+	if len(selfcheck.RequiredClaudeDeny) != 24 {
+		t.Fatalf("len(selfcheck.RequiredClaudeDeny) = %d, want 24", len(selfcheck.RequiredClaudeDeny))
+	}
 	for _, rule := range selfcheck.RequiredClaudeDeny {
 		safe := strings.NewReplacer("/", "_", "*", "S", "(", "_", ")", "_").Replace(rule)
 		single := filepath.Join(tmp, "single_rule", safe)
@@ -2539,9 +2772,14 @@ func TestSelfcheckMatchesPython(t *testing.T) {
 		"scripts/agent-harness/guard_push_commands.py",
 		"scripts/agent-harness/guard_protected_paths.py",
 		"scripts/agent-harness/post_edit_checks.py",
+		"scripts/agent-harness/nayutar-harness",
 	} {
 		copyRepoFile(t, realRoot, syncRepo, rel)
 	}
+	if err := os.Chmod(filepath.Join(syncRepo, "scripts/agent-harness/nayutar-harness"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	copyHarnessManifestAndSources(t, realRoot, syncRepo)
 	writeLayoutFile(t, syncRepo, "AGENTS.md", "# Map\n")
 	writeLayoutFile(t, syncRepo, "spec/comparator.json", `{"challenge_module":"Nayutar.Statements","solution_module":"Nayutar.Proofs","theorem_names":["Nayutar.S.ok"]}`)
 	writeLayoutFile(t, syncRepo, "spec/Nayutar/Statements.lean", "import Nayutar.Statements.S\n")
@@ -2658,11 +2896,32 @@ func TestSelfcheckMatchesPython(t *testing.T) {
 	writeLayoutFile(t, syncRepo, "spec/Nayutar/Statements.lean", "/- unclosed\n")
 	assertParity("sync_repo_broken_statements", syncRepo, true)
 
+	// (b.5b) H9 trust-root CODEOWNERS gaps for Groups A-D.
+	copyRepoFile(t, realRoot, syncRepo, ".github/CODEOWNERS")
+	writeLayoutFile(t, syncRepo, "spec/Nayutar/Statements.lean", "import Nayutar.Statements.S\n")
+	intactCodeownersBytes, err := osFS{}.ReadFile(filepath.Join(realRoot, ".github/CODEOWNERS"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, removeLine := range []string{
+		"/internal/agentharness/ @Kaikei-e\n",
+		"/.claude/settings.local.json @Kaikei-e\n",
+		"/.github/ @Kaikei-e\n",
+		"/core/doc.go @Kaikei-e\n",
+		"/core/theoremguard_fuzz_test.go @Kaikei-e\n",
+	} {
+		safe := strings.NewReplacer("/", "_", " ", "_", "@", "_", "\n", "").Replace(removeLine)
+		writeLayoutFile(t, syncRepo, ".github/CODEOWNERS", strings.Replace(string(intactCodeownersBytes), removeLine, "", 1))
+		assertParity("sync_repo_codeowners_missing_"+safe, syncRepo, true)
+	}
+	copyRepoFile(t, realRoot, syncRepo, ".github/CODEOWNERS")
+
 	// (b.6) Go-launcher wiring parity and non-blocking / timeout / executable-bit layouts.
 	goWired := filepath.Join(tmp, "go_wired")
 	for _, rel := range []string{"CLAUDE.md", "scripts/agent-harness/nayutar-harness"} {
 		copyRepoFile(t, realRoot, goWired, rel)
 	}
+	copyHarnessManifestAndSources(t, realRoot, goWired)
 	goLauncherPath := filepath.Join(goWired, "scripts/agent-harness/nayutar-harness")
 	if err := os.Chmod(goLauncherPath, 0o755); err != nil {
 		t.Fatal(err)
@@ -2841,6 +3100,115 @@ func TestSelfcheckMatchesPython(t *testing.T) {
 		writeLayoutFile(t, mode.dir, ".codex/hooks.json", string(mode.codexBase))
 	}
 
+	// (b.7) H11 source manifest parity (tampered digest, tampered source, missing manifest,
+	// malformed/unsorted manifest, unlisted .go file, ignored _test.go file, Python wiring,
+	// and agy-only Go launcher wiring).
+	makeH11Repo := func(name string, withManifest bool) string {
+		dir := filepath.Join(tmp, name)
+		for _, rel := range []string{"CLAUDE.md", "scripts/agent-harness/nayutar-harness"} {
+			copyRepoFile(t, realRoot, dir, rel)
+		}
+		if err := os.Chmod(filepath.Join(dir, "scripts/agent-harness/nayutar-harness"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if withManifest {
+			copyHarnessManifestAndSources(t, realRoot, dir)
+		}
+		writeLayoutFile(t, dir, "AGENTS.md", "# Map\n")
+		writeLayoutFile(t, dir, ".claude/settings.json", validGoClaudeJSON)
+		writeLayoutFile(t, dir, ".codex/hooks.json", validGoCodexJSON)
+		gitInitAndAddAll(t, dir)
+		return dir
+	}
+
+	h11Repo := makeH11Repo("h11_repo", true)
+	assertParity("h11_valid", h11Repo, true)
+
+	origManifestBytes, err := osFS{}.ReadFile(filepath.Join(realRoot, filepath.FromSlash(selfcheck.SourceManifestRel)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	tamperedManifest := string(origManifestBytes)
+	if tamperedManifest[0] == '0' {
+		tamperedManifest = "1" + tamperedManifest[1:]
+	} else {
+		tamperedManifest = "0" + tamperedManifest[1:]
+	}
+	writeLayoutFile(t, h11Repo, selfcheck.SourceManifestRel, tamperedManifest)
+	assertParity("h11_tampered_digest", h11Repo, true)
+
+	writeLayoutFile(t, h11Repo, selfcheck.SourceManifestRel, string(origManifestBytes))
+	origSelfcheckBytes, err := osFS{}.ReadFile(filepath.Join(realRoot, "internal/agentharness/selfcheck/selfcheck.go"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLayoutFile(t, h11Repo, "internal/agentharness/selfcheck/selfcheck.go", string(origSelfcheckBytes)+" ")
+	assertParity("h11_tampered_source", h11Repo, true)
+	writeLayoutFile(t, h11Repo, "internal/agentharness/selfcheck/selfcheck.go", string(origSelfcheckBytes))
+
+	h11Missing := makeH11Repo("h11_missing_manifest", false)
+	assertParity("h11_missing_manifest", h11Missing, true)
+
+	writeLayoutFile(t, h11Repo, selfcheck.SourceManifestRel, "not-a-valid-hex  cmd/nayutar-harness/main.go\n")
+	assertParity("h11_malformed_manifest", h11Repo, true)
+
+	h11UnlistedGo := makeH11Repo("h11_unlisted_go", true)
+	writeLayoutFile(t, h11UnlistedGo, "internal/agentharness/policy/unlisted.go", "package policy\n")
+	assertParity("h11_unlisted_go_file", h11UnlistedGo, true)
+
+	h11UnlistedTest := makeH11Repo("h11_unlisted_test", true)
+	writeLayoutFile(t, h11UnlistedTest, "internal/agentharness/policy/unlisted_test.go", "package policy\n")
+	assertParity("h11_unlisted_test_go_file", h11UnlistedTest, true)
+
+	pyClaudeJSON := makeGoClaude(
+		`python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/harness_selfcheck.py" --hook`,
+		`python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/guard_push_commands.py"`,
+		`python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/guard_protected_paths.py"`,
+		`python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/post_edit_checks.py"`,
+	)
+	pyCodexJSON := makeGoCodex(
+		`python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/harness_selfcheck.py" --hook`,
+		`python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/guard_protected_paths.py"`,
+		`python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/guard_push_commands.py"`,
+		`python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/post_edit_checks.py"`,
+	)
+
+	pyOnlyNoManifest := filepath.Join(tmp, "py_only_no_manifest")
+	for _, rel := range []string{
+		"CLAUDE.md",
+		"scripts/agent-harness/harness_selfcheck.py",
+		"scripts/agent-harness/guard_push_commands.py",
+		"scripts/agent-harness/guard_protected_paths.py",
+		"scripts/agent-harness/post_edit_checks.py",
+	} {
+		copyRepoFile(t, realRoot, pyOnlyNoManifest, rel)
+	}
+	writeLayoutFile(t, pyOnlyNoManifest, "AGENTS.md", "# Map\n")
+	writeLayoutFile(t, pyOnlyNoManifest, ".claude/settings.json", pyClaudeJSON)
+	writeLayoutFile(t, pyOnlyNoManifest, ".codex/hooks.json", pyCodexJSON)
+	gitInitAndAddAll(t, pyOnlyNoManifest)
+	assertParity("h11_python_wiring_skips_manifest", pyOnlyNoManifest, true)
+
+	agyOnlyGoLauncher := filepath.Join(tmp, "agy_only_go_launcher")
+	for _, rel := range []string{
+		"CLAUDE.md",
+		"scripts/agent-harness/harness_selfcheck.py",
+		"scripts/agent-harness/guard_push_commands.py",
+		"scripts/agent-harness/guard_protected_paths.py",
+		"scripts/agent-harness/post_edit_checks.py",
+		"scripts/agent-harness/nayutar-harness",
+	} {
+		copyRepoFile(t, realRoot, agyOnlyGoLauncher, rel)
+	}
+	if err := os.Chmod(filepath.Join(agyOnlyGoLauncher, "scripts/agent-harness/nayutar-harness"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	writeLayoutFile(t, agyOnlyGoLauncher, "AGENTS.md", "# Map\n")
+	writeLayoutFile(t, agyOnlyGoLauncher, ".claude/settings.json", pyClaudeJSON)
+	writeLayoutFile(t, agyOnlyGoLauncher, ".codex/hooks.json", pyCodexJSON)
+	gitInitAndAddAll(t, agyOnlyGoLauncher)
+	assertParity("h11_launcher_exists_runs_manifest", agyOnlyGoLauncher, true)
+
 	ssStats := &hookStats{}
 	for _, tc := range []struct {
 		name string
@@ -2869,4 +3237,116 @@ func TestSelfcheckMatchesPython(t *testing.T) {
 
 	t.Logf("selfcheck parity: compared=%d layouts (0 non-agy mismatches; %d expected agy-only findings across fixtures without .agents/hooks.json)",
 		compared, agyOnlyCount)
+}
+
+type bypassCorpusFile struct {
+	Version int `json:"version"`
+	Cases   []struct {
+		ID             string `json:"id"`
+		Category       string `json:"category"`
+		Command        string `json:"command"`
+		Expect         string `json:"expect"`
+		ReasonContains string `json:"reason_contains"`
+		Description    string `json:"description"`
+	} `json:"cases"`
+}
+
+func loadBypassCorpus(t *testing.T) bypassCorpusFile {
+	t.Helper()
+	data, err := osFS{}.ReadFile("../../internal/agentharness/policy/testdata/shell_guard_bypass_corpus.json")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var corpus bypassCorpusFile
+	if err := json.Unmarshal(data, &corpus); err != nil {
+		t.Fatal(err)
+	}
+	if corpus.Version != 1 || len(corpus.Cases) == 0 {
+		t.Fatalf("unexpected bypass corpus version=%d len=%d", corpus.Version, len(corpus.Cases))
+	}
+	return corpus
+}
+
+// TestShellGuardBypassCorpusParity runs the shared ADR 0129 regression corpus
+// through Python and all three Go adapters (claude-hook, codex-hook, agy-hook),
+// proving zero mismatches, zero recorded exceptions, and exact agreement with
+// each case's expected decision.
+func TestShellGuardBypassCorpusParity(t *testing.T) {
+	python := requirePython(t)
+	bin := buildHarnessBinary(t)
+	f := newFixture(t)
+	corpus := loadBypassCorpus(t)
+
+	type result struct {
+		py        hookReply
+		claude    hookReply
+		codex     hookReply
+		agyDeny   bool
+		agyReason string
+		err       error
+	}
+	results := make([]result, len(corpus.Cases))
+	jobs := make(chan int)
+	var wg sync.WaitGroup
+	for range 16 {
+		wg.Go(func() {
+			for i := range jobs {
+				tc := corpus.Cases[i]
+				claudePayload := mustJSON(t, map[string]any{"tool_name": "Bash", "tool_input": map[string]any{"command": tc.Command}})
+				codexPayload := mustJSON(t, map[string]any{"tool_name": "shell", "tool_input": map[string]any{"command": tc.Command}})
+				r := &results[i]
+				if r.py, r.err = f.runPythonHook(python, "pre-shell", f.repo, "", "", claudePayload); r.err != nil {
+					continue
+				}
+				if r.claude, r.err = f.runGoHook(bin, "claude-hook", "pre-shell", f.repo, "", "", claudePayload); r.err != nil {
+					continue
+				}
+				if r.codex, r.err = f.runGoHook(bin, "codex-hook", "pre-shell", f.repo, "", "", codexPayload); r.err != nil {
+					continue
+				}
+				r.agyDeny, r.agyReason, r.err = f.golang(diffCase{shell: true, cwd: f.repo, input: tc.Command})
+			}
+		})
+	}
+	for i := range corpus.Cases {
+		jobs <- i
+	}
+	close(jobs)
+	wg.Wait()
+
+	var denies, allows int
+	for i, tc := range corpus.Cases {
+		r := results[i]
+		if r.err != nil {
+			t.Errorf("%s: %v", tc.ID, r.err)
+			continue
+		}
+		if msg := compareHookReplies("pre-shell", r.py, r.claude); msg != "" {
+			t.Errorf("%s (claude-hook vs python): %s", tc.ID, msg)
+		}
+		if msg := compareHookReplies("pre-shell", r.py, r.codex); msg != "" {
+			t.Errorf("%s (codex-hook vs python): %s", tc.ID, msg)
+		}
+		pyDeny, err := isHookDeny("pre-shell", r.py)
+		if err != nil {
+			t.Errorf("%s (python reply): %v", tc.ID, err)
+			continue
+		}
+		if pyDeny != r.agyDeny {
+			t.Errorf("%s (agy-hook vs python): python deny=%v, agy deny=%v reason=%q", tc.ID, pyDeny, r.agyDeny, r.agyReason)
+		}
+		wantDeny := tc.Expect == "deny"
+		if wantDeny {
+			denies++
+		} else {
+			allows++
+		}
+		if pyDeny != wantDeny {
+			t.Errorf("%s [%s]: got deny=%v (reason=%q), want %s (%s)", tc.ID, tc.Category, pyDeny, r.agyReason, tc.Expect, tc.Description)
+		}
+		if tc.ReasonContains != "" && !strings.Contains(strings.ToLower(r.agyReason), strings.ToLower(tc.ReasonContains)) {
+			t.Errorf("%s [%s]: reason=%q, want substring %q", tc.ID, tc.Category, r.agyReason, tc.ReasonContains)
+		}
+	}
+	t.Logf("bypass corpus parity: total=%d (expect deny=%d, expect allow=%d, 0 exceptions)", len(corpus.Cases), denies, allows)
 }

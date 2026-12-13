@@ -4,6 +4,7 @@ import Nayutar.Proofs.Esr.MachineClosure
 import Nayutar.Proofs.Esr.Guarantee
 import Nayutar.Proofs.Esr.OpenConvergence
 import Nayutar.Proofs.Esr.ClosedConvergence
+import Nayutar.Proofs.Esr.Safety
 
 set_option autoImplicit false
 
@@ -171,5 +172,40 @@ theorem reconcile_placement_in_scope (cfg : ClusterConfig) (s : ClusterState)
     ∀ act, act ∈ acts →
       inScope (unitPlacementControllerScope [cfg.tenant]) act.toRequest = true :=
   ProofBase.reconcile_placement_in_scope_proof cfg s u acts hWf hMem hRec
+
+theorem workload_absent_gc_esr (cfg : ClusterConfig) (tr : Trace ClusterState)
+    (hSpec : Spec cfg tr) :
+    leadsTo (always (liftState (workloadAbsentStable cfg)))
+      (always (liftState (workloadAbsentMatched cfg))) tr :=
+  ProofClosed.workload_absent_gc_esr_proof cfg tr hSpec
+
+theorem reconcile_workload_orphan_gc_safe (snap : WorkloadSnapshot)
+    (acts : List Action)
+    (hNoDup : unitsNoDup snap.units)
+    (hRec : reconcileWorkload snap = .ok acts) :
+    ∀ act, act ∈ acts → act.kind = .deleteOrphan →
+      ∃ u, u ∈ snap.units ∧
+        act.object = { group := groupWork, kind := kindUnit, name := u.name } ∧
+        act.expectedRev = u.revision ∧
+        act.expectedUid = u.uid ∧
+        u.spec.owner = [qualifiedWorkload, snap.workloadName] ∧
+        (∀ wl, snap.workload = some wl → u.spec.ownerUid ≠ wl.uid) :=
+  ProofSafety.reconcile_workload_orphan_gc_safe_proof snap acts hNoDup hRec
+
+theorem workload_orphan_gc_safe (cfg : ClusterConfig) (tr : Trace ClusterState)
+    (hInit : Init cfg (tr 0))
+    (hNext : always (liftAction (Next cfg)) tr) :
+    always (liftAction (fun s s' =>
+      ∀ wl act rest retries,
+        s.wlPc = .exec wl act rest retries false →
+        act.kind = .deleteOrphan →
+        s'.lastActor = some .workload →
+        ∀ u, u ∈ s.units →
+          (u.spec.owner ≠ [qualifiedWorkload, cfg.workloadName] ∨
+           ∃ liveWl, s.workload = some liveWl ∧
+             u.spec.owner = [qualifiedWorkload, liveWl.name] ∧
+             u.spec.ownerUid = liveWl.uid) →
+          findUnit s'.units u.name = some u)) tr :=
+  ProofSafety.workload_orphan_gc_safe_proof cfg tr hInit hNext
 
 end Nayutar.Esr

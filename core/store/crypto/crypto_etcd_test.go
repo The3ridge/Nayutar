@@ -16,6 +16,7 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/crypto"
+	"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest"
 	"github.com/Kaikei-e/Nayutar/core/store/etcdstore"
 	"github.com/Kaikei-e/Nayutar/core/store/etcdstore/etcdtest"
 	"github.com/Kaikei-e/Nayutar/core/store/storetest"
@@ -67,13 +68,13 @@ func TestEtcdEnvelopeEncryptionWatchAndRotation(t *testing.T) {
 
 	k1 := testKey(1)
 	k2 := testKey(2)
-	ring1, err := crypto.NewLocalKeyRing("kek-1", map[string][]byte{"kek-1": k1}, sim.NewDetRand(1))
+	ring1, err := cryptotest.NewLocalKeyRing("kek-1", map[string][]byte{"kek-1": k1}, sim.NewDetRand(1))
 	if err != nil {
 		t.Fatalf("NewLocalKeyRing(kek-1): %v", err)
 	}
 	defer ring1.Close()
 
-	enc1, err := crypto.New(scopedRaw, crypto.Options{Wrapper: ring1, Rand: sim.NewDetRand(2)})
+	enc1, err := cryptotest.New(scopedRaw, crypto.Options{Wrapper: ring1}, sim.NewDetRand(2))
 	if err != nil {
 		t.Fatalf("crypto.New(enc1): %v", err)
 	}
@@ -153,12 +154,12 @@ func TestEtcdEnvelopeEncryptionWatchAndRotation(t *testing.T) {
 	}
 
 	// KEK rotation + online CAS ReEncrypt.
-	ring2, err := crypto.NewLocalKeyRing("kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, sim.NewDetRand(3))
+	ring2, err := cryptotest.NewLocalKeyRing("kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, sim.NewDetRand(3))
 	if err != nil {
 		t.Fatalf("NewLocalKeyRing(kek-2 dual): %v", err)
 	}
 	defer ring2.Close()
-	enc2, err := crypto.New(scopedRaw, crypto.Options{Wrapper: ring2, Rand: sim.NewDetRand(4)})
+	enc2, err := cryptotest.New(scopedRaw, crypto.Options{Wrapper: ring2}, sim.NewDetRand(4))
 	if err != nil {
 		t.Fatalf("crypto.New(enc2): %v", err)
 	}
@@ -171,12 +172,12 @@ func TestEtcdEnvelopeEncryptionWatchAndRotation(t *testing.T) {
 	}
 
 	// Remove old KEK (kek-1) and verify both keys remain readable and headers show kek-2.
-	ring3, err := crypto.NewLocalKeyRing("kek-2", map[string][]byte{"kek-2": k2}, sim.NewDetRand(5))
+	ring3, err := cryptotest.NewLocalKeyRing("kek-2", map[string][]byte{"kek-2": k2}, sim.NewDetRand(5))
 	if err != nil {
 		t.Fatalf("NewLocalKeyRing(kek-2 only): %v", err)
 	}
 	defer ring3.Close()
-	enc3, err := crypto.New(scopedRaw, crypto.Options{Wrapper: ring3, Rand: sim.NewDetRand(6)})
+	enc3, err := cryptotest.New(scopedRaw, crypto.Options{Wrapper: ring3}, sim.NewDetRand(6))
 	if err != nil {
 		t.Fatalf("crypto.New(enc3): %v", err)
 	}

@@ -1264,3 +1264,197 @@ func TestRunSeedCoversDeleteTaskFaultsDeterministically(t *testing.T) {
 			sawTransientRecovery, sawStartLeak, sawTeardownFailed)
 	}
 }
+
+type fakeHostPathVerifier struct {
+	fn func(allowedRoot, sourcePath string) (string, error)
+}
+
+func (f fakeHostPathVerifier) VerifyHostPath(allowedRoot, sourcePath string) (string, error) {
+	return f.fn(allowedRoot, sourcePath)
+}
+
+func TestWorldMountPolicyParityAndTenantForwarding(t *testing.T) {
+	baseLifecycle := lifecycle.Spec{
+		RestartPolicy:  lifecycle.RestartNever,
+		StopGraceMs:    100,
+		BackoffBaseMs:  50,
+		BackoffMaxMs:   200,
+		BackoffResetMs: 500,
+		CNICount:       2,
+		ContainerCount: 1,
+	}
+
+	t.Run("runner_forwards_tenant_and_normalizes_allowlisted_bind", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			var observedSpec node.ContainerSpec
+			faults := nodesim.DefaultFaults()
+			faults.TaskBehavior = func(_ int, spec node.ContainerSpec) nodesim.TaskScript {
+				observedSpec = spec
+				return nodesim.TaskScript{RunDuration: 10 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, faults)
+			world.MountPolicy = &node.MountPolicy{
+				AllowedHostPaths: map[string]node.AllowedHostPath{
+					"alpha-data": {PathPrefix: "/srv/alpha", Tenant: "alpha", ReadOnly: true},
+				},
+				AllowTmpfs: true,
+			}
+
+			runner, err := node.NewRunner(node.RunnerConfig{
+				Unit: node.UnitSpec{
+					ID:           "u-mount-ok",
+					Tenant:       "alpha",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Containers: []node.UnitContainerSpec{
+						{
+							Name:  "app",
+							Order: 10,
+							Image: "oci.local/app:v1",
+							Mounts: []node.Mount{
+								{Source: "/srv/alpha/sub", Destination: "/data", Type: "bind"},
+							},
+						},
+					},
+					Lifecycle: baseLifecycle,
+				},
+				Runtime: world,
+				Netns:   world,
+				CNI:     world,
+			})
+			if err != nil {
+				t.Fatalf("NewRunner: %v", err)
+			}
+			st, runErr := runner.Run(context.Background())
+			if runErr != nil || st.Failed || !st.AllCleanExited() {
+				t.Fatalf("Run failed: st=%+v err=%v", st, runErr)
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+			if observedSpec.Tenant != "alpha" {
+				t.Fatalf("observedSpec.Tenant = %q, want alpha", observedSpec.Tenant)
+			}
+			wantOpts := []string{"bind", "rprivate", "nosuid", "nodev", "noexec", "ro"}
+			if len(observedSpec.Mounts) != 1 || !reflect.DeepEqual(observedSpec.Mounts[0].Options, wantOpts) {
+				t.Fatalf("observedSpec.Mounts = %+v, want options %v", observedSpec.Mounts, wantOpts)
+			}
+		})
+	})
+
+	t.Run("default_policy_wrong_tenant_and_verifier_escape_fail_closed_with_clean_rollback", func(t *testing.T) {
+		cases := []struct {
+			name     string
+			tenant   string
+			policy   *node.MountPolicy
+			verifier node.HostPathVerifier
+			mounts   []node.Mount
+			wantErr  error
+		}{
+			{
+				name:    "default_nil_policy_denies_bind",
+				tenant:  "alpha",
+				mounts:  []node.Mount{{Source: "/srv/alpha/sub", Destination: "/data", Type: "bind"}},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:   "wrong_tenant_denies_bind",
+				tenant: "beta",
+				policy: &node.MountPolicy{
+					AllowedHostPaths: map[string]node.AllowedHostPath{
+						"a": {PathPrefix: "/srv/alpha", Tenant: "alpha", ReadOnly: true},
+					},
+				},
+				mounts:  []node.Mount{{Source: "/srv/alpha/sub", Destination: "/data", Type: "bind"}},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:   "empty_tenant_denies_bind",
+				tenant: "",
+				policy: &node.MountPolicy{
+					AllowedHostPaths: map[string]node.AllowedHostPath{
+						"a": {PathPrefix: "/srv/alpha", Tenant: "alpha", ReadOnly: true},
+					},
+				},
+				mounts:  []node.Mount{{Source: "/srv/alpha/sub", Destination: "/data", Type: "bind"}},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:   "rshared_option_denied",
+				tenant: "alpha",
+				policy: &node.MountPolicy{
+					AllowedHostPaths: map[string]node.AllowedHostPath{
+						"a": {PathPrefix: "/srv/alpha", Tenant: "alpha", ReadOnly: true},
+					},
+				},
+				mounts:  []node.Mount{{Source: "/srv/alpha/sub", Destination: "/data", Type: "bind", Options: []string{"rshared"}}},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:    "allow_tmpfs_false_denied",
+				tenant:  "alpha",
+				policy:  &node.MountPolicy{AllowTmpfs: false},
+				mounts:  []node.Mount{{Source: "tmpfs", Destination: "/scratch", Type: "tmpfs"}},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:   "verifier_escape_denied",
+				tenant: "alpha",
+				policy: &node.MountPolicy{
+					AllowedHostPaths: map[string]node.AllowedHostPath{
+						"a": {PathPrefix: "/srv/alpha", Tenant: "alpha", ReadOnly: true},
+					},
+				},
+				verifier: fakeHostPathVerifier{
+					fn: func(_, _ string) (string, error) {
+						return "", node.ErrMountSourceEscape
+					},
+				},
+				mounts:  []node.Mount{{Source: "/srv/alpha/link", Destination: "/data", Type: "bind"}},
+				wantErr: node.ErrMountSourceEscape,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				synctest.Test(t, func(t *testing.T) {
+					world := nodesim.NewWorld(node.RealClock(), 2, nodesim.DefaultFaults())
+					world.MountPolicy = tc.policy
+					world.HostPathVerifier = tc.verifier
+
+					runner, err := node.NewRunner(node.RunnerConfig{
+						Unit: node.UnitSpec{
+							ID:           "u-" + tc.name,
+							Tenant:       tc.tenant,
+							RuntimeClass: node.DefaultRuntimeClass,
+							Containers: []node.UnitContainerSpec{
+								{
+									Name:   "app",
+									Order:  10,
+									Image:  "oci.local/app:v1",
+									Mounts: tc.mounts,
+								},
+							},
+							Lifecycle: baseLifecycle,
+						},
+						Runtime: world,
+						Netns:   world,
+						CNI:     world,
+					})
+					if err != nil {
+						t.Fatalf("NewRunner: %v", err)
+					}
+					st, runErr := runner.Run(context.Background())
+					if !errors.Is(runErr, tc.wantErr) {
+						t.Fatalf("runErr = %v, want %v", runErr, tc.wantErr)
+					}
+					if !st.Failed || st.Phase != lifecycle.PhaseStopped {
+						t.Fatalf("unexpected final state: %+v", st)
+					}
+					if err := world.AssertClean(); err != nil {
+						t.Fatal(err)
+					}
+				})
+			})
+		}
+	})
+}

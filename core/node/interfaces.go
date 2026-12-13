@@ -30,7 +30,17 @@ var (
 	ErrCDIDeviceUnresolved = errors.New("node: cdi device unresolved")
 	// ErrTaskNotDeleted reports that cleanup deletion of a partially started task failed and the task may remain live.
 	ErrTaskNotDeleted = errors.New("node: task not deleted")
+	// ErrMountPolicyDenied reports that a container mount or mountPolicy violates node mount restrictions.
+	ErrMountPolicyDenied = errors.New("node: mount policy denied")
+	// ErrMountSourceEscape reports that a host bind mount source escaped its allowed root or resolved to a disallowed file type.
+	ErrMountSourceEscape = errors.New("node: mount source escape")
 )
+
+// HostPathVerifier verifies that sourcePath resides beneath allowedRoot without
+// traversing symlinks, magic links, mount boundaries, or special files.
+type HostPathVerifier interface {
+	VerifyHostPath(allowedRoot, sourcePath string) (string, error)
+}
 
 // ResolveRuntime looks up runtimeClass in allowlist without any implicit fallback.
 func ResolveRuntime(allowlist map[string]string, runtimeClass string) (string, error) {
@@ -115,6 +125,7 @@ type Mount struct {
 type ContainerSpec struct {
 	ID           string
 	UnitID       string
+	Tenant       string
 	Name         string
 	RuntimeClass string
 	Image        string

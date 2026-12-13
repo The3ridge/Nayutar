@@ -47,7 +47,6 @@ spec {
     order = 10
     image = "img:1"
     env { GOOD_KEY = "ok" }
-    mounts "m1" { source = "/host/a", destination = "/data/a", options = ["ro"] }
   }
   stopGraceMs = 10000
 }
@@ -69,7 +68,6 @@ spec {
       order = 10
       image = "img:1"
       env { GOOD_KEY = "ok" }
-      mounts "m1" { source = "/host/a", destination = "/data/a", options = ["ro"] }
     }
     restart = .always
     stopGraceMs = 10000
@@ -79,6 +77,47 @@ spec {
 	if _, err := k8smap.ToKRM("alpha", validWorkload); err != nil {
 		t.Fatalf("ToKRM(valid workload): %v", err)
 	}
+
+	// Schema-valid mounts are rejected as ErrUnsupportedFeature rather than ErrMalformed.
+	unitWithMounts := parseK8sMapDoc(t, `@lkal "0.1"
+meta {
+  group = "work.nayutar"
+  kind = "unit"
+  name = "u-mounts"
+}
+spec {
+  containers "app" {
+    order = 10
+    image = "img:1"
+    mounts "m1" { source = "/host/a", destination = "/data/a", options = ["ro"] }
+  }
+  stopGraceMs = 10000
+}
+`)
+	_, err := k8smap.ToKRM("alpha", unitWithMounts)
+	assertK8sMapError(t, err, k8smap.ErrUnsupportedFeature, "mounts")
+
+	workloadWithMounts := parseK8sMapDoc(t, `@lkal "0.1"
+meta {
+  group = "work.nayutar"
+  kind = "workload"
+  name = "w-mounts"
+}
+spec {
+  replicas = 1
+  template {
+    containers "app" {
+      order = 10
+      image = "img:1"
+      mounts "m1" { source = "/host/a", destination = "/data/a", options = ["ro"] }
+    }
+    restart = .always
+    stopGraceMs = 10000
+  }
+}
+`)
+	_, err = k8smap.ToKRM("alpha", workloadWithMounts)
+	assertK8sMapError(t, err, k8smap.ErrUnsupportedFeature, "mounts")
 
 	// Non-default backoff that satisfies backoffBaseMs <= backoffMaxMs after completion
 	// must still be classified as ErrUnsupportedFeature, not ErrMalformed.
@@ -93,7 +132,7 @@ spec {
   backoffBaseMs = 500
 }
 `)
-	_, err := k8smap.ToKRM("alpha", nonDefaultValidBackoff)
+	_, err = k8smap.ToKRM("alpha", nonDefaultValidBackoff)
 	assertK8sMapError(t, err, k8smap.ErrUnsupportedFeature, "backoffBaseMs")
 
 	bodyCases := []struct {
@@ -252,19 +291,14 @@ func TestFromKRMBoundaryCases(t *testing.T) {
 			},
 		},
 		{
-			name: "duplicate_mount_destination",
+			name: "undefined_volume_mount",
 			specFields: []k8smap.KrmField{
-				kFld("volumes", k8smap.KrmArray{
-					kObj(kFld("name", k8smap.KrmString("v1")), kFld("hostPath", kObj(kFld("path", k8smap.KrmString("/host/a"))))),
-					kObj(kFld("name", k8smap.KrmString("v2")), kFld("hostPath", kObj(kFld("path", k8smap.KrmString("/host/b"))))),
-				}),
 				kFld("containers", k8smap.KrmArray{
 					kObj(
 						kFld("name", k8smap.KrmString("app")),
 						kFld("image", k8smap.KrmString("img:1")),
 						kFld("volumeMounts", k8smap.KrmArray{
 							kObj(kFld("name", k8smap.KrmString("v1")), kFld("mountPath", k8smap.KrmString("/same"))),
-							kObj(kFld("name", k8smap.KrmString("v2")), kFld("mountPath", k8smap.KrmString("/same"))),
 						}),
 					),
 				}),
@@ -329,7 +363,7 @@ func TestFromKRMBoundaryCases(t *testing.T) {
 					),
 				}),
 			},
-			wantDropped: ".containers[0].volumeMounts.v1.options",
+			wantDropped: ".containers[0].volumeMounts.v1",
 		},
 		{
 			name: "backoff_fields_not_in_krm",

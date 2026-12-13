@@ -13,7 +13,6 @@ import (
 // Options configures an EncryptedStore.
 type Options struct {
 	Wrapper                  KeyWrapper
-	Rand                     sim.Rand
 	ShouldEncrypt            func(key string) bool
 	ExtraPrefixes            []string
 	AllowLegacyPlaintextRead bool
@@ -33,6 +32,10 @@ var _ store.Store = (*EncryptedStore)(nil)
 
 // New constructs an EncryptedStore wrapping inner.
 func New(inner store.Store, opts Options) (*EncryptedStore, error) {
+	return newWithRand(inner, opts, sim.CryptoRand())
+}
+
+func newWithRand(inner store.Store, opts Options, rng sim.Rand) (*EncryptedStore, error) {
 	if inner == nil {
 		return nil, fmt.Errorf("%w: nil inner store", ErrInvalidOption)
 	}
@@ -46,7 +49,6 @@ func New(inner store.Store, opts Options) (*EncryptedStore, error) {
 	if err != nil {
 		return nil, err
 	}
-	rng := opts.Rand
 	if rng == nil {
 		rng = sim.CryptoRand()
 	}

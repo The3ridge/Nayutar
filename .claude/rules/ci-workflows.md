@@ -9,6 +9,12 @@ CI は検証ゲートの判定そのものなので、緑が「検査が走っ�
 Alt では、検査の失敗を握りつぶすステップ（provider 検証や脆弱性スキャンの `|| true`、失敗時に
 空の SARIF を書く処理）が「検出 0」「green」のまま数か月通っていた。
 
+## ユーザー所有と変更手順
+
+- `.github/` 配下（`.github/workflows/`・`.github/CODEOWNERS`・`.github/dependabot.yml`）はユーザー所有のローカル保護対象であり、エージェントは直接編集できない（ADR 0130）。
+- 変更が必要なときは、エージェントは読み取りと既存試験の実行のみを行い、変更案をリポジトリ外の scratch スクリプト（パッチまたは冪等な適用スクリプト）として書き出し、TUI 折り返しで壊れない 1 行 65 文字以内の冪等な実行コマンド 1 本をユーザーへ提示する。
+- ユーザーが差分またはスクリプトを確認してエージェントフック外のシェルで実行したあと、エージェントは下記のセルフチェック（読み取り専用の検証コマンド）を実行して結果を確認する。
+
 ## してはいけないこと
 
 - **検査・テスト・スキャンの終了コードを握りつぶさない。** `|| true`、`|| :`、`|| echo`、
@@ -34,4 +40,7 @@ Alt では、検査の失敗を握りつぶすステップ（provider 検証や�
 ```bash
 zizmor --pedantic --strict-collection --offline .
 actionlint
+go test ./cmd/nayutar-harness ./internal/agentharness/... ./core
+python3 scripts/tests/test-agent-harness.py && python3 scripts/agent-harness/harness_selfcheck.py
+scripts/agent-harness/nayutar-harness claude-hook session-start
 ```

@@ -2,6 +2,7 @@ package work
 
 import (
 	"errors"
+	"fmt"
 	"strings"
 	"testing"
 
@@ -391,6 +392,124 @@ backoffMaxMs = 500
 			spec := parseLKALData(t, tc.specSrc)
 			_, err := ToNodeUnit("alpha", "web-0", spec)
 			assertLKALCode(t, err, tc.wantCode, "")
+		})
+	}
+}
+
+func TestMountSchemaBounds(t *testing.T) {
+	wrapDoc := func(kind, containerBody string) lkal.Record {
+		if kind == "unit" {
+			return parseLKALData(t, "@lkal \"0.1\"\nspec {\n  containers \"app\" {\n    order = 10\n    image = \"img:1\"\n"+containerBody+"\n  }\n}\n")
+		}
+		return parseLKALData(t, "@lkal \"0.1\"\nspec {\n  replicas = 1\n  template {\n    containers \"app\" {\n      order = 10\n      image = \"img:1\"\n"+containerBody+"\n    }\n  }\n}\n")
+	}
+
+	buildMounts := func(n int) string {
+		var sb strings.Builder
+		sb.WriteString("    mounts {\n")
+		for i := range n {
+			fmt.Fprintf(&sb, "      m%02d { source = \"/srv/d%02d\", destination = \"/data/d%02d\", type = \"bind\" }\n", i, i, i)
+		}
+		sb.WriteString("    }")
+		return sb.String()
+	}
+
+	buildOptions := func(n int, dup bool) string {
+		items := make([]string, n)
+		for i := range n {
+			if dup && i == n-1 {
+				items[i] = fmt.Sprintf("\"opt%02d\"", 0)
+			} else {
+				items[i] = fmt.Sprintf("\"opt%02d\"", i)
+			}
+		}
+		return fmt.Sprintf("    mounts \"m\" { source = \"/srv/a\", destination = \"/data\", options = [%s] }", strings.Join(items, ", "))
+	}
+
+	schemas := []struct {
+		kind string
+		s    *resource.KindSchema
+	}{
+		{"unit", UnitSchema()},
+		{"workload", WorkloadSchema()},
+	}
+
+	for _, sc := range schemas {
+		t.Run(sc.kind, func(t *testing.T) {
+			validCases := []struct {
+				name string
+				body string
+			}{
+				{
+					name: "bind_default_type",
+					body: `    mounts "m" { source = "/srv/a", destination = "/data" }`,
+				},
+				{
+					name: "bind_explicit",
+					body: `    mounts "m" { source = "/srv/a", destination = "/data", type = "bind", options = ["ro", "noexec"] }`,
+				},
+				{
+					name: "tmpfs_explicit",
+					body: `    mounts "m" { source = "tmpfs", destination = "/cache", type = "tmpfs", options = ["size=1048576", "mode=0755"] }`,
+				},
+				{
+					name: "max_32_mounts",
+					body: buildMounts(32),
+				},
+				{
+					name: "max_16_unique_options",
+					body: buildOptions(16, false),
+				},
+				{
+					name: "max_4096_path_and_64_option",
+					body: fmt.Sprintf("    mounts \"m\" { source = %q, destination = %q, options = [%q] }",
+						"/"+strings.Repeat("a", 4095), "/"+strings.Repeat("b", 4095), strings.Repeat("x", 64)),
+				},
+			}
+			for _, tc := range validCases {
+				t.Run("valid/"+tc.name, func(t *testing.T) {
+					doc := wrapDoc(sc.kind, tc.body)
+					comp, err := sc.s.Schema().Complete(doc)
+					if err != nil {
+						t.Fatalf("Complete failed: %v", err)
+					}
+					if err := sc.s.Schema().ValidateValue(comp); err != nil {
+						t.Fatalf("ValidateValue failed: %v", err)
+					}
+				})
+			}
+
+			invalidCases := []struct {
+				name string
+				body string
+			}{
+				{name: "type_proc", body: `    mounts "m" { source = "proc", destination = "/p", type = "proc" }`},
+				{name: "type_sysfs", body: `    mounts "m" { source = "sysfs", destination = "/s", type = "sysfs" }`},
+				{name: "type_devtmpfs", body: `    mounts "m" { source = "devtmpfs", destination = "/d", type = "devtmpfs" }`},
+				{name: "type_cgroup2", body: `    mounts "m" { source = "cgroup2", destination = "/c", type = "cgroup2" }`},
+				{name: "type_overlay", body: `    mounts "m" { source = "overlay", destination = "/o", type = "overlay" }`},
+				{name: "type_none", body: `    mounts "m" { source = "/srv/a", destination = "/n", type = "none" }`},
+				{name: "type_nfs", body: `    mounts "m" { source = "host:/exp", destination = "/n", type = "nfs" }`},
+				{name: "mounts_0_entries", body: `    mounts {}`},
+				{name: "mounts_33_entries", body: buildMounts(33)},
+				{name: "options_17_items", body: buildOptions(17, false)},
+				{name: "options_duplicate", body: buildOptions(3, true)},
+				{name: "option_65_bytes", body: fmt.Sprintf("    mounts \"m\" { source = \"/srv/a\", destination = \"/data\", options = [%q] }", strings.Repeat("x", 65))},
+				{name: "source_4097_bytes", body: fmt.Sprintf("    mounts \"m\" { source = %q, destination = \"/data\" }", "/"+strings.Repeat("a", 4096))},
+				{name: "destination_4097_bytes", body: fmt.Sprintf("    mounts \"m\" { source = \"/srv/a\", destination = %q }", "/"+strings.Repeat("b", 4096))},
+			}
+			for _, tc := range invalidCases {
+				t.Run("invalid/"+tc.name, func(t *testing.T) {
+					doc := wrapDoc(sc.kind, tc.body)
+					comp, err := sc.s.Schema().Complete(doc)
+					if err != nil {
+						return
+					}
+					if err := sc.s.Schema().ValidateValue(comp); err == nil {
+						t.Fatalf("expected schema rejection for %s, got nil", tc.name)
+					}
+				})
+			}
 		})
 	}
 }

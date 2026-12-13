@@ -172,7 +172,7 @@ func TestBuildSpecOptsAppliesArgsEnvMountsNetnsAndGroupAnnotation(t *testing.T) 
 		WorkingDir:   "/work",
 		NetnsPath:    "/run/netns/u1",
 		Mounts: []node.Mount{
-			{Source: "/host/data", Destination: "/data", Options: []string{"rbind", "ro"}},
+			{Source: "/host/data", Destination: "/data", Type: "bind", Options: []string{"bind", "rprivate", "nosuid", "nodev", "noexec", "ro"}},
 		},
 	}
 
@@ -299,7 +299,7 @@ func TestBuildSpecOptsCDIDeviceOrderContract(t *testing.T) {
 		WorkingDir:   "/work",
 		NetnsPath:    "/run/netns/u-cdi",
 		Mounts: []node.Mount{
-			{Source: "/host/data", Destination: "/data", Options: []string{"rbind", "ro"}},
+			{Source: "/host/data", Destination: "/data", Type: "bind", Options: []string{"bind", "rprivate", "nosuid", "nodev", "noexec", "ro"}},
 		},
 		CDIDevices: []string{"nayutar.test/gpu=dev0"},
 	}
@@ -1365,4 +1365,436 @@ func TestCreateContainerPassesContainerLabels(t *testing.T) {
 			}
 		})
 	}
+}
+
+type stubHostPathVerifier struct {
+	fn func(allowedRoot, sourcePath string) (string, error)
+}
+
+func (s stubHostPathVerifier) VerifyHostPath(allowedRoot, sourcePath string) (string, error) {
+	return s.fn(allowedRoot, sourcePath)
+}
+
+func TestCreateContainerMountFailClosed(t *testing.T) {
+	t.Run("invalid_mount_policy_rejected_by_New_and_NewWithClient", func(t *testing.T) {
+		badCfg := Config{
+			MountPolicy: &node.MountPolicy{
+				AllowedHostPaths: map[string]node.AllowedHostPath{
+					"a": {PathPrefix: "/srv/shared", Tenant: "alpha", ReadOnly: true},
+					"b": {PathPrefix: "/srv/shared/sub", Tenant: "beta", ReadOnly: true},
+				},
+			},
+			HostPathVerifier: stubHostPathVerifier{
+				fn: func(_, p string) (string, error) { return p, nil },
+			},
+		}
+		if _, err := New(badCfg); !errors.Is(err, node.ErrMountPolicyDenied) {
+			t.Fatalf("New err = %v, want ErrMountPolicyDenied", err)
+		}
+		if _, err := NewWithClient((*client.Client)(nil), badCfg); !errors.Is(err, node.ErrMountPolicyDenied) {
+			t.Fatalf("NewWithClient err = %v, want ErrMountPolicyDenied", err)
+		}
+	})
+
+	t.Run("rejections_happen_before_lease_or_container_creation", func(t *testing.T) {
+		basePolicy := &node.MountPolicy{
+			AllowedHostPaths: map[string]node.AllowedHostPath{
+				"alpha-ro": {PathPrefix: "/srv/alpha", Tenant: "alpha", ReadOnly: true, AllowExec: false},
+			},
+			AllowTmpfs:            true,
+			DefaultTmpfsSizeBytes: 64 << 20,
+			MaxTmpfsSizeBytes:     128 << 20,
+		}
+		passVerifier := stubHostPathVerifier{
+			fn: func(_, p string) (string, error) { return p, nil },
+		}
+
+		cases := []struct {
+			name             string
+			policy           *node.MountPolicy
+			verifier         node.HostPathVerifier
+			forceNilVerifier bool
+			spec             node.ContainerSpec
+			wantErr          error
+		}{
+			{
+				name:     "unallowlisted_host_path",
+				policy:   basePolicy,
+				verifier: passVerifier,
+				spec: node.ContainerSpec{
+					ID:           "c1",
+					UnitID:       "u1",
+					Tenant:       "alpha",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts:       []node.Mount{{Source: "/srv/other/x", Destination: "/data", Type: "bind"}},
+				},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:     "other_tenant_host_path",
+				policy:   basePolicy,
+				verifier: passVerifier,
+				spec: node.ContainerSpec{
+					ID:           "c2",
+					UnitID:       "u1",
+					Tenant:       "beta",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts:       []node.Mount{{Source: "/srv/alpha/x", Destination: "/data", Type: "bind"}},
+				},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:     "empty_tenant_bind",
+				policy:   basePolicy,
+				verifier: passVerifier,
+				spec: node.ContainerSpec{
+					ID:           "c3",
+					UnitID:       "u1",
+					Tenant:       "",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts:       []node.Mount{{Source: "/srv/alpha/x", Destination: "/data", Type: "bind"}},
+				},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:     "disallowed_type_proc",
+				policy:   basePolicy,
+				verifier: passVerifier,
+				spec: node.ContainerSpec{
+					ID:           "c4",
+					UnitID:       "u1",
+					Tenant:       "alpha",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts:       []node.Mount{{Source: "proc", Destination: "/myp", Type: "proc"}},
+				},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:     "empty_type_no_longer_falls_back_to_bind",
+				policy:   basePolicy,
+				verifier: passVerifier,
+				spec: node.ContainerSpec{
+					ID:           "c5",
+					UnitID:       "u1",
+					Tenant:       "alpha",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts:       []node.Mount{{Source: "/srv/alpha/x", Destination: "/data", Type: ""}},
+				},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:     "forbidden_rshared_option",
+				policy:   basePolicy,
+				verifier: passVerifier,
+				spec: node.ContainerSpec{
+					ID:           "c6",
+					UnitID:       "u1",
+					Tenant:       "alpha",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts:       []node.Mount{{Source: "/srv/alpha/x", Destination: "/data", Type: "bind", Options: []string{"rshared"}}},
+				},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:     "rw_on_read_only_entry",
+				policy:   basePolicy,
+				verifier: passVerifier,
+				spec: node.ContainerSpec{
+					ID:           "c7",
+					UnitID:       "u1",
+					Tenant:       "alpha",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts:       []node.Mount{{Source: "/srv/alpha/x", Destination: "/data", Type: "bind", Options: []string{"rw"}}},
+				},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:     "tmpfs_when_allow_tmpfs_false",
+				policy:   &node.MountPolicy{AllowTmpfs: false},
+				verifier: passVerifier,
+				spec: node.ContainerSpec{
+					ID:           "c8",
+					UnitID:       "u1",
+					Tenant:       "alpha",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts:       []node.Mount{{Source: "tmpfs", Destination: "/scratch", Type: "tmpfs"}},
+				},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:     "aggregate_tmpfs_over_cap",
+				policy:   basePolicy,
+				verifier: passVerifier,
+				spec: node.ContainerSpec{
+					ID:           "c9",
+					UnitID:       "u1",
+					Tenant:       "alpha",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts: []node.Mount{
+						{Source: "tmpfs", Destination: "/t1", Type: "tmpfs"},
+						{Source: "tmpfs", Destination: "/t2", Type: "tmpfs"},
+						{Source: "tmpfs", Destination: "/t3", Type: "tmpfs"},
+					},
+				},
+				wantErr: node.ErrMountPolicyDenied,
+			},
+			{
+				name:             "nil_verifier_fails_closed_for_bind",
+				policy:           basePolicy,
+				verifier:         passVerifier,
+				forceNilVerifier: true,
+				spec: node.ContainerSpec{
+					ID:           "c10",
+					UnitID:       "u1",
+					Tenant:       "alpha",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts:       []node.Mount{{Source: "/srv/alpha/x", Destination: "/data", Type: "bind"}},
+				},
+				wantErr: node.ErrMountSourceEscape,
+			},
+			{
+				name:   "verifier_reports_symlink_escape",
+				policy: basePolicy,
+				verifier: stubHostPathVerifier{
+					fn: func(_, _ string) (string, error) {
+						return "", node.ErrMountSourceEscape
+					},
+				},
+				spec: node.ContainerSpec{
+					ID:           "c11",
+					UnitID:       "u1",
+					Tenant:       "alpha",
+					Name:         "app",
+					RuntimeClass: node.DefaultRuntimeClass,
+					Image:        "oci.local/app:v1",
+					Mounts:       []node.Mount{{Source: "/srv/alpha/link", Destination: "/data", Type: "bind"}},
+				},
+				wantErr: node.ErrMountSourceEscape,
+			},
+		}
+
+		for _, tc := range cases {
+			t.Run(tc.name, func(t *testing.T) {
+				a, err := NewWithClient((*client.Client)(nil), Config{
+					MountPolicy:      tc.policy,
+					HostPathVerifier: tc.verifier,
+				})
+				if err != nil {
+					t.Fatalf("NewWithClient: %v", err)
+				}
+				if tc.forceNilVerifier {
+					a.cfg.HostPathVerifier = nil
+				}
+				called := false
+				a.createContainerFn = func(_ context.Context, _ node.ContainerSpec, _ string) error {
+					called = true
+					return nil
+				}
+				err = a.CreateContainer(context.Background(), tc.spec)
+				if !errors.Is(err, tc.wantErr) {
+					t.Fatalf("CreateContainer err = %v, want %v", err, tc.wantErr)
+				}
+				if called {
+					t.Fatal("createContainerFn was invoked despite rejected mount")
+				}
+				if got := a.snapSeq.Load(); got != 0 {
+					t.Fatalf("snapSeq = %d, want 0", got)
+				}
+			})
+		}
+	})
+
+	t.Run("allowed_bind_and_tmpfs_pass_synthesized_options_to_BuildSpecOpts", func(t *testing.T) {
+		var verifiedRoot, verifiedSource string
+		a, err := NewWithClient((*client.Client)(nil), Config{
+			MountPolicy: &node.MountPolicy{
+				AllowedHostPaths: map[string]node.AllowedHostPath{
+					"alpha-ro": {PathPrefix: "/srv/alpha", Tenant: "alpha", ReadOnly: true},
+				},
+				AllowTmpfs: true,
+			},
+			HostPathVerifier: stubHostPathVerifier{
+				fn: func(root, src string) (string, error) {
+					verifiedRoot = root
+					verifiedSource = src
+					return src, nil
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWithClient: %v", err)
+		}
+		var captured node.ContainerSpec
+		a.createContainerFn = func(_ context.Context, spec node.ContainerSpec, _ string) error {
+			captured = spec
+			return nil
+		}
+		err = a.CreateContainer(context.Background(), node.ContainerSpec{
+			ID:           "c-ok",
+			UnitID:       "u1",
+			Tenant:       "alpha",
+			Name:         "app",
+			RuntimeClass: node.DefaultRuntimeClass,
+			Image:        "oci.local/app:v1",
+			Mounts: []node.Mount{
+				{Source: "/srv/alpha/sub", Destination: "/data", Type: "bind"},
+				{Source: "tmpfs", Destination: "/scratch", Type: "tmpfs"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreateContainer failed: %v", err)
+		}
+		if verifiedRoot != "/srv/alpha" || verifiedSource != "/srv/alpha/sub" {
+			t.Fatalf("verifier called with (%q, %q), want (/srv/alpha, /srv/alpha/sub)", verifiedRoot, verifiedSource)
+		}
+
+		opts := BuildSpecOpts(nil, captured, node.DefaultRuntimeShim)
+		ociSpec, err := applySpecOptsWithoutImage(t, "c-ok", opts)
+		if err != nil {
+			t.Fatalf("applySpecOptsWithoutImage: %v", err)
+		}
+		if len(ociSpec.Mounts) != 2 {
+			t.Fatalf("ociSpec.Mounts len = %d, want 2", len(ociSpec.Mounts))
+		}
+		wantBindOpts := []string{"bind", "rprivate", "nosuid", "nodev", "noexec", "ro"}
+		if ociSpec.Mounts[0].Type != "bind" || !reflect.DeepEqual(ociSpec.Mounts[0].Options, wantBindOpts) {
+			t.Fatalf("oci bind mount = %+v, want options %v", ociSpec.Mounts[0], wantBindOpts)
+		}
+		wantTmpfsOpts := []string{"nosuid", "nodev", "noexec", "rw", "size=67108864", "mode=0755"}
+		if ociSpec.Mounts[1].Type != "tmpfs" || !reflect.DeepEqual(ociSpec.Mounts[1].Options, wantTmpfsOpts) {
+			t.Fatalf("oci tmpfs mount = %+v, want options %v", ociSpec.Mounts[1], wantTmpfsOpts)
+		}
+	})
+
+	t.Run("BuildSpecOpts_does_not_default_empty_type_to_bind", func(t *testing.T) {
+		opts := BuildSpecOpts(nil, node.ContainerSpec{
+			ID:           "c-empty-type",
+			UnitID:       "u1",
+			Name:         "app",
+			RuntimeClass: node.DefaultRuntimeClass,
+			Mounts:       []node.Mount{{Source: "/srv/alpha/x", Destination: "/data", Type: ""}},
+		}, node.DefaultRuntimeShim)
+		ociSpec, err := applySpecOptsWithoutImage(t, "c-empty-type", opts)
+		if err != nil {
+			t.Fatalf("applySpecOptsWithoutImage: %v", err)
+		}
+		if len(ociSpec.Mounts) != 1 || ociSpec.Mounts[0].Type != "" {
+			t.Fatalf("ociSpec.Mounts[0].Type = %q, want empty (no implicit bind fallback)", ociSpec.Mounts[0].Type)
+		}
+	})
+
+	t.Run("default_real_verifier_rejects_missing_host_path_before_createContainerFn", func(t *testing.T) {
+		allowedDir := t.TempDir()
+		okFile := filepath.Join(allowedDir, "ok.txt")
+		if err := os.WriteFile(okFile, []byte("ok"), 0o600); err != nil {
+			t.Fatalf("write ok.txt: %v", err)
+		}
+		missingFile := filepath.Join(allowedDir, "missing.txt")
+
+		a, err := NewWithClient((*client.Client)(nil), Config{
+			MountPolicy: &node.MountPolicy{
+				AllowedHostPaths: map[string]node.AllowedHostPath{
+					"alpha-tmp": {PathPrefix: allowedDir, Tenant: "alpha", ReadOnly: true},
+				},
+				AllowTmpfs: true,
+			},
+		})
+		if err != nil {
+			t.Fatalf("NewWithClient with default verifier: %v", err)
+		}
+		t.Cleanup(func() {
+			_ = a.Close()
+		})
+
+		called := false
+		var captured node.ContainerSpec
+		a.createContainerFn = func(_ context.Context, spec node.ContainerSpec, _ string) error {
+			called = true
+			captured = spec
+			return nil
+		}
+
+		err = a.CreateContainer(context.Background(), node.ContainerSpec{
+			ID:           "c-real-missing",
+			UnitID:       "u1",
+			Tenant:       "alpha",
+			Name:         "app",
+			RuntimeClass: node.DefaultRuntimeClass,
+			Image:        "oci.local/app:v1",
+			Mounts:       []node.Mount{{Source: missingFile, Destination: "/data", Type: "bind"}},
+		})
+		if !errors.Is(err, node.ErrMountSourceEscape) {
+			t.Fatalf("CreateContainer(missing host path) err = %v, want ErrMountSourceEscape", err)
+		}
+		if called {
+			t.Fatal("createContainerFn ran despite missing host path")
+		}
+		if got := a.snapSeq.Load(); got != 0 {
+			t.Fatalf("snapSeq = %d, want 0", got)
+		}
+
+		err = a.CreateContainer(context.Background(), node.ContainerSpec{
+			ID:           "c-real-ok",
+			UnitID:       "u1",
+			Tenant:       "alpha",
+			Name:         "app",
+			RuntimeClass: node.DefaultRuntimeClass,
+			Image:        "oci.local/app:v1",
+			Mounts:       []node.Mount{{Source: okFile, Destination: "/data", Type: "bind"}},
+		})
+		if runtime.GOOS == "linux" {
+			if err != nil {
+				t.Fatalf("CreateContainer(existing host file) on linux failed: %v", err)
+			}
+			if !called {
+				t.Fatal("expected createContainerFn to run for existing host file")
+			}
+			wantOpts := []string{"bind", "rprivate", "nosuid", "nodev", "noexec", "ro"}
+			if len(captured.Mounts) != 1 || !reflect.DeepEqual(captured.Mounts[0].Options, wantOpts) {
+				t.Fatalf("captured mounts = %+v, want bind with %v", captured.Mounts, wantOpts)
+			}
+		} else if !errors.Is(err, node.ErrMountSourceEscape) {
+			t.Fatalf("CreateContainer on non-linux err = %v, want ErrMountSourceEscape", err)
+		}
+
+		if err := a.Close(); err != nil {
+			t.Fatalf("Adapter.Close: %v", err)
+		}
+		called = false
+		err = a.CreateContainer(context.Background(), node.ContainerSpec{
+			ID:           "c-real-closed",
+			UnitID:       "u1",
+			Tenant:       "alpha",
+			Name:         "app",
+			RuntimeClass: node.DefaultRuntimeClass,
+			Image:        "oci.local/app:v1",
+			Mounts:       []node.Mount{{Source: okFile, Destination: "/data", Type: "bind"}},
+		})
+		if !errors.Is(err, node.ErrMountSourceEscape) {
+			t.Fatalf("CreateContainer after Close err = %v, want ErrMountSourceEscape", err)
+		}
+		if called {
+			t.Fatal("createContainerFn ran after verifier closed")
+		}
+	})
 }

@@ -275,7 +275,11 @@ func TestLeaderTermHeaderAndStaleTermMapping(t *testing.T) {
 					return electedPrincipal, nil
 				},
 				scopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
-					return ownership.ActorID("controller:" + p.ID), ownership.RootScope(ownership.PermAll), nil
+					actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+					if err != nil {
+						return "", ownership.Scope{}, err
+					}
+					return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 				},
 				leaderTermSource: wire.LeaderTermSourceFunc(func(_ context.Context, _ identity.Principal) (leader.Role, int64, error) {
 					return leader.RoleReconciler, activeTerm.Load(), nil

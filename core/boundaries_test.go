@@ -885,8 +885,9 @@ var productionEffectAdapters = map[string]exemption{
 	"core/node/cgroup/cgroup_linux.go":           {reason: "queries the Linux cgroup mount filesystem magic via statfs", keys: names("import:golang.org/x/sys/unix")},
 	"core/node/cni/cni.go":                       {reason: "invokes real CNI plugin binaries and resolves their paths", keys: names("import:os/exec", "os.Stat", "path/filepath.EvalSymlinks")},
 	"core/node/containerd/adapter.go":            {reason: "the containerd client opens the real containerd unix socket", keys: names("import:github.com/containerd/containerd/v2/client")},
+	"core/node/containerd/mountpath_linux.go":    {reason: "verifies host bind mount paths via Linux openat2, fstat, and /proc/self/fd readlink", keys: names("import:golang.org/x/sys/unix")},
 	"core/node/netns/netns_linux.go":             {reason: "creates and pins real network namespaces", keys: names("import:golang.org/x/sys/unix", "os.Getpid", "os.Lstat", "os.MkdirAll", "os.OpenFile", "os.Remove", "os.Stat")},
-	"core/sim/interfaces.go":                     {reason: "defines the production Clock, Net, Disk and Rand implementations", keys: names("context.WithTimeout", "import:crypto/rand", "net.Dialer", "net.ListenConfig", "os.MkdirAll", "os.OpenRoot", "os.ReadFile", "os.Remove", "os.Stat", "os.WriteFile", "path/filepath.EvalSymlinks", "time.After", "time.NewTimer", "time.Now")},
+	"core/sim/interfaces.go":                     {reason: "defines the production Clock, Net, Disk and Rand implementations", keys: names("context.WithTimeout", "import:crypto/rand", "net.Dialer", "net.Interfaces", "net.ListenConfig", "os.MkdirAll", "os.OpenRoot", "os.ReadFile", "os.Remove", "os.Stat", "os.WriteFile", "path/filepath.EvalSymlinks", "time.After", "time.NewTimer", "time.Now")},
 	"core/sim/queue.go":                          {reason: "reads the seed environment variables", keys: names("os.Getenv")},
 	"core/sim/rand.go":                           {reason: "wraps the deterministic generator behind Rand", keys: names("import:math/rand/v2")},
 	"core/store/etcdstore/etcdstore.go":          {reason: "the etcd adapter dials the real etcd cluster", keys: names("import:go.etcd.io/etcd/client/v3")},
@@ -903,46 +904,49 @@ var productionEffectAdapters = map[string]exemption{
 // realTimeTestFiles are untagged test files and test-support files allowed to
 // touch the real environment, and only through the listed finding keys.
 var realTimeTestFiles = map[string]exemption{
-	"cmd/nayutar-harness/differential_test.go":     {reason: "differential test against the Python guards: checks CI env, locates the repository and builds fixture trees, symlinks, file modes and fake tools under t.TempDir", keys: names("os.Chmod", "os.Getenv", "os.Getwd", "os.MkdirAll", "os.Symlink", "os.WriteFile")},
-	"cmd/nayutar-harness/main_test.go":             {reason: "tests the shell launcher fail-closed path by copying the launcher source tree under t.TempDir, constructing a Go-less PATH, and setting file times to make the staleness check deterministic", keys: names("os.Chtimes", "os.Environ", "os.Getwd", "os.MkdirAll", "os.ReadFile", "os.Remove", "os.Stat", "os.Symlink", "os.WriteFile", "path/filepath.WalkDir")},
-	"config/schema_test.go":                        {reason: "reads the schema and declaration files under config", keys: names("os.ReadFile")},
-	"core/boundaries_test.go":                      {reason: "repository-structure tests walk the source tree and build a scratch tree under t.TempDir", keys: names("os.MkdirAll", "os.Stat", "os.WriteFile", "path/filepath.Glob", "path/filepath.WalkDir")},
-	"core/ci_test.go":                              {reason: "repository-structure tests read the source tree", keys: names("os.Lstat", "os.ReadFile", "path/filepath.WalkDir")},
-	"core/repo_test.go":                            {reason: "locates and reads the repository root", keys: names("os.Getwd", "os.ReadFile", "os.Stat")},
-	"core/spec_test.go":                            {reason: "repository-structure tests read the Lean sources", keys: names("os.ReadFile", "path/filepath.WalkDir")},
-	"core/theoremguard_test.go":                    {reason: "tests the theorem guard against Lean sources written under t.TempDir", keys: names("os.MkdirAll", "os.ReadFile", "os.WriteFile", "path/filepath.Glob", "path/filepath.WalkDir")},
-	"core/drt/config_test.go":                      {reason: "tests the seed environment variables", keys: names("os.Unsetenv")},
-	"core/drt/drt.go":                              {reason: "locates and spawns the Lean oracle process and reads its seed variables", keys: names("os.Getenv", "os.Getwd", "os.Stat", "os.UserHomeDir")},
-	"core/liveness/aggregator_test.go":             {reason: "offsetClock.After is a method, so its use inside a bubble cannot be decided syntactically", keys: names("time.After")},
-	"core/liveness/registry_test.go":               {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
-	"core/netpol/netpol_test.go":                   {reason: "exercises the nft enforcer against fake binaries and symlinks under t.TempDir", keys: names("os.Geteuid", "os.ReadFile", "os.Symlink", "os.WriteFile")},
-	"core/netpol/render_test.go":                   {reason: "exercises the nft enforcer against fake binaries under t.TempDir", keys: names("os.Geteuid", "os.WriteFile")},
-	"core/node/cni/cni_test.go":                    {reason: "exercises the CNI adapter against fake plugin binaries and symlinks under t.TempDir", keys: names("os.ReadFile", "os.Symlink", "os.WriteFile")},
-	"core/node/containerd/adapter_test.go":         {reason: "type-level checks of the containerd adapter and CDI order contract test writing a fake CDI spec under t.TempDir; the client is never dialled", keys: names("import:github.com/containerd/containerd/v2/client", "os.WriteFile")},
-	"core/node/netns/netns_test.go":                {reason: "exercises the netns adapter against /proc and files under t.TempDir", keys: names("os.Getpid", "os.Stat", "os.Symlink", "os.WriteFile")},
-	"core/resource/objects_ownership_test.go":      {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
-	"core/resource/objects_patch_test.go":          {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
-	"core/resource/objects_refs_test.go":           {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
-	"core/resource/objects_test.go":                {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
-	"core/sim/clustersim/clustersim_test.go":       {reason: "reads the seed environment variables", keys: names("os.Getenv")},
-	"core/sim/sim_test.go":                         {reason: "tests the production Clock, Rand and RootedDisk implementations against t.TempDir; a setup literal stored in a map runs only inside a bubble, which cannot be shown syntactically", keys: names("core/sim.CryptoRand", "core/sim.NewRootedDisk", "core/sim.RealClock", "os.MkdirAll", "os.Symlink", "os.WriteFile", "time.Sleep")},
-	"core/store/etcdstore/errtext_test.go":         {reason: "hang-guard deadline on an in-process gRPC call; the file imports the real clients but only over a bufconn listener", keys: names("context.WithTimeout", "import:go.etcd.io/etcd/client/v3", "import:google.golang.org/grpc")},
-	"core/store/etcdstore/etcdtest/etcdtest.go":    {reason: "spawns and polls real etcd processes for the integration harness", keys: names("context.WithTimeout", "import:go.etcd.io/etcd/client/v3", "net.Listen", "os.Getenv", "os.Getpid", "os.MkdirAll", "os.MkdirTemp", "os.OpenFile", "os.ReadDir", "os.ReadFile", "os.RemoveAll", "os.TempDir", "time.Sleep")},
-	"core/store/etcdstore/etcdtest/peerproxy.go":   {reason: "falls back to a real loopback proxy when no sim.Net is injected", keys: names("net.Dialer", "net.Listen")},
-	"core/store/storetest/contract.go":             {reason: "shared harness also driven by real-time etcd callers", keys: names("context.WithTimeout", "time.After", "time.NewTicker")},
-	"core/store/storetest/cotenancy.go":            {reason: "measures real latency and busy-loops, so it cannot run in a bubble", keys: names("time.NewTicker", "time.NewTimer")},
-	"core/store/storetest/cotenancy_test.go":       {reason: "hang-guard deadline on the real-time latency measurement", keys: names("context.WithTimeout")},
-	"core/store/storetest/linearizability.go":      {reason: "shared harness also driven by real-time etcd callers", keys: names("context.WithTimeout", "time.NewTimer")},
-	"core/store/storetest/linearizability_test.go": {reason: "store wrapper methods delay calls; they run only under tests that enter a bubble, which a method cannot show syntactically", keys: names("time.Sleep")},
-	"core/store/tenant/registry_test.go":           {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
-	"core/store/tenant/tenant_test.go":             {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
-	"core/store/watchcache/helpers_test.go":        {reason: "wait helpers shared by scenarios that run through runScenario, which enters a bubble only when opts.inSynctest is set", keys: names("time.After")},
-	"core/store/watchcache/watchcache_test.go":     {reason: "scenario bodies run through runScenario, which enters a bubble only when opts.inSynctest is set", keys: names("time.After")},
+	"cmd/nayutar-harness/differential_test.go":      {reason: "differential test against the Python guards: checks CI env, locates the repository and builds fixture trees, symlinks, file modes and fake tools under t.TempDir", keys: names("os.Chmod", "os.Getenv", "os.Getwd", "os.MkdirAll", "os.Symlink", "os.WriteFile")},
+	"cmd/nayutar-harness/launcher_manifest_test.go": {reason: "tests the shell launcher manifest and stamp verification against copied trees under t.TempDir and checks build dependencies against sources.sha256", keys: names("os.Environ", "os.Getwd", "os.MkdirAll", "os.ReadDir", "os.ReadFile", "os.Remove", "os.Stat", "os.WriteFile")},
+	"cmd/nayutar-harness/main_test.go":              {reason: "tests the shell launcher fail-closed path by copying the launcher source tree under t.TempDir, constructing a Go-less PATH, and setting file times to make the staleness check deterministic", keys: names("os.Chtimes", "os.Environ", "os.Getwd", "os.MkdirAll", "os.ReadFile", "os.Remove", "os.Stat", "os.Symlink", "os.WriteFile", "path/filepath.WalkDir")},
+	"config/schema_test.go":                         {reason: "reads the schema and declaration files under config", keys: names("os.ReadFile")},
+	"core/boundaries_test.go":                       {reason: "repository-structure tests walk the source tree and build a scratch tree under t.TempDir", keys: names("os.MkdirAll", "os.Stat", "os.WriteFile", "path/filepath.Glob", "path/filepath.WalkDir")},
+	"core/ci_test.go":                               {reason: "repository-structure tests read the source tree", keys: names("os.Lstat", "os.ReadFile", "path/filepath.WalkDir")},
+	"core/repo_test.go":                             {reason: "locates and reads the repository root", keys: names("os.Getwd", "os.ReadFile", "os.Stat")},
+	"core/spec_test.go":                             {reason: "repository-structure tests read the Lean sources", keys: names("os.ReadFile", "path/filepath.WalkDir")},
+	"core/theoremguard_test.go":                     {reason: "tests the theorem guard against Lean sources written under t.TempDir", keys: names("os.MkdirAll", "os.ReadFile", "os.WriteFile", "path/filepath.Glob", "path/filepath.WalkDir")},
+	"core/drt/config_test.go":                       {reason: "tests the seed environment variables", keys: names("os.Unsetenv")},
+	"core/drt/drt.go":                               {reason: "locates and spawns the Lean oracle process and reads its seed variables", keys: names("os.Getenv", "os.Getwd", "os.Stat", "os.UserHomeDir")},
+	"core/liveness/aggregator_test.go":              {reason: "offsetClock.After is a method, so its use inside a bubble cannot be decided syntactically", keys: names("time.After")},
+	"core/liveness/registry_test.go":                {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
+	"core/netpol/netpol_test.go":                    {reason: "exercises the nft enforcer against fake binaries and symlinks under t.TempDir", keys: names("os.Geteuid", "os.ReadFile", "os.Symlink", "os.WriteFile")},
+	"core/netpol/render_test.go":                    {reason: "exercises the nft enforcer against fake binaries under t.TempDir", keys: names("os.Geteuid", "os.WriteFile")},
+	"core/node/cni/cni_test.go":                     {reason: "exercises the CNI adapter against fake plugin binaries and symlinks under t.TempDir", keys: names("os.ReadFile", "os.Symlink", "os.WriteFile")},
+	"core/node/containerd/adapter_test.go":          {reason: "type-level checks of the containerd adapter and CDI order contract test writing a fake CDI spec under t.TempDir; the client is never dialled", keys: names("import:github.com/containerd/containerd/v2/client", "os.WriteFile")},
+	"core/node/containerd/mountpath_linux_test.go":  {reason: "exercises the Linux openat2 host-path verifier against directories, symlinks, FIFOs, and Unix sockets under t.TempDir; the containerd client is never dialled", keys: names("import:github.com/containerd/containerd/v2/client", "os.MkdirAll", "os.Symlink", "os.WriteFile", "path/filepath.EvalSymlinks")},
+	"core/node/netns/netns_test.go":                 {reason: "exercises the netns adapter against /proc and files under t.TempDir", keys: names("os.Getpid", "os.Stat", "os.Symlink", "os.WriteFile")},
+	"core/resource/objects_ownership_test.go":       {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
+	"core/resource/objects_patch_test.go":           {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
+	"core/resource/objects_refs_test.go":            {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
+	"core/resource/objects_test.go":                 {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
+	"core/sim/clustersim/clustersim_test.go":        {reason: "reads the seed environment variables", keys: names("os.Getenv")},
+	"core/sim/sim_test.go":                          {reason: "tests the production Clock, Net, Rand and RootedDisk implementations against t.TempDir; a setup literal stored in a map runs only inside a bubble, which cannot be shown syntactically", keys: names("core/sim.CryptoRand", "core/sim.NewRootedDisk", "core/sim.RealClock", "core/sim.RealNet", "os.MkdirAll", "os.Symlink", "os.WriteFile", "time.Sleep")},
+	"core/store/etcdstore/errtext_test.go":          {reason: "hang-guard deadline on an in-process gRPC call; the file imports the real clients but only over a bufconn listener", keys: names("context.WithTimeout", "import:go.etcd.io/etcd/client/v3", "import:google.golang.org/grpc")},
+	"core/store/etcdstore/etcdtest/etcdtest.go":     {reason: "spawns and polls real etcd processes for the integration harness", keys: names("context.WithTimeout", "import:go.etcd.io/etcd/client/v3", "net.Listen", "os.Getenv", "os.Getpid", "os.MkdirAll", "os.MkdirTemp", "os.OpenFile", "os.ReadDir", "os.ReadFile", "os.RemoveAll", "os.TempDir", "time.Sleep")},
+	"core/store/etcdstore/etcdtest/peerproxy.go":    {reason: "falls back to a real loopback proxy when no sim.Net is injected", keys: names("net.Dialer", "net.Listen")},
+	"core/store/storetest/contract.go":              {reason: "shared harness also driven by real-time etcd callers", keys: names("context.WithTimeout", "time.After", "time.NewTicker")},
+	"core/store/storetest/cotenancy.go":             {reason: "measures real latency and busy-loops, so it cannot run in a bubble", keys: names("time.NewTicker", "time.NewTimer")},
+	"core/store/storetest/cotenancy_test.go":        {reason: "hang-guard deadline on the real-time latency measurement", keys: names("context.WithTimeout")},
+	"core/store/storetest/linearizability.go":       {reason: "shared harness also driven by real-time etcd callers", keys: names("context.WithTimeout", "time.NewTimer")},
+	"core/store/storetest/linearizability_test.go":  {reason: "store wrapper methods delay calls; they run only under tests that enter a bubble, which a method cannot show syntactically", keys: names("time.Sleep")},
+	"core/store/tenant/registry_test.go":            {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
+	"core/store/tenant/tenant_test.go":              {reason: "hang-guard deadline that never fires on a passing run", keys: names("context.WithTimeout")},
+	"core/store/watchcache/helpers_test.go":         {reason: "wait helpers shared by scenarios that run through runScenario, which enters a bubble only when opts.inSynctest is set", keys: names("time.After")},
+	"core/store/watchcache/watchcache_test.go":      {reason: "scenario bodies run through runScenario, which enters a bubble only when opts.inSynctest is set", keys: names("time.After")},
 }
 
 // testSupportDirs hold non-test files that only exist to support tests.
 var testSupportDirs = []string{
 	"core/store/storetest/",
+	"core/store/crypto/cryptotest/",
 	"core/store/etcdstore/etcdtest/",
 	"core/drt/",
 }
@@ -1181,6 +1185,10 @@ func TestEffectCheckClassifiesSnippets(t *testing.T) {
 		{"Transport with nil DialContext", true, "package foo\nimport \"net/http\"\nfunc f() *http.Client { return &http.Client{Transport: &http.Transport{DialContext: nil}} }", "net/http.Transport{}"},
 		{"Client with nil Transport", true, "package foo\nimport \"net/http\"\nfunc f() *http.Client { return &http.Client{Transport: nil} }", "net/http.Client{}"},
 		{"net.Interface Addrs", true, "package foo\nimport \"net\"\nfunc f() { _, _ = (&net.Interface{Index: 1}).Addrs() }", "net.Interface"},
+		{"net.Interfaces", true, "package foo\nimport \"net\"\nfunc f() { _, _ = net.Interfaces() }", "net.Interfaces"},
+		{"net.InterfaceAddrs", true, "package foo\nimport \"net\"\nfunc f() { _, _ = net.InterfaceAddrs() }", "net.InterfaceAddrs"},
+		{"test net.Interfaces", false, "package foo\nimport \"net\"\nfunc f() { _, _ = net.Interfaces() }", "net.Interfaces"},
+		{"test net.InterfaceAddrs", false, "package foo\nimport \"net\"\nfunc f() { _, _ = net.InterfaceAddrs() }", "net.InterfaceAddrs"},
 		{"filepath.WalkDir", true, "package foo\nimport \"path/filepath\"\nfunc f() { _ = filepath.WalkDir(\"/etc\", nil) }", "path/filepath.WalkDir"},
 		{"filepath.Walk", true, "package foo\nimport \"path/filepath\"\nfunc f() { _ = filepath.Walk(\"/etc\", nil) }", "path/filepath.Walk"},
 		{"filepath.Glob", true, "package foo\nimport \"path/filepath\"\nfunc f() { _, _ = filepath.Glob(\"/etc/*\") }", "path/filepath.Glob"},
@@ -2183,4 +2191,142 @@ func f(o *resource.Objects) {
 			t.Fatalf("got sites=%v findings=%v, want 1 site and no findings", sites, got)
 		}
 	})
+}
+
+const (
+	cryptoTestPackage         = "github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest"
+	cryptoTestInternalPackage = "github.com/Kaikei-e/Nayutar/core/store/crypto/internal/testctor"
+	cryptoTestRegisterFile    = "core/store/crypto/testctor.go"
+	cryptoTestDirPrefix       = "core/store/crypto/cryptotest/"
+)
+
+func importMatchesPackage(impPath, pkg string) bool {
+	return impPath == pkg || strings.HasPrefix(impPath, pkg+"/")
+}
+
+func cryptoTestImportViolations(rel string, fset *token.FileSet, file *ast.File) (out []effectFinding, sawRegister, sawCryptotest bool) {
+	if strings.HasSuffix(rel, "_test.go") {
+		return nil, false, false
+	}
+	for _, imp := range file.Imports {
+		impPath, err := strconv.Unquote(imp.Path.Value)
+		if err != nil {
+			continue
+		}
+		line := fset.Position(imp.Pos()).Line
+		if importMatchesPackage(impPath, cryptoTestPackage) {
+			out = append(out, effectFinding{
+				line: line,
+				key:  "import:core/store/crypto/cryptotest",
+				msg:  "non-test file imports test-only package " + strconv.Quote(impPath),
+			})
+			continue
+		}
+		if importMatchesPackage(impPath, cryptoTestInternalPackage) {
+			switch {
+			case rel == cryptoTestRegisterFile && impPath == cryptoTestInternalPackage:
+				sawRegister = true
+			case strings.HasPrefix(rel, cryptoTestDirPrefix) && impPath == cryptoTestInternalPackage:
+				sawCryptotest = true
+			default:
+				out = append(out, effectFinding{
+					line: line,
+					key:  "import:core/store/crypto/internal/testctor",
+					msg:  "non-test file imports internal crypto test hook " + strconv.Quote(impPath),
+				})
+			}
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].line < out[j].line })
+	return out, sawRegister, sawCryptotest
+}
+
+func TestCryptoTestImportBoundary(t *testing.T) {
+	root := repoRoot(t)
+	fset := token.NewFileSet()
+	checked := 0
+	sawRegister := false
+	sawCryptotest := false
+	walkGoFiles(t, root, func(gf goFile) {
+		if strings.HasSuffix(gf.rel, "_test.go") || !strings.HasSuffix(gf.rel, ".go") {
+			return
+		}
+		checked++
+		file, err := parser.ParseFile(fset, gf.path, nil, parser.ImportsOnly)
+		if err != nil {
+			t.Errorf("parse %s: %v", gf.rel, err)
+			return
+		}
+		findings, reg, ct := cryptoTestImportViolations(gf.rel, fset, file)
+		if reg {
+			sawRegister = true
+		}
+		if ct {
+			sawCryptotest = true
+		}
+		for _, f := range findings {
+			t.Errorf("%s:%d %s", gf.rel, f.line, f.msg)
+		}
+	})
+	if checked == 0 {
+		t.Fatal("checked zero Go files")
+	}
+	if !sawRegister {
+		t.Fatalf("did not find %s import in %s", cryptoTestInternalPackage, cryptoTestRegisterFile)
+	}
+	if !sawCryptotest {
+		t.Fatalf("did not find %s import under %s", cryptoTestInternalPackage, cryptoTestDirPrefix)
+	}
+}
+
+func TestCryptoTestImportBoundaryClassifiesSnippets(t *testing.T) {
+	bad := []struct {
+		name string
+		rel  string
+		src  string
+		want string
+	}{
+		{"direct import", "core/ca/store.go", "package ca\nimport \"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest\"\nvar _ = cryptotest.New", "import:core/store/crypto/cryptotest"},
+		{"aliased import", "core/wire/handler.go", "package wire\nimport ct \"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest\"\nvar _ = ct.New", "import:core/store/crypto/cryptotest"},
+		{"blank import", "cmd/lk-node/main.go", "package main\nimport _ \"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest\"", "import:core/store/crypto/cryptotest"},
+		{"dot import", "core/ca/store.go", "package ca\nimport . \"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest\"\nvar _ = New", "import:core/store/crypto/cryptotest"},
+		{"subpackage import", "core/ca/store.go", "package ca\nimport \"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest/sub\"\nvar _ = sub.X", "import:core/store/crypto/cryptotest"},
+		{"test support helper imports cryptotest", "core/store/storetest/helper.go", "package storetest\nimport \"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest\"\nvar _ = cryptotest.New", "import:core/store/crypto/cryptotest"},
+		{"internal hook from other crypto file", "core/store/crypto/store.go", "package crypto\nimport \"github.com/Kaikei-e/Nayutar/core/store/crypto/internal/testctor\"\nvar _ = testctor.NewStore", "import:core/store/crypto/internal/testctor"},
+		{"internal hook from external package", "core/ca/store.go", "package ca\nimport \"github.com/Kaikei-e/Nayutar/core/store/crypto/internal/testctor\"\nvar _ = testctor.NewStore", "import:core/store/crypto/internal/testctor"},
+	}
+	for _, tc := range bad {
+		t.Run("bad/"+tc.name, func(t *testing.T) {
+			fset, file := parseSnippet(t, tc.src)
+			got, _, _ := cryptoTestImportViolations(tc.rel, fset, file)
+			for _, f := range got {
+				if f.key == tc.want {
+					return
+				}
+			}
+			t.Fatalf("no finding with key %q in %v", tc.want, got)
+		})
+	}
+
+	clean := []struct {
+		name     string
+		rel      string
+		src      string
+		wantReg  bool
+		wantTest bool
+	}{
+		{"test file imports cryptotest", "core/ca/ca_test.go", "package ca_test\nimport \"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest\"\nvar _ = cryptotest.New", false, false},
+		{"crypto registration file imports internal hook", "core/store/crypto/testctor.go", "package crypto\nimport \"github.com/Kaikei-e/Nayutar/core/store/crypto/internal/testctor\"\nvar _ = testctor.Register", true, false},
+		{"cryptotest imports internal hook", "core/store/crypto/cryptotest/cryptotest.go", "package cryptotest\nimport \"github.com/Kaikei-e/Nayutar/core/store/crypto/internal/testctor\"\nvar _ = testctor.NewStore", false, true},
+		{"production file imports crypto", "core/ca/store.go", "package ca\nimport \"github.com/Kaikei-e/Nayutar/core/store/crypto\"\nvar _ = crypto.New", false, false},
+	}
+	for _, tc := range clean {
+		t.Run("clean/"+tc.name, func(t *testing.T) {
+			fset, file := parseSnippet(t, tc.src)
+			got, reg, ct := cryptoTestImportViolations(tc.rel, fset, file)
+			if len(got) != 0 || reg != tc.wantReg || ct != tc.wantTest {
+				t.Fatalf("got findings=%v reg=%v ct=%v, want empty reg=%v ct=%v", got, reg, ct, tc.wantReg, tc.wantTest)
+			}
+		})
+	}
 }

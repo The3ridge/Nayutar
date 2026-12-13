@@ -115,6 +115,7 @@ func ExtractDesiredClusterState(tenantName string, snap *ClusterStoreSnapshot) (
 		}
 		wls = append(wls, controller.DesiredWorkload{
 			Name:       item.Name,
+			UID:        item.UID,
 			Generation: item.Generation,
 			Spec:       item.Spec,
 		})
@@ -154,7 +155,9 @@ func EvaluateConvergencePredicate(desired DesiredClusterState, snap *ClusterStor
 	if len(wlByName) != len(desired.Workloads) {
 		return false, fmt.Sprintf("workload count = %d, want %d", len(wlByName), len(desired.Workloads)), nil
 	}
+	desiredByName := make(map[string]controller.DesiredWorkload, len(desired.Workloads))
 	for _, dw := range desired.Workloads {
+		desiredByName[dw.Name] = dw
 		wl, ok := wlByName[dw.Name]
 		if !ok {
 			return false, fmt.Sprintf("missing desired workload %q", dw.Name), nil
@@ -172,6 +175,24 @@ func EvaluateConvergencePredicate(desired DesiredClusterState, snap *ClusterStor
 			pStat := controller.PlacementStatusRank(desired.Nodes, owned)
 			return false, fmt.Sprintf("placement for workload %q not matched (specRank=%d statusRank=%d ownedUnits=%d)",
 				dw.Name, pSpec, pStat, len(owned)), nil
+		}
+	}
+	for _, u := range units {
+		if len(u.Spec.Owner) == 0 {
+			continue
+		}
+		ownerName, ok := controller.ParseWorkloadFromUnitName(u)
+		if !ok {
+			continue
+		}
+		dw, exists := desiredByName[ownerName]
+		if !exists {
+			return false, fmt.Sprintf("orphan unit %q references absent workload %q (absentSpecRank=%d)",
+				u.Name, ownerName, controller.AbsentWorkloadSpecRank(ownerName, units)), nil
+		}
+		if u.Spec.OwnerUID != dw.UID {
+			return false, fmt.Sprintf("stale orphan unit %q for workload %q has ownerUid=%q, want %q",
+				u.Name, ownerName, u.Spec.OwnerUID, dw.UID), nil
 		}
 	}
 	return true, "", nil
@@ -401,7 +422,7 @@ func (m *RankMonitor) ObserveWrite(hist *StoreHistory, obs WriteObservation) {
 			wlBefore, okB := findWorkloadItem(obs.BeforeStore.Workloads, obs.ReconcileKey)
 			wlAfter, okA := findWorkloadItem(obs.AfterStore.Workloads, obs.ReconcileKey)
 			if okB && okA {
-				dw := controller.DesiredWorkload{Name: wlBefore.Name, Generation: wlBefore.Generation, Spec: wlBefore.Spec}
+				dw := controller.DesiredWorkload{Name: wlBefore.Name, UID: wlBefore.UID, Generation: wlBefore.Generation, Spec: wlBefore.Spec}
 				sb := controller.WorkloadSpecRank(dw, beforeUnits)
 				sa := controller.WorkloadSpecRank(dw, afterUnits)
 				if sb != sa {
@@ -432,7 +453,7 @@ func (m *RankMonitor) ObserveWrite(hist *StoreHistory, obs WriteObservation) {
 				if !okA {
 					continue
 				}
-				dw := controller.DesiredWorkload{Name: wlB.Name, Generation: wlB.Generation, Spec: wlB.Spec}
+				dw := controller.DesiredWorkload{Name: wlB.Name, UID: wlB.UID, Generation: wlB.Generation, Spec: wlB.Spec}
 				if controller.WorkloadRank(m.tenant, dw, wlA, afterUnits) > controller.WorkloadRank(m.tenant, dw, wlB, beforeUnits) {
 					st.StatusRaisedWorkloadRank++
 				}
@@ -470,8 +491,12 @@ func (m *RankMonitor) ObserveWrite(hist *StoreHistory, obs WriteObservation) {
 		}
 		st.SpecWritesChecked++
 		if !liveExists {
-			if obs.RevAfter > obs.RevBefore {
-				m.appendViolation(obs, 0, 0, "non_strict_decrease", "workload controller mutated store when workload absent")
+			rankBefore := controller.AbsentWorkloadSpecRank(obs.ReconcileKey, beforeUnits)
+			rankAfter := controller.AbsentWorkloadSpecRank(obs.ReconcileKey, afterUnits)
+			if rankAfter > rankBefore {
+				m.appendViolation(obs, rankBefore, rankAfter, "rank_increased", "absent workload specRank increased")
+			} else if obs.RevAfter > obs.RevBefore && rankAfter >= rankBefore {
+				m.appendViolation(obs, rankBefore, rankAfter, "non_strict_decrease", "absent workload specRank did not strictly decrease on store-changing spec write")
 			}
 			return
 		}
@@ -480,7 +505,7 @@ func (m *RankMonitor) ObserveWrite(hist *StoreHistory, obs WriteObservation) {
 			m.appendViolation(obs, 0, 0, "decode_error", derr.Error())
 			return
 		}
-		desired := controller.DesiredWorkload{Name: liveWl.Name, Generation: liveWl.Generation, Spec: liveWl.Spec}
+		desired := controller.DesiredWorkload{Name: liveWl.Name, UID: liveWl.UID, Generation: liveWl.Generation, Spec: liveWl.Spec}
 		rankBefore := controller.WorkloadSpecRank(desired, beforeUnits)
 		rankAfter := controller.WorkloadSpecRank(desired, afterUnits)
 		if rankAfter > rankBefore {
@@ -1593,7 +1618,7 @@ func workloadExternalInputsEqual(aExists bool, aDoc lkal.Record, bExists bool, b
 	if errA != nil || errB != nil {
 		return false
 	}
-	return a.Name == b.Name && a.Generation == b.Generation && controller.WorkloadSpecsEqual(a.Spec, b.Spec)
+	return a.Name == b.Name && a.UID == b.UID && a.Generation == b.Generation && controller.WorkloadSpecsEqual(a.Spec, b.Spec)
 }
 
 func workloadCoreFieldsEqual(aExists bool, aDoc lkal.Record, bExists bool, bDoc lkal.Record) bool {
@@ -1608,7 +1633,7 @@ func workloadCoreFieldsEqual(aExists bool, aDoc lkal.Record, bExists bool, bDoc 
 	if errA != nil || errB != nil {
 		return objectContentsEqual(aExists, aDoc, bExists, bDoc)
 	}
-	if a.Name != b.Name || a.Generation != b.Generation || !controller.WorkloadSpecsEqual(a.Spec, b.Spec) {
+	if a.Name != b.Name || a.UID != b.UID || a.Generation != b.Generation || !controller.WorkloadSpecsEqual(a.Spec, b.Spec) {
 		return false
 	}
 	if a.HasStatus != b.HasStatus {
@@ -1645,7 +1670,7 @@ func unitWorkloadCoreFieldsEqual(aExists bool, aDoc lkal.Record, bExists bool, b
 	if errA != nil || errB != nil {
 		return objectContentsEqual(aExists, aDoc, bExists, bDoc)
 	}
-	if a.Name != b.Name || !slices.Equal(a.Spec.Owner, b.Spec.Owner) || a.Status.Phase != b.Status.Phase {
+	if a.Name != b.Name || !slices.Equal(a.Spec.Owner, b.Spec.Owner) || a.Spec.OwnerUID != b.Spec.OwnerUID || a.Status.Phase != b.Status.Phase {
 		return false
 	}
 	return controller.WorkloadSpecsEqual(

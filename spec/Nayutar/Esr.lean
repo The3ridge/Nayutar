@@ -140,6 +140,7 @@ inductive ActionKind where
   | updateStatus
   | patchStatus
   | applyExact
+  | deleteOrphan
   deriving Repr, DecidableEq
 
 inductive RetryDisposition where
@@ -468,7 +469,8 @@ def workloadControllerScope (tenants : List String) : ControllerScope :=
         { matchKind := .exact, prefixPath := ["spec", "backoffResetMs"], allowDelete := true },
         { matchKind := .subtree, prefixPath := ["spec", "devices"], allowDelete := true },
         { matchKind := .subtree, prefixPath := ["spec", "deviceTopology"], allowDelete := true },
-        { matchKind := .subtree, prefixPath := ["spec", "refs"], allowDelete := true }
+        { matchKind := .subtree, prefixPath := ["spec", "refs"], allowDelete := true },
+        { matchKind := .exact, prefixPath := ["spec", "ownerUid"], allowDelete := true }
       ])
     ]
     statusPrefixes := []
@@ -594,6 +596,7 @@ structure WorkloadStatus where
 
 structure UnitSpec where
   owner          : List String
+  ownerUid       : String := ""
   containers     : List (String × ContainerSpec)
   runtimeClass   : String
   restart        : String
@@ -642,6 +645,7 @@ structure UnitStatus where
 
 structure WorkloadItem where
   name       : String
+  uid        : String := ""
   generation : Nat
   revision   : Nat
   spec       : WorkloadSpec
@@ -651,6 +655,7 @@ structure WorkloadItem where
 
 structure UnitItem where
   name       : String
+  uid        : String := ""
   generation : Nat
   revision   : Nat
   spec       : UnitSpec
@@ -666,9 +671,10 @@ structure NodeCandidate where
   deriving Repr, DecidableEq
 
 structure WorkloadSnapshot where
-  tenant   : String
-  workload : WorkloadItem
-  units    : List UnitItem
+  tenant       : String
+  workloadName : String
+  workload     : Option WorkloadItem
+  units        : List UnitItem
   deriving Repr, DecidableEq
 
 structure PlacementSnapshot where
@@ -682,6 +688,7 @@ structure Action where
   tenant         : String
   object         : ObjRef
   expectedRev    : Nat
+  expectedUid    : String := ""
   specLeafPaths  : List (List String)
   unitSpec       : Option UnitSpec
   placement      : Option Placement
@@ -706,7 +713,7 @@ def Action.toRequest (a : Action) : Request :=
       entrance := .spec, verb := .applyExact, leafPaths := a.specLeafPaths,
       statusPaths := [], testPaths := [], refProof := none, identityHash := ""
     }
-  | .delete => {
+  | .delete | .deleteOrphan => {
       tenant := a.tenant, sysResource := "", object := a.object,
       entrance := .spec, verb := .delete, leafPaths := [],
       statusPaths := [], testPaths := [], refProof := none, identityHash := ""
@@ -949,6 +956,7 @@ def templateEquivalent (a b : UnitTemplate) : Bool :=
 
 def unitOwnedSpecMatches (desired current : UnitSpec) : Bool :=
   desired.owner == current.owner &&
+  desired.ownerUid == current.ownerUid &&
   refMapEqual desired.refs current.refs &&
   templateEquivalent desired.unitTemplate current.unitTemplate
 
@@ -1016,6 +1024,8 @@ def desiredContainerLeafPaths (cName : String) (c : ContainerSpec) : List (List 
 def desiredUnitLeafPaths (us : UnitSpec) : List (List String) :=
   let ownerPaths : List (List String) :=
     if us.owner.isEmpty then [] else [["spec", "owner"]]
+  let ownerUidPaths : List (List String) :=
+    if us.ownerUid == "" then [] else [["spec", "ownerUid"]]
   let containerPaths : List (List String) :=
     (dedupLast us.containers).flatMap (fun (name, c) => desiredContainerLeafPaths name c)
   let runtimeClassPaths : List (List String) :=
@@ -1036,7 +1046,7 @@ def desiredUnitLeafPaths (us : UnitSpec) : List (List String) :=
     (dedupLastPath us.deviceTopology).map (fun (p, _) => "spec" :: "deviceTopology" :: p)
   let refPaths : List (List String) :=
     (dedupLast us.refs).map (fun (k, _) => ["spec", "refs", k])
-  ownerPaths ++ containerPaths ++ runtimeClassPaths ++ restartPaths ++ stopGracePaths ++
+  ownerPaths ++ ownerUidPaths ++ containerPaths ++ runtimeClassPaths ++ restartPaths ++ stopGracePaths ++
     backoffBasePaths ++ backoffMaxPaths ++ backoffResetPaths ++
     devicePaths ++ deviceTopologyPaths ++ refPaths
 
@@ -1067,31 +1077,36 @@ def collectOwnedUnits (wlName : String) (units : List UnitItem) : List UnitItem 
     if u.spec.owner == ownerRef then putUnitByName u acc else acc) []
   sortUnitsByName dedup
 
+def wlDesiredUnitSpec (wl : WorkloadItem) : UnitSpec :=
+  { unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template wl.spec.refs none with
+    ownerUid := wl.uid }
+
 def wlUnitAction (tenant : String) (wlName : String) (desiredSpec : UnitSpec)
-    (leafPaths : List (List String)) (owned : List UnitItem) (i : Nat) : Option Action :=
+    (leafPaths : List (List String)) (owned staleOwned : List UnitItem) (i : Nat) : Option Action :=
   let uName := unitName wlName i
   let uObj : ObjRef := { group := groupWork, kind := kindUnit, name := uName }
-  match findUnit owned uName with
-  | none =>
-    some {
-      kind := .apply, tenant := tenant, object := uObj, expectedRev := 0,
-      specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
-      workloadStatus := none, statusOps := []
-    }
-  | some existing =>
-    if !unitOwnedSpecMatches desiredSpec existing.spec then
+  if (findUnit staleOwned uName).isSome then
+    none
+  else match findUnit owned uName with
+    | none =>
       some {
-        kind := .applyExact, tenant := tenant, object := uObj, expectedRev := existing.revision,
+        kind := .apply, tenant := tenant, object := uObj, expectedRev := 0, expectedUid := "",
         specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
         workloadStatus := none, statusOps := []
       }
-    else none
+    | some existing =>
+      if !unitOwnedSpecMatches desiredSpec existing.spec then
+        some {
+          kind := .applyExact, tenant := tenant, object := uObj, expectedRev := existing.revision,
+          expectedUid := "", specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
+          workloadStatus := none, statusOps := []
+        }
+      else none
 
-def wlUnitActs (tenant : String) (wl : WorkloadItem) (owned : List UnitItem) : List Action :=
-  let desiredSpec : UnitSpec :=
-    unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template wl.spec.refs none
+def wlUnitActs (tenant : String) (wl : WorkloadItem) (owned staleOwned : List UnitItem) : List Action :=
+  let desiredSpec : UnitSpec := wlDesiredUnitSpec wl
   let leafPaths := desiredUnitLeafPaths desiredSpec
-  (List.range wl.spec.replicas).filterMap (wlUnitAction tenant wl.name desiredSpec leafPaths owned)
+  (List.range wl.spec.replicas).filterMap (wlUnitAction tenant wl.name desiredSpec leafPaths owned staleOwned)
 
 def wlDeleteActs (tenant : String) (wl : WorkloadItem) (owned : List UnitItem) : List Action :=
   let desiredNames := (List.range wl.spec.replicas).map (unitName wl.name)
@@ -1100,13 +1115,20 @@ def wlDeleteActs (tenant : String) (wl : WorkloadItem) (owned : List UnitItem) :
     else some {
       kind := .delete, tenant := tenant,
       object := { group := groupWork, kind := kindUnit, name := u.name },
-      expectedRev := u.revision, specLeafPaths := [], unitSpec := none,
+      expectedRev := u.revision, expectedUid := u.uid, specLeafPaths := [], unitSpec := none,
       placement := none, workloadStatus := none, statusOps := []
     }
 
+def wlOrphanDeleteActs (tenant : String) (orphans : List UnitItem) : List Action :=
+  orphans.map fun u => {
+    kind := .deleteOrphan, tenant := tenant,
+    object := { group := groupWork, kind := kindUnit, name := u.name },
+    expectedRev := u.revision, expectedUid := u.uid, specLeafPaths := [], unitSpec := none,
+    placement := none, workloadStatus := none, statusOps := []
+  }
+
 def wlReadyCount (wl : WorkloadItem) (owned : List UnitItem) : Nat :=
-  let desiredSpec : UnitSpec :=
-    unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template wl.spec.refs none
+  let desiredSpec : UnitSpec := wlDesiredUnitSpec wl
   ((List.range wl.spec.replicas).filter fun i =>
     match findUnit owned (unitName wl.name i) with
     | some existing => unitOwnedSpecMatches desiredSpec existing.spec && existing.status.phase == .running
@@ -1138,26 +1160,37 @@ def wlStatusActs (tenant : String) (wl : WorkloadItem) (owned : List UnitItem)
     [{
       kind := .updateStatus, tenant := tenant,
       object := { group := groupWork, kind := kindWorkload, name := wl.name },
-      expectedRev := wl.revision, specLeafPaths := [], unitSpec := none,
+      expectedRev := wl.revision, expectedUid := "", specLeafPaths := [], unitSpec := none,
       placement := none, workloadStatus := some desiredStatus, statusOps := []
     }]
   else []
 
 /-- Pure workload reconciler, matching `controller.ReconcileWorkload` 1-to-1. -/
 def reconcileWorkload (snap : WorkloadSnapshot) : Except String (List Action) :=
-  let wl := snap.workload
   if !isLabel snap.tenant then
     .error s!"invalid tenant {snap.tenant}"
-  else if !isSubdomain wl.name then
-    .error s!"invalid workload name {wl.name}"
-  else if !validUnitTemplate wl.spec.template then
-    .error "encode desired unit spec: invalid template"
+  else if !isSubdomain snap.workloadName then
+    .error s!"invalid workload name {snap.workloadName}"
   else
-    let owned := collectOwnedUnits wl.name snap.units
-    let uActs := wlUnitActs snap.tenant wl owned
-    let dActs := wlDeleteActs snap.tenant wl owned
-    let sActs := wlStatusActs snap.tenant wl owned (!uActs.isEmpty || !dActs.isEmpty)
-    .ok (uActs ++ dActs ++ sActs)
+    let allOwned := collectOwnedUnits snap.workloadName snap.units
+    match snap.workload with
+    | none =>
+      .ok (wlOrphanDeleteActs snap.tenant allOwned)
+    | some wl =>
+      if wl.name != snap.workloadName then
+        .error s!"workload name mismatch: {wl.name} != {snap.workloadName}"
+      else if wl.uid == "" then
+        .error s!"workload missing uid: {wl.name}"
+      else if !validUnitTemplate wl.spec.template then
+        .error "encode desired unit spec: invalid template"
+      else
+        let owned := allOwned.filter (fun u => u.spec.ownerUid == wl.uid)
+        let staleOwned := allOwned.filter (fun u => u.spec.ownerUid != wl.uid)
+        let uActs := wlUnitActs snap.tenant wl owned staleOwned
+        let dActs := wlDeleteActs snap.tenant wl owned
+        let oActs := wlOrphanDeleteActs snap.tenant staleOwned
+        let sActs := wlStatusActs snap.tenant wl owned (!uActs.isEmpty || !dActs.isEmpty || !oActs.isEmpty)
+        .ok (uActs ++ dActs ++ oActs ++ sActs)
 
 def plPlan (tenant : String) (u : UnitItem) (nodes : List NodeCandidate) :
     List Action × Condition × Option Condition :=
@@ -1293,6 +1326,7 @@ inductive Actor where
 
 structure DesiredWorkload where
   name       : String
+  uid        : String := ""
   generation : Nat
   spec       : WorkloadSpec
   deriving Repr, DecidableEq
@@ -1305,7 +1339,7 @@ structure ClusterConfig where
   validNameLen : workloadName.toList.length ≤ maxWorkloadNameLen
 
 structure StoreSnap where
-  workload : WorkloadItem
+  workload : Option WorkloadItem
   units    : List UnitItem
   nodes    : List NodeCandidate
   deriving Repr, DecidableEq
@@ -1320,8 +1354,9 @@ inductive CacheSlot where
 /-- Local execution state of the workload controller (mirrors `ExecuteWorkloadReconcile`). -/
 inductive WlPC where
   | idle
-  | readingUnits (wl : WorkloadItem)
-  | exec (wl : WorkloadItem) (act : Action) (rest : List Action)
+  | readingUnits (wl : Option WorkloadItem)
+  | verifyingParent (units : List UnitItem)
+  | exec (wl : Option WorkloadItem) (act : Action) (rest : List Action)
          (retries : Nat) (needReread : Bool)
   deriving Repr, DecidableEq
 
@@ -1336,8 +1371,9 @@ inductive PlPC where
 
 structure ClusterState where
   tenant          : String
+  workloadName    : String
   rev             : Nat
-  workload        : WorkloadItem
+  workload        : Option WorkloadItem
   units           : List UnitItem
   nodes           : List NodeCandidate
   history         : List (Nat × StoreSnap)
@@ -1358,7 +1394,7 @@ structure ClusterState where
   deriving Repr, DecidableEq
 
 def storeWlSnap (s : ClusterState) : WorkloadSnapshot :=
-  { tenant := s.tenant, workload := s.workload, units := s.units }
+  { tenant := s.tenant, workloadName := s.workloadName, workload := s.workload, units := s.units }
 
 def currentStoreSnap (s : ClusterState) : StoreSnap :=
   { workload := s.workload, units := s.units, nodes := s.nodes }
@@ -1379,7 +1415,7 @@ def baseRev (s : ClusterState) : Nat :=
 def snapAt (s : ClusterState) (r : Nat) : StoreSnap :=
   lookupSnap (currentStoreSnap s) r s.history
 
-def wlCacheWl (s : ClusterState) : WorkloadItem :=
+def wlCacheWl (s : ClusterState) : Option WorkloadItem :=
   (snapAt s s.wlCacheWlRev).workload
 
 def wlCacheUnits (s : ClusterState) : List UnitItem :=
@@ -1392,7 +1428,7 @@ def plCacheNodes (s : ClusterState) : List NodeCandidate :=
   (snapAt s s.plCacheNodesRev).nodes
 
 def wlCacheSnap (s : ClusterState) : WorkloadSnapshot :=
-  { tenant := s.tenant, workload := wlCacheWl s, units := wlCacheUnits s }
+  { tenant := s.tenant, workloadName := s.workloadName, workload := wlCacheWl s, units := wlCacheUnits s }
 
 def cacheRevOf (s : ClusterState) : CacheSlot → Nat
   | .wlWl => s.wlCacheWlRev
@@ -1410,7 +1446,7 @@ def setCacheRev (s : ClusterState) (slot : CacheSlot) (r' : Nat)
 
 /-- Commits one store-mutating transition: advances `rev` by 1 and appends `(rev + 1, snap')`
     to `history`, preserving all non-store fields (`envBudget`, caches, PCs, flags). -/
-def commitStore (s : ClusterState) (wl' : WorkloadItem) (units' : List UnitItem)
+def commitStore (s : ClusterState) (wl' : Option WorkloadItem) (units' : List UnitItem)
     (nodes' : List NodeCandidate) (actor : Option Actor) (req : Option Request) : ClusterState :=
   let newRev := s.rev + 1
   let snap' : StoreSnap := { workload := wl', units := units', nodes := nodes' }
@@ -1450,8 +1486,9 @@ def applyExactUnitOwnedSpec (cur ds : UnitSpec) : UnitSpec :=
   { ds with placement := cur.placement }
 
 /-- Applies one workload controller action to the linearizable store with strict store-wide
-    monotonic `rev` CAS (`apply` create-only for absent units, `applyExact` for existing units).
-    Returns `none` on CAS revision conflict, missing target, or unsupported action kind. -/
+    monotonic `rev` CAS (`apply` create-only for absent units, `applyExact` for existing units,
+    `delete`/`deleteOrphan` with strict `expectedRev >= 1` and `expectedUid` pinning).
+    Returns `none` on CAS revision conflict, UID mismatch, missing target, or unsupported action kind. -/
 def applyWorkloadAction (s : ClusterState) (act : Action) : Option ClusterState :=
   match act.kind with
   | .apply =>
@@ -1465,6 +1502,7 @@ def applyWorkloadAction (s : ClusterState) (act : Action) : Option ClusterState 
           let newRev := s.rev + 1
           let newUnit : UnitItem := {
             name := act.object.name
+            uid := s!"unit-{newRev}"
             generation := 1
             revision := newRev
             spec := { ds with placement := none }
@@ -1495,28 +1533,30 @@ def applyWorkloadAction (s : ClusterState) (act : Action) : Option ClusterState 
             some (commitStore s s.workload units' s.nodes
               (some .workload) (some act.toRequest))
   | .prune => none
-  | .delete =>
-    match findUnit s.units act.object.name with
-    | none => none
-    | some cur =>
-      if cur.revision != act.expectedRev then none
-      else
-        some (commitStore s s.workload (removeUnitByName act.object.name s.units) s.nodes
-          (some .workload) (some act.toRequest))
+  | .delete | .deleteOrphan =>
+    if act.expectedRev == 0 || act.expectedUid == "" then none
+    else
+      match findUnit s.units act.object.name with
+      | none => none
+      | some cur =>
+        if cur.revision != act.expectedRev || cur.uid != act.expectedUid then none
+        else
+          some (commitStore s s.workload (removeUnitByName act.object.name s.units) s.nodes
+            (some .workload) (some act.toRequest))
   | .updateStatus =>
-    match act.workloadStatus with
-    | none => none
-    | some st =>
-      if s.workload.revision != act.expectedRev then none
+    match s.workload, act.workloadStatus with
+    | some wl, some st =>
+      if wl.revision != act.expectedRev then none
       else
         let wl' : WorkloadItem := {
-          s.workload with
+          wl with
           revision := s.rev + 1
           status := st
           hasStatus := true
         }
-        some (commitStore s wl' s.units s.nodes
+        some (commitStore s (some wl') s.units s.nodes
           (some .workload) (some act.toRequest))
+    | _, _ => none
   | .patchStatus => none
 
 /-- Applies one unit-placement controller action to the linearizable store with strict
@@ -1583,11 +1623,14 @@ def validUnitOwnedSpec (us : UnitSpec) : Prop :=
   validSpecMapKeys us.unitTemplate us.refs = true
 
 def StoreSnapWellFormed (cfg : ClusterConfig) (atRev : Nat) (snap : StoreSnap) : Prop :=
-  snap.workload.name = cfg.workloadName ∧
-  1 ≤ snap.workload.revision ∧ snap.workload.revision ≤ atRev ∧
-  validWorkloadSpec snap.workload.spec ∧
+  (∀ wl, snap.workload = some wl →
+    wl.name = cfg.workloadName ∧
+    wl.uid ≠ "" ∧
+    1 ≤ wl.revision ∧ wl.revision ≤ atRev ∧
+    validWorkloadSpec wl.spec) ∧
   unitsNoDup snap.units ∧
   (∀ u, u ∈ snap.units →
+    u.uid ≠ "" ∧
     1 ≤ u.revision ∧ u.revision ≤ atRev ∧
     u.spec.owner = [qualifiedWorkload, cfg.workloadName] ∧
     validUnitOwnedSpec u.spec ∧
@@ -1596,6 +1639,7 @@ def StoreSnapWellFormed (cfg : ClusterConfig) (atRev : Nat) (snap : StoreSnap) :
 
 def StoreWellFormed (cfg : ClusterConfig) (s : ClusterState) : Prop :=
   s.tenant = cfg.tenant ∧
+  s.workloadName = cfg.workloadName ∧
   StoreSnapWellFormed cfg s.rev (currentStoreSnap s)
 
 /-- State-level invariant ensuring audited requests are always within their controller's scope. -/
@@ -1608,16 +1652,19 @@ def ReqsInScopeInv (cfg : ClusterConfig) (s : ClusterState) : Prop :=
       inScope (unitPlacementControllerScope [cfg.tenant]) req = true)
 
 def desiredUnitSpecOf (d : DesiredWorkload) : UnitSpec :=
-  unitSpecFromTemplate [qualifiedWorkload, d.name] d.spec.template d.spec.refs none
+  { unitSpecFromTemplate [qualifiedWorkload, d.name] d.spec.template d.spec.refs none with
+    ownerUid := d.uid }
 
 def desiredUnitNames (d : DesiredWorkload) : List String :=
   (List.range d.spec.replicas).map (unitName d.name)
 
+def currentIncarnationUnits (d : DesiredWorkload) (units : List UnitItem) : List UnitItem :=
+  units.filter (fun u => u.spec.owner == [qualifiedWorkload, d.name] && u.spec.ownerUid == d.uid)
+
 def unitMatchesDesired (d : DesiredWorkload) (units : List UnitItem) (uName : String) : Bool :=
-  match findUnit units uName with
+  match findUnit (currentIncarnationUnits d units) uName with
   | none => false
   | some u =>
-    u.spec.owner == [qualifiedWorkload, d.name] &&
     unitOwnedSpecMatches (desiredUnitSpecOf d) u.spec
 
 def badDesiredCount (d : DesiredWorkload) (units : List UnitItem) : Nat :=
@@ -1715,10 +1762,11 @@ def containerMapLeafDiff (desired current : List (String × ContainerSpec)) : Na
     | some _ => 0)
   desDiff + extraDiff
 
-/-- Leaf-granularity diff count over the 11 parent-owned unit spec subtrees,
+/-- Leaf-granularity diff count over the 12 parent-owned unit spec subtrees,
     matching `controller.leafDiffCount`. -/
 def leafDiffCount (desired current : UnitSpec) : Nat :=
   (if desired.owner != current.owner then 1 else 0) +
+  (if desired.ownerUid != current.ownerUid then 1 else 0) +
   (if effRuntimeClass desired.runtimeClass != effRuntimeClass current.runtimeClass then 1 else 0) +
   (if effRestart desired.restart != effRestart current.restart then 1 else 0) +
   (if effNat desired.stopGraceMs defaultStopGraceMs != effNat current.stopGraceMs defaultStopGraceMs then 1 else 0) +
@@ -1730,14 +1778,14 @@ def leafDiffCount (desired current : UnitSpec) : Nat :=
   opaqueRecordLeafDiff desired.deviceTopology current.deviceTopology +
   refMapLeafDiff desired.refs current.refs
 
-def unitAbsentDesired (units : List UnitItem) (uName : String) : Bool :=
-  (findUnit units uName).isNone
+def unitAbsentDesired (d : DesiredWorkload) (units : List UnitItem) (uName : String) : Bool :=
+  (findUnit (currentIncarnationUnits d units) uName).isNone
 
 def absentDesiredCount (d : DesiredWorkload) (units : List UnitItem) : Nat :=
-  ((List.range d.spec.replicas).filter (fun i => unitAbsentDesired units (unitName d.name i))).length
+  ((List.range d.spec.replicas).filter (fun i => unitAbsentDesired d units (unitName d.name i))).length
 
 def desiredUnitLeafDiff (d : DesiredWorkload) (units : List UnitItem) (uName : String) : Nat :=
-  match findUnit units uName with
+  match findUnit (currentIncarnationUnits d units) uName with
   | none => 0
   | some u => leafDiffCount (desiredUnitSpecOf d) u.spec
 
@@ -1746,25 +1794,48 @@ def desiredUnitsLeafDiffSum (d : DesiredWorkload) (units : List UnitItem) : Nat 
 
 def isSurplusUnit (d : DesiredWorkload) (u : UnitItem) : Bool :=
   u.spec.owner == [qualifiedWorkload, d.name] &&
+  u.spec.ownerUid == d.uid &&
   !(desiredUnitNames d).any (fun n => n == u.name)
 
 def surplusCount (d : DesiredWorkload) (units : List UnitItem) : Nat :=
   (units.filter (isSurplusUnit d)).length
 
+def isStaleOwnerUnit (d : DesiredWorkload) (u : UnitItem) : Bool :=
+  u.spec.owner == [qualifiedWorkload, d.name] &&
+  u.spec.ownerUid != d.uid
+
+def staleOwnerCount (d : DesiredWorkload) (units : List UnitItem) : Nat :=
+  (units.filter (isStaleOwnerUnit d)).length
+
 def workloadStatusSettled (s : ClusterState) : Bool :=
-  let owned := collectOwnedUnits s.workload.name s.units
-  let uActs := wlUnitActs s.tenant s.workload owned
-  let dActs := wlDeleteActs s.tenant s.workload owned
-  (wlStatusActs s.tenant s.workload owned (!uActs.isEmpty || !dActs.isEmpty)).isEmpty
+  match s.workload with
+  | none => true
+  | some wl =>
+    let allOwned := collectOwnedUnits wl.name s.units
+    let owned := allOwned.filter (fun u => u.spec.ownerUid == wl.uid)
+    let stale := allOwned.filter (fun u => u.spec.ownerUid != wl.uid)
+    let uActs := wlUnitActs s.tenant wl owned stale
+    let dActs := wlDeleteActs s.tenant wl owned
+    (wlStatusActs s.tenant wl owned (!uActs.isEmpty || !dActs.isEmpty || !stale.isEmpty)).isEmpty
 
 def wlStatusBad (s : ClusterState) : Nat :=
   if workloadStatusSettled s then 0 else 1
 
 /-- Single canonical workload spec-only rank excluding `wlStatusBad`, matching
     `controller.WorkloadSpecRank`. Every state-changing `Apply` (create), `ApplyExact`
-    (update/retire), or `Delete` drops this rank by at least 2. -/
+    (update/retire), `Delete`, or `DeleteOrphan` drops this rank by at least 2. -/
 def workloadSpecRank (d : DesiredWorkload) (units : List UnitItem) : Nat :=
-  2 * (absentDesiredCount d units + desiredUnitsLeafDiffSum d units + surplusCount d units)
+  let owned := collectOwnedUnits d.name units
+  2 * (absentDesiredCount d owned + desiredUnitsLeafDiffSum d owned + surplusCount d owned + staleOwnerCount d owned)
+
+/-- Spec-only rank for an absent (deleted) workload, matching `controller.AbsentWorkloadSpecRank`. -/
+def absentWorkloadSpecRank (wlName : String) (units : List UnitItem) : Nat :=
+  2 * (collectOwnedUnits wlName units).length
+
+/-- Computable predicate reporting whether no orphan units referencing `wlName` remain,
+    matching `controller.ProjectedAbsentWorkloadMatched`. -/
+def projectedAbsentWorkloadMatched (wlName : String) (units : List UnitItem) : Bool :=
+  absentWorkloadSpecRank wlName units == 0
 
 /-- Weighted convergence rank for the workload controller (`0 ↔ workloadMatched`). -/
 def workloadRank (d : DesiredWorkload) (s : ClusterState) : Nat :=
@@ -1773,10 +1844,12 @@ def workloadRank (d : DesiredWorkload) (s : ClusterState) : Nat :=
 /-- State predicate: workload child units and status match desired workload `d`. -/
 def workloadMatched (cfg : ClusterConfig) (d : DesiredWorkload) (s : ClusterState) : Prop :=
   StoreWellFormed cfg s ∧
-  s.workload.name = d.name ∧
-  s.workload.generation = d.generation ∧
-  s.workload.spec = d.spec ∧
-  workloadRank d s = 0
+  ∃ wl, s.workload = some wl ∧
+    wl.name = d.name ∧
+    wl.uid = d.uid ∧
+    wl.generation = d.generation ∧
+    wl.spec = d.spec ∧
+    workloadRank d s = 0
 
 def unitPlacementSpecBad (nodes : List NodeCandidate) (u : UnitItem) : Bool :=
   match u.spec.placement with
@@ -1825,10 +1898,23 @@ def placementMatched (nodes : List NodeCandidate) (s : ClusterState) : Prop :=
 /-- Workload desired-state stability assumption. -/
 def workloadDesiredStable (cfg : ClusterConfig) (d : DesiredWorkload) (s : ClusterState) : Prop :=
   StoreWellFormed cfg s ∧
-  s.workload.name = d.name ∧
-  s.workload.generation = d.generation ∧
-  s.workload.spec = d.spec ∧
-  d.name = cfg.workloadName
+  ∃ wl, s.workload = some wl ∧
+    wl.name = d.name ∧
+    wl.uid = d.uid ∧
+    wl.generation = d.generation ∧
+    wl.spec = d.spec ∧
+    d.name = cfg.workloadName
+
+/-- Workload absent-parent stability assumption: parent workload is deleted (`none`). -/
+def workloadAbsentStable (cfg : ClusterConfig) (s : ClusterState) : Prop :=
+  StoreWellFormed cfg s ∧
+  s.workload = none
+
+/-- State predicate: parent workload is absent and no orphan child units remain. -/
+def workloadAbsentMatched (cfg : ClusterConfig) (s : ClusterState) : Prop :=
+  StoreWellFormed cfg s ∧
+  s.workload = none ∧
+  absentWorkloadSpecRank cfg.workloadName s.units = 0
 
 /-- Node liveness stability assumption (`/sys/nodes/*` stable with unique node names). -/
 def nodesStable (ns : List NodeCandidate) (s : ClusterState) : Prop :=
@@ -1840,7 +1926,9 @@ def nodesStable (ns : List NodeCandidate) (s : ClusterState) : Prop :=
     and shared `rev` to change). -/
 def unitWorkloadSame (u1 u2 : UnitItem) : Prop :=
   u1.name = u2.name ∧
+  u1.uid = u2.uid ∧
   u1.spec.owner = u2.spec.owner ∧
+  u1.spec.ownerUid = u2.spec.ownerUid ∧
   u1.spec.unitTemplate = u2.spec.unitTemplate ∧
   u1.spec.refs = u2.spec.refs ∧
   u1.status.phase = u2.status.phase
@@ -1876,52 +1964,71 @@ def placementPreserved (s s' : ClusterState) : Prop :=
 
 /-! ### Controller Re-Read and Action-Chaining Helpers -/
 
-def wlNextExec (wl : WorkloadItem) : List Action → WlPC
+def wlNextExec (wl : Option WorkloadItem) : List Action → WlPC
   | [] => .idle
   | a :: rest => .exec wl a rest 0 false
 
-/-- Recomputes the same-kind workload action against the live store target only,
-    keeping `wl` from the pass's initial read. -/
-def wlRecomputeAction (tenant : String) (wl : WorkloadItem) (act : Action) (s : ClusterState) :
+/-- Recomputes the same-kind workload action against the live store target, keeping
+    `wlOpt` from the pass's initial read for non-orphan ops while re-evaluating
+    `reconcileWorkload` against live `s.workload` and `s.units` for `.deleteOrphan`
+    (matching Go's `GetLinearizable` parent fence in `recomputeForUnit`). -/
+def wlRecomputeAction (tenant wlName : String) (wlOpt : Option WorkloadItem) (act : Action) (s : ClusterState) :
     Option Action :=
-  let desiredSpec : UnitSpec :=
-    unitSpecFromTemplate [qualifiedWorkload, wl.name] wl.spec.template wl.spec.refs none
-  let leafPaths := desiredUnitLeafPaths desiredSpec
   match act.kind with
   | .apply =>
-    match findUnit s.units act.object.name with
-    | none =>
-      some {
-        kind := .apply, tenant := tenant, object := act.object, expectedRev := 0,
-        specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
-        workloadStatus := none, statusOps := []
-      }
-    | some _ => none
-  | .applyExact =>
-    match findUnit s.units act.object.name with
+    match wlOpt with
     | none => none
-    | some cur =>
-      if unitOwnedSpecMatches desiredSpec cur.spec then none
-      else some {
-        kind := .applyExact, tenant := tenant, object := act.object, expectedRev := cur.revision,
-        specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
-        workloadStatus := none, statusOps := []
-      }
+    | some wl =>
+      let desiredSpec : UnitSpec := wlDesiredUnitSpec wl
+      let leafPaths := desiredUnitLeafPaths desiredSpec
+      match findUnit s.units act.object.name with
+      | none =>
+        some {
+          kind := .apply, tenant := tenant, object := act.object, expectedRev := 0, expectedUid := "",
+          specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
+          workloadStatus := none, statusOps := []
+        }
+      | some _ => none
+  | .applyExact =>
+    match wlOpt with
+    | none => none
+    | some wl =>
+      let desiredSpec : UnitSpec := wlDesiredUnitSpec wl
+      let leafPaths := desiredUnitLeafPaths desiredSpec
+      match findUnit s.units act.object.name with
+      | none => none
+      | some cur =>
+        if cur.spec.ownerUid != wl.uid then none
+        else if unitOwnedSpecMatches desiredSpec cur.spec then none
+        else some {
+          kind := .applyExact, tenant := tenant, object := act.object, expectedRev := cur.revision,
+          expectedUid := "", specLeafPaths := leafPaths, unitSpec := some desiredSpec, placement := none,
+          workloadStatus := none, statusOps := []
+        }
   | .prune => none
   | .delete =>
     match findUnit s.units act.object.name with
     | none => none
     | some cur =>
-      if cur.spec.owner == [qualifiedWorkload, wl.name] then
+      if cur.uid != act.expectedUid then none
+      else if cur.spec.owner == [qualifiedWorkload, wlName] then
         some { act with expectedRev := cur.revision }
       else none
+  | .deleteOrphan =>
+    match reconcileWorkload { tenant := tenant, workloadName := wlName, workload := s.workload, units := s.units } with
+    | .error _ => none
+    | .ok acts =>
+      acts.find? (fun a => a.kind == .deleteOrphan && a.object == act.object && a.expectedUid == act.expectedUid)
   | .updateStatus =>
-    if s.workload.generation != wl.generation then none
-    else match act.workloadStatus with
-      | none => none
-      | some st =>
-        if s.workload.hasStatus && workloadStatusMatches st s.workload.status then none
-        else some { act with expectedRev := s.workload.revision }
+    match wlOpt, s.workload with
+    | some wl, some liveWl =>
+      if liveWl.uid != wl.uid || liveWl.generation != wl.generation then none
+      else match act.workloadStatus with
+        | none => none
+        | some st =>
+          if liveWl.hasStatus && workloadStatusMatches st liveWl.status then none
+          else some { act with expectedRev := liveWl.revision }
+    | _, _ => none
   | .patchStatus => none
 
 def plFindActionOfKind (kind : ActionKind) : List Action → Option Action
@@ -1962,16 +2069,47 @@ inductive faultStep (cfg : ClusterConfig) : ClusterState → ClusterState → Pr
       (hLo : baseRev s ≤ r')
       (hHi : r' < cacheRevOf s slot) :
       faultStep cfg s (setCacheRev s slot r' (some .external) none)
-  | mutateDesired (s : ClusterState) (spec' : WorkloadSpec) (nodes' : List NodeCandidate)
+  | mutateDesired (s : ClusterState) (wl : WorkloadItem) (spec' : WorkloadSpec) (nodes' : List NodeCandidate)
       (h : s.faultsStopped = false)
+      (hWl : s.workload = some wl)
       (hnd : nodesNoDup nodes')
       (hSpec : validWorkloadSpec spec') :
       faultStep cfg s (commitStore s
-        { s.workload with
-          generation := s.workload.generation + 1
+        (some { wl with
+          generation := wl.generation + 1
           revision := s.rev + 1
           spec := spec'
-        }
+        })
+        s.units nodes' (some .external) none)
+  | deleteWorkload (s : ClusterState) (nodes' : List NodeCandidate)
+      (h : s.faultsStopped = false)
+      (hnd : nodesNoDup nodes') :
+      faultStep cfg s (commitStore s none s.units nodes' (some .external) none)
+  | recreateWorkload (s : ClusterState) (spec' : WorkloadSpec) (nodes' : List NodeCandidate)
+      (h : s.faultsStopped = false)
+      (hAbsent : s.workload = none)
+      (hnd : nodesNoDup nodes')
+      (hSpec : validWorkloadSpec spec')
+      (hFreshUid : ∀ u, u ∈ s.units → u.spec.ownerUid ≠ s!"wl-{s.rev + 1}") :
+      faultStep cfg s (commitStore s
+        (some {
+          name := cfg.workloadName
+          uid := s!"wl-{s.rev + 1}"
+          generation := 1
+          revision := s.rev + 1
+          spec := spec'
+          status := {
+            observedGeneration := 1
+            desiredUnits := 0
+            currentUnits := 0
+            readyUnits := 0
+            conditions := [
+              ("Ready", { state := "true", reason := "Available" }),
+              ("Progressing", { state := "false", reason := "Settled" })
+            ]
+          }
+          hasStatus := false
+        })
         s.units nodes' (some .external) none)
   | stopFaults (s : ClusterState) (h : s.faultsStopped = false) :
       faultStep cfg s { s with faultsStopped := true, lastActor := some .external, lastRequest := none }
@@ -2010,12 +2148,32 @@ def wlStartStep (_cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
   (∃ act rest, reconcileWorkload (wlCacheSnap s) = .ok (act :: rest)) ∧
   s' = { s with wlPc := .readingUnits (wlCacheWl s), lastActor := none, lastRequest := none }
 
+def wlHasDeleteOrphan (acts : List Action) : Bool :=
+  acts.any (fun a => a.kind == .deleteOrphan)
+
 def wlReadUnitsStep (_cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
   s.wlCrashed = false ∧
   ∃ wl, s.wlPc = .readingUnits wl ∧
+    let units := wlCacheUnits s
     s' = { s with
-      wlPc := match reconcileWorkload { tenant := s.tenant, workload := wl, units := wlCacheUnits s } with
-        | .ok acts => wlNextExec wl acts
+      wlPc := match reconcileWorkload { tenant := s.tenant, workloadName := s.workloadName, workload := wl, units := units } with
+        | .ok acts =>
+          if wlHasDeleteOrphan acts then .verifyingParent units
+          else wlNextExec wl acts
+        | .error _ => .idle
+      lastActor := none
+      lastRequest := none
+    }
+
+/-- Linearizable parent-side fence (mirrors `GetLinearizable(wl, minRev)` in
+    `ExecuteWorkloadReconcile`): reads live `s.workload` and re-evaluates
+    `reconcileWorkload` before committing any `.deleteOrphan` action to `.exec`. -/
+def wlVerifyParentStep (_cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
+  s.wlCrashed = false ∧
+  ∃ units, s.wlPc = .verifyingParent units ∧
+    s' = { s with
+      wlPc := match reconcileWorkload { tenant := s.tenant, workloadName := s.workloadName, workload := s.workload, units := units } with
+        | .ok acts => wlNextExec s.workload acts
         | .error _ => .idle
       lastActor := none
       lastRequest := none
@@ -2025,7 +2183,7 @@ def wlRereadStep (_cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
   s.wlCrashed = false ∧
   ∃ wl act rest retries, s.wlPc = .exec wl act rest retries true ∧
     s' = { s with
-      wlPc := match wlRecomputeAction s.tenant wl act s with
+      wlPc := match wlRecomputeAction s.tenant s.workloadName wl act s with
         | some act' => .exec wl act' rest retries false
         | none => wlNextExec wl rest
       lastActor := none
@@ -2033,10 +2191,11 @@ def wlRereadStep (_cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
     }
 
 def wlReadStep (cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
-  wlReadUnitsStep cfg s s' ∨ wlRereadStep cfg s s'
+  wlReadUnitsStep cfg s s' ∨ wlVerifyParentStep cfg s s' ∨ wlRereadStep cfg s s'
 
-/-- Workload write execution step. Missing-target Delete is treated as already satisfied;
-    missing-target versioned ApplyExact joins `.casConflict` per ADR 0052 D2. -/
+/-- Workload write execution step. Missing-target or UID-mismatched Delete/DeleteOrphan
+    is treated as already satisfied; missing-target versioned ApplyExact joins `.casConflict`
+    per ADR 0052 D2. -/
 def wlWriteStep (_cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
   s.wlCrashed = false ∧
   ∃ wl act rest retries, s.wlPc = .exec wl act rest retries false ∧
@@ -2044,7 +2203,10 @@ def wlWriteStep (_cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
     | some sApp =>
       s' = { sApp with wlPc := wlNextExec wl rest }
     | none =>
-      if act.kind == .delete && (findUnit s.units act.object.name).isNone then
+      if (act.kind == .delete || act.kind == .deleteOrphan) &&
+          (match findUnit s.units act.object.name with
+           | none => true
+           | some cur => cur.uid != act.expectedUid) then
         s' = { s with
           wlPc := wlNextExec wl rest
           lastActor := some .workload
@@ -2073,10 +2235,11 @@ def wlCallFailStep (_cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
   s.wlCrashed = false ∧
   (
     (((∃ wl, s.wlPc = .readingUnits wl) ∨
+      (∃ units, s.wlPc = .verifyingParent units) ∨
       (∃ wl act rest retries, s.wlPc = .exec wl act rest retries true)) ∧
      s' = { s with wlPc := .idle, lastActor := none, lastRequest := none })
     ∨
-    (∃ (wl : WorkloadItem) (act : Action) (rest : List Action) (retries : Nat) (errClass : ErrorClass),
+    (∃ (wl : Option WorkloadItem) (act : Action) (rest : List Action) (retries : Nat) (errClass : ErrorClass),
       s.wlPc = .exec wl act rest retries false ∧
       errClass ≠ .casConflict ∧
       let retryIndet : Bool :=
@@ -2232,10 +2395,14 @@ def Next (cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
 /-- Shared store-revision, history, and budget discipline for open-spec peer steps. -/
 def peerStoreBudgetFrame (cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
   s'.tenant = s.tenant ∧
+  s'.workloadName = s.workloadName ∧
   StoreWellFormed cfg s' ∧
   s.rev ≤ s'.rev ∧
   ((s'.workload ≠ s.workload ∨ s'.units ≠ s.units ∨ s'.nodes ≠ s.nodes) → s.rev < s'.rev) ∧
-  (s'.workload ≠ s.workload → s.rev < s'.workload.revision ∧ s'.workload.revision ≤ s'.rev) ∧
+  (s'.workload ≠ s.workload →
+    match s'.workload with
+    | none => True
+    | some wl' => s.rev < wl'.revision ∧ wl'.revision ≤ s'.rev) ∧
   (∀ u', u' ∈ s'.units →
     findUnit s.units u'.name = some u' ∨ (s.rev < u'.revision ∧ u'.revision ≤ s'.rev)) ∧
   (if s'.rev = s.rev then s'.history = s.history
@@ -2276,13 +2443,18 @@ def OpenPlacementNext (cfg : ClusterConfig) (s s' : ClusterState) : Prop :=
 /-! ### Request-Centric Guarantees, Relies, and Temporal Specifications -/
 
 /-- Holds when the workload controller, if executing a write pass, holds a workload snapshot
-    whose externally-written inputs (`name`, `generation`, `spec`) match the live store. -/
+    whose externally-written inputs (`name`, `uid`, `generation`, `spec`, or absence) match the live store. -/
 def wlInputCurrent (s : ClusterState) : Prop :=
   match s.wlPc with
-  | .exec wl _ _ _ _ =>
-    wl.name = s.workload.name ∧
-    wl.generation = s.workload.generation ∧
-    wl.spec = s.workload.spec
+  | .exec wlOpt _ _ _ _ =>
+    match wlOpt, s.workload with
+    | none, none => True
+    | some wl, some liveWl =>
+      wl.name = liveWl.name ∧
+      wl.uid = liveWl.uid ∧
+      wl.generation = liveWl.generation ∧
+      wl.spec = liveWl.spec
+    | _, _ => False
   | _ => True
 
 /-- Step-level workload guarantee: every workload request is `inScope` and when faults have
@@ -2363,6 +2535,7 @@ def settledEmptyWorkloadStatus (gen : Nat) : WorkloadStatus := {
 def initState (cfg : ClusterConfig) : ClusterState :=
   let wl : WorkloadItem := {
     name := cfg.workloadName
+    uid := "wl-init"
     generation := 1
     revision := 2
     spec := { replicas := 0, template := defaultTemplate, refs := [] }
@@ -2372,11 +2545,12 @@ def initState (cfg : ClusterConfig) : ClusterState :=
   let initNodes : List NodeCandidate := [
     { name := "node-a", state := .ready, evictable := false, cordoned := false }
   ]
-  let snap0 : StoreSnap := { workload := wl, units := [], nodes := initNodes }
+  let snap0 : StoreSnap := { workload := some wl, units := [], nodes := initNodes }
   {
     tenant := cfg.tenant
+    workloadName := cfg.workloadName
     rev := 2
-    workload := wl
+    workload := some wl
     units := []
     nodes := initNodes
     history := [(2, snap0)]
@@ -2407,7 +2581,11 @@ def Init (cfg : ClusterConfig) (s : ClusterState) : Prop :=
   s.wlPc = .idle ∧
   s.plPc = .idle ∧
   s.lastActor = none ∧
-  s.lastRequest = none
+  s.lastRequest = none ∧
+  (∀ wl, s.workload = some wl → ∀ k, s.rev < k → wl.uid ≠ s!"wl-{k}") ∧
+  (∀ u, u ∈ s.units →
+    (∀ k, s.rev < k → u.uid ≠ s!"unit-{k}") ∧
+    (∀ k, s.rev < k → u.spec.ownerUid ≠ s!"wl-{k}"))
 
 /-- Standalone open temporal specification for the workload controller. -/
 def OpenWorkloadSpec (cfg : ClusterConfig) (tr : Trace ClusterState) : Prop :=
@@ -2508,20 +2686,20 @@ def hasCrossControllerStaleCacheCASRetry (cfg : ClusterConfig) (tr : Trace Clust
     (∃ uNew : UnitItem, findUnit (tr (kPeer + 1)).units uName = some uNew ∧ uNew.revision = newRev ∧ staleRev < newRev) ∧
     (tr kRead).wlCacheUnitsRev < (tr kRead).rev ∧
     wlReadUnitsStep cfg (tr kRead) (tr (kRead + 1)) ∧
-    (∃ (wl : WorkloadItem) (act : Action) (rest : List Action),
+    (∃ (wl : Option WorkloadItem) (act : Action) (rest : List Action),
       (tr (kRead + 1)).wlPc = .exec wl act rest 0 false ∧
       act.object.name = uName ∧ act.expectedRev = staleRev) ∧
     wlWriteStep cfg (tr kFail) (tr (kFail + 1)) ∧
     (tr kFail).rev = (tr (kFail + 1)).rev ∧
     (∃ uCur : UnitItem, findUnit (tr kFail).units uName = some uCur ∧ uCur.revision = newRev) ∧
     (tr (kFail + 1)).wlRocRetries = (tr kFail).wlRocRetries + 1 ∧
-    (∃ (wl : WorkloadItem) (act : Action) (rest : List Action),
+    (∃ (wl : Option WorkloadItem) (act : Action) (rest : List Action),
       (tr (kFail + 1)).wlPc = .exec wl act rest 1 true ∧ act.object.name = uName) ∧
     wlRereadStep cfg (tr kReread) (tr (kReread + 1)) ∧
-    (∃ (wl : WorkloadItem) (act' : Action) (rest : List Action),
+    (∃ (wl : Option WorkloadItem) (act' : Action) (rest : List Action),
       (tr (kReread + 1)).wlPc = .exec wl act' rest 1 false ∧
       act'.object.name = uName ∧ act'.expectedRev = newRev) ∧
-    (∃ (wl : WorkloadItem) (act' : Action) (rest : List Action) (retries : Nat),
+    (∃ (wl : Option WorkloadItem) (act' : Action) (rest : List Action) (retries : Nat),
       1 ≤ retries ∧
       (tr kRetryOk).wlPc = .exec wl act' rest retries false ∧
       act'.object.name = uName) ∧

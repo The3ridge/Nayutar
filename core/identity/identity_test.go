@@ -876,3 +876,252 @@ func TestReservedControllerNamesAndNearMisses(t *testing.T) {
 		t.Fatalf("NewUser 254B: %v", err)
 	}
 }
+
+func TestActorPrefixesAndUserActorID(t *testing.T) {
+	if identity.ActorPrefixSPIFFE != "spiffe://" ||
+		identity.ActorPrefixController != "controller:" ||
+		identity.ActorPrefixNode != "node:" ||
+		identity.ActorPrefixUser != "user:" ||
+		identity.ActorPrefixSystem != "system:" ||
+		identity.ActorPrefixExternal != "ext:" ||
+		identity.MaxActorIDLen != identity.MaxIDLen {
+		t.Fatal("unexpected actor prefix or max length constants")
+	}
+
+	prefixes := []string{
+		identity.ActorPrefixSPIFFE,
+		identity.ActorPrefixController,
+		identity.ActorPrefixNode,
+		identity.ActorPrefixUser,
+		identity.ActorPrefixSystem,
+		identity.ActorPrefixExternal,
+	}
+	for i, a := range prefixes {
+		if !identity.IsReservedActorPrefix(a) || !identity.IsReservedActorPrefix(a+"x") {
+			t.Fatalf("IsReservedActorPrefix(%q) = false, want true", a)
+		}
+		for j, b := range prefixes {
+			if i != j && strings.HasPrefix(a, b) {
+				t.Fatalf("prefixes not prefix-free: %q has prefix %q", a, b)
+			}
+		}
+	}
+	for _, nonReserved := range []string{"", "User:alice", "SPIFFE://cluster.local/x", "controller", "user", "ext", "system"} {
+		if identity.IsReservedActorPrefix(nonReserved) {
+			t.Fatalf("IsReservedActorPrefix(%q) = true, want false", nonReserved)
+		}
+	}
+
+	td := mustTD(t, "cluster.local")
+	userID, err := identity.NewUser(td, "alice.ops")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := userID.UserActorID(""); err != nil || got != "user:alice.ops" {
+		t.Fatalf("UserActorID(\"\") = (%q, %v), want (\"user:alice.ops\", nil)", got, err)
+	}
+	if got, err := userID.UserActorID("ci-bot-1"); err != nil || got != "user:alice.ops/ci-bot-1" {
+		t.Fatalf("UserActorID(\"ci-bot-1\") = (%q, %v), want (\"user:alice.ops/ci-bot-1\", nil)", got, err)
+	}
+	for _, badFM := range []string{"Bad", "a/b", "a#b", "a.b", "-a", "a-", strings.Repeat("m", 64), "a b"} {
+		if err := identity.ValidateUserFieldManager(badFM); !errors.Is(err, identity.ErrInvalidUser) {
+			t.Fatalf("ValidateUserFieldManager(%q) = %v, want ErrInvalidUser", badFM, err)
+		}
+		if _, err := userID.UserActorID(badFM); !errors.Is(err, identity.ErrInvalidUser) {
+			t.Fatalf("UserActorID(%q) = %v, want ErrInvalidUser", badFM, err)
+		}
+	}
+	if err := identity.ValidateUserFieldManager(""); !errors.Is(err, identity.ErrInvalidUser) {
+		t.Fatalf("ValidateUserFieldManager(\"\") = %v, want ErrInvalidUser", err)
+	}
+
+	nonUsers := []identity.ID{
+		{},
+	}
+	u, _ := identity.NewUnit(td, "acme", "web-0")
+	c, _ := identity.NewController(td, "workload")
+	n, _ := identity.NewNode(td, "n1")
+	g, _ := identity.NewGate(td, "g1")
+	nonUsers = append(nonUsers, u, c, n, g)
+	for _, id := range nonUsers {
+		if _, err := id.UserActorID(""); !errors.Is(err, identity.ErrInvalidPrincipal) {
+			t.Fatalf("%s.UserActorID(\"\") = %v, want ErrInvalidPrincipal", id.Kind(), err)
+		}
+	}
+}
+
+func TestDefaultActorIDCrossKindDisjointAndInjective(t *testing.T) {
+	td := mustTD(t, "cluster.local")
+	var zeroTD identity.TrustDomain
+
+	unitID, _ := identity.NewUnit(td, "acme", "web-0")
+	ctrlID, _ := identity.NewController(td, "workload")
+	sched1, _ := identity.NewScheduler(td, "default")
+	sched2, _ := identity.NewScheduler(td, "alt")
+	nodeID, _ := identity.NewNode(td, "n1")
+	userID, _ := identity.NewUser(td, "alice")
+	gateID, _ := identity.NewGate(td, "g0")
+	liveID, _ := identity.NewLive(td, "l0")
+
+	distinct := []struct {
+		name      string
+		principal identity.Principal
+		td        identity.TrustDomain
+		want      string
+	}{
+		{"empty", identity.Principal{}, zeroTD, "system:anonymous"},
+		{"spiffe-unit", unitID.Principal(), td, unitID.String()},
+		{"spiffe-controller", ctrlID.Principal(), td, "controller:workload"},
+		{"spiffe-scheduler-1", sched1.Principal(), td, "controller:unit-placement"},
+		{"spiffe-node", nodeID.Principal(), td, "node:n1"},
+		{"spiffe-user", userID.Principal(), td, "user:alice"},
+		{"non-spiffe-controller-workload", identity.Principal{Type: "controller", ID: "workload"}, zeroTD, "ext:10:controller:workload"},
+		{"non-spiffe-controller-placement", identity.Principal{Type: "controller", ID: "unit-placement"}, zeroTD, "ext:10:controller:unit-placement"},
+		{"non-spiffe-user-alice", identity.Principal{Type: "user", ID: "alice"}, zeroTD, "ext:4:user:alice"},
+		{"non-spiffe-node-n1", identity.Principal{Type: "node", ID: "n1"}, zeroTD, "ext:4:node:n1"},
+		{"non-spiffe-system-anon", identity.Principal{Type: "system", ID: "anonymous"}, zeroTD, "ext:6:system:anonymous"},
+		{"non-spiffe-ext-mimic", identity.Principal{Type: "ext", ID: "4:user:alice"}, zeroTD, "ext:3:ext:4:user:alice"},
+		{"colon-split-1", identity.Principal{Type: "a:b", ID: "c"}, zeroTD, "ext:3:a:b:c"},
+		{"colon-split-2", identity.Principal{Type: "a", ID: "b:c"}, zeroTD, "ext:1:a:b:c"},
+		{"non-spiffe-nayutar-user", identity.Principal{Type: identity.PrincipalTypeUser, ID: "alice"}, zeroTD, "ext:13:Nayutar::User:alice"},
+		{"non-spiffe-user-uppercase", identity.Principal{Type: "User", ID: "alice"}, zeroTD, "ext:4:User:alice"},
+	}
+
+	seen := make(map[string]string, len(distinct))
+	for _, tc := range distinct {
+		got, err := identity.DefaultActorID(tc.principal, tc.td)
+		if err != nil {
+			t.Fatalf("%s: DefaultActorID(%+v) error = %v, want nil", tc.name, tc.principal, err)
+		}
+		if got != tc.want {
+			t.Fatalf("%s: DefaultActorID(%+v) = %q, want %q", tc.name, tc.principal, got, tc.want)
+		}
+		if !identity.IsReservedActorPrefix(got) {
+			t.Fatalf("%s: actor %q does not have a reserved prefix", tc.name, got)
+		}
+		if err := ownership.ValidateActorID(ownership.ActorID(got)); err != nil {
+			t.Fatalf("%s: ownership.ValidateActorID(%q) = %v", tc.name, got, err)
+		}
+		if prev, dup := seen[got]; dup {
+			t.Fatalf("collision between %s and %s: %q", prev, tc.name, got)
+		}
+		seen[got] = tc.name
+	}
+
+	// KindScheduler intentionally maps all instances to controller:unit-placement.
+	gotSched2, err := identity.DefaultActorID(sched2.Principal(), td)
+	if err != nil || gotSched2 != "controller:unit-placement" {
+		t.Fatalf("scheduler 2 DefaultActorID = (%q, %v), want (\"controller:unit-placement\", nil)", gotSched2, err)
+	}
+
+	// Exact 2048B boundary for ext: encoding.
+	prefix2048 := "ext:1:a:"
+	maxID := strings.Repeat("x", identity.MaxActorIDLen-len(prefix2048))
+	if got, err := identity.DefaultActorID(identity.Principal{Type: "a", ID: maxID}, zeroTD); err != nil || len(got) != identity.MaxActorIDLen {
+		t.Fatalf("2048B ext actor = (len=%d, %v), want (2048, nil)", len(got), err)
+	}
+	if _, err := identity.DefaultActorID(identity.Principal{Type: "a", ID: maxID + "x"}, zeroTD); !errors.Is(err, identity.ErrInvalidPrincipal) {
+		t.Fatalf("2049B ext actor = %v, want ErrInvalidPrincipal", err)
+	}
+
+	rejected := []struct {
+		name      string
+		principal identity.Principal
+		td        identity.TrustDomain
+		wantErr   error
+	}{
+		{"unknown-nayutar-tenant", identity.Principal{Type: identity.EntityTypeTenant, ID: "acme"}, td, identity.ErrUnknownKind},
+		{"unknown-nayutar-group-empty-id", identity.Principal{Type: "Nayutar::Group", ID: ""}, zeroTD, identity.ErrUnknownKind},
+		{"unknown-nayutar-object", identity.Principal{Type: "Nayutar::Object", ID: "acme/pod/p"}, td, identity.ErrUnknownKind},
+		{"half-empty-type", identity.Principal{Type: "", ID: "alice"}, td, identity.ErrInvalidPrincipal},
+		{"half-empty-id", identity.Principal{Type: "User", ID: ""}, td, identity.ErrInvalidPrincipal},
+		{"invalid-utf8-type", identity.Principal{Type: "\xff", ID: "a"}, zeroTD, identity.ErrInvalidPrincipal},
+		{"invalid-utf8-id", identity.Principal{Type: "User", ID: "\xff"}, zeroTD, identity.ErrInvalidPrincipal},
+		{"ctrl-char-type", identity.Principal{Type: "Us\x00er", ID: "a"}, zeroTD, identity.ErrInvalidPrincipal},
+		{"ctrl-char-id", identity.Principal{Type: "User", ID: "a\x1fb"}, zeroTD, identity.ErrInvalidPrincipal},
+		{"del-char-id", identity.Principal{Type: "User", ID: "a\x7fb"}, zeroTD, identity.ErrInvalidPrincipal},
+		{"hash-type", identity.Principal{Type: "User#1", ID: "a"}, zeroTD, identity.ErrInvalidPrincipal},
+		{"hash-id", identity.Principal{Type: "User", ID: "alice#fm"}, zeroTD, identity.ErrInvalidPrincipal},
+		{"spaces-only-type", identity.Principal{Type: "   ", ID: "alice"}, zeroTD, identity.ErrInvalidPrincipal},
+		{"spaces-only-id", identity.Principal{Type: "User", ID: "   "}, zeroTD, identity.ErrInvalidPrincipal},
+		{"spiffe-spoof-non-unit", identity.Principal{Type: "spiffe", ID: "//cluster.local/tenant/acme/unit/web-0"}, td, identity.ErrInvalidPrincipal},
+		{"spiffe-spoof-type", identity.Principal{Type: "spiffe://cluster.local", ID: "x"}, td, identity.ErrInvalidPrincipal},
+		{"unit-zero-td", unitID.Principal(), zeroTD, identity.ErrInvalidTrustDomain},
+		{"spiffe-user-zero-td", userID.Principal(), zeroTD, identity.ErrInvalidTrustDomain},
+		{"controller-zero-td", ctrlID.Principal(), zeroTD, identity.ErrInvalidTrustDomain},
+		{"gate-no-actor", gateID.Principal(), td, identity.ErrNoActorID},
+		{"live-no-actor", liveID.Principal(), td, identity.ErrNoActorID},
+	}
+	for _, tc := range rejected {
+		if got, err := identity.DefaultActorID(tc.principal, tc.td); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: DefaultActorID(%+v) = (%q, %v), want %v", tc.name, tc.principal, got, err, tc.wantErr)
+		}
+	}
+}
+
+func TestValidateActorBinding(t *testing.T) {
+	td := mustTD(t, "cluster.local")
+	var zeroTD identity.TrustDomain
+
+	unitID, _ := identity.NewUnit(td, "acme", "web-0")
+	ctrlID, _ := identity.NewController(td, "workload")
+	schedID, _ := identity.NewScheduler(td, "default")
+	nodeID, _ := identity.NewNode(td, "n1")
+	userID, _ := identity.NewUser(td, "alice")
+	gateID, _ := identity.NewGate(td, "g0")
+	liveID, _ := identity.NewLive(td, "l0")
+
+	valid := []struct {
+		name      string
+		principal identity.Principal
+		td        identity.TrustDomain
+		actor     string
+	}{
+		{"empty-anon", identity.Principal{}, zeroTD, "system:anonymous"},
+		{"unit", unitID.Principal(), td, unitID.ActorID()},
+		{"controller", ctrlID.Principal(), td, "controller:workload"},
+		{"scheduler", schedID.Principal(), td, "controller:unit-placement"},
+		{"node", nodeID.Principal(), td, "node:n1"},
+		{"user-bare", userID.Principal(), td, "user:alice"},
+		{"user-with-fm", userID.Principal(), td, "user:alice/ci-bot"},
+		{"non-spiffe", identity.Principal{Type: "User", ID: "alice"}, zeroTD, "ext:4:User:alice"},
+		{"non-spiffe-nayutar-user", identity.Principal{Type: identity.PrincipalTypeUser, ID: "alice"}, zeroTD, "ext:13:Nayutar::User:alice"},
+	}
+	for _, tc := range valid {
+		if err := identity.ValidateActorBinding(tc.principal, tc.td, tc.actor); err != nil {
+			t.Fatalf("%s: ValidateActorBinding(%+v, %q) = %v, want nil", tc.name, tc.principal, tc.actor, err)
+		}
+	}
+
+	invalid := []struct {
+		name      string
+		principal identity.Principal
+		td        identity.TrustDomain
+		actor     string
+		wantErr   error
+	}{
+		{"empty-wrong-actor", identity.Principal{}, zeroTD, "ext:0::", identity.ErrActorMismatch},
+		{"non-spiffe-forged-controller", identity.Principal{Type: "User", ID: "alice"}, td, "controller:workload", identity.ErrActorMismatch},
+		{"non-spiffe-forged-placement", identity.Principal{Type: "ServiceAccount", ID: "unit-placement"}, td, "controller:unit-placement", identity.ErrActorMismatch},
+		{"non-spiffe-forged-node", identity.Principal{Type: "User", ID: "alice"}, td, "node:n1", identity.ErrActorMismatch},
+		{"non-spiffe-forged-user", identity.Principal{Type: "User", ID: "alice"}, td, "user:alice", identity.ErrActorMismatch},
+		{"non-spiffe-forged-system", identity.Principal{Type: "User", ID: "alice"}, td, "system:anonymous", identity.ErrActorMismatch},
+		{"non-spiffe-forged-spiffe", identity.Principal{Type: "User", ID: "alice"}, td, unitID.ActorID(), identity.ErrActorMismatch},
+		{"non-spiffe-forged-other-ext", identity.Principal{Type: "User", ID: "alice"}, td, "ext:4:User:bob", identity.ErrActorMismatch},
+		{"non-spiffe-unprefixed", identity.Principal{Type: "User", ID: "alice"}, td, "User:alice", identity.ErrActorMismatch},
+		{"user-bad-fm-hash", userID.Principal(), td, "user:alice/bad#fm", identity.ErrActorMismatch},
+		{"user-bad-fm-slash", userID.Principal(), td, "user:alice/../bob", identity.ErrActorMismatch},
+		{"user-bad-fm-empty", userID.Principal(), td, "user:alice/", identity.ErrActorMismatch},
+		{"user-wrong-user", userID.Principal(), td, "user:bob", identity.ErrActorMismatch},
+		{"unit-mismatch", unitID.Principal(), td, "controller:workload", identity.ErrActorMismatch},
+		{"gate-rejected", gateID.Principal(), td, "gate:g0", identity.ErrNoActorID},
+		{"live-rejected", liveID.Principal(), td, "live:l0", identity.ErrNoActorID},
+		{"unknown-nayutar", identity.Principal{Type: "Nayutar::Group", ID: "g"}, td, "ext:14:Nayutar::Group:g", identity.ErrUnknownKind},
+		{"actor-over-2048", identity.Principal{Type: "User", ID: "alice"}, zeroTD, strings.Repeat("a", identity.MaxActorIDLen+1), identity.ErrActorMismatch},
+	}
+	for _, tc := range invalid {
+		if err := identity.ValidateActorBinding(tc.principal, tc.td, tc.actor); !errors.Is(err, tc.wantErr) {
+			t.Fatalf("%s: ValidateActorBinding(%+v, %q) = %v, want %v", tc.name, tc.principal, tc.actor, err, tc.wantErr)
+		}
+	}
+}

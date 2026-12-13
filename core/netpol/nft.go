@@ -528,7 +528,7 @@ func writeNatPrerouting(b *strings.Builder, bindings []hostport.HostPortBinding,
 				excl := append([]string{"127.0.0.0/8"}, allV4...)
 				dstExpr = "fib daddr type local ip daddr != " + formatNftSet(excl)
 			} else {
-				dstExpr = "ip daddr " + hp.HostIP.String()
+				dstExpr = "ip daddr " + hp.HostIP.String() + " fib daddr type local"
 			}
 		} else {
 			extPrefix = `iifname != "` + TenantBridgePrefix + `*" `
@@ -539,7 +539,7 @@ func writeNatPrerouting(b *strings.Builder, bindings []hostport.HostPortBinding,
 				excl := append([]string{"::1"}, allV6...)
 				dstExpr = "fib daddr type local ip6 daddr != " + formatNftSet(excl)
 			} else {
-				dstExpr = "ip6 daddr " + hp.HostIP.String()
+				dstExpr = "ip6 daddr " + hp.HostIP.String() + " fib daddr type local"
 			}
 		}
 		b.WriteString("    " + extPrefix + dstExpr + " " + l4 + " " + dnat + "\n")
@@ -563,14 +563,14 @@ func writeNatOutput(b *strings.Builder, bindings []hostport.HostPortBinding, all
 					dstExpr = "meta nfproto ipv4 fib daddr type local"
 				}
 			} else {
-				dstExpr = "ip daddr " + hp.HostIP.String()
+				dstExpr = "ip daddr " + hp.HostIP.String() + " fib daddr type local"
 			}
 		} else {
 			if hp.HostIP.IsUnspecified() {
 				excl := append([]string{"::1"}, allV6...)
 				dstExpr = "fib daddr type local ip6 daddr != " + formatNftSet(excl)
 			} else {
-				dstExpr = "ip6 daddr " + hp.HostIP.String()
+				dstExpr = "ip6 daddr " + hp.HostIP.String() + " fib daddr type local"
 			}
 		}
 		b.WriteString("    " + dstExpr + " " + l4 + " " + dnat + "\n")

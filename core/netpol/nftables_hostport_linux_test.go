@@ -16,7 +16,17 @@ import (
 
 	"github.com/Kaikei-e/Nayutar/core/hostport"
 	"github.com/Kaikei-e/Nayutar/core/netpol"
+	"github.com/Kaikei-e/Nayutar/core/sim"
 )
+
+func mustLocalAddrs(t *testing.T) []netip.Addr {
+	t.Helper()
+	addrs, err := sim.RealNet().InterfaceAddrs()
+	if err != nil {
+		t.Fatalf("sim.RealNet().InterfaceAddrs(): %v", err)
+	}
+	return addrs
+}
 
 func probeHostTCP(dst netip.Addr, port int, timeout time.Duration) error {
 	network := "tcp6"
@@ -151,6 +161,7 @@ func TestNftablesHostPort(t *testing.T) {
 		},
 		LocalSubnets:  localSubnetsV4,
 		AllowedRanges: allowedRanges,
+		LocalAddrs:    mustLocalAddrs(t),
 	}
 	cpLoop, err := l.enforcer.ApplyWithHostPorts(l.ctx, loopbackBundle, loopbackHP)
 	if err != nil {
@@ -200,6 +211,7 @@ func TestNftablesHostPort(t *testing.T) {
 		},
 		LocalSubnets:  localSubnetsV4,
 		AllowedRanges: allowedRanges,
+		LocalAddrs:    mustLocalAddrs(t),
 	}
 	if _, err := l.enforcer.ApplyWithHostPorts(l.ctx, loopbackBundle, nonLoopbackHP); err != nil {
 		t.Fatalf("ApplyWithHostPorts(non-loopback default-deny): %v", err)
@@ -256,6 +268,36 @@ func TestNftablesHostPort(t *testing.T) {
 	expectBlocked(t, "hairpin self a1 -> hostNIC:hostPort (intraTenant=deny)", a1, a1.ip, hostNIC, int(hostPortV4))
 	expectDelivered(t, "ext -> hostNIC:hostPort still allowed under intraTenant=deny", ext, ext.ip, hostNIC, int(hostPortV4))
 
+	// 5b. Removing a bound specific hostIP via ip addr del immediately stops DNAT capture via fib daddr type local.
+	ephemeralVIP := netip.MustParseAddr("198.51.100.50")
+	runIP(t, "addr", "add", ephemeralVIP.String()+"/32", "dev", "ext0")
+	runIP(t, "route", "replace", "198.51.100.0/24", "via", ext.ip.String(), "dev", "ext0")
+	vipHP := netpol.HostPortConfig{
+		Bindings: []hostport.HostPortBinding{
+			{Tenant: "alpha", UnitIP: a1.ip, HostIP: ephemeralVIP, HostPort: hostPortV4, ContainerPort: 8080, Protocol: hostport.ProtocolTCP},
+		},
+		LocalSubnets:  localSubnetsV4,
+		AllowedRanges: allowedRanges,
+		LocalAddrs:    mustLocalAddrs(t),
+	}
+	if _, err := l.enforcer.ApplyWithHostPorts(l.ctx, allowExtBundle, vipHP); err != nil {
+		t.Fatalf("ApplyWithHostPorts(ephemeral VIP): %v", err)
+	}
+	expectDelivered(t, "ext -> ephemeralVIP:hostPort while assigned locally", ext, ext.ip, ephemeralVIP, int(hostPortV4))
+	if err := probeHostTCP(ephemeralVIP, int(hostPortV4), 2*time.Second); err != nil {
+		t.Fatalf("host -> %s:%d failed while assigned locally: %v", ephemeralVIP, hostPortV4, err)
+	}
+	runIP(t, "addr", "del", ephemeralVIP.String()+"/32", "dev", "ext0")
+	expectBlocked(t, "ext -> ephemeralVIP:hostPort after ip addr del", ext, ext.ip, ephemeralVIP, int(hostPortV4))
+	if err := probeHostTCP(ephemeralVIP, int(hostPortV4), 400*time.Millisecond); err == nil {
+		t.Fatalf("host -> %s:%d unexpectedly captured after ip addr del", ephemeralVIP, hostPortV4)
+	}
+	vipHP.LocalAddrs = mustLocalAddrs(t)
+	if _, err := l.enforcer.ApplyWithHostPorts(l.ctx, allowExtBundle, vipHP); !errors.Is(err, hostport.ErrHostIPNotLocal) {
+		t.Fatalf("re-apply after ip addr del err = %v, want ErrHostIPNotLocal", err)
+	}
+	runIP(t, "route", "del", "198.51.100.0/24", "via", ext.ip.String(), "dev", "ext0")
+
 	// 6. Removing bindings atomically revokes external reachability.
 	if _, err := l.enforcer.ApplyWithHostPorts(l.ctx, allowExtBundle, netpol.HostPortConfig{}); err != nil {
 		t.Fatalf("ApplyWithHostPorts(empty bindings): %v", err)
@@ -295,6 +337,7 @@ func TestNftablesHostPort(t *testing.T) {
 		},
 		LocalSubnets:  localSubnetsDual,
 		AllowedRanges: allowedRanges,
+		LocalAddrs:    mustLocalAddrs(t),
 	}); !errors.Is(err, hostport.ErrInvalidHostIP) {
 		t.Fatalf("IPv6 ::1 hostIP err = %v, want ErrInvalidHostIP", err)
 	}
@@ -305,6 +348,7 @@ func TestNftablesHostPort(t *testing.T) {
 		},
 		LocalSubnets:  localSubnetsDual,
 		AllowedRanges: allowedRanges,
+		LocalAddrs:    mustLocalAddrs(t),
 	}
 	if _, err := l.enforcer.ApplyWithHostPorts(l.ctx, v6DenyBundle, v6HP); err != nil {
 		t.Fatalf("ApplyWithHostPorts(v6 default-deny): %v", err)

@@ -78,7 +78,11 @@ func defaultedTestPrincipal() identity.Principal {
 
 func defaultedTestResolver(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 	if p.Type == "User" && p.ID != "" {
-		return ownership.ActorID("User:" + p.ID), ownership.RootScope(ownership.PermAll), nil
+		actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+		if err != nil {
+			return "", ownership.Scope{}, err
+		}
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 	}
 	return "", ownership.Scope{}, errors.New("unknown principal")
 }
@@ -1246,11 +1250,15 @@ root {
 		Schemas: Schemas{"item": ks},
 		ScopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 			if p == switcher {
+				actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+				if err != nil {
+					return "", ownership.Scope{}, err
+				}
 				r, err := ownership.NewExactRule(ownership.Path{"spec", "mode"}, ownership.PermSet|ownership.PermOwn)
 				if err != nil {
 					return "", ownership.Scope{}, err
 				}
-				return "ServiceAccount:switcher", ownership.MustNewScope(r), nil
+				return ownership.ActorID(actor), ownership.MustNewScope(r), nil
 			}
 			return "", ownership.Scope{}, errors.New("unknown principal")
 		},

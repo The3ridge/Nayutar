@@ -273,7 +273,11 @@ func tfObjectsConfig(alice identity.Principal) Config {
 		Authorizer: termFenceAllowAllAuthorizer{},
 		ScopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
 			if p == alice {
-				return "User:alice", ownership.RootScope(ownership.PermAll), nil
+				actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+				if err != nil {
+					return "", ownership.Scope{}, err
+				}
+				return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 			}
 			return "", ownership.Scope{}, errors.New("unknown principal")
 		},

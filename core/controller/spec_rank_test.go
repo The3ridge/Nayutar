@@ -31,6 +31,7 @@ func refMapsEqual(a, b map[string]lkal.Ref) bool {
 func workloadSpecRank(wl controller.WorkloadItem, units []controller.UnitItem) int {
 	return controller.WorkloadSpecRank(controller.DesiredWorkload{
 		Name:       wl.Name,
+		UID:        wl.UID,
 		Generation: wl.Generation,
 		Spec:       wl.Spec,
 	}, units)
@@ -125,6 +126,10 @@ func applyUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
 	owner := slices.Clone(cur.Owner)
 	if len(desired.Owner) > 0 {
 		owner = slices.Clone(desired.Owner)
+	}
+	ownerUID := cur.OwnerUID
+	if desired.OwnerUID != "" {
+		ownerUID = desired.OwnerUID
 	}
 	containers := cloneContainerMap(cur.Containers)
 	if len(desired.Containers) > 0 {
@@ -222,6 +227,7 @@ func applyUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
 	}
 	return work.UnitSpec{
 		Owner:          owner,
+		OwnerUID:       ownerUID,
 		Containers:     containers,
 		RuntimeClass:   runtimeClass,
 		Restart:        restart,
@@ -303,6 +309,7 @@ func pruneUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
 	}
 	return work.UnitSpec{
 		Owner:          slices.Clone(cur.Owner),
+		OwnerUID:       cur.OwnerUID,
 		Containers:     containers,
 		RuntimeClass:   cur.RuntimeClass,
 		Restart:        cur.Restart,
@@ -320,6 +327,7 @@ func pruneUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
 func applyExactUnitOwnedSpec(cur, desired work.UnitSpec) work.UnitSpec {
 	return work.UnitSpec{
 		Owner:          slices.Clone(desired.Owner),
+		OwnerUID:       desired.OwnerUID,
 		Containers:     cloneContainerMap(desired.Containers),
 		RuntimeClass:   desired.RuntimeClass,
 		Restart:        desired.Restart,
@@ -340,7 +348,7 @@ func placementSpecMeasure(nodes []work.NodeCandidate, units []controller.UnitIte
 }
 
 func unitSpecsEqual(a, b work.UnitSpec) bool {
-	if !slices.Equal(a.Owner, b.Owner) || !refMapsEqual(a.Refs, b.Refs) || !controller.TemplateEquivalent(a.UnitTemplate(), b.UnitTemplate()) {
+	if !slices.Equal(a.Owner, b.Owner) || a.OwnerUID != b.OwnerUID || !refMapsEqual(a.Refs, b.Refs) || !controller.TemplateEquivalent(a.UnitTemplate(), b.UnitTemplate()) {
 		return false
 	}
 	if (a.Placement == nil) != (b.Placement == nil) {
@@ -544,7 +552,7 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 				Image: "app:v1",
 				Env:   map[string]string{"KEEP": "1"},
 				Mounts: map[string]work.Mount{
-					"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "bind"},
+					"cfg": {Source: "/srv/cfg", Destination: "/cfg", Type: "bind"},
 				},
 			},
 		},
@@ -565,7 +573,7 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 				Image: "app:v0",
 				Env:   map[string]string{"KEEP": "0"},
 				Mounts: map[string]work.Mount{
-					"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "tmpfs"},
+					"cfg": {Source: "tmpfs", Destination: "/cfg", Type: "tmpfs"},
 				},
 			},
 		},
@@ -586,7 +594,7 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 				WorkingDir: "/old",
 				Env:        map[string]string{"KEEP": "1", "OLD": "1"},
 				Mounts: map[string]work.Mount{
-					"cfg":   {Source: "/etc/cfg", Destination: "/cfg", Type: "tmpfs", Options: []string{"ro"}},
+					"cfg":   {Source: "tmpfs", Destination: "/cfg", Type: "tmpfs", Options: []string{"ro"}},
 					"extra": {Source: "/var/tmp", Destination: "/tmp", Type: "bind"},
 				},
 			},
@@ -621,19 +629,23 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 
 	slotToUnit := func(slot int, state int, rev int64) (controller.UnitItem, bool) {
 		name := controller.UnitName("w", slot)
+		withUID := func(sp work.UnitSpec) work.UnitSpec {
+			sp.OwnerUID = uidWlV1
+			return sp
+		}
 		switch state {
 		case 0:
 			return controller.UnitItem{}, false
 		case 1:
-			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpecFromTemplate(ownerRef, v1, v1Refs, nil)}, true
+			return controller.UnitItem{Name: name, UID: uidU0, Revision: rev, Spec: withUID(work.UnitSpecFromTemplate(ownerRef, v1, v1Refs, nil))}, true
 		case 2:
-			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpecFromTemplate(ownerRef, v1, v1Refs, &work.Placement{Node: "node-a", Epoch: 1})}, true
+			return controller.UnitItem{Name: name, UID: uidU0, Revision: rev, Spec: withUID(work.UnitSpecFromTemplate(ownerRef, v1, v1Refs, &work.Placement{Node: "node-a", Epoch: 1}))}, true
 		case 3:
-			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpecFromTemplate(ownerRef, v0Modified, v1Refs, nil)}, true
+			return controller.UnitItem{Name: name, UID: uidU0, Revision: rev, Spec: withUID(work.UnitSpecFromTemplate(ownerRef, v0Modified, v1Refs, nil))}, true
 		case 4:
-			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpecFromTemplate(ownerRef, v0Retired, v0Refs, nil)}, true
+			return controller.UnitItem{Name: name, UID: uidU0, Revision: rev, Spec: withUID(work.UnitSpecFromTemplate(ownerRef, v0Retired, v0Refs, nil))}, true
 		case 5:
-			return controller.UnitItem{Name: name, Revision: rev, Spec: work.UnitSpecFromTemplate(ownerRef, v0Retired, v0Refs, &work.Placement{Node: "node-a", Epoch: 1})}, true
+			return controller.UnitItem{Name: name, UID: uidU0, Revision: rev, Spec: withUID(work.UnitSpecFromTemplate(ownerRef, v0Retired, v0Refs, &work.Placement{Node: "node-a", Epoch: 1}))}, true
 		default:
 			panic("invalid slot state")
 		}
@@ -648,7 +660,7 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 	for rep := range 3 {
 		cachedActions[rep] = make([][]controller.Action, totalCombos)
 		wl := controller.WorkloadItem{
-			Name: "w", Generation: 1, Revision: 1,
+			Name: "w", UID: uidWlV1, Generation: 1, Revision: 1,
 			Spec: work.WorkloadSpec{Replicas: int64(rep), Template: v1, Refs: v1Refs},
 		}
 		for staleIdx := range totalCombos {
@@ -660,9 +672,10 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 				}
 			}
 			acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
-				Tenant:   "acme",
-				Workload: wl,
-				Units:    units,
+				Tenant:       "acme",
+				WorkloadName: wl.Name,
+				Workload:     &wl,
+				Units:        units,
 			})
 			if err != nil {
 				t.Fatalf("ReconcileWorkload(rep=%d, stale=%d): %v", rep, staleIdx, err)
@@ -687,7 +700,7 @@ func TestSpecRankWorkloadExhaustiveGrid(t *testing.T) {
 
 	for rep := range 3 {
 		wl := controller.WorkloadItem{
-			Name: "w", Generation: 1, Revision: 1,
+			Name: "w", UID: uidWlV1, Generation: 1, Revision: 1,
 			Spec: work.WorkloadSpec{Replicas: int64(rep), Template: v1, Refs: v1Refs},
 		}
 		for curIdx := range totalCombos {
@@ -1139,9 +1152,9 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 	}
 	mountsChoices := []map[string]work.Mount{
 		nil,
-		{"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "tmpfs", Options: []string{"ro"}}},
-		{"cfg": {Source: "/etc/cfg", Destination: "/cfg"}},
-		{"cfg": {Source: "/etc/cfg", Destination: "/cfg"}, "data": {Source: "/var/data", Destination: "/data"}},
+		{"cfg": {Source: "tmpfs", Destination: "/cfg", Type: "tmpfs", Options: []string{"ro"}}},
+		{"cfg": {Source: "/srv/cfg", Destination: "/cfg"}},
+		{"cfg": {Source: "/srv/cfg", Destination: "/cfg"}, "data": {Source: "/var/data", Destination: "/data"}},
 	}
 	commands := [][]string{nil, {"/bin/app"}}
 	argsChoices := [][]string{nil, {"--serve"}}
@@ -1209,12 +1222,14 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 		// Seed a foreign workload and child unit to ensure w never modifies foreign units.
 		otherWlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "other"}
 		otherWlSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{Replicas: 1, Template: singleContainerTemplate("foreign:v1")})
-		if _, err := tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec)); err != nil {
+		otherWlDoc, err := tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec))
+		if err != nil {
 			t.Fatalf("seed %d create other workload: %v", seed, err)
 		}
 		otherUnitObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "other-0"}
 		otherUnitSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "other"},
+			OwnerUID:   controller.EnvelopeUID(otherWlDoc),
 			Containers: singleContainer("foreign:v1"),
 		})
 		if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(otherUnitObj, 0, otherUnitSpec), resource.ApplyOptions{CreateOnly: true}); err != nil {
@@ -1257,8 +1272,9 @@ func TestSpecRankMonotonicitySeededRandomTracesOnRealObjects(t *testing.T) {
 			wlItem, _ := controller.DecodeWorkloadItem(wlDoc)
 			units := listUnitsFromObjects(t, tc.objects)
 			nodes := listNodesFromReg(t, tc.nodes)
+			wlCopy := wlItem
 			history = append(history, histEntry{
-				wlSnap: controller.WorkloadSnapshot{Tenant: "acme", Workload: wlItem, Units: slices.Clone(units)},
+				wlSnap: controller.WorkloadSnapshot{Tenant: "acme", WorkloadName: wlCopy.Name, Workload: &wlCopy, Units: slices.Clone(units)},
 				nodes:  slices.Clone(nodes),
 				units:  slices.Clone(units),
 			})
@@ -1632,7 +1648,7 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 							Order: 10,
 							Image: "app:v1",
 							Mounts: map[string]work.Mount{
-								"cfg":   {Source: "/etc/cfg", Destination: "/cfg"},
+								"cfg":   {Source: "/srv/cfg", Destination: "/cfg"},
 								"extra": {Source: "/var/tmp", Destination: "/tmp"},
 							},
 						},
@@ -1647,7 +1663,7 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 							Order: 10,
 							Image: "app:v2",
 							Mounts: map[string]work.Mount{
-								"cfg": {Source: "/etc/cfg", Destination: "/cfg"},
+								"cfg": {Source: "/srv/cfg", Destination: "/cfg"},
 							},
 						},
 					},
@@ -1667,7 +1683,7 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 							Order: 10,
 							Image: "app:v1",
 							Mounts: map[string]work.Mount{
-								"cfg": {Source: "/etc/cfg", Destination: "/cfg", Options: []string{"ro"}},
+								"cfg": {Source: "/srv/cfg", Destination: "/cfg", Options: []string{"ro"}},
 							},
 						},
 					},
@@ -1681,7 +1697,7 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 							Order: 10,
 							Image: "app:v2",
 							Mounts: map[string]work.Mount{
-								"cfg": {Source: "/etc/cfg", Destination: "/cfg"},
+								"cfg": {Source: "/srv/cfg", Destination: "/cfg"},
 							},
 						},
 					},
@@ -1755,7 +1771,7 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 							Order: 10,
 							Image: "app:v1",
 							Mounts: map[string]work.Mount{
-								"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "tmpfs"},
+								"cfg": {Source: "tmpfs", Destination: "/cfg", Type: "tmpfs"},
 							},
 						},
 					},
@@ -1772,14 +1788,14 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 							Order: 10,
 							Image: "app:v2",
 							Mounts: map[string]work.Mount{
-								"cfg": {Source: "/etc/cfg", Destination: "/cfg"},
+								"cfg": {Source: "/srv/cfg", Destination: "/cfg"},
 							},
 						},
 					},
 				},
 			},
 			wantPassKinds:  []controller.ActionKind{controller.ActionApplyExact},
-			wantPassBefore: []int{10},
+			wantPassBefore: []int{12},
 			wantPassAfter:  []int{0},
 		},
 	}
@@ -1797,13 +1813,19 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 			// Foreign workload & unit must never be touched.
 			otherWlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "other"}
 			otherWlSpec, _ := work.EncodeWorkloadSpec(work.WorkloadSpec{Replicas: 1, Template: singleContainerTemplate("other:v1")})
-			_, _ = tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec))
+			otherWlDoc, err := tc.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec))
+			if err != nil {
+				t.Fatalf("create other workload: %v", err)
+			}
 			otherUnitObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "other-0"}
 			otherUnitSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "other"},
+				OwnerUID:   controller.EnvelopeUID(otherWlDoc),
 				Containers: singleContainer("other:v1"),
 			})
-			_, _ = tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(otherUnitObj, 0, otherUnitSpec), resource.ApplyOptions{CreateOnly: true})
+			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(otherUnitObj, 0, otherUnitSpec), resource.ApplyOptions{CreateOnly: true}); err != nil {
+				t.Fatalf("create other-0: %v", err)
+			}
 
 			wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "w"}
 			fromSpec, err := work.EncodeWorkloadSpec(tcCase.from)
@@ -1836,9 +1858,10 @@ func TestSpecRankWorkloadRetirementFieldsOnRealObjects(t *testing.T) {
 				curWl, _ := controller.DecodeWorkloadItem(curWlDoc)
 				units := listUnits()
 				acts, rerr := controller.ReconcileWorkload(controller.WorkloadSnapshot{
-					Tenant:   "acme",
-					Workload: curWl,
-					Units:    units,
+					Tenant:       "acme",
+					WorkloadName: curWl.Name,
+					Workload:     &curWl,
+					Units:        units,
 				})
 				if rerr != nil {
 					t.Fatalf("ReconcileWorkload: %v", rerr)

@@ -8,7 +8,9 @@ import (
 	"fmt"
 	"io"
 	"math/rand/v2"
+	"path"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"unicode/utf8"
@@ -937,6 +939,12 @@ func mutateKeyspaceString(rng *rand.Rand, s string, rel bool) string {
 	case 3:
 		return s + "/"
 	case 4:
+		if rel && chance(rng, 45) {
+			return "/" + s
+		}
+		if !rel && strings.HasPrefix(s, "/") && chance(rng, 30) {
+			return s[1:]
+		}
 		var slashes []int
 		for i := range len(s) {
 			if s[i] == '/' {
@@ -1396,11 +1404,83 @@ func fromKeyspaceKey(k keyspace.Key) keyspaceKey {
 	}
 }
 
-func runKeyspaceCase(tc keyspaceCase) (keyspaceResult, error) {
+type keyspaceHooks struct {
+	labelMaxLenOffByOne        bool
+	subdomainMaxLenOffByOne    bool
+	encodeIgnoresUnusedFields  bool
+	relAllowsClusterFamily     bool
+	parseRelSkipsTenantCheck   bool
+	parseRelAllowsLeadingSlash bool
+	parseAcceptsMissingSlash   bool
+	parseCleansPath            bool
+	groupAllowsSingleLabel     bool
+	backRefEncodesCoreExplicit bool
+	backRefParseSplitsLastDot  bool
+	hashAllowsUppercaseHex     bool
+	tokenIDAllowsLabel         bool
+	portBoundsOffByOne         bool
+	portParseAllowsLeadingZero bool
+	enumCaseInsensitive        bool
+	cidrAllowsZeroPrefixLen    bool
+	cidrAllowsLeadingZeros     bool
+	cidrAllowsNonZeroHostBits  bool
+	cidrV6AllowsV4Mapped       bool
+}
+
+func keyspaceHasMaxLabel(k keyspaceKey) bool {
+	return len(k.Tenant) == 63 || len(k.Kind) == 63 || len(k.SKind) == 63 ||
+		len(k.Version) == 63 || len(k.Role) == 63 || len(k.Instance) == 63 ||
+		len(k.ID) == 63 || len(k.PolicyName) == 63
+}
+
+func keyspaceHasMaxSubdomain(k keyspaceKey) bool {
+	return len(k.Group) == 253 || len(k.Name) == 253 || len(k.SGroup) == 253 ||
+		len(k.SName) == 253 || len(k.Node) == 253
+}
+
+func zeroUnusedKeyspaceFields(k keyspaceKey) keyspaceKey {
+	_, unused := keyspaceFieldPartition(k.Family)
+	for _, f := range unused {
+		setKeyspaceField(&k, f, "")
+	}
+	return k
+}
+
+func matchCIDRBrokenHook(ipFam, pkey string, hooks keyspaceHooks) bool {
+	switch classifyCIDRNearMiss(ipFam, pkey) {
+	case "cidr-prefix-zero":
+		return hooks.cidrAllowsZeroPrefixLen
+	case "cidr-leading-zero-octet", "cidr-leading-zero-length":
+		return hooks.cidrAllowsLeadingZeros
+	case "cidr-nonzero-host-bits":
+		return hooks.cidrAllowsNonZeroHostBits
+	case "cidr-v6-ipv4-mapped-overlap":
+		return hooks.cidrV6AllowsV4Mapped
+	default:
+		return false
+	}
+}
+
+func splitSingleLabelQKind(qkind string) (kind, singleGroup string, ok bool) {
+	k, g, cutOK := strings.Cut(qkind, ".")
+	if !cutOK || strings.Contains(g, ".") {
+		return "", "", false
+	}
+	if keyspace.ValidateKind(k) != nil || keyspace.ValidateKind(g) != nil {
+		return "", "", false
+	}
+	return k, g, true
+}
+
+func runKeyspaceCase(tc keyspaceCase, hooks keyspaceHooks) (keyspaceResult, error) {
 	res := keyspaceResult{ID: tc.ID}
 	switch tc.Op {
 	case "encode":
-		k, err := toKeyspaceKey(tc.Key)
+		keyIn := tc.Key
+		if hooks.encodeIgnoresUnusedFields {
+			keyIn = zeroUnusedKeyspaceFields(keyIn)
+		}
+		k, err := toKeyspaceKey(keyIn)
 		if err != nil {
 			return keyspaceResult{}, err
 		}
@@ -1408,9 +1488,134 @@ func runKeyspaceCase(tc keyspaceCase) (keyspaceResult, error) {
 		if err == nil {
 			res.OK = true
 			res.Text = text
+		} else {
+			if hooks.groupAllowsSingleLabel && (keyIn.Family == "object" || keyIn.Family == "ownership" || keyIn.Family == "backref") {
+				alt := keyIn
+				changed := false
+				if alt.Group != keyspace.CoreGroup && keyspace.ValidateKind(alt.Group) == nil {
+					alt.Group = "a.b"
+					changed = true
+				}
+				if keyIn.Family == "backref" && alt.SGroup != keyspace.CoreGroup && keyspace.ValidateKind(alt.SGroup) == nil {
+					alt.SGroup = "c.d"
+					changed = true
+				}
+				if changed {
+					if altK, convErr := toKeyspaceKey(alt); convErr == nil {
+						if _, encErr := altK.Encode(); encErr == nil {
+							res.OK = true
+							switch keyIn.Family {
+							case "object":
+								res.Text = "/t/" + keyIn.Tenant + "/o/" + keyIn.Group + "/" + keyIn.Kind + "/" + keyIn.Name
+							case "ownership":
+								res.Text = "/t/" + keyIn.Tenant + "/own/" + keyIn.Group + "/" + keyIn.Kind + "/" + keyIn.Name
+							case "backref":
+								tQK := keyIn.Kind
+								if keyIn.Group != keyspace.CoreGroup {
+									tQK = keyIn.Kind + "." + keyIn.Group
+								}
+								sQK := keyIn.SKind
+								if keyIn.SGroup != keyspace.CoreGroup {
+									sQK = keyIn.SKind + "." + keyIn.SGroup
+								}
+								res.Text = "/t/" + keyIn.Tenant + "/ref/" + tQK + "/" + keyIn.Name + "/" + sQK + "/" + keyIn.SName
+							}
+						}
+					}
+				}
+			}
+			if !res.OK && hooks.hashAllowsUppercaseHex && (keyIn.Family == "binding" || keyIn.Family == "schema") {
+				low := strings.ToLower(keyIn.Hash)
+				if low != keyIn.Hash {
+					alt := keyIn
+					alt.Hash = low
+					if altK, convErr := toKeyspaceKey(alt); convErr == nil {
+						if altText, encErr := altK.Encode(); encErr == nil {
+							res.OK = true
+							res.Text = strings.Replace(altText, low, keyIn.Hash, 1)
+						}
+					}
+				}
+			}
+			if !res.OK && hooks.tokenIDAllowsLabel && keyIn.Family == "join_token" &&
+				keyIn == (keyspaceKey{Family: "join_token", TokenID: keyIn.TokenID}) &&
+				keyspace.ValidateTenant(keyIn.TokenID) == nil {
+				res.OK = true
+				res.Text = keyspace.JoinTokensPrefix + keyIn.TokenID
+			}
+			if !res.OK && hooks.portBoundsOffByOne && keyIn.Family == "host_port" && (keyIn.Port == 0 || keyIn.Port == 65536) {
+				alt := keyIn
+				alt.Port = 80
+				if altK, convErr := toKeyspaceKey(alt); convErr == nil {
+					if _, encErr := altK.Encode(); encErr == nil {
+						res.OK = true
+						res.Text = keyspace.HostPortsPrefix + keyIn.Node + "/" + keyIn.Proto + "/" + strconv.Itoa(keyIn.Port)
+					}
+				}
+			}
+			if !res.OK && hooks.enumCaseInsensitive {
+				switch keyIn.Family {
+				case "host_port":
+					low := strings.ToLower(keyIn.Proto)
+					if low != keyIn.Proto {
+						alt := keyIn
+						alt.Proto = low
+						if altK, convErr := toKeyspaceKey(alt); convErr == nil {
+							if _, encErr := altK.Encode(); encErr == nil {
+								res.OK = true
+								res.Text = keyspace.HostPortsPrefix + keyIn.Node + "/" + keyIn.Proto + "/" + strconv.Itoa(keyIn.Port)
+							}
+						}
+					}
+				case "leader":
+					low := strings.ToLower(keyIn.LeaderSlot)
+					if low != keyIn.LeaderSlot {
+						alt := keyIn
+						alt.LeaderSlot = low
+						if altK, convErr := toKeyspaceKey(alt); convErr == nil {
+							if _, encErr := altK.Encode(); encErr == nil {
+								res.OK = true
+								res.Text = keyspace.LeadersPrefix + keyIn.Role + "/" + keyIn.LeaderSlot
+							}
+						}
+					}
+				case "cidr_quarantine":
+					low := strings.ToLower(keyIn.IPFamily)
+					if low != keyIn.IPFamily {
+						alt := keyIn
+						alt.IPFamily = low
+						if altK, convErr := toKeyspaceKey(alt); convErr == nil {
+							if _, encErr := altK.Encode(); encErr == nil {
+								res.OK = true
+								res.Text = keyspace.CIDRQuarantinePrefix + keyIn.IPFamily + "/" + keyIn.PrefixKey
+							}
+						}
+					}
+				}
+			}
+			if !res.OK && keyIn.Family == "cidr_quarantine" &&
+				keyIn == (keyspaceKey{Family: "cidr_quarantine", IPFamily: keyIn.IPFamily, PrefixKey: keyIn.PrefixKey}) &&
+				matchCIDRBrokenHook(keyIn.IPFamily, keyIn.PrefixKey, hooks) {
+				res.OK = true
+				res.Text = keyspace.CIDRQuarantinePrefix + keyIn.IPFamily + "/" + keyIn.PrefixKey
+			}
+		}
+		if res.OK && hooks.backRefEncodesCoreExplicit && keyIn.Family == "backref" &&
+			(keyIn.Group == keyspace.CoreGroup || keyIn.SGroup == keyspace.CoreGroup) {
+			res.Text = "/t/" + keyIn.Tenant + "/ref/" + keyIn.Kind + "." + keyIn.Group + "/" + keyIn.Name + "/" + keyIn.SKind + "." + keyIn.SGroup + "/" + keyIn.SName
+		}
+		if res.OK && hooks.labelMaxLenOffByOne && keyspaceHasMaxLabel(keyIn) {
+			res = keyspaceResult{ID: tc.ID}
+		}
+		if res.OK && hooks.subdomainMaxLenOffByOne && keyspaceHasMaxSubdomain(keyIn) {
+			res = keyspaceResult{ID: tc.ID}
 		}
 	case "rel":
-		k, err := toKeyspaceKey(tc.Key)
+		keyIn := tc.Key
+		if hooks.encodeIgnoresUnusedFields {
+			keyIn = zeroUnusedKeyspaceFields(keyIn)
+		}
+		k, err := toKeyspaceKey(keyIn)
 		if err != nil {
 			return keyspaceResult{}, err
 		}
@@ -1418,18 +1623,304 @@ func runKeyspaceCase(tc keyspaceCase) (keyspaceResult, error) {
 		if err == nil {
 			res.OK = true
 			res.Text = text
+		} else {
+			if hooks.relAllowsClusterFamily && slices.Contains(keyspaceClusterFamilies, keyIn.Family) {
+				if encText, encErr := k.Encode(); encErr == nil {
+					res.OK = true
+					res.Text = encText
+				}
+			}
+			if !res.OK && hooks.groupAllowsSingleLabel && (keyIn.Family == "object" || keyIn.Family == "ownership" || keyIn.Family == "backref") {
+				alt := keyIn
+				changed := false
+				if alt.Group != keyspace.CoreGroup && keyspace.ValidateKind(alt.Group) == nil {
+					alt.Group = "a.b"
+					changed = true
+				}
+				if keyIn.Family == "backref" && alt.SGroup != keyspace.CoreGroup && keyspace.ValidateKind(alt.SGroup) == nil {
+					alt.SGroup = "c.d"
+					changed = true
+				}
+				if changed {
+					if altK, convErr := toKeyspaceKey(alt); convErr == nil {
+						if _, relErr := altK.Rel(); relErr == nil {
+							res.OK = true
+							switch keyIn.Family {
+							case "object":
+								res.Text = "o/" + keyIn.Group + "/" + keyIn.Kind + "/" + keyIn.Name
+							case "ownership":
+								res.Text = "own/" + keyIn.Group + "/" + keyIn.Kind + "/" + keyIn.Name
+							case "backref":
+								tQK := keyIn.Kind
+								if keyIn.Group != keyspace.CoreGroup {
+									tQK = keyIn.Kind + "." + keyIn.Group
+								}
+								sQK := keyIn.SKind
+								if keyIn.SGroup != keyspace.CoreGroup {
+									sQK = keyIn.SKind + "." + keyIn.SGroup
+								}
+								res.Text = "ref/" + tQK + "/" + keyIn.Name + "/" + sQK + "/" + keyIn.SName
+							}
+						}
+					}
+				}
+			}
+			if !res.OK && hooks.hashAllowsUppercaseHex && keyIn.Family == "binding" {
+				low := strings.ToLower(keyIn.Hash)
+				if low != keyIn.Hash {
+					alt := keyIn
+					alt.Hash = low
+					if altK, convErr := toKeyspaceKey(alt); convErr == nil {
+						if altText, relErr := altK.Rel(); relErr == nil {
+							res.OK = true
+							res.Text = strings.Replace(altText, low, keyIn.Hash, 1)
+						}
+					}
+				}
+			}
+		}
+		if res.OK && hooks.backRefEncodesCoreExplicit && keyIn.Family == "backref" &&
+			(keyIn.Group == keyspace.CoreGroup || keyIn.SGroup == keyspace.CoreGroup) {
+			res.Text = "ref/" + keyIn.Kind + "." + keyIn.Group + "/" + keyIn.Name + "/" + keyIn.SKind + "." + keyIn.SGroup + "/" + keyIn.SName
+		}
+		if res.OK && hooks.labelMaxLenOffByOne && keyspaceHasMaxLabel(keyIn) {
+			res = keyspaceResult{ID: tc.ID}
+		}
+		if res.OK && hooks.subdomainMaxLenOffByOne && keyspaceHasMaxSubdomain(keyIn) {
+			res = keyspaceResult{ID: tc.ID}
 		}
 	case "parse":
-		k, err := keyspace.Parse(tc.Text)
+		text := tc.Text
+		if hooks.parseAcceptsMissingSlash && !strings.HasPrefix(text, "/") {
+			text = "/" + text
+		}
+		k, err := keyspace.Parse(text)
 		if err == nil {
 			res.OK = true
 			res.Key = fromKeyspaceKey(k)
+		} else {
+			if hooks.parseCleansPath && text != "" {
+				if cleaned, cleanErr := keyspace.Parse(path.Clean(text)); cleanErr == nil {
+					res.OK = true
+					res.Key = fromKeyspaceKey(cleaned)
+				}
+			}
+			if !res.OK && hooks.groupAllowsSingleLabel {
+				segs := strings.Split(text, "/")
+				switch {
+				case len(segs) == 7 && segs[0] == "" && segs[1] == "t" && (segs[3] == "o" || segs[3] == "own") &&
+					segs[4] != keyspace.CoreGroup && keyspace.ValidateKind(segs[4]) == nil:
+					origGroup := segs[4]
+					segs[4] = "a.b"
+					if altK, altErr := keyspace.Parse(strings.Join(segs, "/")); altErr == nil {
+						res.OK = true
+						res.Key = fromKeyspaceKey(altK)
+						res.Key.Group = origGroup
+					}
+				case len(segs) == 8 && segs[0] == "" && segs[1] == "t" && segs[3] == "ref":
+					tKind, tGroup, tOK := splitSingleLabelQKind(segs[4])
+					sKind, sGroup, sOK := splitSingleLabelQKind(segs[6])
+					if tOK || sOK {
+						altSegs := slices.Clone(segs)
+						if tOK {
+							altSegs[4] = tKind + ".a.b"
+						}
+						if sOK {
+							altSegs[6] = sKind + ".c.d"
+						}
+						if altK, altErr := keyspace.Parse(strings.Join(altSegs, "/")); altErr == nil {
+							res.OK = true
+							res.Key = fromKeyspaceKey(altK)
+							if tOK {
+								res.Key.Group = tGroup
+							}
+							if sOK {
+								res.Key.SGroup = sGroup
+							}
+						}
+					}
+				}
+			}
+			if !res.OK && hooks.hashAllowsUppercaseHex {
+				segs := strings.Split(text, "/")
+				switch {
+				case len(segs) == 5 && segs[0] == "" && segs[1] == "t" && segs[3] == "bind" && segs[4] != strings.ToLower(segs[4]):
+					origHash := segs[4]
+					segs[4] = strings.ToLower(origHash)
+					if altK, altErr := keyspace.Parse(strings.Join(segs, "/")); altErr == nil {
+						res.OK = true
+						res.Key = fromKeyspaceKey(altK)
+						res.Key.Hash = origHash
+					}
+				case len(segs) == 5 && segs[0] == "" && segs[1] == "x" && segs[3] == "schema" && segs[2] != strings.ToLower(segs[2]):
+					origHash := segs[2]
+					segs[2] = strings.ToLower(origHash)
+					if altK, altErr := keyspace.Parse(strings.Join(segs, "/")); altErr == nil {
+						res.OK = true
+						res.Key = fromKeyspaceKey(altK)
+						res.Key.Hash = origHash
+					}
+				}
+			}
+			if !res.OK && hooks.tokenIDAllowsLabel {
+				if tok, ok := strings.CutPrefix(text, keyspace.JoinTokensPrefix); ok && keyspace.ValidateTenant(tok) == nil {
+					res.OK = true
+					res.Key = keyspaceKey{Family: "join_token", TokenID: tok}
+				}
+			}
+			if !res.OK && hooks.portBoundsOffByOne {
+				segs := strings.Split(text, "/")
+				if len(segs) == 6 && segs[0] == "" && segs[1] == "sys" && segs[2] == "host-ports" &&
+					(segs[5] == "0" || segs[5] == "65536") &&
+					keyspace.ValidateNode(segs[3]) == nil && keyspace.ValidateProto(segs[4]) == nil {
+					p, _ := strconv.Atoi(segs[5])
+					res.OK = true
+					res.Key = keyspaceKey{Family: "host_port", Node: segs[3], Proto: segs[4], Port: p}
+				}
+			}
+			if !res.OK && hooks.portParseAllowsLeadingZero {
+				segs := strings.Split(text, "/")
+				if len(segs) == 6 && segs[0] == "" && segs[1] == "sys" && segs[2] == "host-ports" &&
+					len(segs[5]) > 1 && segs[5][0] == '0' &&
+					keyspace.ValidateNode(segs[3]) == nil && keyspace.ValidateProto(segs[4]) == nil {
+					if p, ok := parseAllDigitsCapped(segs[5], 65536); ok && p >= 1 && p <= 65535 {
+						res.OK = true
+						res.Key = keyspaceKey{Family: "host_port", Node: segs[3], Proto: segs[4], Port: p}
+					}
+				}
+			}
+			if !res.OK && hooks.enumCaseInsensitive {
+				segs := strings.Split(text, "/")
+				switch {
+				case len(segs) == 6 && segs[0] == "" && segs[1] == "sys" && segs[2] == "host-ports":
+					origProto := segs[4]
+					low := strings.ToLower(origProto)
+					if low != origProto {
+						segs[4] = low
+						if altK, altErr := keyspace.Parse(strings.Join(segs, "/")); altErr == nil {
+							res.OK = true
+							res.Key = fromKeyspaceKey(altK)
+							res.Key.Proto = origProto
+						}
+					}
+				case len(segs) == 5 && segs[0] == "" && segs[1] == "sys" && segs[2] == "leaders":
+					origSlot := segs[4]
+					low := strings.ToLower(origSlot)
+					if low != origSlot {
+						segs[4] = low
+						if altK, altErr := keyspace.Parse(strings.Join(segs, "/")); altErr == nil {
+							res.OK = true
+							res.Key = fromKeyspaceKey(altK)
+							res.Key.LeaderSlot = origSlot
+						}
+					}
+				case len(segs) == 5 && segs[0] == "" && segs[1] == "sys" && segs[2] == "cidr-quarantine":
+					origFam := segs[3]
+					low := strings.ToLower(origFam)
+					if low != origFam {
+						segs[3] = low
+						if altK, altErr := keyspace.Parse(strings.Join(segs, "/")); altErr == nil {
+							res.OK = true
+							res.Key = fromKeyspaceKey(altK)
+							res.Key.IPFamily = origFam
+						}
+					}
+				}
+			}
+			if !res.OK {
+				segs := strings.Split(text, "/")
+				if len(segs) == 5 && segs[0] == "" && segs[1] == "sys" && segs[2] == "cidr-quarantine" &&
+					matchCIDRBrokenHook(segs[3], segs[4], hooks) {
+					res.OK = true
+					res.Key = keyspaceKey{Family: "cidr_quarantine", IPFamily: segs[3], PrefixKey: segs[4]}
+				}
+			}
+		}
+		if res.OK && hooks.backRefParseSplitsLastDot && res.Key.Family == "backref" &&
+			(res.Key.Group != keyspace.CoreGroup || res.Key.SGroup != keyspace.CoreGroup) {
+			res = keyspaceResult{ID: tc.ID}
+		}
+		if res.OK && hooks.labelMaxLenOffByOne && keyspaceHasMaxLabel(res.Key) {
+			res = keyspaceResult{ID: tc.ID}
+		}
+		if res.OK && hooks.subdomainMaxLenOffByOne && keyspaceHasMaxSubdomain(res.Key) {
+			res = keyspaceResult{ID: tc.ID}
 		}
 	case "parserel":
-		k, err := keyspace.ParseRel(tc.Tenant, tc.Text)
+		text := tc.Text
+		if hooks.parseRelAllowsLeadingSlash {
+			text = strings.TrimPrefix(text, "/")
+		}
+		k, err := keyspace.ParseRel(tc.Tenant, text)
 		if err == nil {
 			res.OK = true
 			res.Key = fromKeyspaceKey(k)
+		} else {
+			if hooks.parseRelSkipsTenantCheck && keyspace.ValidateTenant(tc.Tenant) != nil {
+				if altK, altErr := keyspace.ParseRel("t", text); altErr == nil {
+					res.OK = true
+					res.Key = fromKeyspaceKey(altK)
+					res.Key.Tenant = tc.Tenant
+				}
+			}
+			if !res.OK && hooks.groupAllowsSingleLabel {
+				segs := strings.Split(text, "/")
+				switch {
+				case len(segs) == 4 && (segs[0] == "o" || segs[0] == "own") &&
+					segs[1] != keyspace.CoreGroup && keyspace.ValidateKind(segs[1]) == nil:
+					origGroup := segs[1]
+					segs[1] = "a.b"
+					if altK, altErr := keyspace.ParseRel(tc.Tenant, strings.Join(segs, "/")); altErr == nil {
+						res.OK = true
+						res.Key = fromKeyspaceKey(altK)
+						res.Key.Group = origGroup
+					}
+				case len(segs) == 5 && segs[0] == "ref":
+					tKind, tGroup, tOK := splitSingleLabelQKind(segs[1])
+					sKind, sGroup, sOK := splitSingleLabelQKind(segs[3])
+					if tOK || sOK {
+						altSegs := slices.Clone(segs)
+						if tOK {
+							altSegs[1] = tKind + ".a.b"
+						}
+						if sOK {
+							altSegs[3] = sKind + ".c.d"
+						}
+						if altK, altErr := keyspace.ParseRel(tc.Tenant, strings.Join(altSegs, "/")); altErr == nil {
+							res.OK = true
+							res.Key = fromKeyspaceKey(altK)
+							if tOK {
+								res.Key.Group = tGroup
+							}
+							if sOK {
+								res.Key.SGroup = sGroup
+							}
+						}
+					}
+				}
+			}
+			if !res.OK && hooks.hashAllowsUppercaseHex {
+				segs := strings.Split(text, "/")
+				if len(segs) == 2 && segs[0] == "bind" && segs[1] != strings.ToLower(segs[1]) {
+					origHash := segs[1]
+					segs[1] = strings.ToLower(origHash)
+					if altK, altErr := keyspace.ParseRel(tc.Tenant, strings.Join(segs, "/")); altErr == nil {
+						res.OK = true
+						res.Key = fromKeyspaceKey(altK)
+						res.Key.Hash = origHash
+					}
+				}
+			}
+		}
+		if res.OK && hooks.backRefParseSplitsLastDot && res.Key.Family == "backref" &&
+			(res.Key.Group != keyspace.CoreGroup || res.Key.SGroup != keyspace.CoreGroup) {
+			res = keyspaceResult{ID: tc.ID}
+		}
+		if res.OK && hooks.labelMaxLenOffByOne && keyspaceHasMaxLabel(res.Key) {
+			res = keyspaceResult{ID: tc.ID}
+		}
+		if res.OK && hooks.subdomainMaxLenOffByOne && keyspaceHasMaxSubdomain(res.Key) {
+			res = keyspaceResult{ID: tc.ID}
 		}
 	default:
 		return keyspaceResult{}, fmt.Errorf("unknown op %q", tc.Op)
@@ -1634,7 +2125,7 @@ func TestKeyspaceMatchesLeanModel(t *testing.T) {
 
 	repro := fmt.Sprintf("NAYUTAR_DRT_SEED=%d NAYUTAR_DRT_CASES=%d go test -tags drt -run '^TestKeyspaceMatchesLeanModel$' ./core/drt/...", cfg.Seed, cfg.Cases)
 	for i, tc := range cases {
-		goRes, err := runKeyspaceCase(tc)
+		goRes, err := runKeyspaceCase(tc, keyspaceHooks{})
 		if err != nil {
 			t.Fatalf("seed=%d id=%d go error: %v\ncase: %s\nlean: %s\nreproduce: %s",
 				cfg.Seed, tc.ID, err, encoded[i], leanLines[i], repro)
@@ -1865,7 +2356,7 @@ func TestKeyspaceCasesReachEveryOutcome(t *testing.T) {
 	seen := map[string]int{}
 	for i, tc := range cases {
 		res := results[i]
-		goRes, err := runKeyspaceCase(tc)
+		goRes, err := runKeyspaceCase(tc, keyspaceHooks{})
 		if err != nil {
 			t.Fatalf("id=%d go error: %v\ncase: %s\nlean: %s", tc.ID, err, encoded[i], leanLines[i])
 		}
@@ -2068,5 +2559,59 @@ func TestKeyspaceComparisonDetectsEveryFieldMutation(t *testing.T) {
 	}
 	if diff := compareKeyspaceResult(want, got); diff != "" {
 		t.Fatalf("decodeKeyspaceResult(%s) differs from expected: %s", valid, diff)
+	}
+}
+
+func TestKeyspaceDRTCatchesBrokenImplementations(t *testing.T) {
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := generateKeyspaceCases(cfg.Seed, cfg.Cases)
+	_, _, leanResults := leanKeyspaceResults(t, cases)
+
+	variants := []struct {
+		name  string
+		hooks keyspaceHooks
+	}{
+		{"label max length off by one (rejects 63-byte labels)", keyspaceHooks{labelMaxLenOffByOne: true}},
+		{"subdomain max length off by one (rejects 253-byte subdomains)", keyspaceHooks{subdomainMaxLenOffByOne: true}},
+		{"encode and rel ignore non-zero unused fields", keyspaceHooks{encodeIgnoresUnusedFields: true}},
+		{"rel accepts cluster-scoped families", keyspaceHooks{relAllowsClusterFamily: true}},
+		{"parserel skips tenant validation", keyspaceHooks{parseRelSkipsTenantCheck: true}},
+		{"parserel accepts leading slash", keyspaceHooks{parseRelAllowsLeadingSlash: true}},
+		{"parse accepts missing leading slash", keyspaceHooks{parseAcceptsMissingSlash: true}},
+		{"parse applies path.Clean (collapses slashes and trailing slash)", keyspaceHooks{parseCleansPath: true}},
+		{"group accepts single-label non-core names", keyspaceHooks{groupAllowsSingleLabel: true}},
+		{"backref encodes core group explicitly as kind.core", keyspaceHooks{backRefEncodesCoreExplicit: true}},
+		{"backref parse splits qualified kind on last dot", keyspaceHooks{backRefParseSplitsLastDot: true}},
+		{"identity hash accepts uppercase hex", keyspaceHooks{hashAllowsUppercaseHex: true}},
+		{"join token accepts arbitrary RFC 1123 label", keyspaceHooks{tokenIDAllowsLabel: true}},
+		{"host_port bounds off by one (accepts 0 and 65536)", keyspaceHooks{portBoundsOffByOne: true}},
+		{"host_port parse accepts leading-zero ports", keyspaceHooks{portParseAllowsLeadingZero: true}},
+		{"enum matching is case-insensitive (proto, leader slot, ip family)", keyspaceHooks{enumCaseInsensitive: true}},
+		{"cidr_quarantine allows /0 prefix length", keyspaceHooks{cidrAllowsZeroPrefixLen: true}},
+		{"cidr_quarantine allows leading zeros in octet or prefix length", keyspaceHooks{cidrAllowsLeadingZeros: true}},
+		{"cidr_quarantine allows non-zero host bits", keyspaceHooks{cidrAllowsNonZeroHostBits: true}},
+		{"cidr_quarantine v6 allows IPv4-mapped overlap", keyspaceHooks{cidrV6AllowsV4Mapped: true}},
+	}
+
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			mismatches := 0
+			for i, tc := range cases {
+				goRes, err := runKeyspaceCase(tc, v.hooks)
+				if err != nil {
+					t.Fatalf("id=%d: broken implementation failed instead of answering wrongly: %v", tc.ID, err)
+				}
+				if compareKeyspaceResult(leanResults[i], goRes) != "" {
+					mismatches++
+				}
+			}
+			if mismatches == 0 {
+				t.Fatalf("broken implementation %q had 0 mismatches against the Lean model", v.name)
+			}
+			t.Logf("%d of %d cases differ", mismatches, len(cases))
+		})
 	}
 }

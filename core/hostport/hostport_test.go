@@ -469,18 +469,28 @@ func TestValidateDeployable(t *testing.T) {
 		"app-udp": {Min: 9000, Max: 9010},
 	}
 	must := netip.MustParseAddr
+	localAddrs := []netip.Addr{must("127.0.0.1"), must("192.0.2.10"), must("fd00::1")}
 
 	valid := []hostport.HostPortBinding{
 		{Tenant: "alpha", UnitIP: must("10.200.0.10"), HostIP: must("127.0.0.1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
+		{Tenant: "alpha", UnitIP: must("10.200.0.10"), HostIP: must("192.0.2.10"), HostPort: 8082, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
+		{Tenant: "alpha", UnitIP: must("fd10:0:1::10"), HostIP: must("fd00::1"), HostPort: 8082, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
 		{Tenant: "beta", UnitIP: must("fd10:0:2::10"), HostIP: must("::"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
 		{Tenant: "alpha", UnitIP: must("10.200.0.11"), HostIP: must("0.0.0.0"), HostPort: 8081, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
 		{Tenant: "alpha", UnitIP: must("10.200.0.12"), HostIP: must("127.0.0.1"), HostPort: 9005, ContainerPort: 5353, Protocol: hostport.ProtocolUDP},
 	}
-	if err := hostport.ValidateDeployable(valid, cidrs, localSubnets, allowed); err != nil {
+	if err := hostport.ValidateDeployable(valid, cidrs, localSubnets, allowed, localAddrs); err != nil {
 		t.Fatalf("ValidateDeployable(valid) error: %v", err)
 	}
-	if err := hostport.ValidateDeployable(nil, cidrs, localSubnets, nil); err != nil {
-		t.Fatalf("ValidateDeployable(no bindings, nil allowedRanges) error: %v", err)
+	if err := hostport.ValidateDeployable(nil, cidrs, localSubnets, nil, nil); err != nil {
+		t.Fatalf("ValidateDeployable(no bindings, nil allowedRanges, nil localAddrs) error: %v", err)
+	}
+	wildcards := []hostport.HostPortBinding{
+		{Tenant: "alpha", UnitIP: must("10.200.0.11"), HostIP: must("0.0.0.0"), HostPort: 8081, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
+		{Tenant: "beta", UnitIP: must("fd10:0:2::10"), HostIP: must("::"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
+	}
+	if err := hostport.ValidateDeployable(wildcards, cidrs, localSubnets, allowed, nil); err != nil {
+		t.Fatalf("ValidateDeployable(wildcards, nil localAddrs) error: %v", err)
 	}
 
 	cases := []struct {
@@ -489,6 +499,7 @@ func TestValidateDeployable(t *testing.T) {
 		cidrs        []netip.Prefix
 		localSubnets map[string][]netip.Prefix
 		allowed      hostport.AllowedRanges
+		localAddrs   []netip.Addr
 		want         error
 	}{
 		{
@@ -499,6 +510,7 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrFamilyMismatch,
 		},
 		{
@@ -509,6 +521,7 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      nil,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrHostPortNotAllowed,
 		},
 		{
@@ -519,6 +532,7 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      hostport.AllowedRanges{},
+			localAddrs:   localAddrs,
 			want:         hostport.ErrHostPortNotAllowed,
 		},
 		{
@@ -529,6 +543,7 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrHostPortNotAllowed,
 		},
 		{
@@ -539,6 +554,7 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrHostPortNotAllowed,
 		},
 		{
@@ -549,6 +565,7 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrCrossNodeTarget,
 		},
 		{
@@ -559,6 +576,7 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrCrossNodeTarget,
 		},
 		{
@@ -569,6 +587,7 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrCrossNodeTarget,
 		},
 		{
@@ -579,26 +598,29 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrCrossNodeTarget,
 		},
 		{
-			name: "hostIP inside ipv4 tenant CIDR",
+			name: "hostIP inside ipv4 tenant CIDR rejected even if in localAddrs",
 			bindings: []hostport.HostPortBinding{
 				{Tenant: "alpha", UnitIP: must("10.200.0.10"), HostIP: must("10.200.0.1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
 			},
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   []netip.Addr{must("10.200.0.1")},
 			want:         hostport.ErrInvalidHostIP,
 		},
 		{
-			name: "hostIP inside ipv6 tenant CIDR",
+			name: "hostIP inside ipv6 tenant CIDR rejected even if in localAddrs",
 			bindings: []hostport.HostPortBinding{
 				{Tenant: "alpha", UnitIP: must("fd10:0:1::10"), HostIP: must("fd10:0:1::1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
 			},
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   []netip.Addr{must("fd10:0:1::1")},
 			want:         hostport.ErrInvalidHostIP,
 		},
 		{
@@ -609,6 +631,7 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrInvalidHostIP,
 		},
 		{
@@ -619,6 +642,7 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrInvalidInput,
 		},
 		{
@@ -630,7 +654,76 @@ func TestValidateDeployable(t *testing.T) {
 			cidrs:        cidrs,
 			localSubnets: localSubnets,
 			allowed:      allowed,
+			localAddrs:   localAddrs,
 			want:         hostport.ErrHostPortConflict,
+		},
+		{
+			name: "unassigned ipv4 hostIP rejected fail-closed",
+			bindings: []hostport.HostPortBinding{
+				{Tenant: "alpha", UnitIP: must("10.200.0.10"), HostIP: must("192.0.2.99"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
+			},
+			cidrs:        cidrs,
+			localSubnets: localSubnets,
+			allowed:      allowed,
+			localAddrs:   localAddrs,
+			want:         hostport.ErrHostIPNotLocal,
+		},
+		{
+			name: "unassigned ipv6 hostIP rejected fail-closed",
+			bindings: []hostport.HostPortBinding{
+				{Tenant: "alpha", UnitIP: must("fd10:0:1::10"), HostIP: must("fd00::99"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
+			},
+			cidrs:        cidrs,
+			localSubnets: localSubnets,
+			allowed:      allowed,
+			localAddrs:   localAddrs,
+			want:         hostport.ErrHostIPNotLocal,
+		},
+		{
+			name: "loopback hostIP rejected when localAddrs nil",
+			bindings: []hostport.HostPortBinding{
+				{Tenant: "alpha", UnitIP: must("10.200.0.10"), HostIP: must("127.0.0.1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
+			},
+			cidrs:        cidrs,
+			localSubnets: localSubnets,
+			allowed:      allowed,
+			localAddrs:   nil,
+			want:         hostport.ErrHostIPNotLocal,
+		},
+		{
+			name: "loopback hostIP rejected when localAddrs empty",
+			bindings: []hostport.HostPortBinding{
+				{Tenant: "alpha", UnitIP: must("10.200.0.10"), HostIP: must("127.0.0.1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
+			},
+			cidrs:        cidrs,
+			localSubnets: localSubnets,
+			allowed:      allowed,
+			localAddrs:   []netip.Addr{},
+			want:         hostport.ErrHostIPNotLocal,
+		},
+		{
+			name:         "invalid zero localAddr rejected even with no bindings",
+			cidrs:        cidrs,
+			localSubnets: localSubnets,
+			allowed:      allowed,
+			localAddrs:   []netip.Addr{{}},
+			want:         hostport.ErrInvalidInput,
+		},
+		{
+			name:         "zoned localAddr rejected even with no bindings",
+			cidrs:        cidrs,
+			localSubnets: localSubnets,
+			allowed:      allowed,
+			localAddrs:   []netip.Addr{must("fd00::1%eth0")},
+			want:         hostport.ErrInvalidInput,
+		},
+		{
+			name:         "ipv4-mapped localAddr rejected even with no bindings",
+			cidrs:        cidrs,
+			localSubnets: localSubnets,
+			allowed:      allowed,
+			localAddrs:   []netip.Addr{must("::ffff:127.0.0.1")},
+			want:         hostport.ErrInvalidInput,
 		},
 		{
 			name:         "invalid tenant CIDR prefix",
@@ -701,25 +794,29 @@ func TestValidateDeployable(t *testing.T) {
 		},
 	}
 	for _, tc := range cases {
-		if err := hostport.ValidateDeployable(tc.bindings, tc.cidrs, tc.localSubnets, tc.allowed); !errors.Is(err, tc.want) {
+		if err := hostport.ValidateDeployable(tc.bindings, tc.cidrs, tc.localSubnets, tc.allowed, tc.localAddrs); !errors.Is(err, tc.want) {
 			t.Fatalf("ValidateDeployable(%s) err = %v, want %v", tc.name, err, tc.want)
 		}
 	}
 
 	sixteen := make([]hostport.HostPortBinding, 0, hostport.MaxHostPortsPerUnit)
+	sixteenLocal := make([]netip.Addr, 0, hostport.MaxHostPortsPerUnit+1)
 	for i := 1; i <= hostport.MaxHostPortsPerUnit; i++ {
+		ip := must(fmt.Sprintf("192.0.2.%d", i))
+		sixteenLocal = append(sixteenLocal, ip)
 		sixteen = append(sixteen, hostport.HostPortBinding{
 			Tenant:        "alpha",
 			UnitIP:        must(fmt.Sprintf("10.200.0.%d", i+10)),
-			HostIP:        must(fmt.Sprintf("192.0.2.%d", i)),
+			HostIP:        ip,
 			HostPort:      8080,
 			ContainerPort: 80,
 			Protocol:      hostport.ProtocolTCP,
 		})
 	}
-	if err := hostport.ValidateDeployable(sixteen, cidrs, localSubnets, allowed); err != nil {
+	if err := hostport.ValidateDeployable(sixteen, cidrs, localSubnets, allowed, sixteenLocal); err != nil {
 		t.Fatalf("ValidateDeployable(16 per port) unexpected error: %v", err)
 	}
+	seventeenLocal := append(slices.Clone(sixteenLocal), must("192.0.2.17"))
 	seventeen := append(slices.Clone(sixteen), hostport.HostPortBinding{
 		Tenant:        "beta",
 		UnitIP:        must("10.200.2.99"),
@@ -728,7 +825,7 @@ func TestValidateDeployable(t *testing.T) {
 		ContainerPort: 80,
 		Protocol:      hostport.ProtocolTCP,
 	})
-	if err := hostport.ValidateDeployable(seventeen, cidrs, localSubnets, allowed); !errors.Is(err, hostport.ErrTooManyBindings) {
+	if err := hostport.ValidateDeployable(seventeen, cidrs, localSubnets, allowed, seventeenLocal); !errors.Is(err, hostport.ErrTooManyBindings) {
 		t.Fatalf("ValidateDeployable(17 per port) err = %v, want ErrTooManyBindings", err)
 	}
 }

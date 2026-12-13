@@ -1,6 +1,8 @@
 package budget
 
 import (
+	"math"
+	"math/big"
 	"math/rand/v2"
 	"slices"
 	"testing"
@@ -207,5 +209,148 @@ func TestGrantPropertyNonDecreasingNow(t *testing.T) {
 					trial, step, now-window, now, countNow, len(state), limit)
 			}
 		}
+	}
+}
+
+func bigLimit(totalNodes, percent int) int {
+	if totalNodes <= 0 || percent <= 0 {
+		return 1
+	}
+	prod := new(big.Int).Mul(big.NewInt(int64(totalNodes)), big.NewInt(int64(percent)))
+	prod.Add(prod, big.NewInt(99))
+	prod.Quo(prod, big.NewInt(100))
+	maxInt := big.NewInt(int64(math.MaxInt))
+	if prod.Cmp(maxInt) >= 0 {
+		return math.MaxInt
+	}
+	return max(1, int(prod.Int64()))
+}
+
+func TestLimitOverflowAndSweep(t *testing.T) {
+	got := Limit(math.MaxInt/2, 3)
+	want := bigLimit(math.MaxInt/2, 3)
+	if got == 1 {
+		t.Fatalf("Limit(math.MaxInt/2, 3) = 1, want %d", want)
+	}
+	if got != want {
+		t.Fatalf("Limit(math.MaxInt/2, 3) = %d, want %d", got, want)
+	}
+
+	vals := []int{
+		math.MinInt, -100, -1, 0, 1, 2, 3, 7, 50, 99, 100, 101, 199, 200, 201,
+		math.MaxInt/100 - 1, math.MaxInt / 100, math.MaxInt/100 + 1,
+		math.MaxInt/10 - 1, math.MaxInt / 10, math.MaxInt/10 + 1,
+		math.MaxInt/3 - 1, math.MaxInt / 3, math.MaxInt/3 + 1,
+		math.MaxInt/2 - 1, math.MaxInt / 2, math.MaxInt/2 + 1,
+		math.MaxInt - 101, math.MaxInt - 100, math.MaxInt - 99, math.MaxInt - 1, math.MaxInt,
+	}
+	for _, n := range vals {
+		for _, p := range vals {
+			want := bigLimit(n, p)
+			if got := Limit(n, p); got != want {
+				t.Errorf("Limit(%d, %d) = %d, want %d", n, p, got, want)
+			}
+		}
+	}
+
+	rng := rand.New(rand.NewPCG(0x11a17, 0x9e3779b97f4a7c15))
+	for range 2000 {
+		n := int(rng.Int64N(math.MaxInt))
+		p := int(rng.Int64N(math.MaxInt))
+		want := bigLimit(n, p)
+		if got := Limit(n, p); got != want {
+			t.Fatalf("Limit(%d, %d) = %d, want %d", n, p, got, want)
+		}
+	}
+}
+
+func TestGrantNegativeDomain(t *testing.T) {
+	tests := []struct {
+		name    string
+		granted []int64
+		now     int64
+		window  int64
+		limit   int
+	}{
+		{
+			name:    "negative now",
+			granted: []int64{10, 50},
+			now:     -1,
+			window:  60,
+			limit:   5,
+		},
+		{
+			name:    "min int64 now",
+			granted: []int64{0, 10},
+			now:     math.MinInt64,
+			window:  1,
+			limit:   5,
+		},
+		{
+			name:    "negative window",
+			granted: []int64{10, 50},
+			now:     100,
+			window:  -1,
+			limit:   5,
+		},
+		{
+			name:    "negative window wrapping cutoff",
+			granted: []int64{10, 50},
+			now:     math.MaxInt64,
+			window:  -10,
+			limit:   5,
+		},
+		{
+			name:    "min int64 window",
+			granted: []int64{10, 50},
+			now:     100,
+			window:  math.MinInt64,
+			limit:   5,
+		},
+		{
+			name:    "both now and window negative",
+			granted: []int64{10, 50},
+			now:     -5,
+			window:  -10,
+			limit:   5,
+		},
+		{
+			name:    "negative limit",
+			granted: []int64{10, 50},
+			now:     100,
+			window:  60,
+			limit:   -1,
+		},
+		{
+			name:    "negative entry in granted",
+			granted: []int64{10, -1, 50},
+			now:     100,
+			window:  60,
+			limit:   5,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			backing := make([]int64, len(tc.granted)+4)
+			copy(backing, tc.granted)
+			backing[len(tc.granted)] = 999999
+			input := backing[:len(tc.granted)]
+			snapshot := slices.Clone(tc.granted)
+
+			gotNext, gotOK := Grant(input, tc.now, tc.window, tc.limit)
+			if gotOK {
+				t.Fatalf("Grant(%v, %d, %d, %d) ok = true, want false", tc.granted, tc.now, tc.window, tc.limit)
+			}
+			if !slices.Equal(gotNext, snapshot) {
+				t.Fatalf("Grant(%v, %d, %d, %d) next = %v, want unchanged %v", tc.granted, tc.now, tc.window, tc.limit, gotNext, snapshot)
+			}
+			if !slices.Equal(input, snapshot) {
+				t.Fatalf("input slice mutated: got %v, want %v", input, snapshot)
+			}
+			if input[:cap(input)][len(tc.granted)] != 999999 {
+				t.Fatalf("spare capacity of input slice mutated")
+			}
+		})
 	}
 }

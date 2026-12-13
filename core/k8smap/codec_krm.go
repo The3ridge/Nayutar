@@ -642,7 +642,7 @@ func decodeKrmPodSpec(mode Mode, prefix string, allowNodeName, requireAlwaysRest
 		return unitTemplateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".containers", Detail: "containers exceeds maximum of 32"}
 	}
 
-	volumes, droppedVols, err := decodeKrmVolumes(mode, prefix, specObj, dropped)
+	droppedVols, err := decodeKrmVolumes(mode, prefix, specObj, dropped)
 	if err != nil {
 		return unitTemplateIR{}, nil, nil, err
 	}
@@ -650,24 +650,15 @@ func decodeKrmPodSpec(mode Mode, prefix string, allowNodeName, requireAlwaysRest
 	allowRefs := len(cArr) == 1
 	containers := make([]containerSpecIR, len(cArr))
 	var refList []refIR
-	usedVols := map[string]struct{}{}
 	for i, cObj := range cObjs {
 		cPath := prefix + ".containers[" + strconv.Itoa(i) + "]"
-		cs, cRefs, err := decodeKrmContainer(mode, cPath, cNames[i], cObj, allowRefs, volumes, droppedVols, usedVols, dropped)
+		cs, cRefs, err := decodeKrmContainer(mode, cPath, cNames[i], cObj, allowRefs, droppedVols, dropped)
 		if err != nil {
 			return unitTemplateIR{}, nil, nil, err
 		}
 		containers[i] = cs
 		if allowRefs {
 			refList = cRefs
-		}
-	}
-	for _, vName := range sortedVolKeys(volumes) {
-		if _, used := usedVols[vName]; !used {
-			if mode == ModeStrict {
-				return unitTemplateIR{}, nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".volumes." + vName, Detail: "unmounted volume"}
-			}
-			*dropped = append(*dropped, prefix+".volumes."+vName)
 		}
 	}
 
@@ -725,76 +716,63 @@ func decodeKrmPodSpec(mode Mode, prefix string, allowNodeName, requireAlwaysRest
 	return tmpl, refList, placement, nil
 }
 
-func sortedVolKeys(m map[string]string) []string {
-	keys := make([]string, 0, len(m))
-	for k := range m {
-		keys = append(keys, k)
-	}
-	slices.Sort(keys)
-	return keys
-}
-
-func decodeKrmVolumes(mode Mode, prefix string, specObj KrmObject, dropped *[]string) (map[string]string, map[string]struct{}, error) {
+func decodeKrmVolumes(mode Mode, prefix string, specObj KrmObject, dropped *[]string) (map[string]struct{}, error) {
 	volVal, hasVols := specObj.Get("volumes")
 	if !hasVols {
-		return nil, nil, nil
+		return nil, nil
 	}
 	volArr, isArr := volVal.(KrmArray)
 	if !isArr {
-		return nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes", Detail: "volumes must be an array"}
+		return nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes", Detail: "volumes must be an array"}
 	}
-	hostPaths := make(map[string]string, len(volArr))
 	seen := make(map[string]struct{}, len(volArr))
 	droppedVols := make(map[string]struct{})
 	for _, elem := range volArr {
 		vObj, isObj := elem.(KrmObject)
 		if !isObj {
-			return nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes", Detail: "volume must be an object"}
+			return nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes", Detail: "volume must be an object"}
 		}
 		nv, hasName := vObj.Get("name")
 		if !hasName {
-			return nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes", Detail: "volume missing name"}
+			return nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes", Detail: "volume missing name"}
 		}
 		ns, isStr := nv.(KrmString)
 		if !isStr || !isMountKey(string(ns)) {
-			return nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes", Detail: "invalid volume name"}
+			return nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes", Detail: "invalid volume name"}
 		}
 		vName := string(ns)
 		if _, dup := seen[vName]; dup {
-			return nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes." + vName, Detail: "duplicate volume name"}
+			return nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes." + vName, Detail: "duplicate volume name"}
 		}
 		seen[vName] = struct{}{}
 
-		hpVal, hasHP := vObj.Get("hostPath")
-		if !hasHP {
+		if hpVal, hasHP := vObj.Get("hostPath"); hasHP {
+			hpObj, isObj := hpVal.(KrmObject)
+			if !isObj {
+				return nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes." + vName + ".hostPath", Detail: "hostPath must be an object"}
+			}
+			pv, hasPath := hpObj.Get("path")
+			if !hasPath {
+				return nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes." + vName + ".hostPath.path", Detail: "missing hostPath path"}
+			}
+			ps, isStr := pv.(KrmString)
+			if !isStr || string(ps) == "" {
+				return nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes." + vName + ".hostPath.path", Detail: "hostPath path must be a non-empty string"}
+			}
 			if mode == ModeStrict {
-				return nil, nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".volumes." + vName, Detail: "only hostPath volumes are supported"}
+				return nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".volumes." + vName, Detail: "hostPath volumes are not supported"}
 			}
 			droppedVols[vName] = struct{}{}
 			*dropped = append(*dropped, prefix+".volumes."+vName)
 			continue
 		}
-		hpObj, isObj := hpVal.(KrmObject)
-		if !isObj {
-			return nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes." + vName + ".hostPath", Detail: "hostPath must be an object"}
+		if mode == ModeStrict {
+			return nil, &Error{Kind: ErrUnsupportedFeature, Path: prefix + ".volumes." + vName, Detail: "volumes are not supported"}
 		}
-		if err := checkExtraKrmFields(mode, vObj, prefix+".volumes."+vName, []string{"hostPath", "name"}, dropped); err != nil {
-			return nil, nil, err
-		}
-		if err := checkExtraKrmFields(mode, hpObj, prefix+".volumes."+vName+".hostPath", []string{"path"}, dropped); err != nil {
-			return nil, nil, err
-		}
-		pv, hasPath := hpObj.Get("path")
-		if !hasPath {
-			return nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes." + vName + ".hostPath.path", Detail: "missing hostPath path"}
-		}
-		ps, isStr := pv.(KrmString)
-		if !isStr || string(ps) == "" {
-			return nil, nil, &Error{Kind: ErrMalformed, Path: prefix + ".volumes." + vName + ".hostPath.path", Detail: "hostPath path must be a non-empty string"}
-		}
-		hostPaths[vName] = string(ps)
+		droppedVols[vName] = struct{}{}
+		*dropped = append(*dropped, prefix+".volumes."+vName)
 	}
-	return hostPaths, droppedVols, nil
+	return droppedVols, nil
 }
 
 func decodeKrmContainer(
@@ -803,9 +781,7 @@ func decodeKrmContainer(
 	name string,
 	cObj KrmObject,
 	allowRefs bool,
-	volumes map[string]string,
 	droppedVols map[string]struct{},
-	usedVols map[string]struct{},
 	dropped *[]string,
 ) (containerSpecIR, []refIR, error) {
 	if err := checkExtraKrmFields(mode, cObj, prefix, []string{"args", "command", "env", "envFrom", "image", "name", "volumeMounts", "workingDir"}, dropped); err != nil {
@@ -883,11 +859,9 @@ func decodeKrmContainer(
 	})
 
 	if vmv, ok := cObj.Get("volumeMounts"); ok {
-		mounts, err := decodeKrmVolumeMounts(mode, prefix+".volumeMounts", vmv, volumes, droppedVols, usedVols, dropped)
-		if err != nil {
+		if err := decodeKrmVolumeMounts(mode, prefix+".volumeMounts", vmv, droppedVols, dropped); err != nil {
 			return containerSpecIR{}, nil, err
 		}
-		out.mounts = mounts
 	}
 
 	return out, refList, nil
@@ -1332,84 +1306,34 @@ func decodeKrmVolumeMounts(
 	mode Mode,
 	prefix string,
 	v KrmValue,
-	volumes map[string]string,
 	droppedVols map[string]struct{},
-	usedVols map[string]struct{},
 	dropped *[]string,
-) ([]mountIR, error) {
+) error {
 	arr, isArr := v.(KrmArray)
 	if !isArr {
-		return nil, &Error{Kind: ErrMalformed, Path: prefix, Detail: "volumeMounts must be an array"}
+		return &Error{Kind: ErrMalformed, Path: prefix, Detail: "volumeMounts must be an array"}
 	}
-	var (
-		out      []mountIR
-		seenKey  = make(map[string]struct{}, len(arr))
-		seenDest = make(map[string]struct{}, len(arr))
-	)
 	for _, elem := range arr {
 		mObj, isObj := elem.(KrmObject)
 		if !isObj {
-			return nil, &Error{Kind: ErrMalformed, Path: prefix, Detail: "volumeMount must be an object"}
+			return &Error{Kind: ErrMalformed, Path: prefix, Detail: "volumeMount must be an object"}
 		}
 		nv, hasName := mObj.Get("name")
 		if !hasName {
-			return nil, &Error{Kind: ErrMalformed, Path: prefix, Detail: "volumeMount missing name"}
+			return &Error{Kind: ErrMalformed, Path: prefix, Detail: "volumeMount missing name"}
 		}
 		ns, isStr := nv.(KrmString)
 		if !isStr || !isMountKey(string(ns)) {
-			return nil, &Error{Kind: ErrMalformed, Path: prefix, Detail: "invalid volumeMount name"}
+			return &Error{Kind: ErrMalformed, Path: prefix, Detail: "invalid volumeMount name"}
 		}
 		mName := string(ns)
 		if _, isDropped := droppedVols[mName]; isDropped && mode == ModeOracleProject {
 			*dropped = append(*dropped, prefix+"."+mName)
 			continue
 		}
-		if _, dup := seenKey[mName]; dup {
-			return nil, &Error{Kind: ErrMalformed, Path: prefix + "." + mName, Detail: "duplicate volumeMount name"}
-		}
-		seenKey[mName] = struct{}{}
-
-		if err := checkExtraKrmFields(mode, mObj, prefix+"."+mName, []string{"mountPath", "name", "readOnly"}, dropped); err != nil {
-			return nil, err
-		}
-		mpVal, hasMP := mObj.Get("mountPath")
-		if !hasMP {
-			return nil, &Error{Kind: ErrMalformed, Path: prefix + "." + mName + ".mountPath", Detail: "missing mountPath"}
-		}
-		mps, isStr := mpVal.(KrmString)
-		if !isStr || string(mps) == "" {
-			return nil, &Error{Kind: ErrMalformed, Path: prefix + "." + mName + ".mountPath", Detail: "mountPath must be a non-empty string"}
-		}
-		if _, dup := seenDest[string(mps)]; dup {
-			return nil, &Error{Kind: ErrMalformed, Path: prefix + "." + mName + ".mountPath", Detail: "duplicate mount destination"}
-		}
-		seenDest[string(mps)] = struct{}{}
-
-		src, found := volumes[mName]
-		if !found {
-			return nil, &Error{Kind: ErrMalformed, Path: prefix + "." + mName, Detail: "volumeMount references undefined volume"}
-		}
-		usedVols[mName] = struct{}{}
-
-		readOnly := false
-		if roVal, ok := mObj.Get("readOnly"); ok {
-			rob, isBool := roVal.(KrmBool)
-			if !isBool {
-				return nil, &Error{Kind: ErrMalformed, Path: prefix + "." + mName + ".readOnly", Detail: "readOnly must be a bool"}
-			}
-			readOnly = bool(rob)
-		}
-		out = append(out, mountIR{
-			key:         mName,
-			source:      src,
-			destination: string(mps),
-			readOnly:    readOnly,
-		})
+		return &Error{Kind: ErrMalformed, Path: prefix + "." + mName, Detail: "volumeMount references undefined volume"}
 	}
-	slices.SortFunc(out, func(a, b mountIR) int {
-		return strings.Compare(a.key, b.key)
-	})
-	return out, nil
+	return nil
 }
 
 func decodeKrmConfigMapDataMap(obj KrmObject) ([]kvPair, error) {
@@ -2485,29 +2409,6 @@ func encodeKrmPodSpec(t unitTemplateIR, refList []refIR, placement *placementIR)
 		fields = append(fields, KrmField{Key: "runtimeClassName", Value: KrmString(t.runtimeClass)})
 	}
 	fields = append(fields, KrmField{Key: "terminationGracePeriodSeconds", Value: KrmInt(t.stopGraceMs / 1000)})
-
-	volMap := make(map[string]string)
-	for _, c := range t.containers {
-		for _, m := range c.mounts {
-			if _, exists := volMap[m.key]; !exists {
-				volMap[m.key] = m.source
-			}
-		}
-	}
-	if len(volMap) > 0 {
-		volKeys := sortedVolKeys(volMap)
-		vols := make(KrmArray, len(volKeys))
-		for i, k := range volKeys {
-			// hostPath < name
-			vols[i] = KrmObject{
-				Fields: []KrmField{
-					{Key: "hostPath", Value: KrmObject{Fields: []KrmField{{Key: "path", Value: KrmString(volMap[k])}}}},
-					{Key: "name", Value: KrmString(k)},
-				},
-			}
-		}
-		fields = append(fields, KrmField{Key: "volumes", Value: vols})
-	}
 	return KrmObject{Fields: fields}
 }
 
@@ -2517,8 +2418,8 @@ type krmEnvEntry struct {
 }
 
 func encodeKrmContainer(c containerSpecIR, refList []refIR) KrmObject {
-	// args < command < env < envFrom < image < name < volumeMounts < workingDir
-	fields := make([]KrmField, 0, 8)
+	// args < command < env < envFrom < image < name < workingDir
+	fields := make([]KrmField, 0, 7)
 	if len(c.args) > 0 {
 		fields = append(fields, KrmField{Key: "args", Value: encodeKrmStringArray(c.args)})
 	}
@@ -2602,27 +2503,6 @@ func encodeKrmContainer(c containerSpecIR, refList []refIR) KrmObject {
 		KrmField{Key: "image", Value: KrmString(c.image)},
 		KrmField{Key: "name", Value: KrmString(c.name)},
 	)
-
-	if len(c.mounts) > 0 {
-		sorted := slices.Clone(c.mounts)
-		slices.SortFunc(sorted, func(a, b mountIR) int {
-			return strings.Compare(a.key, b.key)
-		})
-		vms := make(KrmArray, len(sorted))
-		for i, m := range sorted {
-			// mountPath < name < readOnly
-			mf := make([]KrmField, 0, 3)
-			mf = append(mf,
-				KrmField{Key: "mountPath", Value: KrmString(m.destination)},
-				KrmField{Key: "name", Value: KrmString(m.key)},
-			)
-			if m.readOnly {
-				mf = append(mf, KrmField{Key: "readOnly", Value: KrmBool(true)})
-			}
-			vms[i] = KrmObject{Fields: mf}
-		}
-		fields = append(fields, KrmField{Key: "volumeMounts", Value: vms})
-	}
 	if c.hasWorkingDir {
 		fields = append(fields, KrmField{Key: "workingDir", Value: KrmString(c.workingDir)})
 	}

@@ -45,7 +45,22 @@
       "Edit(spec/lean-toolchain)",
       "Edit(spec/Nayutar/Temporal.lean)",
       "Edit(spec/Nayutar/Esr.lean)",
-      "Edit(spec/Nayutar/K8sMap.lean)"
+      "Edit(spec/Nayutar/K8sMap.lean)",
+      "Edit(internal/agentharness/**)",
+      "Edit(cmd/nayutar-harness/**)",
+      "Edit(scripts/agent-harness/**)",
+      "Edit(scripts/tests/**)",
+      "Edit(.claude/settings.json)",
+      "Edit(.claude/settings.local.json)",
+      "Edit(.codex/hooks.json)",
+      "Edit(.agents/hooks.json)",
+      "Edit(.github/**)",
+      "Edit(core/theoremguard.go)",
+      "Edit(core/theoremguard_test.go)",
+      "Edit(core/theoremguard_fuzz_test.go)",
+      "Edit(core/doc.go)",
+      "Edit(core/ci_test.go)",
+      "Edit(cmd/check-protected-theorems/**)"
     ]
   },
   "hooks": {
@@ -86,7 +101,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Edit|MultiEdit|Write",
+        "matcher": "Edit|MultiEdit|Write|NotebookEdit",
         "hooks": [
           {
             "type": "command",

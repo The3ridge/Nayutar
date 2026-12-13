@@ -262,6 +262,7 @@ func (r *ExecNftRunner) ExecBatch(ctx context.Context, script string) error {
 type Enforcer struct {
 	runner           NftRunner
 	sysctl           sim.Disk
+	applyMu          sync.Mutex // serializes sysctl check, ExecBatch, and state commit separately from mu so readers never wait on nft
 	mu               sync.Mutex
 	applied          *CompiledPolicy
 	appliedHostPorts []hostport.HostPortBinding
@@ -375,6 +376,8 @@ func (e *Enforcer) ApplyCompiled(ctx context.Context, cp *CompiledPolicy) error 
 	if err != nil {
 		return err
 	}
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
 	if err := CheckBridgeNetfilter(e.sysctl); err != nil {
 		return err
 	}
@@ -395,6 +398,8 @@ func (e *Enforcer) ApplyCompiledWithHostPorts(ctx context.Context, cp *CompiledP
 	if err != nil {
 		return err
 	}
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
 	if err := CheckBridgeNetfilter(e.sysctl); err != nil {
 		return err
 	}
@@ -411,6 +416,8 @@ func (e *Enforcer) ApplyCompiledWithHostPorts(ctx context.Context, cp *CompiledP
 
 // Teardown idempotently deletes both nayutar tables without affecting other host tables.
 func (e *Enforcer) Teardown(ctx context.Context) error {
+	e.applyMu.Lock()
+	defer e.applyMu.Unlock()
 	if err := e.runner.ExecBatch(ctx, RenderTeardownNft()); err != nil {
 		return err
 	}

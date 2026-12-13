@@ -148,6 +148,7 @@ type esrWorkloadStatusWire struct {
 
 type esrWorkloadItemWire struct {
 	Name       string                `json:"name"`
+	UID        string                `json:"uid"`
 	Generation int64                 `json:"generation"`
 	Revision   int64                 `json:"revision"`
 	Spec       esrWorkloadSpecWire   `json:"spec"`
@@ -157,6 +158,7 @@ type esrWorkloadItemWire struct {
 
 type esrUnitSpecWire struct {
 	Owner     []string          `json:"owner"`
+	OwnerUID  string            `json:"owner_uid"`
 	Template  esrTemplateWire   `json:"template"`
 	Refs      []esrRefEntryWire `json:"refs"`
 	Placement *esrPlacementWire `json:"placement"`
@@ -169,6 +171,7 @@ type esrUnitStatusWire struct {
 
 type esrUnitItemWire struct {
 	Name       string            `json:"name"`
+	UID        string            `json:"uid"`
 	Generation int64             `json:"generation"`
 	Revision   int64             `json:"revision"`
 	Spec       esrUnitSpecWire   `json:"spec"`
@@ -184,9 +187,10 @@ type esrNodeCandidateWire struct {
 }
 
 type esrWorkloadSnapWire struct {
-	Tenant   string              `json:"tenant"`
-	Workload esrWorkloadItemWire `json:"workload"`
-	Units    []esrUnitItemWire   `json:"units"`
+	Tenant       string               `json:"tenant"`
+	WorkloadName string               `json:"workload_name"`
+	Workload     *esrWorkloadItemWire `json:"workload"`
+	Units        []esrUnitItemWire    `json:"units"`
 }
 
 type esrPlacementSnapWire struct {
@@ -197,8 +201,19 @@ type esrPlacementSnapWire struct {
 
 type esrDesiredWorkloadWire struct {
 	Name       string              `json:"name"`
+	UID        string              `json:"uid"`
 	Generation int64               `json:"generation"`
 	Spec       esrWorkloadSpecWire `json:"spec"`
+}
+
+type esrAbsentWorkloadRankWire struct {
+	WorkloadName string            `json:"workload_name"`
+	Units        []esrUnitItemWire `json:"units"`
+}
+
+type esrProjectedAbsentWorkloadMatchedWire struct {
+	WorkloadName string            `json:"workload_name"`
+	Units        []esrUnitItemWire `json:"units"`
 }
 
 type esrWorkloadRankWire struct {
@@ -297,18 +312,20 @@ type esrRequestWire struct {
 }
 
 type esrOp struct {
-	Op           string
-	WorkloadSnap *esrWorkloadSnapWire
-	PlaceSnap    *esrPlacementSnapWire
-	Scope        *esrScopeWire
-	Request      *esrRequestWire
-	ScopeA       *esrScopeWire
-	ScopeB       *esrScopeWire
-	ErrorClass   string
-	WorkloadRank *esrWorkloadRankWire
-	PlaceRank    *esrPlacementRankWire
-	ProjWlMatch  *esrProjectedWorkloadMatchedWire
-	ProjPlMatch  *esrProjectedPlacementMatchedWire
+	Op                string
+	WorkloadSnap      *esrWorkloadSnapWire
+	PlaceSnap         *esrPlacementSnapWire
+	Scope             *esrScopeWire
+	Request           *esrRequestWire
+	ScopeA            *esrScopeWire
+	ScopeB            *esrScopeWire
+	ErrorClass        string
+	WorkloadRank      *esrWorkloadRankWire
+	PlaceRank         *esrPlacementRankWire
+	ProjWlMatch       *esrProjectedWorkloadMatchedWire
+	ProjPlMatch       *esrProjectedPlacementMatchedWire
+	AbsentWlRank      *esrAbsentWorkloadRankWire
+	ProjAbsentWlMatch *esrProjectedAbsentWorkloadMatchedWire
 }
 
 func (o esrOp) MarshalJSON() ([]byte, error) {
@@ -376,6 +393,20 @@ func (o esrOp) MarshalJSON() ([]byte, error) {
 			StoreNodes   []esrNodeCandidateWire `json:"store_nodes"`
 			Units        []esrUnitItemWire      `json:"units"`
 		}{o.Op, m.WorkloadName, m.DesiredNodes, m.StoreNodes, m.Units})
+	case "absent_workload_rank":
+		m := *o.AbsentWlRank
+		return json.Marshal(struct {
+			Op           string            `json:"op"`
+			WorkloadName string            `json:"workload_name"`
+			Units        []esrUnitItemWire `json:"units"`
+		}{o.Op, m.WorkloadName, m.Units})
+	case "projected_absent_workload_matched":
+		m := *o.ProjAbsentWlMatch
+		return json.Marshal(struct {
+			Op           string            `json:"op"`
+			WorkloadName string            `json:"workload_name"`
+			Units        []esrUnitItemWire `json:"units"`
+		}{o.Op, m.WorkloadName, m.Units})
 	default:
 		return nil, fmt.Errorf("unknown esr op %q", o.Op)
 	}
@@ -393,8 +424,10 @@ type esrActionWire struct {
 	KindName        string                 `json:"kind_name"`
 	Name            string                 `json:"name"`
 	ExpectedRev     int64                  `json:"expected_rev"`
+	ExpectedUID     string                 `json:"expected_uid"`
 	HasSpec         bool                   `json:"has_spec"`
 	UnitOwner       []string               `json:"unit_owner"`
+	UnitOwnerUID    string                 `json:"unit_owner_uid"`
 	UnitTemplate    *esrTemplateWire       `json:"unit_template"`
 	UnitRefs        []esrRefEntryWire      `json:"unit_refs"`
 	LeafPaths       [][]string             `json:"leaf_paths"`
@@ -407,19 +440,20 @@ type esrActionWire struct {
 }
 
 type esrStep struct {
-	Op                   string
-	OK                   bool
-	ErrorClass           string
-	Disposition          string
-	Actions              []esrActionWire
-	WorkloadSpecRank     int
-	WorkloadStatusBad    int
-	WorkloadRank         int
-	PlacementSpecRank    int
-	PlacementSpecMeasure int
-	PlacementStatusRank  int
-	PlacementRank        int
-	WellFormed           bool
+	Op                     string
+	OK                     bool
+	ErrorClass             string
+	Disposition            string
+	Actions                []esrActionWire
+	WorkloadSpecRank       int
+	WorkloadStatusBad      int
+	WorkloadRank           int
+	PlacementSpecRank      int
+	PlacementSpecMeasure   int
+	PlacementStatusRank    int
+	PlacementRank          int
+	AbsentWorkloadSpecRank int
+	WellFormed             bool
 }
 
 func (s esrStep) MarshalJSON() ([]byte, error) {
@@ -452,6 +486,17 @@ func (s esrStep) MarshalJSON() ([]byte, error) {
 			Op string `json:"op"`
 			OK bool   `json:"ok"`
 		}{s.Op, s.OK})
+	case "absent_workload_rank":
+		return json.Marshal(struct {
+			Op                     string `json:"op"`
+			OK                     bool   `json:"ok"`
+			AbsentWorkloadSpecRank int    `json:"absent_workload_spec_rank"`
+		}{s.Op, s.OK, s.AbsentWorkloadSpecRank})
+	case "projected_absent_workload_matched":
+		return json.Marshal(struct {
+			Op string `json:"op"`
+			OK bool   `json:"ok"`
+		}{s.Op, s.OK})
 	default:
 		acts := s.Actions
 		if acts == nil {
@@ -472,6 +517,12 @@ type esrResult struct {
 	Steps []esrStep `json:"steps"`
 }
 
+const (
+	esrDefaultWlUID   = "11111111-1111-4111-8111-111111111111"
+	esrStaleWlUID     = "00000000-0000-4000-8000-000000000001"
+	esrDefaultUnitUID = "22222222-2222-4222-8222-222222222222"
+)
+
 var (
 	esrOpNames = []string{
 		"reconcile_workload",
@@ -483,8 +534,10 @@ var (
 		"placement_rank",
 		"projected_workload_matched",
 		"projected_placement_matched",
+		"absent_workload_rank",
+		"projected_absent_workload_matched",
 	}
-	esrActionKinds      = []string{"apply", "applyExact", "prune", "delete", "updateStatus", "patchStatus"}
+	esrActionKinds      = []string{"apply", "applyExact", "prune", "delete", "deleteOrphan", "updateStatus", "patchStatus"}
 	esrStatusOpKinds    = []string{"test", "set", "del"}
 	esrDispositions     = []string{"", "fail_closed", "retry_cas", "re_read_on_indeterminate"}
 	esrStepErrorClasses = []string{
@@ -850,16 +903,19 @@ func fromWorkPlacement(p work.Placement) *esrPlacementWire {
 
 func toControllerUnitItem(w esrUnitItemWire) controller.UnitItem {
 	pl := toWorkPlacement(w.Spec.Placement)
+	spec := work.UnitSpecFromTemplate(
+		lkal.Ref(slices.Clone(w.Spec.Owner)),
+		toWorkTemplate(w.Spec.Template),
+		toWorkRefs(w.Spec.Refs),
+		pl,
+	)
+	spec.OwnerUID = w.Spec.OwnerUID
 	return controller.UnitItem{
 		Name:       w.Name,
+		UID:        w.UID,
 		Generation: w.Generation,
 		Revision:   w.Revision,
-		Spec: work.UnitSpecFromTemplate(
-			lkal.Ref(slices.Clone(w.Spec.Owner)),
-			toWorkTemplate(w.Spec.Template),
-			toWorkRefs(w.Spec.Refs),
-			pl,
-		),
+		Spec:       spec,
 		Status: work.UnitStatus{
 			Phase:      work.Phase(w.Status.Phase),
 			Conditions: toWorkConds(w.Status.Conditions),
@@ -871,6 +927,7 @@ func toControllerUnitItem(w esrUnitItemWire) controller.UnitItem {
 func toControllerWorkloadItem(w esrWorkloadItemWire) controller.WorkloadItem {
 	return controller.WorkloadItem{
 		Name:       w.Name,
+		UID:        w.UID,
 		Generation: w.Generation,
 		Revision:   w.Revision,
 		Spec: work.WorkloadSpec{
@@ -892,6 +949,7 @@ func toControllerWorkloadItem(w esrWorkloadItemWire) controller.WorkloadItem {
 func toControllerDesiredWorkload(w esrDesiredWorkloadWire) controller.DesiredWorkload {
 	return controller.DesiredWorkload{
 		Name:       w.Name,
+		UID:        w.UID,
 		Generation: w.Generation,
 		Spec: work.WorkloadSpec{
 			Replicas: w.Spec.Replicas,
@@ -922,10 +980,20 @@ func toControllerNodeCandidates(ws []esrNodeCandidateWire) ([]work.NodeCandidate
 }
 
 func toControllerWorkloadSnap(w esrWorkloadSnapWire) controller.WorkloadSnapshot {
+	wlName := w.WorkloadName
+	var wl *controller.WorkloadItem
+	if w.Workload != nil {
+		item := toControllerWorkloadItem(*w.Workload)
+		wl = &item
+		if wlName == "" {
+			wlName = item.Name
+		}
+	}
 	return controller.WorkloadSnapshot{
-		Tenant:   w.Tenant,
-		Workload: toControllerWorkloadItem(w.Workload),
-		Units:    toControllerUnitItems(w.Units),
+		Tenant:       w.Tenant,
+		WorkloadName: wlName,
+		Workload:     wl,
+		Units:        toControllerUnitItems(w.Units),
 	}
 }
 
@@ -1278,8 +1346,10 @@ func projectActionToWire(scope controller.ControllerScope, isPlacement bool, act
 		KindName:        act.Object.Kind,
 		Name:            act.Object.Name,
 		ExpectedRev:     act.ExpectedRev,
+		ExpectedUID:     act.ExpectedUID,
 		HasSpec:         act.Spec != nil,
 		UnitOwner:       []string{},
+		UnitOwnerUID:    "",
 		UnitRefs:        []esrRefEntryWire{},
 		LeafPaths:       sortEsrPaths(leafPaths),
 		ProjectionError: projErr,
@@ -1310,6 +1380,7 @@ func projectActionToWire(scope controller.ControllerScope, isPlacement bool, act
 				return esrActionWire{}, err
 			}
 			out.UnitOwner = slices.Clone([]string(us.Owner))
+			out.UnitOwnerUID = us.OwnerUID
 			tmpl := fromWorkTemplate(us.UnitTemplate())
 			out.UnitTemplate = &tmpl
 			refs, err := fromWorkRefs(us.Refs)
@@ -1621,6 +1692,10 @@ func esrLongWorkloadName() string {
 func genWorkloadOp(rng *rand.Rand, profile string) esrOp {
 	tenant := pick(rng, esrTenants)
 	wlName := pick(rng, []string{"web", "api", "worker"})
+	snapWlName := ""
+	wlUID := esrDefaultWlUID
+	wlPresent := true
+	preserveUnitUIDs := false
 	replicas := int64(rng.IntN(4))
 	tmpl := genEsrValidTemplate(rng)
 	refs := genEsrRefs(rng)
@@ -2334,10 +2409,14 @@ nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .numa }
 		for i := range nUnits {
 			uOwner := owner
 			uName := fmt.Sprintf("%s-%d", wlName, i)
-			if chance(rng, 20) {
+			switch uKindRoll := rng.IntN(100); {
+			case uKindRoll < 15:
+				uOwner = []string{}
+				uName = fmt.Sprintf("standalone-%d", i)
+			case uKindRoll < 30:
 				uOwner = []string{work.QualifiedWorkload, "other"}
 				uName = fmt.Sprintf("other-%d", i)
-			} else if chance(rng, 8) {
+			case uKindRoll < 36:
 				uName = "Bad_Unit"
 			}
 			uTmpl := cloneEsrTemplateVal(tmpl)
@@ -2378,12 +2457,29 @@ nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .numa }
 			}
 			units = append(units, esrUnitItemWire{
 				Name:       uName,
+				UID:        fmt.Sprintf("unit-uid-%d", len(units)),
 				Generation: int64(1 + rng.IntN(4)),
 				Revision:   int64(1 + rng.IntN(30)),
-				Spec:       esrUnitSpecWire{Owner: uOwner, Template: uTmpl, Refs: uRefs, Placement: pl},
-				Status:     esrUnitStatusWire{Phase: pick(rng, esrUnitPhases), Conditions: []esrCondWire{}},
-				HasStatus:  chance(rng, 60),
+				Spec: esrUnitSpecWire{Owner: uOwner, OwnerUID: func() string {
+					if slices.Equal(uOwner, owner) {
+						switch rng.IntN(8) {
+						case 0:
+							return esrStaleWlUID
+						case 1:
+							return ""
+						default:
+							return wlUID
+						}
+					}
+					return ""
+				}(), Template: uTmpl, Refs: uRefs, Placement: pl},
+				Status:    esrUnitStatusWire{Phase: pick(rng, esrUnitPhases), Conditions: []esrCondWire{}},
+				HasStatus: chance(rng, 60),
 			})
+		}
+		preserveUnitUIDs = true
+		if chance(rng, 18) {
+			wlPresent = false
 		}
 		if chance(rng, 40) {
 			wlStatus.ReadyUnits = int64(rng.IntN(int(replicas) + 1))
@@ -2392,21 +2488,128 @@ nvlink { requests = ["gpu0", "gpu1"], relation = .same, level = .numa }
 				{Name: "Progressing", State: "true", Reason: "Reconciling"},
 			}
 		}
+	case "wl_absent_parent_orphan_gc":
+		wlPresent = false
+		preserveUnitUIDs = true
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		units = []esrUnitItemWire{
+			{
+				Name: wlName + "-1", UID: "unit-uid-orphan-1", Generation: 1, Revision: 7,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: esrStaleWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+			{
+				Name: wlName + "-0", UID: "unit-uid-orphan-0", Generation: 1, Revision: 5,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: "", Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "pending", Conditions: []esrCondWire{}}, HasStatus: false,
+			},
+			{
+				Name: "standalone-0", UID: "unit-uid-standalone", Generation: 1, Revision: 3,
+				Spec:   esrUnitSpecWire{Owner: []string{}, OwnerUID: "", Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+			{
+				Name: "other-0", UID: "unit-uid-foreign", Generation: 1, Revision: 4,
+				Spec:   esrUnitSpecWire{Owner: []string{work.QualifiedWorkload, "other"}, OwnerUID: esrDefaultWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+	case "wl_absent_parent_empty":
+		wlPresent = false
+		preserveUnitUIDs = true
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		units = []esrUnitItemWire{
+			{
+				Name: "standalone-0", UID: "unit-uid-standalone", Generation: 1, Revision: 3,
+				Spec:   esrUnitSpecWire{Owner: []string{}, OwnerUID: "", Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+	case "wl_stale_uid_orphan_gc_and_suppress_create":
+		preserveUnitUIDs = true
+		replicas = 2
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		refs = []esrRefEntryWire{}
+		hasStatus = false
+		units = []esrUnitItemWire{
+			{
+				Name: wlName + "-0", UID: "unit-uid-stale-0", Generation: 1, Revision: 6,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: esrStaleWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+			{
+				Name: "standalone-0", UID: "unit-uid-standalone", Generation: 1, Revision: 2,
+				Spec:   esrUnitSpecWire{Owner: []string{}, OwnerUID: "", Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+	case "wl_stale_and_surplus_and_live":
+		preserveUnitUIDs = true
+		replicas = 2
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+		refs = []esrRefEntryWire{}
+		hasStatus = false
+		units = []esrUnitItemWire{
+			{
+				Name: wlName + "-0", UID: "unit-uid-live-0", Generation: 1, Revision: 4,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: wlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+			{
+				Name: wlName + "-1", UID: "unit-uid-stale-1", Generation: 1, Revision: 5,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: esrStaleWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+			{
+				Name: wlName + "-2", UID: "unit-uid-surplus-2", Generation: 1, Revision: 6,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: wlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+	case "wl_missing_uid_error":
+		wlUID = ""
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+	case "wl_name_mismatch_error":
+		snapWlName = "other"
+		replicas = 1
+		tmpl = defaultEsrTemplate("registry.local/app:v1")
+	}
+
+	if snapWlName == "" {
+		snapWlName = wlName
+	}
+	if !preserveUnitUIDs {
+		for idx := range units {
+			if units[idx].UID == "" {
+				units[idx].UID = fmt.Sprintf("unit-uid-%d", idx)
+			}
+			if slices.Equal(units[idx].Spec.Owner, []string{work.QualifiedWorkload, wlName}) && units[idx].Spec.OwnerUID == "" {
+				units[idx].Spec.OwnerUID = wlUID
+			}
+		}
+	}
+
+	var wlItem *esrWorkloadItemWire
+	if wlPresent {
+		wlItem = &esrWorkloadItemWire{
+			Name:       wlName,
+			UID:        wlUID,
+			Generation: gen,
+			Revision:   rev,
+			Spec:       esrWorkloadSpecWire{Replicas: replicas, Template: tmpl, Refs: refs},
+			Status:     wlStatus,
+			HasStatus:  hasStatus,
+		}
 	}
 
 	return esrOp{
 		Op: "reconcile_workload",
 		WorkloadSnap: &esrWorkloadSnapWire{
-			Tenant: tenant,
-			Workload: esrWorkloadItemWire{
-				Name:       wlName,
-				Generation: gen,
-				Revision:   rev,
-				Spec:       esrWorkloadSpecWire{Replicas: replicas, Template: tmpl, Refs: refs},
-				Status:     wlStatus,
-				HasStatus:  hasStatus,
-			},
-			Units: units,
+			Tenant:       tenant,
+			WorkloadName: snapWlName,
+			Workload:     wlItem,
+			Units:        units,
 		},
 	}
 }
@@ -3292,6 +3495,16 @@ func genInScopeOp(rng *rand.Rand, profile string) esrOp {
 			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "applyExact",
 			LeafPaths: [][]string{{"spec", "deviceTopology", "nvlink", "requests"}, {"spec", "deviceTopology", "nvlink", "level"}},
 		})
+	case "scope_wl_owner_uid_ok":
+		return mk(wlScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "applyExact",
+			LeafPaths: [][]string{{"spec", "owner"}, {"spec", "ownerUid"}},
+		})
+	case "scope_pl_owner_uid_denied":
+		return mk(plScope, esrRequestWire{
+			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "apply",
+			LeafPaths: [][]string{{"spec", "ownerUid"}},
+		})
 	case "scope_wl_apply_exact_ok":
 		return mk(wlScope, esrRequestWire{
 			Tenant: "acme", Object: unitObj, Entrance: "spec", Verb: "applyExact",
@@ -3901,10 +4114,12 @@ func esrHealthyPlacedUnitWire(name, wlName, node string, rev int64, tmpl esrTemp
 	}
 	return esrUnitItemWire{
 		Name:       name,
+		UID:        esrDefaultUnitUID,
 		Generation: 1,
 		Revision:   rev,
 		Spec: esrUnitSpecWire{
 			Owner:     []string{work.QualifiedWorkload, wlName},
+			OwnerUID:  esrDefaultWlUID,
 			Template:  tmpl,
 			Refs:      refs,
 			Placement: &esrPlacementWire{Node: node, Epoch: 1},
@@ -3951,11 +4166,13 @@ func genWorkloadRankOp(rng *rand.Rand, profile string) esrOp {
 	refs := []esrRefEntryWire{}
 	desired := esrDesiredWorkloadWire{
 		Name:       wlName,
+		UID:        esrDefaultWlUID,
 		Generation: 2,
 		Spec:       esrWorkloadSpecWire{Replicas: 1, Template: cloneEsrTemplateVal(tmpl), Refs: refs},
 	}
 	wl := esrWorkloadItemWire{
 		Name:       wlName,
+		UID:        esrDefaultWlUID,
 		Generation: 2,
 		Revision:   3,
 		Spec:       esrWorkloadSpecWire{Replicas: 1, Template: cloneEsrTemplateVal(tmpl), Refs: refs},
@@ -3963,6 +4180,7 @@ func genWorkloadRankOp(rng *rand.Rand, profile string) esrOp {
 		HasStatus:  true,
 	}
 	units := []esrUnitItemWire{}
+	preserveUnitUIDs := false
 
 	switch profile {
 	case "wlr_empty_zero_replicas":
@@ -4174,12 +4392,46 @@ func genWorkloadRankOp(rng *rand.Rand, profile string) esrOp {
 			}
 			units = append(units, esrUnitItemWire{
 				Name:       uName,
+				UID:        fmt.Sprintf("unit-uid-%d", i),
 				Generation: 1,
 				Revision:   int64(rng.IntN(15)),
-				Spec:       esrUnitSpecWire{Owner: uOwner, Template: uTmpl, Refs: uRefs},
-				Status:     esrUnitStatusWire{Phase: pick(rng, esrUnitPhases), Conditions: []esrCondWire{}},
-				HasStatus:  chance(rng, 60),
+				Spec: esrUnitSpecWire{Owner: uOwner, OwnerUID: func() string {
+					if len(uOwner) > 0 && chance(rng, 25) {
+						return esrStaleWlUID
+					}
+					if len(uOwner) > 0 {
+						return esrDefaultWlUID
+					}
+					return ""
+				}(), Template: uTmpl, Refs: uRefs},
+				Status:    esrUnitStatusWire{Phase: pick(rng, esrUnitPhases), Conditions: []esrCondWire{}},
+				HasStatus: chance(rng, 60),
 			})
+		}
+		preserveUnitUIDs = true
+	case "wlr_stale_owner_uid":
+		preserveUnitUIDs = true
+		desired.Spec.Replicas = 2
+		wl.Spec.Replicas = 2
+		units = []esrUnitItemWire{
+			esrHealthyPlacedUnitWire(wlName+"-0", wlName, "node-a", 4, cloneEsrTemplateVal(tmpl), refs),
+			{
+				Name: wlName + "-1", UID: "unit-uid-stale-1", Generation: 1, Revision: 5,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: esrStaleWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+		wl.Status = esrReconcilingWlStatus(2, 2, 1, 1)
+	}
+
+	if !preserveUnitUIDs {
+		for idx := range units {
+			if units[idx].UID == "" {
+				units[idx].UID = fmt.Sprintf("unit-uid-%d", idx)
+			}
+			if len(units[idx].Spec.Owner) == 2 && units[idx].Spec.Owner[0] == work.QualifiedWorkload && units[idx].Spec.OwnerUID == "" {
+				units[idx].Spec.OwnerUID = esrDefaultWlUID
+			}
 		}
 	}
 
@@ -4440,11 +4692,13 @@ func genProjectedWorkloadMatchedOp(rng *rand.Rand, profile string) esrOp {
 	refs := []esrRefEntryWire{{Key: "cfg", Kind: "configmap", Name: "app-cfg"}}
 	desired := esrDesiredWorkloadWire{
 		Name:       wlName,
+		UID:        esrDefaultWlUID,
 		Generation: 3,
 		Spec:       esrWorkloadSpecWire{Replicas: 1, Template: cloneEsrTemplateVal(tmpl), Refs: slices.Clone(refs)},
 	}
 	wl := esrWorkloadItemWire{
 		Name:       wlName,
+		UID:        esrDefaultWlUID,
 		Generation: 3,
 		Revision:   4,
 		Spec:       esrWorkloadSpecWire{Replicas: 1, Template: cloneEsrTemplateVal(tmpl), Refs: slices.Clone(refs)},
@@ -4610,6 +4864,16 @@ func genProjectedWorkloadMatchedOp(rng *rand.Rand, profile string) esrOp {
 		if chance(rng, 25) {
 			wl.HasStatus = false
 		}
+	case "wlm_uid_mismatch":
+		wl.UID = esrStaleWlUID
+	case "wlm_wl_missing_uid":
+		wl.UID = ""
+	case "wlm_unit_missing_uid":
+		unit0.UID = ""
+		units = []esrUnitItemWire{unit0}
+	case "wlm_stale_owner_unit":
+		unit0.Spec.OwnerUID = esrStaleWlUID
+		units = []esrUnitItemWire{unit0}
 	}
 
 	return esrOp{
@@ -4621,6 +4885,122 @@ func genProjectedWorkloadMatchedOp(rng *rand.Rand, profile string) esrOp {
 			Desired:        desired,
 			Workload:       wl,
 			Units:          units,
+		},
+	}
+}
+
+func genAbsentWorkloadRankOp(rng *rand.Rand, profile string) esrOp {
+	wlName := pick(rng, []string{"web", "api", "worker"})
+	owner := []string{work.QualifiedWorkload, wlName}
+	tmpl := defaultEsrTemplate("registry.local/app:v1")
+	units := []esrUnitItemWire{}
+	switch profile {
+	case "awr_empty":
+		units = []esrUnitItemWire{}
+	case "awr_orphans_and_standalone":
+		units = []esrUnitItemWire{
+			{
+				Name: wlName + "-0", UID: "unit-uid-0", Generation: 1, Revision: 4,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: esrStaleWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+			{
+				Name: wlName + "-1", UID: "unit-uid-1", Generation: 1, Revision: 5,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: "", Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "pending", Conditions: []esrCondWire{}}, HasStatus: false,
+			},
+			esrRogueUnitWire(),
+			{
+				Name: "other-0", UID: "unit-uid-other", Generation: 1, Revision: 6,
+				Spec:   esrUnitSpecWire{Owner: []string{work.QualifiedWorkload, "other"}, OwnerUID: esrDefaultWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+	case "awr_dup_owned_last_wins":
+		units = []esrUnitItemWire{
+			{
+				Name: wlName + "-0", UID: "unit-uid-a", Generation: 1, Revision: 3,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: esrStaleWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "pending", Conditions: []esrCondWire{}}, HasStatus: false,
+			},
+			{
+				Name: wlName + "-0", UID: "unit-uid-b", Generation: 1, Revision: 4,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: esrDefaultWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+	default:
+		k := rng.IntN(4)
+		for i := range k {
+			uOwner := owner
+			uName := fmt.Sprintf("%s-%d", wlName, i)
+			switch rng.IntN(4) {
+			case 0:
+				uOwner = []string{}
+				uName = fmt.Sprintf("standalone-%d", i)
+			case 1:
+				uOwner = []string{work.QualifiedWorkload, "other"}
+				uName = fmt.Sprintf("other-%d", i)
+			}
+			units = append(units, esrUnitItemWire{
+				Name: uName, UID: fmt.Sprintf("unit-uid-%d", i), Generation: 1, Revision: int64(1 + i),
+				Spec:   esrUnitSpecWire{Owner: uOwner, OwnerUID: esrStaleWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			})
+		}
+	}
+	return esrOp{
+		Op: "absent_workload_rank",
+		AbsentWlRank: &esrAbsentWorkloadRankWire{
+			WorkloadName: wlName,
+			Units:        units,
+		},
+	}
+}
+
+func genProjectedAbsentWorkloadMatchedOp(rng *rand.Rand, profile string) esrOp {
+	wlName := pick(rng, []string{"web", "api", "worker"})
+	owner := []string{work.QualifiedWorkload, wlName}
+	tmpl := defaultEsrTemplate("registry.local/app:v1")
+	units := []esrUnitItemWire{}
+	switch profile {
+	case "awm_empty_matched":
+		units = []esrUnitItemWire{}
+	case "awm_only_standalone_and_foreign":
+		units = []esrUnitItemWire{
+			esrRogueUnitWire(),
+			{
+				Name: "other-0", UID: "unit-uid-other", Generation: 1, Revision: 3,
+				Spec:   esrUnitSpecWire{Owner: []string{work.QualifiedWorkload, "other"}, OwnerUID: esrDefaultWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+	case "awm_has_orphan_unmatched":
+		units = []esrUnitItemWire{
+			{
+				Name: wlName + "-0", UID: "unit-uid-orphan", Generation: 1, Revision: 4,
+				Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: esrStaleWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+				Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+			},
+		}
+	default:
+		if chance(rng, 50) {
+			units = []esrUnitItemWire{
+				{
+					Name: wlName + "-0", UID: "unit-uid-orphan", Generation: 1, Revision: 4,
+					Spec:   esrUnitSpecWire{Owner: owner, OwnerUID: esrStaleWlUID, Template: cloneEsrTemplateVal(tmpl), Refs: []esrRefEntryWire{}},
+					Status: esrUnitStatusWire{Phase: "running", Conditions: []esrCondWire{}}, HasStatus: true,
+				},
+			}
+		} else {
+			units = []esrUnitItemWire{esrRogueUnitWire()}
+		}
+	}
+	return esrOp{
+		Op: "projected_absent_workload_matched",
+		ProjAbsentWlMatch: &esrProjectedAbsentWorkloadMatchedWire{
+			WorkloadName: wlName,
+			Units:        units,
 		},
 	}
 }
@@ -4789,6 +5169,9 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 		"wl_device_create", "wl_device_remove_request", "wl_device_remove_topology",
 		"wl_device_remove_inner_field", "wl_device_additive_update", "wl_device_invalid_key",
 		"wl_replace_container_same_order", "wl_replace_container_one_to_two", "wl_device_and_topology_replace",
+		"wl_absent_parent_orphan_gc", "wl_absent_parent_empty",
+		"wl_stale_uid_orphan_gc_and_suppress_create", "wl_stale_and_surplus_and_live",
+		"wl_missing_uid_error", "wl_name_mismatch_error",
 	}
 	plProfiles := []string{
 		"pl_invalid_tenant", "pl_invalid_name", "pl_invalid_name_underscore", "pl_invalid_name_empty", "pl_invalid_name_too_long",
@@ -4819,6 +5202,7 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 		"scope_leaf_max_depth_ok", "scope_leaf_max_depth_exceeded",
 		"scope_spec_apply_cross_denied", "scope_pl_cross_denied",
 		"scope_wl_devices_ok", "scope_wl_device_topology_ok",
+		"scope_wl_owner_uid_ok", "scope_pl_owner_uid_denied",
 		"scope_wl_apply_exact_ok", "scope_wl_apply_exact_empty_denied",
 		"scope_wl_prune_denied", "scope_wl_apply_exact_cross_denied",
 		"scope_apply_exact_no_del_rule_denied", "scope_apply_exact_mixed_del_rule_ok",
@@ -4862,6 +5246,7 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 		"wlr_mismatched_wl_and_desired_name", "wlr_spec_differs_from_desired",
 		"wlr_leaf_diff_extra_mount_default_bind", "wlr_leaf_diff_container_replace",
 		"wlr_leaf_diff_opaque_devices", "wlr_leaf_diff_dup_keys_last_wins",
+		"wlr_stale_owner_uid",
 	}
 	plRankProfiles := []string{
 		"plr_empty", "plr_all_healthy", "plr_includes_rogue_unowned",
@@ -4884,11 +5269,18 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 		"wlm_spec_default_diff_runtime_class", "wlm_spec_default_diff_restart", "wlm_spec_default_diff_timer", "wlm_spec_default_diff_mount_type",
 		"wlm_spec_rank_nonzero", "wlm_status_bad_nonzero",
 		"wlm_dup_mount_invalid_then_valid", "wlm_dup_mount_valid_then_invalid",
+		"wlm_uid_mismatch", "wlm_wl_missing_uid", "wlm_unit_missing_uid", "wlm_stale_owner_unit",
 	}
 	plMatchedProfiles := []string{
 		"plm_matched_with_rogue", "plm_matched_empty", "plm_matched_dup_owned_last_wins",
 		"plm_nodes_order_mismatch", "plm_nodes_state_mismatch", "plm_nodes_evictable_mismatch",
 		"plm_nodes_len_mismatch", "plm_owned_spec_bad", "plm_owned_status_bad",
+	}
+	absWlRankProfiles := []string{
+		"awr_empty", "awr_orphans_and_standalone", "awr_dup_owned_last_wins",
+	}
+	absWlMatchedProfiles := []string{
+		"awm_empty_matched", "awm_only_standalone_and_foreign", "awm_has_orphan_unmatched",
 	}
 
 	stats := esrCorpusStats{
@@ -4939,6 +5331,12 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 			for _, p := range plMatchedProfiles {
 				ops = appendIfAllowed(ops, genProjectedPlacementMatchedOp(rng, p))
 			}
+			for _, p := range absWlRankProfiles {
+				ops = appendIfAllowed(ops, genAbsentWorkloadRankOp(rng, p))
+			}
+			for _, p := range absWlMatchedProfiles {
+				ops = appendIfAllowed(ops, genProjectedAbsentWorkloadMatchedOp(rng, p))
+			}
 		default:
 			numOps := 6 + rng.IntN(10)
 			for len(ops) < numOps {
@@ -4951,46 +5349,58 @@ func generateEsrCasesWithStats(seed uint64, n int) ([]esrCase, esrCorpusStats) {
 						prof = pick(rng, wlProfiles)
 					}
 					op = genWorkloadOp(rng, prof)
-				case roll < 44:
+				case roll < 42:
 					prof := "random"
 					if chance(rng, 35) {
 						prof = pick(rng, plProfiles)
 					}
 					op = genPlacementOp(rng, prof)
-				case roll < 58:
+				case roll < 54:
 					prof := "random"
 					if chance(rng, 35) {
 						prof = pick(rng, scopeProfiles)
 					}
 					op = genInScopeOp(rng, prof)
-				case roll < 64:
+				case roll < 60:
 					op = genScopesDisjointOp(rng, "random")
-				case roll < 68:
+				case roll < 64:
 					op = esrOp{Op: "decide_retry", ErrorClass: pick(rng, esrErrorClasses)}
-				case roll < 76:
+				case roll < 72:
 					prof := "random"
 					if chance(rng, 35) {
 						prof = pick(rng, wlRankProfiles)
 					}
 					op = genWorkloadRankOp(rng, prof)
-				case roll < 84:
+				case roll < 80:
 					prof := "random"
 					if chance(rng, 35) {
 						prof = pick(rng, plRankProfiles)
 					}
 					op = genPlacementRankOp(rng, prof)
-				case roll < 92:
+				case roll < 87:
 					prof := "random"
 					if chance(rng, 35) {
 						prof = pick(rng, wlMatchedProfiles)
 					}
 					op = genProjectedWorkloadMatchedOp(rng, prof)
-				default:
+				case roll < 92:
 					prof := "random"
 					if chance(rng, 35) {
 						prof = pick(rng, plMatchedProfiles)
 					}
 					op = genProjectedPlacementMatchedOp(rng, prof)
+				case roll < 96:
+					prof := "random"
+					if chance(rng, 35) {
+						prof = pick(rng, absWlRankProfiles)
+					}
+					op = genAbsentWorkloadRankOp(rng, prof)
+				default:
+					prof := "random"
+					if chance(rng, 35) {
+						prof = pick(rng, absWlMatchedProfiles)
+					}
+					op = genProjectedAbsentWorkloadMatchedOp(rng, prof)
 				}
 				ops = appendIfAllowed(ops, op)
 			}
@@ -5042,6 +5452,12 @@ type esrHooks struct {
 	wlIgnoreRuntimeClassEquiv                bool
 	wlIgnoreContainerOrderEquiv              bool
 	wlAcceptDuplicateOrder                   bool
+	wlSkipAbsentParentGC                     bool
+	wlOrphanGCDeletesMatchingUID             bool
+	wlOrphanGCDeletesStandaloneUnit          bool
+	wlSkipStaleUIDOrphanGC                   bool
+	wlDropExpectedUIDOnDelete                bool
+	wlDropUnitOwnerUID                       bool
 	plPickMaxLexNode                         bool
 	plKeepEpochOneOnReassign                 bool
 	plEvictNotReadyNonEvictable              bool
@@ -5077,6 +5493,7 @@ type esrHooks struct {
 	wlRankIgnoreStatusBad                    bool
 	wlRankDropStatusFromTotal                bool
 	wlRankProjectStatusByDesiredName         bool
+	wlRankIgnoreStaleOwnerUID                bool
 	plRankFilterOwnedOnly                    bool
 	plRankUnweightedSpec                     bool
 	plRankDropEvictDevicesFromMeasure        bool
@@ -5085,11 +5502,16 @@ type esrHooks struct {
 	wlMatchedSkipDupOwnedCheck               bool
 	wlMatchedUseTemplateEquivalent           bool
 	wlMatchedIgnoreGeneration                bool
+	wlMatchedIgnoreUID                       bool
 	wlMatchedAllowNameLen60                  bool
 	wlMatchedRejectRogue                     bool
 	plMatchedIgnoreNodeOrder                 bool
 	plMatchedIncludeUnowned                  bool
 	plMatchedIgnoreStatus                    bool
+	absWlRankIgnoreOrphans                   bool
+	absWlRankCountStandalone                 bool
+	absWlMatchedIgnoreOrphans                bool
+	absWlMatchedRejectStandalone             bool
 }
 
 func esrUnitHasShadowedMountOption(u esrUnitItemWire, desired []esrContainerEntryWire) bool {
@@ -5241,7 +5663,8 @@ func mutateEmittedUnitSpec(a *controller.Action, hooks esrHooks) error {
 		!hooks.wlDropTemplateBackoffBase &&
 		!hooks.wlDropTemplateBackoffMax &&
 		!hooks.wlDropTemplateBackoffReset &&
-		!hooks.wlDropUnitRefs {
+		!hooks.wlDropUnitRefs &&
+		!hooks.wlDropUnitOwnerUID {
 		return nil
 	}
 	us, err := work.DecodeUnitSpec(*a.Spec)
@@ -5311,6 +5734,9 @@ func mutateEmittedUnitSpec(a *controller.Action, hooks esrHooks) error {
 	if hooks.wlDropUnitRefs {
 		us.Refs = nil
 	}
+	if hooks.wlDropUnitOwnerUID {
+		us.OwnerUID = ""
+	}
 	rec, err := work.EncodeUnitSpec(us)
 	if err != nil {
 		return err
@@ -5332,12 +5758,12 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 					}
 				}
 			}
-			if hooks.wlIgnoreRuntimeClassEquiv {
+			if hooks.wlIgnoreRuntimeClassEquiv && snap.Workload != nil {
 				for idx := range snap.Units {
 					snap.Units[idx].Spec.RuntimeClass = snap.Workload.Spec.Template.RuntimeClass
 				}
 			}
-			if hooks.wlIgnoreContainerOrderEquiv {
+			if hooks.wlIgnoreContainerOrderEquiv && snap.Workload != nil {
 				for idx := range snap.Units {
 					for name, uc := range snap.Units[idx].Spec.Containers {
 						if dc, ok := snap.Workload.Spec.Template.Containers[name]; ok {
@@ -5347,7 +5773,7 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 					}
 				}
 			}
-			if hooks.wlAcceptDuplicateOrder && esrHasDuplicateContainerOrder(snap.Workload.Spec.Template.Containers) {
+			if hooks.wlAcceptDuplicateOrder && snap.Workload != nil && esrHasDuplicateContainerOrder(snap.Workload.Spec.Template.Containers) {
 				names := make([]string, 0, len(snap.Workload.Spec.Template.Containers))
 				for name := range snap.Workload.Spec.Template.Containers {
 					names = append(names, name)
@@ -5357,6 +5783,23 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 					c := snap.Workload.Spec.Template.Containers[name]
 					c.Order = int64(idx+1) * 10
 					snap.Workload.Spec.Template.Containers[name] = c
+				}
+			}
+			if hooks.wlOrphanGCDeletesMatchingUID && snap.Workload != nil {
+				ownerRef := lkal.Ref{work.QualifiedWorkload, snap.WorkloadName}
+				for idx := range snap.Units {
+					if slices.Equal(snap.Units[idx].Spec.Owner, ownerRef) && snap.Units[idx].Spec.OwnerUID == snap.Workload.UID {
+						snap.Units[idx].Spec.OwnerUID = ""
+					}
+				}
+			}
+			if hooks.wlOrphanGCDeletesStandaloneUnit {
+				ownerRef := lkal.Ref{work.QualifiedWorkload, snap.WorkloadName}
+				for idx := range snap.Units {
+					if len(snap.Units[idx].Spec.Owner) == 0 {
+						snap.Units[idx].Spec.Owner = ownerRef
+						snap.Units[idx].Spec.OwnerUID = ""
+					}
 				}
 			}
 			acts, err := controller.ReconcileWorkload(snap)
@@ -5370,7 +5813,7 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 			}
 			scope := controller.WorkloadControllerScope(snap.Tenant)
 			ownedUnits := make(map[string]controller.UnitItem, len(snap.Units))
-			ownerRef := lkal.Ref{work.QualifiedWorkload, snap.Workload.Name}
+			ownerRef := lkal.Ref{work.QualifiedWorkload, snap.WorkloadName}
 			for _, u := range snap.Units {
 				if slices.Equal(u.Spec.Owner, ownerRef) {
 					ownedUnits[u.Name] = u
@@ -5381,6 +5824,15 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 				if hooks.wlSkipSurplusDelete && a.Kind == controller.ActionDelete {
 					continue
 				}
+				if hooks.wlSkipAbsentParentGC && snap.Workload == nil && a.Kind == controller.ActionDeleteOrphan {
+					continue
+				}
+				if hooks.wlSkipStaleUIDOrphanGC && snap.Workload != nil && a.Kind == controller.ActionDeleteOrphan {
+					continue
+				}
+				if hooks.wlDropExpectedUIDOnDelete && (a.Kind == controller.ActionDelete || a.Kind == controller.ActionDeleteOrphan) {
+					a.ExpectedUID = ""
+				}
 				if hooks.wlDropStatusUpdate && a.Kind == controller.ActionUpdateStatus {
 					continue
 				}
@@ -5390,12 +5842,12 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 				if hooks.wlUsePruneInsteadOfApplyExact && a.Kind == controller.ActionApplyExact {
 					a.Kind = controller.ActionPrune
 				}
-				if hooks.wlIgnoreRemovedContainerNoPrune && a.Kind == controller.ActionApplyExact {
+				if hooks.wlIgnoreRemovedContainerNoPrune && snap.Workload != nil && a.Kind == controller.ActionApplyExact {
 					if existing, ok := ownedUnits[a.Object.Name]; ok && esrHasRemovedContainer(snap.Workload.Spec.Template.Containers, existing.Spec.Containers) {
 						a.Kind = controller.ActionApply
 					}
 				}
-				if hooks.wlShadowedMountOptionTriggersPrune && a.Kind == controller.ActionApplyExact && a.ExpectedRev > 0 {
+				if hooks.wlShadowedMountOptionTriggersPrune && op.WorkloadSnap.Workload != nil && a.Kind == controller.ActionApplyExact && a.ExpectedRev > 0 {
 					for _, uw := range op.WorkloadSnap.Units {
 						if uw.Name == a.Object.Name && esrUnitHasShadowedMountOption(uw, op.WorkloadSnap.Workload.Spec.Template.Containers) {
 							a.Kind = controller.ActionPrune
@@ -5419,7 +5871,7 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 				if hooks.wlDropStatusPath && len(wa.StatusPaths) > 0 {
 					wa.StatusPaths = wa.StatusPaths[:len(wa.StatusPaths)-1]
 				}
-				if hooks.wlEmitObsGenOnGenZero && a.Kind == controller.ActionUpdateStatus && snap.Workload.Generation == 0 {
+				if hooks.wlEmitObsGenOnGenZero && snap.Workload != nil && a.Kind == controller.ActionUpdateStatus && snap.Workload.Generation == 0 {
 					wa.StatusPaths = append(wa.StatusPaths, []string{"status", "observedGeneration"})
 				}
 				wireActs = append(wireActs, wa)
@@ -5623,6 +6075,14 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 			desired := toControllerDesiredWorkload(w.Desired)
 			wl := toControllerWorkloadItem(w.Workload)
 			units := toControllerUnitItems(w.Units)
+			if hooks.wlRankIgnoreStaleOwnerUID {
+				ownerRef := lkal.Ref{work.QualifiedWorkload, desired.Name}
+				for idx := range units {
+					if slices.Equal(units[idx].Spec.Owner, ownerRef) && units[idx].Spec.OwnerUID != desired.UID {
+						units[idx].Spec.OwnerUID = desired.UID
+					}
+				}
+			}
 			specRank := controller.WorkloadSpecRank(desired, units)
 			statusBad := controller.WorkloadStatusBad(w.Tenant, wl, units)
 			totalRank := controller.WorkloadRank(w.Tenant, desired, wl, units)
@@ -5731,11 +6191,22 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 				matched = false
 			}
 			if hooks.wlMatchedIgnoreGeneration && wf && wl.Name == desired.Name &&
+				wl.UID == desired.UID &&
 				controller.WorkloadSpecsEqual(wl.Spec, desired.Spec) &&
 				controller.WorkloadRank(m.Tenant, desired, wl, units) == 0 {
 				matched = true
 			}
+			if hooks.wlMatchedIgnoreUID && wf && wl.Name == desired.Name &&
+				wl.Generation == desired.Generation &&
+				controller.WorkloadSpecsEqual(wl.Spec, desired.Spec) {
+				wlCopy := wl
+				wlCopy.UID = desired.UID
+				if controller.WorkloadRank(m.Tenant, desired, wlCopy, units) == 0 {
+					matched = true
+				}
+			}
 			if hooks.wlMatchedUseTemplateEquivalent && wf && wl.Name == desired.Name &&
+				wl.UID == desired.UID &&
 				wl.Generation == desired.Generation &&
 				wl.Spec.Replicas == desired.Spec.Replicas &&
 				controller.TemplateEquivalent(wl.Spec.Template, desired.Spec.Template) &&
@@ -5793,6 +6264,44 @@ func runEsrCase(tc esrCase, hooks esrHooks) (esrResult, error) {
 			if hooks.plMatchedIgnoreStatus {
 				ok = controller.NodeCandidatesEqual(storeNodes, desiredNodes) &&
 					controller.PlacementSpecRank(desiredNodes, controller.CollectOwnedUnits(m.WorkloadName, units)) == 0
+			}
+			steps[i] = esrStep{
+				Op: op.Op,
+				OK: ok,
+			}
+		case "absent_workload_rank":
+			m := *op.AbsentWlRank
+			units := toControllerUnitItems(m.Units)
+			rank := controller.AbsentWorkloadSpecRank(m.WorkloadName, units)
+			if hooks.absWlRankIgnoreOrphans {
+				rank = 0
+			}
+			if hooks.absWlRankCountStandalone {
+				for _, u := range units {
+					if len(u.Spec.Owner) == 0 {
+						rank += 2
+					}
+				}
+			}
+			steps[i] = esrStep{
+				Op:                     op.Op,
+				OK:                     true,
+				AbsentWorkloadSpecRank: rank,
+			}
+		case "projected_absent_workload_matched":
+			m := *op.ProjAbsentWlMatch
+			units := toControllerUnitItems(m.Units)
+			ok := controller.ProjectedAbsentWorkloadMatched(m.WorkloadName, units)
+			if hooks.absWlMatchedIgnoreOrphans {
+				ok = true
+			}
+			if hooks.absWlMatchedRejectStandalone {
+				for _, u := range units {
+					if len(u.Spec.Owner) == 0 {
+						ok = false
+						break
+					}
+				}
 			}
 			steps[i] = esrStep{
 				Op: op.Op,
@@ -6282,8 +6791,8 @@ func decodeEsrPaths(raw json.RawMessage) ([][]string, error) {
 
 func decodeEsrAction(raw json.RawMessage) (esrActionWire, error) {
 	obj, err := decodeObject(raw,
-		"kind", "tenant", "group", "kind_name", "name", "expected_rev",
-		"has_spec", "unit_owner", "unit_template", "unit_refs",
+		"kind", "tenant", "group", "kind_name", "name", "expected_rev", "expected_uid",
+		"has_spec", "unit_owner", "unit_owner_uid", "unit_template", "unit_refs",
 		"leaf_paths", "projection_error", "status_paths", "placement", "workload_status",
 		"status_ops", "in_scope",
 	)
@@ -6317,6 +6826,10 @@ func decodeEsrAction(raw json.RawMessage) (esrActionWire, error) {
 	if err != nil {
 		return esrActionWire{}, fmt.Errorf("expected_rev: %w", err)
 	}
+	expUID, err := decodeString(obj["expected_uid"])
+	if err != nil {
+		return esrActionWire{}, fmt.Errorf("expected_uid: %w", err)
+	}
 	hasSpec, err := decodeBool(obj["has_spec"])
 	if err != nil {
 		return esrActionWire{}, fmt.Errorf("has_spec: %w", err)
@@ -6324,6 +6837,10 @@ func decodeEsrAction(raw json.RawMessage) (esrActionWire, error) {
 	owner, err := decodeStringSlice(obj["unit_owner"])
 	if err != nil {
 		return esrActionWire{}, fmt.Errorf("unit_owner: %w", err)
+	}
+	ownerUID, err := decodeString(obj["unit_owner_uid"])
+	if err != nil {
+		return esrActionWire{}, fmt.Errorf("unit_owner_uid: %w", err)
 	}
 	tmpl, err := decodeEsrTemplate(obj["unit_template"])
 	if err != nil {
@@ -6371,8 +6888,10 @@ func decodeEsrAction(raw json.RawMessage) (esrActionWire, error) {
 		KindName:        kindName,
 		Name:            name,
 		ExpectedRev:     expRev,
+		ExpectedUID:     expUID,
 		HasSpec:         hasSpec,
 		UnitOwner:       owner,
+		UnitOwnerUID:    ownerUID,
 		UnitTemplate:    tmpl,
 		UnitRefs:        refs,
 		LeafPaths:       leafPaths,
@@ -6525,6 +7044,38 @@ func decodeEsrStep(raw json.RawMessage) (esrStep, error) {
 		}
 		return esrStep{Op: op, OK: ok, WellFormed: wf}, nil
 	case "projected_placement_matched":
+		obj, err := decodeObject(raw, "op", "ok")
+		if err != nil {
+			return esrStep{}, err
+		}
+		decodedOp, err := decodeString(obj["op"])
+		if err != nil || decodedOp != op {
+			return esrStep{}, fmt.Errorf("op: inconsistent value")
+		}
+		ok, err := decodeBool(obj["ok"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("ok: %w", err)
+		}
+		return esrStep{Op: op, OK: ok}, nil
+	case "absent_workload_rank":
+		obj, err := decodeObject(raw, "op", "ok", "absent_workload_spec_rank")
+		if err != nil {
+			return esrStep{}, err
+		}
+		decodedOp, err := decodeString(obj["op"])
+		if err != nil || decodedOp != op {
+			return esrStep{}, fmt.Errorf("op: inconsistent value")
+		}
+		ok, err := decodeBool(obj["ok"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("ok: %w", err)
+		}
+		ar, err := decodeNonNegInt(obj["absent_workload_spec_rank"])
+		if err != nil {
+			return esrStep{}, fmt.Errorf("absent_workload_spec_rank: %w", err)
+		}
+		return esrStep{Op: op, OK: ok, AbsentWorkloadSpecRank: ar}, nil
+	case "projected_absent_workload_matched":
 		obj, err := decodeObject(raw, "op", "ok")
 		if err != nil {
 			return esrStep{}, err
@@ -6817,10 +7368,14 @@ func compareEsrActionMasked(prefix string, w, g esrActionWire, mask esrActionFie
 		return fmt.Sprintf("%s.name: lean=%q go=%q", prefix, w.Name, g.Name)
 	case w.ExpectedRev != g.ExpectedRev:
 		return fmt.Sprintf("%s.expected_rev: lean=%d go=%d", prefix, w.ExpectedRev, g.ExpectedRev)
+	case w.ExpectedUID != g.ExpectedUID:
+		return fmt.Sprintf("%s.expected_uid: lean=%q go=%q", prefix, w.ExpectedUID, g.ExpectedUID)
 	case w.HasSpec != g.HasSpec:
 		return fmt.Sprintf("%s.has_spec: lean=%v go=%v", prefix, w.HasSpec, g.HasSpec)
 	case !slices.Equal(w.UnitOwner, g.UnitOwner):
 		return fmt.Sprintf("%s.unit_owner: lean=%v go=%v", prefix, w.UnitOwner, g.UnitOwner)
+	case w.UnitOwnerUID != g.UnitOwnerUID:
+		return fmt.Sprintf("%s.unit_owner_uid: lean=%q go=%q", prefix, w.UnitOwnerUID, g.UnitOwnerUID)
 	}
 	applyMask := mask
 	if w.Kind != "apply" && w.Kind != "prune" && w.Kind != "applyExact" {
@@ -6947,6 +7502,8 @@ func compareEsrResultMasked(want, got esrResult, stepMask func(stepIdx int) esrA
 			return fmt.Sprintf("step %d placement_status_rank: lean=%d go=%d", i, w.PlacementStatusRank, g.PlacementStatusRank)
 		case w.PlacementRank != g.PlacementRank:
 			return fmt.Sprintf("step %d placement_rank: lean=%d go=%d", i, w.PlacementRank, g.PlacementRank)
+		case w.AbsentWorkloadSpecRank != g.AbsentWorkloadSpecRank:
+			return fmt.Sprintf("step %d absent_workload_spec_rank: lean=%d go=%d", i, w.AbsentWorkloadSpecRank, g.AbsentWorkloadSpecRank)
 		case w.WellFormed != g.WellFormed:
 			return fmt.Sprintf("step %d well_formed: lean=%v go=%v", i, w.WellFormed, g.WellFormed)
 		case len(w.Actions) != len(g.Actions):
@@ -7043,19 +7600,20 @@ func cloneEsrResult(r esrResult) esrResult {
 			acts[j] = ac
 		}
 		steps[i] = esrStep{
-			Op:                   s.Op,
-			OK:                   s.OK,
-			ErrorClass:           s.ErrorClass,
-			Disposition:          s.Disposition,
-			Actions:              acts,
-			WorkloadSpecRank:     s.WorkloadSpecRank,
-			WorkloadStatusBad:    s.WorkloadStatusBad,
-			WorkloadRank:         s.WorkloadRank,
-			PlacementSpecRank:    s.PlacementSpecRank,
-			PlacementSpecMeasure: s.PlacementSpecMeasure,
-			PlacementStatusRank:  s.PlacementStatusRank,
-			PlacementRank:        s.PlacementRank,
-			WellFormed:           s.WellFormed,
+			Op:                     s.Op,
+			OK:                     s.OK,
+			ErrorClass:             s.ErrorClass,
+			Disposition:            s.Disposition,
+			Actions:                acts,
+			WorkloadSpecRank:       s.WorkloadSpecRank,
+			WorkloadStatusBad:      s.WorkloadStatusBad,
+			WorkloadRank:           s.WorkloadRank,
+			PlacementSpecRank:      s.PlacementSpecRank,
+			PlacementSpecMeasure:   s.PlacementSpecMeasure,
+			PlacementStatusRank:    s.PlacementStatusRank,
+			PlacementRank:          s.PlacementRank,
+			AbsentWorkloadSpecRank: s.AbsentWorkloadSpecRank,
+			WellFormed:             s.WellFormed,
 		}
 	}
 	return esrResult{ID: r.ID, Steps: steps}
@@ -7089,9 +7647,11 @@ func esrADR0071BoundaryCases(startID int) []esrCase {
 		return esrOp{
 			Op: "reconcile_workload",
 			WorkloadSnap: &esrWorkloadSnapWire{
-				Tenant: "acme",
-				Workload: esrWorkloadItemWire{
+				Tenant:       "acme",
+				WorkloadName: name,
+				Workload: &esrWorkloadItemWire{
 					Name:       name,
+					UID:        esrDefaultWlUID,
 					Generation: 1,
 					Revision:   2,
 					Spec:       esrWorkloadSpecWire{Replicas: replicas, Template: tmpl, Refs: []esrRefEntryWire{}},
@@ -7468,7 +8028,7 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 			switch op.Op {
 			case "reconcile_workload":
 				snap := toControllerWorkloadSnap(*op.WorkloadSnap)
-				ownerRef := lkal.Ref{work.QualifiedWorkload, snap.Workload.Name}
+				ownerRef := lkal.Ref{work.QualifiedWorkload, snap.WorkloadName}
 				ownedUnits := make(map[string]controller.UnitItem, len(snap.Units))
 				for _, u := range snap.Units {
 					if slices.Equal(u.Spec.Owner, ownerRef) {
@@ -7478,32 +8038,70 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 				if !s.OK {
 					seen["wl/error"]++
 					seen["wl/error/"+s.ErrorClass]++
-					if s.ErrorClass == "invalid_spec" && esrHasDuplicateContainerOrder(snap.Workload.Spec.Template.Containers) {
+					if s.ErrorClass == "invalid_spec" && snap.Workload != nil && esrHasDuplicateContainerOrder(snap.Workload.Spec.Template.Containers) {
 						seen["wl/error/duplicate_order"]++
 					}
 				} else if len(s.Actions) == 0 {
 					seen["wl/noop"]++
-					wlRC := snap.Workload.Spec.Template.RuntimeClass
-					for _, u := range ownedUnits {
-						uRC := u.Spec.RuntimeClass
-						if (wlRC == "" && uRC == work.DefaultRuntimeClass) || (wlRC == work.DefaultRuntimeClass && uRC == "") {
-							seen["wl/noop/runtime_class_default_equiv"]++
-							break
+					if snap.Workload == nil {
+						seen["wl/absent_parent/noop"]++
+					} else {
+						wlRC := snap.Workload.Spec.Template.RuntimeClass
+						for _, u := range ownedUnits {
+							uRC := u.Spec.RuntimeClass
+							if (wlRC == "" && uRC == work.DefaultRuntimeClass) || (wlRC == work.DefaultRuntimeClass && uRC == "") {
+								seen["wl/noop/runtime_class_default_equiv"]++
+								break
+							}
+						}
+					}
+				}
+				if s.OK {
+					if snap.Workload == nil && len(s.Actions) > 0 {
+						seen["wl/absent_parent/gc"]++
+					}
+					standaloneNames := make(map[string]struct{})
+					for _, u := range snap.Units {
+						if len(u.Spec.Owner) == 0 {
+							standaloneNames[u.Name] = struct{}{}
+						}
+					}
+					if len(standaloneNames) > 0 {
+						touchedStandalone := false
+						for _, a := range s.Actions {
+							if _, isStandalone := standaloneNames[a.Name]; isStandalone {
+								touchedStandalone = true
+								break
+							}
+						}
+						if !touchedStandalone {
+							seen["wl/standalone_untouched"]++
 						}
 					}
 				}
 				for _, a := range s.Actions {
 					seen["wl/action/"+a.Kind]++
+					if a.Kind == "deleteOrphan" && snap.Workload != nil {
+						seen["wl/stale_uid/gc"]++
+					}
+					if (a.Kind == "delete" || a.Kind == "deleteOrphan") && a.ExpectedUID != "" {
+						seen["wl/action/expected_uid_nonempty"]++
+					}
+					if (a.Kind == "apply" || a.Kind == "applyExact") && a.UnitOwnerUID != "" {
+						seen["wl/action/unit_owner_uid_nonempty"]++
+					}
 					if a.Kind == "apply" && a.ExpectedRev == 0 {
 						seen["wl/create"]++
 					}
 					if a.Kind == "applyExact" && a.ExpectedRev > 0 {
 						seen["wl/update"]++
-						if existing, ok := ownedUnits[a.Name]; ok && esrIsRuntimeClassOnlyUpdate(snap.Workload.Spec.Template, snap.Workload.Spec.Refs, existing.Spec) {
-							seen["wl/update_runtime_class_only"]++
-						}
-						if existing, ok := ownedUnits[a.Name]; ok && esrHasRemovedContainer(snap.Workload.Spec.Template.Containers, existing.Spec.Containers) {
-							seen["wl/replace_removed_container"]++
+						if snap.Workload != nil {
+							if existing, ok := ownedUnits[a.Name]; ok && esrIsRuntimeClassOnlyUpdate(snap.Workload.Spec.Template, snap.Workload.Spec.Refs, existing.Spec) {
+								seen["wl/update_runtime_class_only"]++
+							}
+							if existing, ok := ownedUnits[a.Name]; ok && esrHasRemovedContainer(snap.Workload.Spec.Template.Containers, existing.Spec.Containers) {
+								seen["wl/replace_removed_container"]++
+							}
 						}
 					}
 					if a.UnitTemplate != nil {
@@ -7717,6 +8315,14 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 				seen[fmt.Sprintf("wlm/wf=%v/ok=%v", s.WellFormed, s.OK)]++
 			case "projected_placement_matched":
 				seen[fmt.Sprintf("plm/ok=%v", s.OK)]++
+			case "absent_workload_rank":
+				if s.AbsentWorkloadSpecRank == 0 {
+					seen["awr/rank=0"]++
+				} else {
+					seen["awr/rank>0"]++
+				}
+			case "projected_absent_workload_matched":
+				seen[fmt.Sprintf("awm/ok=%v", s.OK)]++
 			}
 		}
 	}
@@ -7731,18 +8337,28 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 		"op/placement_rank",
 		"op/projected_workload_matched",
 		"op/projected_placement_matched",
+		"op/absent_workload_rank",
+		"op/projected_absent_workload_matched",
 		"wl/error",
 		"wl/error/invalid_tenant",
 		"wl/error/invalid_name",
 		"wl/error/invalid_spec",
+		"wl/error/other",
 		"wl/error/duplicate_order",
 		"wl/projection_error/K101",
 		"wl/noop",
+		"wl/absent_parent/noop",
+		"wl/absent_parent/gc",
+		"wl/stale_uid/gc",
+		"wl/standalone_untouched",
 		"wl/noop/runtime_class_default_equiv",
 		"wl/action/apply",
 		"wl/action/applyExact",
 		"wl/action/delete",
+		"wl/action/deleteOrphan",
 		"wl/action/updateStatus",
+		"wl/action/expected_uid_nonempty",
+		"wl/action/unit_owner_uid_nonempty",
 		"wl/create",
 		"wl/update",
 		"wl/update_runtime_class_only",
@@ -7836,6 +8452,10 @@ func checkEsrCoverage(t *testing.T, cases []esrCase, results []esrResult, seed u
 		"wlm/wf=false/ok=false",
 		"plm/ok=true",
 		"plm/ok=false",
+		"awr/rank=0",
+		"awr/rank>0",
+		"awm/ok=true",
+		"awm/ok=false",
 	}
 	for _, ec := range esrErrorClasses {
 		required = append(required, "retry/class/"+ec)
@@ -7910,6 +8530,8 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 				assertDetects("step-placement_rank", orig, func(r *esrResult) { r.Steps[si].PlacementRank++ })
 			case "projected_workload_matched":
 				assertDetects("step-well_formed", orig, func(r *esrResult) { r.Steps[si].WellFormed = !r.Steps[si].WellFormed })
+			case "absent_workload_rank":
+				assertDetects("step-absent_workload_spec_rank", orig, func(r *esrResult) { r.Steps[si].AbsentWorkloadSpecRank++ })
 			}
 			if len(st.Actions) > 0 {
 				assertDetects("drop-action", orig, func(r *esrResult) {
@@ -7929,8 +8551,10 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 				assertDetects("act-kind_name", orig, func(r *esrResult) { r.Steps[si].Actions[ai].KindName += "x" })
 				assertDetects("act-name", orig, func(r *esrResult) { r.Steps[si].Actions[ai].Name += "x" })
 				assertDetects("act-expected_rev", orig, func(r *esrResult) { r.Steps[si].Actions[ai].ExpectedRev++ })
+				assertDetects("act-expected_uid", orig, func(r *esrResult) { r.Steps[si].Actions[ai].ExpectedUID += "x" })
 				assertDetects("act-has_spec", orig, func(r *esrResult) { r.Steps[si].Actions[ai].HasSpec = !r.Steps[si].Actions[ai].HasSpec })
 				assertDetects("act-unit_owner", orig, func(r *esrResult) { r.Steps[si].Actions[ai].UnitOwner = append(r.Steps[si].Actions[ai].UnitOwner, "x") })
+				assertDetects("act-unit_owner_uid", orig, func(r *esrResult) { r.Steps[si].Actions[ai].UnitOwnerUID += "x" })
 				assertDetects("act-projection_error", orig, func(r *esrResult) {
 					if r.Steps[si].Actions[ai].ProjectionError == "" {
 						r.Steps[si].Actions[ai].ProjectionError = "K101"
@@ -8191,9 +8815,9 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 		"id+1", "drop-last-step", "step-op", "step-ok", "step-error_class", "step-disposition",
 		"step-workload_spec_rank", "step-workload_status_bad", "step-workload_rank",
 		"step-placement_spec_rank", "step-placement_spec_measure", "step-placement_status_rank", "step-placement_rank",
-		"step-well_formed", "drop-action",
-		"act-kind", "act-tenant", "act-group", "act-kind_name", "act-name", "act-expected_rev",
-		"act-has_spec", "act-unit_owner", "act-projection_error", "act-in_scope",
+		"step-absent_workload_spec_rank", "step-well_formed", "drop-action",
+		"act-kind", "act-tenant", "act-group", "act-kind_name", "act-name", "act-expected_rev", "act-expected_uid",
+		"act-has_spec", "act-unit_owner", "act-unit_owner_uid", "act-projection_error", "act-in_scope",
 		"act-tmpl-nil", "act-tmpl-containers-len", "act-tmpl-container-name", "act-tmpl-container-order",
 		"act-tmpl-image", "act-tmpl-command", "act-tmpl-args",
 		"act-tmpl-env-len", "act-tmpl-env-key", "act-tmpl-env-val",
@@ -8245,18 +8869,18 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 		{"missing error_class", `{"id":0,"steps":[{"op":"in_scope","ok":true,"disposition":"","actions":[]}]}`},
 		{"unknown disposition", `{"id":0,"steps":[{"op":"decide_retry","ok":true,"error_class":"","disposition":"bogus","actions":[]}]}`},
 		{"null actions", `{"id":0,"steps":[{"op":"in_scope","ok":true,"error_class":"","disposition":"","actions":null}]}`},
-		{"unknown action kind", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"explode","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
-		{"negative expected_rev", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":-1,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
-		{"extra action field", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true,"extra":1}]}]}`},
-		{"null unit_refs", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":null,"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
-		{"null leaf_paths", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":null,"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
-		{"unknown projection_error", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"BOGUS","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
-		{"unknown status_op op_kind", `{"id":0,"steps":[{"op":"reconcile_placement","ok":true,"error_class":"","disposition":"","actions":[{"kind":"patchStatus","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[["status","condition","Scheduled"]],"placement":null,"workload_status":null,"status_ops":[{"op_kind":"bogus","name":"Scheduled","state":"true","reason":"Placed"}],"in_scope":true}]}]}`},
-		{"null status_paths", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":null,"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
-		{"negative stop_grace_ms", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_template":{"containers":[{"name":"main","order":10,"image":"app:v1","command":[],"args":[],"env":[],"mounts":[],"working_dir":""}],"runtime_class":"","restart":"","stop_grace_ms":-1,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":[],"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
-		{"null containers in unit_template", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_template":{"containers":null,"runtime_class":"","restart":"","stop_grace_ms":null,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":[],"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
-		{"missing runtime_class in unit_template", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_template":{"containers":[{"name":"main","order":10,"image":"app:v1","command":[],"args":[],"env":[],"mounts":[],"working_dir":""}],"restart":"","stop_grace_ms":null,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":[],"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
-		{"null devices in unit_template", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_template":{"containers":[{"name":"main","order":10,"image":"app:v1","command":[],"args":[],"env":[],"mounts":[],"working_dir":""}],"runtime_class":"","restart":"","stop_grace_ms":null,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":null,"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"unknown action kind", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"explode","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"expected_uid":"","has_spec":false,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"negative expected_rev", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":-1,"expected_uid":"","has_spec":false,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"extra action field", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"expected_uid":"","has_spec":false,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true,"extra":1}]}]}`},
+		{"null unit_refs", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"expected_uid":"","has_spec":false,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":null,"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"null leaf_paths", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"expected_uid":"","has_spec":false,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":[],"leaf_paths":null,"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"unknown projection_error", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"expected_uid":"","has_spec":false,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"BOGUS","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"unknown status_op op_kind", `{"id":0,"steps":[{"op":"reconcile_placement","ok":true,"error_class":"","disposition":"","actions":[{"kind":"patchStatus","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"expected_uid":"","has_spec":false,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[["status","condition","Scheduled"]],"placement":null,"workload_status":null,"status_ops":[{"op_kind":"bogus","name":"Scheduled","state":"true","reason":"Placed"}],"in_scope":true}]}]}`},
+		{"null status_paths", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"delete","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"expected_uid":"","has_spec":false,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":null,"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"negative stop_grace_ms", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"expected_uid":"","has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_owner_uid":"u1","unit_template":{"containers":[{"name":"main","order":10,"image":"app:v1","command":[],"args":[],"env":[],"mounts":[],"working_dir":""}],"runtime_class":"","restart":"","stop_grace_ms":-1,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":[],"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"null containers in unit_template", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"expected_uid":"","has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_owner_uid":"u1","unit_template":{"containers":null,"runtime_class":"","restart":"","stop_grace_ms":null,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":[],"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"missing runtime_class in unit_template", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"expected_uid":"","has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_owner_uid":"u1","unit_template":{"containers":[{"name":"main","order":10,"image":"app:v1","command":[],"args":[],"env":[],"mounts":[],"working_dir":""}],"restart":"","stop_grace_ms":null,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":[],"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"null devices in unit_template", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":0,"expected_uid":"","has_spec":true,"unit_owner":["work.nayutar/workload","web"],"unit_owner_uid":"u1","unit_template":{"containers":[{"name":"main","order":10,"image":"app:v1","command":[],"args":[],"env":[],"mounts":[],"working_dir":""}],"runtime_class":"","restart":"","stop_grace_ms":null,"backoff_base_ms":null,"backoff_max_ms":null,"backoff_reset_ms":null,"devices":null,"device_topology":[]},"unit_refs":[],"leaf_paths":[["spec","owner"]],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
 		{"workload_rank missing field", `{"id":0,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":0,"workload_status_bad":0}]}`},
 		{"workload_rank extra field", `{"id":0,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":0,"workload_status_bad":0,"workload_rank":0,"extra":1}]}`},
 		{"workload_rank negative spec rank", `{"id":0,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":-1,"workload_status_bad":0,"workload_rank":0}]}`},
@@ -8274,6 +8898,13 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 		{"projected_workload_matched non-bool well_formed", `{"id":0,"steps":[{"op":"projected_workload_matched","ok":true,"well_formed":1}]}`},
 		{"projected_placement_matched missing ok", `{"id":0,"steps":[{"op":"projected_placement_matched"}]}`},
 		{"projected_placement_matched extra field", `{"id":0,"steps":[{"op":"projected_placement_matched","ok":true,"well_formed":true}]}`},
+		{"absent_workload_rank missing field", `{"id":0,"steps":[{"op":"absent_workload_rank","ok":true}]}`},
+		{"absent_workload_rank extra field", `{"id":0,"steps":[{"op":"absent_workload_rank","ok":true,"absent_workload_spec_rank":0,"extra":1}]}`},
+		{"absent_workload_rank negative spec rank", `{"id":0,"steps":[{"op":"absent_workload_rank","ok":true,"absent_workload_spec_rank":-2}]}`},
+		{"projected_absent_workload_matched missing ok", `{"id":0,"steps":[{"op":"projected_absent_workload_matched"}]}`},
+		{"projected_absent_workload_matched extra field", `{"id":0,"steps":[{"op":"projected_absent_workload_matched","ok":true,"extra":1}]}`},
+		{"missing expected_uid", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"deleteOrphan","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"has_spec":false,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
+		{"missing unit_owner_uid", `{"id":0,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"deleteOrphan","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":1,"expected_uid":"u1","has_spec":false,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`},
 		{"step missing op", `{"id":0,"steps":[{"ok":true}]}`},
 		{"step duplicate op mismatch", `{"id":0,"steps":[{"op":"in_scope","op":"projected_placement_matched","ok":true}]}`},
 	}
@@ -8283,7 +8914,7 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 		}
 	}
 
-	validRankLine := `{"id":8,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":4,"workload_status_bad":1,"workload_rank":5},{"op":"placement_rank","ok":true,"placement_spec_rank":2,"placement_spec_measure":3,"placement_status_rank":1,"placement_rank":3},{"op":"projected_workload_matched","ok":false,"well_formed":true},{"op":"projected_placement_matched","ok":true}]}`
+	validRankLine := `{"id":8,"steps":[{"op":"workload_rank","ok":true,"workload_spec_rank":4,"workload_status_bad":1,"workload_rank":5},{"op":"placement_rank","ok":true,"placement_spec_rank":2,"placement_spec_measure":3,"placement_status_rank":1,"placement_rank":3},{"op":"projected_workload_matched","ok":false,"well_formed":true},{"op":"projected_placement_matched","ok":true},{"op":"absent_workload_rank","ok":true,"absent_workload_spec_rank":4},{"op":"projected_absent_workload_matched","ok":false}]}`
 	gotRank, err := decodeEsrResult([]byte(validRankLine))
 	if err != nil {
 		t.Fatalf("decodeEsrResult(valid rank): %v", err)
@@ -8295,13 +8926,35 @@ func checkEsrFieldMutations(t *testing.T, results []esrResult, firstLine []byte)
 			{Op: "placement_rank", OK: true, PlacementSpecRank: 2, PlacementSpecMeasure: 3, PlacementStatusRank: 1, PlacementRank: 3},
 			{Op: "projected_workload_matched", OK: false, WellFormed: true},
 			{Op: "projected_placement_matched", OK: true},
+			{Op: "absent_workload_rank", OK: true, AbsentWorkloadSpecRank: 4},
+			{Op: "projected_absent_workload_matched", OK: false},
 		},
 	}
 	if diff := compareEsrResult(wantRank, gotRank); diff != "" {
 		t.Fatalf("decodeEsrResult(valid rank) differs from expected: %s", diff)
 	}
 
-	validLine := `{"id":7,"steps":[{"op":"reconcile_placement","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":4,"has_spec":true,"unit_owner":[],"unit_template":null,"unit_refs":[],"leaf_paths":[["spec","placement","epoch"],["spec","placement","node"]],"projection_error":"","status_paths":[],"placement":{"node":"node-a","epoch":2,"devices":[],"for_topology":[]},"workload_status":null,"status_ops":[],"in_scope":true}]}]}`
+	validDeleteOrphanLine := `{"id":9,"steps":[{"op":"reconcile_workload","ok":true,"error_class":"","disposition":"","actions":[{"kind":"deleteOrphan","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":5,"expected_uid":"unit-uid-orphan-0","has_spec":false,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":[],"leaf_paths":[],"projection_error":"","status_paths":[],"placement":null,"workload_status":null,"status_ops":[],"in_scope":true}]}]}`
+	gotDelOrphan, err := decodeEsrResult([]byte(validDeleteOrphanLine))
+	if err != nil {
+		t.Fatalf("decodeEsrResult(valid deleteOrphan): %v", err)
+	}
+	wantDelOrphan := esrResult{
+		ID: 9,
+		Steps: []esrStep{{
+			Op: "reconcile_workload", OK: true, ErrorClass: "", Disposition: "",
+			Actions: []esrActionWire{{
+				Kind: "deleteOrphan", Tenant: "acme", Group: "work.nayutar", KindName: "unit", Name: "web-0",
+				ExpectedRev: 5, ExpectedUID: "unit-uid-orphan-0", HasSpec: false, UnitOwner: []string{}, UnitOwnerUID: "",
+				UnitRefs: []esrRefEntryWire{}, LeafPaths: [][]string{}, StatusPaths: [][]string{}, StatusOps: []esrStatusOpWire{}, InScope: true,
+			}},
+		}},
+	}
+	if diff := compareEsrResult(wantDelOrphan, gotDelOrphan); diff != "" {
+		t.Fatalf("decodeEsrResult(valid deleteOrphan) differs from expected: %s", diff)
+	}
+
+	validLine := `{"id":7,"steps":[{"op":"reconcile_placement","ok":true,"error_class":"","disposition":"","actions":[{"kind":"apply","tenant":"acme","group":"work.nayutar","kind_name":"unit","name":"web-0","expected_rev":4,"expected_uid":"","has_spec":true,"unit_owner":[],"unit_owner_uid":"","unit_template":null,"unit_refs":[],"leaf_paths":[["spec","placement","epoch"],["spec","placement","node"]],"projection_error":"","status_paths":[],"placement":{"node":"node-a","epoch":2,"devices":[],"for_topology":[]},"workload_status":null,"status_ops":[],"in_scope":true}]}]}`
 	got, err := decodeEsrResult([]byte(validLine))
 	if err != nil {
 		t.Fatalf("decodeEsrResult(valid): %v", err)
@@ -8367,6 +9020,12 @@ func esrBrokenVariants() []esrHookVariant {
 		{"workload ignores runtimeClass in template equivalence", esrHooks{wlIgnoreRuntimeClassEquiv: true}},
 		{"workload ignores container order in template equivalence", esrHooks{wlIgnoreContainerOrderEquiv: true}},
 		{"workload accepts duplicate container order", esrHooks{wlAcceptDuplicateOrder: true}},
+		{"workload skips orphan GC when parent workload is absent", esrHooks{wlSkipAbsentParentGC: true}},
+		{"workload orphan GC deletes a unit whose parent UID matches", esrHooks{wlOrphanGCDeletesMatchingUID: true}},
+		{"workload orphan GC deletes a standalone unit", esrHooks{wlOrphanGCDeletesStandaloneUnit: true}},
+		{"workload skips orphan GC for stale ownerUid units when parent exists", esrHooks{wlSkipStaleUIDOrphanGC: true}},
+		{"workload drops expected_uid on delete and deleteOrphan actions", esrHooks{wlDropExpectedUIDOnDelete: true}},
+		{"workload drops spec/ownerUid from desired unit spec", esrHooks{wlDropUnitOwnerUID: true}},
 		{"placement picks lexicographically largest node", esrHooks{plPickMaxLexNode: true}},
 		{"placement keeps epoch 1 on reassignment", esrHooks{plKeepEpochOneOnReassign: true}},
 		{"placement evicts NotReady node before Evictable permit", esrHooks{plEvictNotReadyNonEvictable: true}},
@@ -8402,6 +9061,7 @@ func esrBrokenVariants() []esrHookVariant {
 		{"WorkloadStatusBad always returns 0", esrHooks{wlRankIgnoreStatusBad: true}},
 		{"WorkloadRank omits status term", esrHooks{wlRankDropStatusFromTotal: true}},
 		{"WorkloadStatusBad projects by desired.Name instead of wl.Name", esrHooks{wlRankProjectStatusByDesiredName: true}},
+		{"WorkloadSpecRank ignores stale ownerUid orphans", esrHooks{wlRankIgnoreStaleOwnerUID: true}},
 		{"PlacementRank filters out unowned rogue units", esrHooks{plRankFilterOwnedOnly: true}},
 		{"PlacementSpecRank uses weight 1 instead of 2", esrHooks{plRankUnweightedSpec: true}},
 		{"PlacementSpecMeasure drops evicted-with-devices term", esrHooks{plRankDropEvictDevicesFromMeasure: true}},
@@ -8410,11 +9070,16 @@ func esrBrokenVariants() []esrHookVariant {
 		{"ProjectedWorkloadStoreWellFormed skips pre-dedup duplicate owned unit check", esrHooks{wlMatchedSkipDupOwnedCheck: true}},
 		{"ProjectedWorkloadMatched uses TemplateEquivalent instead of exact WorkloadSpecsEqual", esrHooks{wlMatchedUseTemplateEquivalent: true}},
 		{"ProjectedWorkloadMatched ignores generation mismatch", esrHooks{wlMatchedIgnoreGeneration: true}},
+		{"ProjectedWorkloadMatched ignores workload UID mismatch", esrHooks{wlMatchedIgnoreUID: true}},
 		{"ProjectedWorkloadStoreWellFormed allows 60-byte workload name", esrHooks{wlMatchedAllowNameLen60: true}},
 		{"ProjectedWorkloadStoreWellFormed rejects unowned rogue units", esrHooks{wlMatchedRejectRogue: true}},
 		{"ProjectedPlacementMatched ignores node candidate ordering", esrHooks{plMatchedIgnoreNodeOrder: true}},
 		{"ProjectedPlacementMatched checks PlacementRank over unowned units", esrHooks{plMatchedIncludeUnowned: true}},
 		{"ProjectedPlacementMatched ignores placement status rank", esrHooks{plMatchedIgnoreStatus: true}},
+		{"AbsentWorkloadSpecRank returns 0 when orphans exist", esrHooks{absWlRankIgnoreOrphans: true}},
+		{"AbsentWorkloadSpecRank counts standalone units", esrHooks{absWlRankCountStandalone: true}},
+		{"ProjectedAbsentWorkloadMatched ignores remaining orphans", esrHooks{absWlMatchedIgnoreOrphans: true}},
+		{"ProjectedAbsentWorkloadMatched rejects standalone units", esrHooks{absWlMatchedRejectStandalone: true}},
 	}
 }
 
@@ -9156,9 +9821,12 @@ func assertEsrRankEncodedRequestsValid(t *testing.T, encoded [][]byte) {
 	}
 	checkDesired := func(ctx string, raw json.RawMessage) {
 		t.Helper()
-		obj, err := decodeObject(raw, "name", "generation", "spec")
+		obj, err := decodeObject(raw, "name", "uid", "generation", "spec")
 		if err != nil {
 			t.Fatalf("%s: %v", ctx, err)
+		}
+		if _, err := decodeString(obj["uid"]); err != nil {
+			t.Fatalf("%s.uid: %v", ctx, err)
 		}
 		if _, err := decodeNonNegInt64(obj["generation"]); err != nil {
 			t.Fatalf("%s.generation: %v", ctx, err)
@@ -9167,9 +9835,12 @@ func assertEsrRankEncodedRequestsValid(t *testing.T, encoded [][]byte) {
 	}
 	checkWorkload := func(ctx string, raw json.RawMessage) {
 		t.Helper()
-		obj, err := decodeObject(raw, "name", "generation", "revision", "spec", "status", "has_status")
+		obj, err := decodeObject(raw, "name", "uid", "generation", "revision", "spec", "status", "has_status")
 		if err != nil {
 			t.Fatalf("%s: %v", ctx, err)
+		}
+		if _, err := decodeString(obj["uid"]); err != nil {
+			t.Fatalf("%s.uid: %v", ctx, err)
 		}
 		for _, k := range []string{"generation", "revision"} {
 			if _, err := decodeNonNegInt64(obj[k]); err != nil {
@@ -9187,18 +9858,24 @@ func assertEsrRankEncodedRequestsValid(t *testing.T, encoded [][]byte) {
 	checkUnits := func(ctx string, raw json.RawMessage) {
 		t.Helper()
 		for i, ur := range checkArr(ctx, raw) {
-			uo, err := decodeObject(ur, "name", "generation", "revision", "spec", "status", "has_status")
+			uo, err := decodeObject(ur, "name", "uid", "generation", "revision", "spec", "status", "has_status")
 			if err != nil {
 				t.Fatalf("%s[%d]: %v", ctx, i, err)
+			}
+			if _, err := decodeString(uo["uid"]); err != nil {
+				t.Fatalf("%s[%d].uid: %v", ctx, i, err)
 			}
 			for _, k := range []string{"generation", "revision"} {
 				if _, err := decodeNonNegInt64(uo[k]); err != nil {
 					t.Fatalf("%s[%d].%s: %v", ctx, i, k, err)
 				}
 			}
-			so, err := decodeObject(uo["spec"], "owner", "template", "refs", "placement")
+			so, err := decodeObject(uo["spec"], "owner", "owner_uid", "template", "refs", "placement")
 			if err != nil {
 				t.Fatalf("%s[%d].spec: %v", ctx, i, err)
+			}
+			if _, err := decodeString(so["owner_uid"]); err != nil {
+				t.Fatalf("%s[%d].spec.owner_uid: %v", ctx, i, err)
 			}
 			checkArr(fmt.Sprintf("%s[%d].spec.owner", ctx, i), so["owner"])
 			checkTmpl(fmt.Sprintf("%s[%d].spec.template", ctx, i), so["template"])
@@ -9288,6 +9965,15 @@ func assertEsrRankEncodedRequestsValid(t *testing.T, encoded [][]byte) {
 				}
 				checkNodes(ctx+".desired_nodes", obj["desired_nodes"])
 				checkNodes(ctx+".store_nodes", obj["store_nodes"])
+				checkUnits(ctx+".units", obj["units"])
+			case "absent_workload_rank", "projected_absent_workload_matched":
+				obj, err := decodeObject(or, "op", "workload_name", "units")
+				if err != nil {
+					t.Fatalf("%s: %v", ctx, err)
+				}
+				if _, err := decodeString(obj["workload_name"]); err != nil {
+					t.Fatalf("%s.workload_name: %v", ctx, err)
+				}
 				checkUnits(ctx+".units", obj["units"])
 			}
 		}
@@ -9411,6 +10097,8 @@ func TestEsrApplyExactNodeScopeAndMeasureOffline(t *testing.T) {
 		want bool
 	}{
 		{"scope_wl_device_topology_ok", true},
+		{"scope_wl_owner_uid_ok", true},
+		{"scope_pl_owner_uid_denied", false},
 		{"scope_wl_apply_exact_ok", true},
 		{"scope_wl_apply_exact_empty_denied", false},
 		{"scope_wl_prune_denied", false},
@@ -9484,11 +10172,74 @@ func TestEsrApplyExactNodeScopeAndMeasureOffline(t *testing.T) {
 		{"wlr_leaf_diff_container_replace", 14},
 		{"wlr_leaf_diff_opaque_devices", 14},
 		{"wlr_leaf_diff_dup_keys_last_wins", 2},
+		{"wlr_stale_owner_uid", 4},
 	}
 	for _, tc := range wlrWant {
 		st := evalOne(genWorkloadRankOp(rng, tc.prof))
 		if st.WorkloadSpecRank != tc.wantSpec {
 			t.Errorf("%s: workload_spec_rank=%d, want %d", tc.prof, st.WorkloadSpecRank, tc.wantSpec)
+		}
+	}
+
+	absOp := genWorkloadOp(rng, "wl_absent_parent_orphan_gc")
+	absWlName := absOp.WorkloadSnap.WorkloadName
+	absSt := evalOne(absOp)
+	if !absSt.OK || len(absSt.Actions) != 2 {
+		t.Fatalf("wl_absent_parent_orphan_gc: got (ok=%v, actions=%d), want (true, 2)", absSt.OK, len(absSt.Actions))
+	}
+	if a := absSt.Actions[0]; a.Kind != "deleteOrphan" || a.Name != absWlName+"-0" || a.ExpectedRev != 5 || a.ExpectedUID != "unit-uid-orphan-0" || !a.InScope {
+		t.Fatalf("wl_absent_parent_orphan_gc action[0] = %+v", a)
+	}
+	if a := absSt.Actions[1]; a.Kind != "deleteOrphan" || a.Name != absWlName+"-1" || a.ExpectedRev != 7 || a.ExpectedUID != "unit-uid-orphan-1" || !a.InScope {
+		t.Fatalf("wl_absent_parent_orphan_gc action[1] = %+v", a)
+	}
+	if st := evalOne(genWorkloadOp(rng, "wl_absent_parent_empty")); !st.OK || len(st.Actions) != 0 {
+		t.Fatalf("wl_absent_parent_empty: got (ok=%v, actions=%d), want (true, 0)", st.OK, len(st.Actions))
+	}
+	staleOp := genWorkloadOp(rng, "wl_stale_uid_orphan_gc_and_suppress_create")
+	staleWlName := staleOp.WorkloadSnap.WorkloadName
+	staleSt := evalOne(staleOp)
+	if !staleSt.OK || len(staleSt.Actions) != 3 {
+		t.Fatalf("wl_stale_uid_orphan_gc_and_suppress_create: got (ok=%v, actions=%d), want (true, 3)", staleSt.OK, len(staleSt.Actions))
+	}
+	if a := staleSt.Actions[0]; a.Kind != "apply" || a.Name != staleWlName+"-1" || a.UnitOwnerUID != esrDefaultWlUID || !a.InScope {
+		t.Fatalf("wl_stale_uid_orphan_gc_and_suppress_create action[0] = %+v", a)
+	}
+	if a := staleSt.Actions[1]; a.Kind != "deleteOrphan" || a.Name != staleWlName+"-0" || a.ExpectedRev != 6 || a.ExpectedUID != "unit-uid-stale-0" || !a.InScope {
+		t.Fatalf("wl_stale_uid_orphan_gc_and_suppress_create action[1] = %+v", a)
+	}
+	if a := staleSt.Actions[2]; a.Kind != "updateStatus" || !a.InScope {
+		t.Fatalf("wl_stale_uid_orphan_gc_and_suppress_create action[2] = %+v", a)
+	}
+	for _, prof := range []string{"wl_missing_uid_error", "wl_name_mismatch_error"} {
+		if st := evalOne(genWorkloadOp(rng, prof)); st.OK || st.ErrorClass != "other" {
+			t.Fatalf("%s: got (ok=%v, error_class=%q), want (false, other)", prof, st.OK, st.ErrorClass)
+		}
+	}
+	awrWant := []struct {
+		prof     string
+		wantRank int
+	}{
+		{"awr_empty", 0},
+		{"awr_orphans_and_standalone", 4},
+		{"awr_dup_owned_last_wins", 2},
+	}
+	for _, tc := range awrWant {
+		if st := evalOne(genAbsentWorkloadRankOp(rng, tc.prof)); st.AbsentWorkloadSpecRank != tc.wantRank {
+			t.Errorf("%s: absent_workload_spec_rank=%d, want %d", tc.prof, st.AbsentWorkloadSpecRank, tc.wantRank)
+		}
+	}
+	awmWant := []struct {
+		prof string
+		want bool
+	}{
+		{"awm_empty_matched", true},
+		{"awm_only_standalone_and_foreign", true},
+		{"awm_has_orphan_unmatched", false},
+	}
+	for _, tc := range awmWant {
+		if st := evalOne(genProjectedAbsentWorkloadMatchedOp(rng, tc.prof)); st.OK != tc.want {
+			t.Errorf("%s: ok=%v, want %v", tc.prof, st.OK, tc.want)
 		}
 	}
 

@@ -306,39 +306,34 @@ func TestMultiContainerSharedHostPathVolume(t *testing.T) {
 
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			res1, err := FromKRM(ModeStrict, tc.input)
+			if _, err := FromKRM(ModeStrict, tc.input); !errors.Is(err, ErrSentinelUnsupportedFeature) {
+				t.Fatalf("FromKRM(ModeStrict) err = %v, want ErrUnsupportedFeature", err)
+			}
+
+			res1, err := FromKRM(ModeOracleProject, tc.input)
 			if err != nil {
-				t.Fatalf("FromKRM #1 failed: %v", err)
+				t.Fatalf("FromKRM(ModeOracleProject) failed: %v", err)
 			}
 			validateWithKindSchema(t, tc.schema, res1.Doc)
 
+			prefix := "spec"
 			basePath := []string{"spec", "containers"}
 			if tc.isWorkload {
+				prefix = "spec.template.spec"
 				basePath = []string{"spec", "template", "containers"}
 			}
-			writerMount, ok := lkalField(res1.Doc, append(slices.Clone(basePath), "writer", "mounts", "shared-vol")...)
-			if !ok {
-				t.Fatal("missing writer mount shared-vol")
+			wantDropped := []string{
+				prefix + ".containers[0].volumeMounts.shared-vol",
+				prefix + ".containers[1].volumeMounts.shared-vol",
+				prefix + ".volumes.shared-vol",
 			}
-			wantWriterMount := rec(
-				fld("destination", lkal.String("/out")),
-				fld("source", lkal.String("/var/lib/shared")),
-			)
-			if !lkal.Equal(writerMount, wantWriterMount) {
-				t.Fatalf("writer mount = %#v, want %#v", writerMount, wantWriterMount)
+			if !slices.Equal(res1.DroppedFields, wantDropped) {
+				t.Fatalf("DroppedFields = %v, want %v", res1.DroppedFields, wantDropped)
 			}
-
-			readerMount, ok := lkalField(res1.Doc, append(slices.Clone(basePath), "reader", "mounts", "shared-vol")...)
-			if !ok {
-				t.Fatal("missing reader mount shared-vol")
-			}
-			wantReaderMount := rec(
-				fld("destination", lkal.String("/in")),
-				fld("options", lkal.List{lkal.String("ro")}),
-				fld("source", lkal.String("/var/lib/shared")),
-			)
-			if !lkal.Equal(readerMount, wantReaderMount) {
-				t.Fatalf("reader mount = %#v, want %#v", readerMount, wantReaderMount)
+			for _, cname := range []string{"writer", "reader"} {
+				if _, ok := lkalField(res1.Doc, append(slices.Clone(basePath), cname, "mounts")...); ok {
+					t.Fatalf("container %q unexpectedly has mounts after ModeOracleProject", cname)
+				}
 			}
 
 			krmRes, err := ToKRM(res1.Tenant, res1.Doc)
@@ -352,19 +347,8 @@ func TestMultiContainerSharedHostPathVolume(t *testing.T) {
 				pVal, _ := tmplVal.(KrmObject).Get("spec")
 				podSpec = pVal.(KrmObject)
 			}
-			volVal, ok := podSpec.Get("volumes")
-			if !ok {
-				t.Fatal("ToKRM missing spec.volumes")
-			}
-			vols := volVal.(KrmArray)
-			wantVols := KrmArray{
-				kobj(
-					kfld("name", KrmString("shared-vol")),
-					kfld("hostPath", kobj(kfld("path", KrmString("/var/lib/shared")))),
-				),
-			}
-			if !KrmEqual(vols, wantVols) {
-				t.Fatalf("ToKRM volumes = %#v, want %#v", vols, wantVols)
+			if _, hasVols := podSpec.Get("volumes"); hasVols {
+				t.Fatal("ToKRM unexpectedly emitted spec.volumes")
 			}
 
 			res2, err := FromKRM(ModeStrict, krmRes.Primary)
@@ -1807,13 +1791,13 @@ func TestMultiContainerRejectionsToKRM(t *testing.T) {
 			name:        "unit_shared_mount_key_conflicting_source",
 			doc:         unitDoc(conflictingMountSource),
 			wantErr:     ErrSentinelUnsupportedFeature,
-			wantErrPath: "spec/containers/b/mounts/shared/source",
+			wantErrPath: "spec/containers/a/mounts",
 		},
 		{
 			name:        "workload_shared_mount_key_conflicting_source",
 			doc:         workloadDoc(conflictingMountSource),
 			wantErr:     ErrSentinelUnsupportedFeature,
-			wantErrPath: "spec/template/containers/b/mounts/shared/source",
+			wantErrPath: "spec/template/containers/a/mounts",
 		},
 	}
 

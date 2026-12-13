@@ -15,6 +15,7 @@ import (
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/controller"
 	"github.com/Kaikei-e/Nayutar/core/identity"
+	"github.com/Kaikei-e/Nayutar/core/leader"
 	"github.com/Kaikei-e/Nayutar/core/liveness"
 	"github.com/Kaikei-e/Nayutar/core/liveness/detector"
 	"github.com/Kaikei-e/Nayutar/core/nodehealth"
@@ -45,19 +46,21 @@ var (
 )
 
 func testScopeResolver(p identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+	actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+	if err != nil {
+		return "", ownership.Scope{}, err
+	}
 	switch p {
-	case pAdmin:
-		return "User:admin", ownership.RootScope(ownership.PermAll), nil
-	case pRogue:
-		return "User:rogue", ownership.RootScope(ownership.PermAll), nil
+	case pAdmin, pRogue:
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 	case pWorkload:
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
-			return "ServiceAccount:workload", work.WorkloadUnitScope(), nil
+			return ownership.ActorID(actor), work.WorkloadUnitScope(), nil
 		}
-		return "ServiceAccount:workload", ownership.RootScope(ownership.PermRegular), nil
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermRegular), nil
 	case pPlacement:
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
-			return "controller:unit-placement", work.PlacementUnitScope(), nil
+			return ownership.ActorID(actor), work.PlacementUnitScope(), nil
 		}
 		return "", ownership.Scope{}, errors.New("unit-placement only writes unit objects")
 	default:
@@ -238,6 +241,122 @@ func TestClassifyWriteErrorAndDecideRetry(t *testing.T) {
 	}
 	if controller.DecideRetry(controller.ErrorClassOwnershipConflict) != controller.DispositionFailClosed {
 		t.Fatal("DecideRetry(OwnershipConflict) mismatch")
+	}
+
+	casEnvelope := &envelope.Error{Kind: envelope.ErrConflict, Path: resource.RevisionPath, Detail: "concurrent modification"}
+	casPatch := &patch.Error{Kind: patch.Conflict, Path: resource.RevisionPath, Detail: "test value mismatch"}
+	casWire := &wire.Error{Kind: wire.KindCasConflict, Status: 409, Path: resource.RevisionPath, Message: "conflict"}
+	k502Own := &ownership.Error{Code: ownership.CodeIndeterminateOutcome, Detail: "indeterminate"}
+	k502Wire := &wire.Error{Kind: wire.KindUnavailable, Status: 503, Code: ownership.CodeIndeterminateOutcome, Message: "indeterminate"}
+
+	classCases := []struct {
+		name      string
+		err       error
+		wantClass controller.ErrorClass
+	}{
+		{"cas/envelope", casEnvelope, controller.ErrorClassCASConflict},
+		{"cas/patch", casPatch, controller.ErrorClassCASConflict},
+		{"cas/wire", casWire, controller.ErrorClassCASConflict},
+		{"cas/wrapped_wire_sentinel", fmt.Errorf("http: %w", wire.ErrCasConflict), controller.ErrorClassCASConflict},
+		{"cas/joined_with_failclosed", errors.Join(resource.ErrExists, casEnvelope), controller.ErrorClassCASConflict},
+
+		{"indeterminate/ownership", k502Own, controller.ErrorClassIndeterminate},
+		{"indeterminate/wire", k502Wire, controller.ErrorClassIndeterminate},
+		{"indeterminate/wrapped_sentinel", fmt.Errorf("apply: %w", ownership.ErrIndeterminateOutcome), controller.ErrorClassIndeterminate},
+		{"indeterminate/joined_beats_cas", errors.Join(casEnvelope, k502Own), controller.ErrorClassIndeterminate},
+
+		{"ownership/K201", &ownership.Error{Code: ownership.CodeOwnershipConflict}, controller.ErrorClassOwnershipConflict},
+		{"ownership/K202", &ownership.Error{Code: ownership.CodeStructureConflict}, controller.ErrorClassOwnershipConflict},
+		{"ownership/K203", &ownership.Error{Code: ownership.CodeExternalDrift}, controller.ErrorClassOwnershipConflict},
+		{"ownership/K204", &ownership.Error{Code: ownership.CodeMigrationRequired}, controller.ErrorClassOwnershipConflict},
+		{"ownership/K206", &ownership.Error{Code: ownership.CodeUnownedValueConflict}, controller.ErrorClassOwnershipConflict},
+		{"ownership/wire_conflict_K201", &wire.Error{Kind: wire.KindConflict, Status: 409, Code: ownership.CodeOwnershipConflict, Message: "conflict"}, controller.ErrorClassOwnershipConflict},
+		{"ownership/wire_cas_with_K201", &wire.Error{Kind: wire.KindCasConflict, Status: 409, Code: ownership.CodeOwnershipConflict, Message: "conflict"}, controller.ErrorClassOwnershipConflict},
+		{"ownership/wrapped_sentinel", fmt.Errorf("apply: %w", ownership.ErrOwnershipConflict), controller.ErrorClassOwnershipConflict},
+		{"ownership/joined", errors.Join(errors.New("ctx"), &ownership.Error{Code: ownership.CodeStructureConflict}), controller.ErrorClassOwnershipConflict},
+
+		{"policy/K401", &ownership.Error{Code: ownership.CodePolicyDenied}, controller.ErrorClassPolicyDenied},
+		{"policy/wire_forbidden", &wire.Error{Kind: wire.KindForbidden, Status: 403, Message: "forbidden"}, controller.ErrorClassPolicyDenied},
+		{"policy/wire_unauthorized", &wire.Error{Kind: wire.KindUnauthorized, Status: 401, Message: "unauthorized"}, controller.ErrorClassPolicyDenied},
+		{"policy/refs_denied", &refs.Error{Kind: refs.ErrDenied, Detail: "denied"}, controller.ErrorClassPolicyDenied},
+		{"policy/envelope_forbidden", &envelope.Error{Kind: envelope.ErrForbidden, Detail: "forbidden"}, controller.ErrorClassPolicyDenied},
+		{"policy/patch_forbidden", &patch.Error{Kind: patch.Forbidden, Path: "spec/replicas"}, controller.ErrorClassPolicyDenied},
+		{"policy/wrapped_sentinel", fmt.Errorf("authz: %w", ownership.ErrPolicyDenied), controller.ErrorClassPolicyDenied},
+		{"policy/joined", errors.Join(errors.New("ctx"), &wire.Error{Kind: wire.KindForbidden, Status: 403, Message: "denied"}), controller.ErrorClassPolicyDenied},
+
+		{"invalid/K101", &ownership.Error{Code: ownership.CodeInvalidInput}, controller.ErrorClassInvalidInput},
+		{"invalid/K102", &ownership.Error{Code: ownership.CodeEmptyRecordNotSupported}, controller.ErrorClassInvalidInput},
+		{"invalid/wire_unprocessable", &wire.Error{Kind: wire.KindUnprocessable, Status: 422, Message: "bad"}, controller.ErrorClassInvalidInput},
+		{"invalid/wire_ref_kind", &wire.Error{Kind: wire.KindRefKind, Status: 422, Message: "bad kind"}, controller.ErrorClassInvalidInput},
+		{"invalid/wire_ref_not_found", &wire.Error{Kind: wire.KindRefNotFound, Status: 422, Message: "missing ref"}, controller.ErrorClassInvalidInput},
+		{"invalid/refs_malformed", &refs.Error{Kind: refs.ErrMalformed, Detail: "bad ref"}, controller.ErrorClassInvalidInput},
+		{"invalid/refs_kind", &refs.Error{Kind: refs.ErrKind, Detail: "bad kind"}, controller.ErrorClassInvalidInput},
+		{"invalid/refs_not_found", &refs.Error{Kind: refs.ErrNotFound, Detail: "missing target"}, controller.ErrorClassInvalidInput},
+		{"invalid/envelope_malformed", &envelope.Error{Kind: envelope.ErrMalformed, Path: "meta/name"}, controller.ErrorClassInvalidInput},
+		{"invalid/patch_malformed", &patch.Error{Kind: patch.Malformed, Path: "bad"}, controller.ErrorClassInvalidInput},
+		{"invalid/store_too_large", store.ErrTooLarge, controller.ErrorClassInvalidInput},
+		{"invalid/store_invalid_arg", store.ErrInvalidArgument, controller.ErrorClassInvalidInput},
+		{"invalid/wrapped", fmt.Errorf("req: %w", &ownership.Error{Code: ownership.CodeInvalidInput}), controller.ErrorClassInvalidInput},
+		{"invalid/joined", errors.Join(errors.New("ctx"), store.ErrInvalidArgument), controller.ErrorClassInvalidInput},
+
+		{"non_rev_patch/direct", &patch.Error{Kind: patch.Conflict, Path: "spec/replicas"}, controller.ErrorClassNonRevisionPatchConflict},
+		{"non_rev_patch/wrapped", fmt.Errorf("patch: %w", &patch.Error{Kind: patch.Conflict, Path: "status/phase"}), controller.ErrorClassNonRevisionPatchConflict},
+		{"non_rev_patch/joined", errors.Join(errors.New("ctx"), &patch.Error{Kind: patch.Conflict, Path: "spec/replicas"}), controller.ErrorClassNonRevisionPatchConflict},
+
+		{"exists/direct", resource.ErrExists, controller.ErrorClassExists},
+		{"exists/wrapped", fmt.Errorf("create: %w", resource.ErrExists), controller.ErrorClassExists},
+		{"exists/joined", errors.Join(errors.New("ctx"), resource.ErrExists), controller.ErrorClassExists},
+
+		{"tenant/terminating", tenant.ErrTerminating, controller.ErrorClassTenantLifecycle},
+		{"tenant/fenced", tenant.ErrFenced, controller.ErrorClassTenantLifecycle},
+		{"tenant/not_registered", tenant.ErrNotRegistered, controller.ErrorClassTenantLifecycle},
+		{"tenant/wrapped", fmt.Errorf("tenant: %w", tenant.ErrFenced), controller.ErrorClassTenantLifecycle},
+		{"tenant/joined", errors.Join(errors.New("ctx"), tenant.ErrTerminating), controller.ErrorClassTenantLifecycle},
+
+		{"out_of_scope/direct", controller.ErrOutOfScope, controller.ErrorClassOutOfScope},
+		{"out_of_scope/wrapped", fmt.Errorf("scope: %w", controller.ErrOutOfScope), controller.ErrorClassOutOfScope},
+		{"out_of_scope/joined", errors.Join(errors.New("ctx"), controller.ErrOutOfScope), controller.ErrorClassOutOfScope},
+
+		{"other_fatal/nil", nil, controller.ErrorClassOtherFatal},
+		{"other_fatal/stale_term", leader.ErrStaleTerm, controller.ErrorClassOtherFatal},
+		{"other_fatal/wrapped_stale_term", fmt.Errorf("fence: %w", leader.ErrStaleTerm), controller.ErrorClassOtherFatal},
+		{"other_fatal/joined_stale_term_beats_k502", errors.Join(leader.ErrStaleTerm, k502Own), controller.ErrorClassOtherFatal},
+		{"other_fatal/joined_stale_term_beats_cas", errors.Join(leader.ErrStaleTerm, casEnvelope), controller.ErrorClassOtherFatal},
+		{"other_fatal/uncompleted_doc", controller.ErrUncompletedDocument, controller.ErrorClassOtherFatal},
+		{"other_fatal/corrupt", resource.ErrCorrupt, controller.ErrorClassOtherFatal},
+		{"other_fatal/refs_internal", &refs.Error{Kind: refs.ErrInternal, Detail: "corrupt stored ref"}, controller.ErrorClassOtherFatal},
+		{"other_fatal/refs_unknown", &refs.Error{Kind: refs.ErrorKind(99), Detail: "unknown"}, controller.ErrorClassOtherFatal},
+		{"other_fatal/read_failed", resource.ErrReadFailed, controller.ErrorClassOtherFatal},
+		{"other_fatal/unknown", errors.New("unexpected fatal"), controller.ErrorClassOtherFatal},
+	}
+
+	seenClasses := make(map[controller.ErrorClass]bool)
+	for _, tc := range classCases {
+		gotClass := controller.ClassifyErrorClassForTest(tc.err)
+		if gotClass != tc.wantClass {
+			t.Errorf("classifyErrorClass(%s) = %v, want %v", tc.name, gotClass, tc.wantClass)
+		}
+		seenClasses[tc.wantClass] = true
+		wantDisp := controller.DecideRetry(gotClass)
+		if gotDisp := controller.ClassifyWriteError(tc.err); gotDisp != wantDisp {
+			t.Errorf("ClassifyWriteError(%s) = %v, want DecideRetry(%v) = %v", tc.name, gotDisp, gotClass, wantDisp)
+		}
+	}
+	for _, cls := range []controller.ErrorClass{
+		controller.ErrorClassCASConflict,
+		controller.ErrorClassIndeterminate,
+		controller.ErrorClassOwnershipConflict,
+		controller.ErrorClassPolicyDenied,
+		controller.ErrorClassInvalidInput,
+		controller.ErrorClassNonRevisionPatchConflict,
+		controller.ErrorClassExists,
+		controller.ErrorClassTenantLifecycle,
+		controller.ErrorClassOutOfScope,
+		controller.ErrorClassOtherFatal,
+	} {
+		if !seenClasses[cls] {
+			t.Errorf("ErrorClass %v not covered in classifyErrorClass table", cls)
+		}
 	}
 }
 
@@ -575,12 +694,15 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx := context.Background()
 			tc := newTestCluster(t, "acme", 11)
-			if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+			wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+			if err != nil {
 				t.Fatalf("create workload: %v", err)
 			}
+			wlUID := controller.EnvelopeUID(wlDoc)
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			unitSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   wlUID,
 				Containers: singleContainer("v1"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, unitSpecV1), resource.ApplyOptions{}); err != nil {
@@ -609,6 +731,7 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 
 			unitSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   wlUID,
 				Containers: singleContainer("v2"),
 			})
 			out, err := client.CheckThenApply(ctx, "acme", uObj, nil, func(_ *lkal.Record) (lkal.Record, bool, error) {
@@ -639,12 +762,15 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 	t.Run("ZeroRetriesOnSemanticAndNonCASFailures", func(t *testing.T) {
 		ctx := context.Background()
 		tc := newTestCluster(t, "acme", 13)
-		if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+		wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+		if err != nil {
 			t.Fatalf("create workload: %v", err)
 		}
+		wlUID := controller.EnvelopeUID(wlDoc)
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		unitSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("v1"),
 		})
 		if _, err := tc.objects.Apply(ctx, pRogue, controller.BuildSpecEnvelope(uObj, 0, unitSpecV1), resource.ApplyOptions{}); err != nil {
@@ -662,6 +788,7 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 		})
 		unitSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("v2"),
 		})
 		out, err := wlClientReal.CheckThenApply(ctx, "acme", uObj, nil, func(_ *lkal.Record) (lkal.Record, bool, error) {
@@ -719,12 +846,15 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 	t.Run("K502ReReadsAndAvoidsBlindResend", func(t *testing.T) {
 		ctx := context.Background()
 		tc := newTestCluster(t, "acme", 17)
-		if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+		wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+		if err != nil {
 			t.Fatalf("create workload: %v", err)
 		}
+		wlUID := controller.EnvelopeUID(wlDoc)
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		unitSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("v1"),
 		})
 		if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, unitSpecV1), resource.ApplyOptions{}); err != nil {
@@ -752,6 +882,7 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 		})
 		unitSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("v2"),
 		})
 		out, err := client.CheckThenApply(ctx, "acme", uObj, nil, func(latest *lkal.Record) (lkal.Record, bool, error) {
@@ -775,12 +906,14 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 		synctest.Test(t, func(t *testing.T) {
 			ctx := context.Background()
 			tc := newTestCluster(t, "acme", 23)
-			if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+			wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+			if err != nil {
 				t.Fatalf("create workload: %v", err)
 			}
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			unitSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   controller.EnvelopeUID(wlDoc),
 				Containers: singleContainer("v1"),
 			})
 
@@ -824,12 +957,14 @@ func TestRoCConvergenceFailClosedAndK502Idempotency(t *testing.T) {
 			ctx := context.Background()
 			tc := newTestCluster(t, "acme", 29)
 			tc.addReadyNode(t, "node-a")
-			if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+			wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+			if err != nil {
 				t.Fatalf("create workload: %v", err)
 			}
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			uSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   controller.EnvelopeUID(wlDoc),
 				Containers: singleContainer("v1"),
 				Placement:  &work.Placement{Node: "node-a", Epoch: 1},
 			})
@@ -1283,10 +1418,13 @@ func TestTwoLayerDeterministicSimulation100RunsSameTraceHash(t *testing.T) {
 		}
 
 		// Step 1 (t=10ms): create workload "api" with replicas=3.
+		var apiUID string
 		q.ScheduleAt(10, func() {
-			if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("api", 3, "app:v1", nil)); err != nil {
+			apiDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("api", 3, "app:v1", nil))
+			if err != nil {
 				t.Fatalf("create api: %v", err)
 			}
+			apiUID = controller.EnvelopeUID(apiDoc)
 			record("create-workload", "api", "3")
 		})
 		// Step 2 (t=20ms): workload reconciles -> creates api-0, api-1, api-2.
@@ -1384,6 +1522,7 @@ func TestTwoLayerDeterministicSimulation100RunsSameTraceHash(t *testing.T) {
 			rogueObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "rogue-0"}
 			rSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "api"},
+				OwnerUID:   apiUID,
 				Containers: singleContainer("rogue:v1"),
 			})
 			if _, err := tc.objects.Apply(ctx, pRogue, controller.BuildSpecEnvelope(rogueObj, 0, rSpec), resource.ApplyOptions{}); err != nil {
@@ -1392,6 +1531,7 @@ func TestTwoLayerDeterministicSimulation100RunsSameTraceHash(t *testing.T) {
 			beforeCalls := fb.applyCalls
 			rSpec2, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "api"},
+				OwnerUID:   apiUID,
 				Containers: singleContainer("app:v2"),
 			})
 			_, err := wlClient.CheckThenApply(ctx, "acme", rogueObj, nil, func(_ *lkal.Record) (lkal.Record, bool, error) {
@@ -1560,9 +1700,11 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 	bm := int64(300000)
 	br := int64(60000)
 	wlActs, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
-		Tenant: "acme",
-		Workload: controller.WorkloadItem{
+		Tenant:       "acme",
+		WorkloadName: "w",
+		Workload: &controller.WorkloadItem{
 			Name:       "w",
+			UID:        "11111111-1111-4111-8111-111111111111",
 			Generation: 1,
 			Revision:   5,
 			Spec: work.WorkloadSpec{
@@ -1584,9 +1726,11 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 		Units: []controller.UnitItem{
 			{
 				Name:     "w-0",
+				UID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 				Revision: 6,
 				Spec: work.UnitSpec{
 					Owner:          lkal.Ref{work.QualifiedWorkload, "w"},
+					OwnerUID:       "11111111-1111-4111-8111-111111111111",
 					Containers:     singleContainer("alpine"),
 					RuntimeClass:   work.DefaultRuntimeClass,
 					Restart:        "onFailure",
@@ -1606,9 +1750,11 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 
 	// Verify retired env/ref triggers ActionApplyExact.
 	pruneActs, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
-		Tenant: "acme",
-		Workload: controller.WorkloadItem{
+		Tenant:       "acme",
+		WorkloadName: "w",
+		Workload: &controller.WorkloadItem{
 			Name:       "w",
+			UID:        "11111111-1111-4111-8111-111111111111",
 			Generation: 2,
 			Revision:   7,
 			Spec: work.WorkloadSpec{
@@ -1619,9 +1765,11 @@ func TestPureReconcilersEdgeCasesAndNoOpFixedPoint(t *testing.T) {
 		Units: []controller.UnitItem{
 			{
 				Name:     "w-0",
+				UID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 				Revision: 8,
 				Spec: work.UnitSpec{
-					Owner: lkal.Ref{work.QualifiedWorkload, "w"},
+					Owner:    lkal.Ref{work.QualifiedWorkload, "w"},
+					OwnerUID: "11111111-1111-4111-8111-111111111111",
 					Containers: map[string]work.ContainerSpec{
 						"main": {Order: 10, Image: "alpine", Env: map[string]string{"OLD": "1"}},
 					},
@@ -1655,12 +1803,14 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 		tc := newTestCluster(t, "acme", 71)
 		tc.addReadyNode(t, "node-a")
 
-		if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "alpine:3.20", nil)); err != nil {
+		wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "alpine:3.20", nil))
+		if err != nil {
 			t.Fatalf("create workload: %v", err)
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpec, err := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   controller.EnvelopeUID(wlDoc),
 			Containers: singleContainer("alpine:3.20"),
 		})
 		if err != nil {
@@ -1770,12 +1920,14 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 		tc.addReadyNode(t, "node-a")
 		tc.addReadyNode(t, "node-b")
 
-		if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "alpine:3.20", nil)); err != nil {
+		wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "alpine:3.20", nil))
+		if err != nil {
 			t.Fatalf("create workload: %v", err)
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   controller.EnvelopeUID(wlDoc),
 			Containers: singleContainer("alpine:3.20"),
 		})
 		if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
@@ -1855,12 +2007,14 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 		ctx := context.Background()
 		tc := newTestCluster(t, "acme", 79)
 		tc.addReadyNode(t, "node-a")
-		if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "alpine:3.20", nil)); err != nil {
+		wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "alpine:3.20", nil))
+		if err != nil {
 			t.Fatalf("create workload: %v", err)
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   controller.EnvelopeUID(wlDoc),
 			Containers: singleContainer("alpine:3.20"),
 		})
 		if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
@@ -1940,11 +2094,13 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 		{
 			tc := newTestCluster(t, "acme", 107)
 			tc.addReadyNode(t, "node-a")
-			if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "alpine:3.20", nil)); err != nil {
+			wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "alpine:3.20", nil))
+			if err != nil {
 				t.Fatalf("create workload: %v", err)
 			}
 			uSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   controller.EnvelopeUID(wlDoc),
 				Containers: singleContainer("alpine:3.20"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
@@ -2011,11 +2167,13 @@ func TestExecutePlacementReconcilePreservesEvictedConditions(t *testing.T) {
 			tc := newTestCluster(t, "acme", 109)
 			tc.addReadyNode(t, "node-a")
 			tc.addReadyNode(t, "node-b")
-			if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "alpine:3.20", nil)); err != nil {
+			wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "alpine:3.20", nil))
+			if err != nil {
 				t.Fatalf("create workload: %v", err)
 			}
 			uSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   controller.EnvelopeUID(wlDoc),
 				Containers: singleContainer("alpine:3.20"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpec), resource.ApplyOptions{}); err != nil {
@@ -2645,12 +2803,15 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 		synctest.Test(t, func(t *testing.T) {
 			ctx := context.Background()
 			tc := newTestCluster(t, "acme", 97)
-			if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+			wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+			if err != nil {
 				t.Fatalf("create workload: %v", err)
 			}
+			wlUID := controller.EnvelopeUID(wlDoc)
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			uSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   wlUID,
 				Containers: singleContainer("v1"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpecV1), resource.ApplyOptions{}); err != nil {
@@ -2694,6 +2855,7 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 
 			uSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   wlUID,
 				Containers: singleContainer("v2"),
 			})
 			out, err := client.CheckThenApply(callCtx, "acme", uObj, nil, func(_ *lkal.Record) (lkal.Record, bool, error) {
@@ -2727,12 +2889,15 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			defer cancel()
 
 			tc := newTestCluster(t, "acme", 101)
-			if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+			wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+			if err != nil {
 				t.Fatalf("create workload: %v", err)
 			}
+			wlUID := controller.EnvelopeUID(wlDoc)
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			uSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   wlUID,
 				Containers: singleContainer("v1"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpecV1), resource.ApplyOptions{}); err != nil {
@@ -2761,6 +2926,7 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 
 			uSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   wlUID,
 				Containers: singleContainer("v2"),
 			})
 			var k201Attempts atomic.Int64
@@ -2829,12 +2995,15 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 		ctx := context.Background()
 		tc := newTestCluster(t, "acme", 131)
 		wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "w"}
-		if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+		wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+		if err != nil {
 			t.Fatalf("create workload: %v", err)
 		}
+		wlUID := controller.EnvelopeUID(wlDoc)
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("v1"),
 		})
 		if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpecV1), resource.ApplyOptions{}); err != nil {
@@ -2842,6 +3011,7 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 		}
 		uSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("v2"),
 		})
 		wlStatusRec, _ := work.EncodeWorkloadStatus(work.WorkloadStatus{
@@ -3016,12 +3186,15 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			defer cancel()
 
 			tc := newTestCluster(t, "acme", 137)
-			if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+			wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+			if err != nil {
 				t.Fatalf("create workload: %v", err)
 			}
+			wlUID := controller.EnvelopeUID(wlDoc)
 			uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 			uSpecV1, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   wlUID,
 				Containers: singleContainer("v1"),
 			})
 			if _, err := tc.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(uObj, 0, uSpecV1), resource.ApplyOptions{}); err != nil {
@@ -3029,6 +3202,7 @@ func TestRoCK502OnExpiredContextPreservesIndeterminateAndRequeues(t *testing.T) 
 			}
 			uSpecV2, _ := work.EncodeUnitSpec(work.UnitSpec{
 				Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+				OwnerUID:   wlUID,
 				Containers: singleContainer("v2"),
 			})
 
@@ -3223,9 +3397,11 @@ func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
 
 	t.Run("RemoveContainerTriggersActionApplyExact", func(t *testing.T) {
 		acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
-			Tenant: "acme",
-			Workload: controller.WorkloadItem{
+			Tenant:       "acme",
+			WorkloadName: "web",
+			Workload: &controller.WorkloadItem{
 				Name:       "web",
+				UID:        "11111111-1111-4111-8111-111111111111",
 				Generation: 2,
 				Revision:   2,
 				Spec: work.WorkloadSpec{
@@ -3239,9 +3415,11 @@ func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
 			},
 			Units: []controller.UnitItem{{
 				Name:     "web-0",
+				UID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 				Revision: 3,
 				Spec: work.UnitSpec{
-					Owner: ownerRef,
+					Owner:    ownerRef,
+					OwnerUID: "11111111-1111-4111-8111-111111111111",
 					Containers: map[string]work.ContainerSpec{
 						"app":   {Order: 10, Image: "app:v1"},
 						"proxy": {Order: 20, Image: "proxy:v1"},
@@ -3262,9 +3440,11 @@ func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
 
 	t.Run("AddContainerTriggersActionApplyExact", func(t *testing.T) {
 		acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
-			Tenant: "acme",
-			Workload: controller.WorkloadItem{
+			Tenant:       "acme",
+			WorkloadName: "web",
+			Workload: &controller.WorkloadItem{
 				Name:       "web",
+				UID:        "11111111-1111-4111-8111-111111111111",
 				Generation: 2,
 				Revision:   2,
 				Spec: work.WorkloadSpec{
@@ -3279,9 +3459,11 @@ func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
 			},
 			Units: []controller.UnitItem{{
 				Name:     "web-0",
+				UID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 				Revision: 3,
 				Spec: work.UnitSpec{
-					Owner: ownerRef,
+					Owner:    ownerRef,
+					OwnerUID: "11111111-1111-4111-8111-111111111111",
 					Containers: map[string]work.ContainerSpec{
 						"app": {Order: 10, Image: "app:v1"},
 					},
@@ -3301,9 +3483,11 @@ func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
 
 	t.Run("ChangeOnlyRuntimeClassTriggersActionApplyExact", func(t *testing.T) {
 		acts, err := controller.ReconcileWorkload(controller.WorkloadSnapshot{
-			Tenant: "acme",
-			Workload: controller.WorkloadItem{
+			Tenant:       "acme",
+			WorkloadName: "web",
+			Workload: &controller.WorkloadItem{
 				Name:       "web",
+				UID:        "11111111-1111-4111-8111-111111111111",
 				Generation: 2,
 				Revision:   2,
 				Spec: work.WorkloadSpec{
@@ -3316,9 +3500,11 @@ func TestUnitTemplateComparisonAndPeerContainerReconcile(t *testing.T) {
 			},
 			Units: []controller.UnitItem{{
 				Name:     "web-0",
+				UID:      "aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa",
 				Revision: 3,
 				Spec: work.UnitSpec{
 					Owner:        ownerRef,
+					OwnerUID:     "11111111-1111-4111-8111-111111111111",
 					Containers:   map[string]work.ContainerSpec{"app": {Order: 10, Image: "app:v1"}},
 					RuntimeClass: work.DefaultRuntimeClass,
 				},

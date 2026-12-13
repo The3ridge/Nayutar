@@ -280,12 +280,13 @@ func (s *Store) Watch(ctx context.Context, prefix string, fromRev store.Rev) (st
 	watchCtx := clientv3.WithRequireLeader(ctx)
 	streamMD, _ := metadata.FromOutgoingContext(watchCtx)
 	ws := &watchStream{
-		watcher:  watcher,
-		watchCtx: ctx,
-		streamMD: streamMD,
-		after:    after,
-		out:      make(chan store.Event),
-		done:     make(chan struct{}),
+		watcher:     watcher,
+		watchCtx:    ctx,
+		streamMD:    streamMD,
+		after:       after,
+		minProgress: max(fromRev, after),
+		out:         make(chan store.Event),
+		done:        make(chan struct{}),
 	}
 	responses := watcher.Watch(watchCtx, prefix, clientv3.WithPrefix(), clientv3.WithRev(int64(fromRev)))
 	go func() {
@@ -302,12 +303,13 @@ func (s *Store) Watch(ctx context.Context, prefix string, fromRev store.Rev) (st
 }
 
 type watchStream struct {
-	watcher  clientv3.Watcher
-	watchCtx context.Context
-	streamMD metadata.MD
-	after    store.Rev
-	out      chan store.Event
-	done     chan struct{}
+	watcher     clientv3.Watcher
+	watchCtx    context.Context
+	streamMD    metadata.MD
+	after       store.Rev
+	minProgress store.Rev
+	out         chan store.Event
+	done        chan struct{}
 
 	mu    sync.Mutex
 	err   error
@@ -347,7 +349,11 @@ func (ws *watchStream) forward(ctx context.Context, responses clientv3.WatchChan
 			}
 		}
 		if resp.IsProgressNotify() {
-			if err := ws.send(ctx, store.Event{Type: store.EventProgress, Rev: store.Rev(resp.Header.Revision)}); err != nil {
+			rev := store.Rev(resp.Header.Revision)
+			if rev < ws.minProgress {
+				continue
+			}
+			if err := ws.send(ctx, store.Event{Type: store.EventProgress, Rev: rev}); err != nil {
 				return err
 			}
 		}

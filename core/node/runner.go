@@ -279,6 +279,7 @@ func (r *Runner) Run(ctx context.Context) (lifecycle.State, error) {
 			err := r.runtime.CreateContainer(ctx, ContainerSpec{
 				ID:           cid,
 				UnitID:       r.unit.ID,
+				Tenant:       r.unit.Tenant,
 				Name:         c.Name,
 				RuntimeClass: r.unit.RuntimeClass,
 				Image:        c.Image,

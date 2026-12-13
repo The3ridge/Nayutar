@@ -148,6 +148,30 @@ func withWireUIDAndRev(t *testing.T, doc lkal.Record, existing lkal.Record) lkal
 	return lkal.Record{Fields: out}
 }
 
+func wireEnvelopeUID(t *testing.T, doc lkal.Record) string {
+	t.Helper()
+	for _, f := range doc.Fields {
+		if f.Key != "meta" {
+			continue
+		}
+		meta, ok := f.Value.(lkal.Record)
+		if !ok {
+			break
+		}
+		for _, mf := range meta.Fields {
+			if mf.Key == "uid" {
+				uid, ok := mf.Value.(lkal.String)
+				if !ok || string(uid) == "" {
+					t.Fatalf("meta/uid is not a non-empty string: %T (%v)", mf.Value, mf.Value)
+				}
+				return string(uid)
+			}
+		}
+	}
+	t.Fatal("missing meta/uid in envelope")
+	return ""
+}
+
 func assertWireMalformed422(t *testing.T, err error, wantPath string) {
 	t.Helper()
 	if err == nil {
@@ -506,6 +530,7 @@ func TestWireSpecValidatorAllowsParentWorkloadWriteWithChildPlacementDevices(t *
 		}
 		parentScope := ownership.MustNewScope(
 			mustExact("owner"),
+			mustExact("ownerUid"),
 			mustSubtree("containers"),
 			mustExact("runtimeClass"),
 			mustExact("restart"),
@@ -522,15 +547,19 @@ func TestWireSpecValidatorAllowsParentWorkloadWriteWithChildPlacementDevices(t *
 			t,
 			func(*http.Request) (identity.Principal, error) { return activePrincipal, nil },
 			func(p identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+				actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+				if err != nil {
+					return "", ownership.Scope{}, err
+				}
 				if obj.Kind == work.KindUnit {
 					if p.ID == "workload" {
-						return "controller:workload", parentScope, nil
+						return ownership.ActorID(actor), parentScope, nil
 					}
 					if p.ID == "placement" {
-						return "controller:unit-placement", work.PlacementUnitScope(), nil
+						return ownership.ActorID(actor), work.PlacementUnitScope(), nil
 					}
 				}
-				return ownership.ActorID("controller:" + p.ID), ownership.RootScope(ownership.PermRegular), nil
+				return ownership.ActorID(actor), ownership.RootScope(ownership.PermRegular), nil
 			},
 		)
 
@@ -562,6 +591,7 @@ spec {
 		if err != nil {
 			t.Fatalf("wire Create workload: %v", err)
 		}
+		wlUID := wireEnvelopeUID(t, wlCreated)
 
 		unitObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "app-0"}
 		unitDoc := parseWireLKAL(t, `@lkal "0.1"
@@ -572,6 +602,7 @@ meta {
 }
 spec {
   owner = &workload.work.nayutar/app
+  ownerUid = "`+wlUID+`"
   containers {
     a {
       order = 10
@@ -650,6 +681,7 @@ meta {
 }
 spec {
   owner = &workload.work.nayutar/app
+  ownerUid = "`+wlUID+`"
   containers {
     a {
       order = 10

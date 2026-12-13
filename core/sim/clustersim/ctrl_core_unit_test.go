@@ -325,16 +325,20 @@ func TestCtrlCoreMonotonicSnapshotAtomicSyncNotifyAndUncachedReads(t *testing.T)
 		Template: singleContainerTpl("img:v1"),
 		Refs:     map[string]lkal.Ref{"cfg": {work.QualifiedConfigMap, "cfg"}},
 	})
-	if _, err := h.Objects().Create(ctx, clustersim.PrincipalAdmin, controller.BuildSpecEnvelope(wlObj, 0, wlSpec)); err != nil {
+	wlDoc, err := h.Objects().Create(ctx, clustersim.PrincipalAdmin, controller.BuildSpecEnvelope(wlObj, 0, wlSpec))
+	if err != nil {
 		t.Fatalf("create workload: %v", err)
 	}
+	wlUID := controller.EnvelopeUID(wlDoc)
 
 	// Create unit web-0 (advances rev -> schedules sync+notify for inspector and node-reader).
-	uSpecV1, _ := work.EncodeUnitSpec(singleContainerUnitSpec(
+	uV1 := singleContainerUnitSpec(
 		lkal.Ref{work.QualifiedWorkload, "web"},
 		"img:v1",
 		nil,
-	))
+	)
+	uV1.OwnerUID = wlUID
+	uSpecV1, _ := work.EncodeUnitSpec(uV1)
 	pendingBefore := h.Quiescence().PendingCtrlEvents
 	if _, err := h.Objects().Apply(ctx, clustersim.PrincipalAdmin, controller.BuildSpecEnvelope(u0Obj, 0, uSpecV1), resource.ApplyOptions{}); err != nil {
 		t.Fatalf("apply web-0 v1: %v", err)
@@ -358,11 +362,13 @@ func TestCtrlCoreMonotonicSnapshotAtomicSyncNotifyAndUncachedReads(t *testing.T)
 	}
 
 	// Second real write creates a second revision before first sync+notify fires.
-	uSpecV2, _ := work.EncodeUnitSpec(singleContainerUnitSpec(
+	uV2 := singleContainerUnitSpec(
 		lkal.Ref{work.QualifiedWorkload, "web"},
 		"img:v2",
 		nil,
-	))
+	)
+	uV2.OwnerUID = wlUID
+	uSpecV2, _ := work.EncodeUnitSpec(uV2)
 	if _, err := h.Objects().Apply(ctx, clustersim.PrincipalAdmin, controller.BuildSpecEnvelope(u0Obj, 0, uSpecV2), resource.ApplyOptions{}); err != nil {
 		t.Fatalf("apply web-0 v2: %v", err)
 	}
@@ -661,11 +667,17 @@ func TestCtrlCoreInitialVsRetryInputsSeparation(t *testing.T) {
 				AtMs: 5,
 				Tag:  "precreate-web0",
 				Fn: func(rctx context.Context, h *clustersim.ControllerHarness) error {
-					uSpec, _ := work.EncodeUnitSpec(singleContainerUnitSpec(
+					wlDoc, gerr := h.Objects().Get(rctx, keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "web"})
+					if gerr != nil {
+						return gerr
+					}
+					uSp := singleContainerUnitSpec(
 						lkal.Ref{work.QualifiedWorkload, "web"},
 						"img:v1",
 						nil,
-					))
+					)
+					uSp.OwnerUID = controller.EnvelopeUID(wlDoc)
+					uSpec, _ := work.EncodeUnitSpec(uSp)
 					return h.SetActiveWriter(clustersim.ActorAdmin, false, "apply", func() error {
 						_, aerr := h.Objects().Apply(rctx, clustersim.PrincipalAdmin, controller.BuildSpecEnvelope(u0Obj, 0, uSpec), resource.ApplyOptions{})
 						return aerr
@@ -1574,13 +1586,18 @@ func TestCtrlCoreNodeEvictWithoutSyntheticSysNodesNotify(t *testing.T) {
 func TestCtrlCoreReReadStateMachineAndPlacementPropagation(t *testing.T) {
 	wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "web"}
 	u0Obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}
-	unitSpecRec := func(img string) lkal.Record {
-		rec, _ := work.EncodeUnitSpec(singleContainerUnitSpec(
+	unitSpecRecWithUID := func(img, ownerUID string) lkal.Record {
+		sp := singleContainerUnitSpec(
 			lkal.Ref{work.QualifiedWorkload, "web"},
 			img,
 			nil,
-		))
+		)
+		sp.OwnerUID = ownerUID
+		rec, _ := work.EncodeUnitSpec(sp)
 		return rec
+	}
+	unitSpecRec := func(img string) lkal.Record {
+		return unitSpecRecWithUID(img, "11111111-1111-4111-8111-111111111111")
 	}
 
 	t.Run("NoLeakAfterMaxRetriesExhausted", func(t *testing.T) {
@@ -1975,9 +1992,11 @@ func TestCtrlCoreReReadStateMachineAndPlacementPropagation(t *testing.T) {
 							return nil
 						}
 						ran = true
-						if _, exists, gerr := client.Get(rctx, tn, wlObj); gerr != nil || !exists {
+						wlDoc, exists, gerr := client.Get(rctx, tn, wlObj)
+						if gerr != nil || !exists {
 							return gerr
 						}
+						wlUID := controller.EnvelopeUID(wlDoc)
 						listRes, lerr := client.List(rctx, tn, work.GroupWork, work.KindUnit, resource.ListOptions{})
 						if lerr != nil || len(listRes.Items) == 0 {
 							return lerr
@@ -1986,7 +2005,7 @@ func TestCtrlCoreReReadStateMachineAndPlacementPropagation(t *testing.T) {
 						// Intentionally do NOT re-read wlObj or List(unit) on retry even though
 						// ReuseStaleNonTargetInputsOnRetry is false.
 						_, aerr := client.CheckThenApply(rctx, tn, u0Obj, &initU0, func(*lkal.Record) (lkal.Record, bool, error) {
-							return unitSpecRec("img:v2"), true, nil
+							return unitSpecRecWithUID("img:v2", wlUID), true, nil
 						})
 						return aerr
 					},

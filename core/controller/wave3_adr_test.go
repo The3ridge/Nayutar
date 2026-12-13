@@ -515,7 +515,7 @@ func TestApplyExactInScopeAndFullContainerReplacement(t *testing.T) {
 			t.Fatalf("update wl: %v", err)
 		}
 		wlItem, _ := controller.DecodeWorkloadItem(wlDoc)
-		desired := controller.DesiredWorkload{Name: wlItem.Name, Generation: wlItem.Generation, Spec: wlItem.Spec}
+		desired := controller.DesiredWorkload{Name: wlItem.Name, UID: wlItem.UID, Generation: wlItem.Generation, Spec: wlItem.Spec}
 
 		uBeforeDoc, _ := tc.objects.Get(ctx, uObj)
 		uBefore, _ := controller.DecodeUnitItem(uBeforeDoc)
@@ -873,14 +873,18 @@ func TestExecuteWorkloadReconcileUncompletedGuardAllThreeSites(t *testing.T) {
 	})
 	uncompletedWlDoc := controller.BuildSpecEnvelope(wlObj, 1, uncompletedWlSpec)
 
-	uncompletedOwnedUnitSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-		Owner:      lkal.Ref{work.QualifiedWorkload, "web"},
-		Containers: singleContainer("app:v1"),
-	})
-	uncompletedOwnedUnitDoc := controller.BuildSpecEnvelope(u0Obj, 1, uncompletedOwnedUnitSpec)
+	uncompletedOwnedUnitDocFor := func(ownerUID string) lkal.Record {
+		spec, _ := work.EncodeUnitSpec(work.UnitSpec{
+			Owner:      lkal.Ref{work.QualifiedWorkload, "web"},
+			OwnerUID:   ownerUID,
+			Containers: singleContainer("app:v1"),
+		})
+		return controller.BuildSpecEnvelope(u0Obj, 1, spec)
+	}
 
 	uncompletedOtherUnitSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 		Owner:      lkal.Ref{work.QualifiedWorkload, "other"},
+		OwnerUID:   uidWlV2,
 		Containers: singleContainer("other:v1"),
 	})
 	uncompletedOtherUnitDoc := controller.BuildSpecEnvelope(otherObj, 1, uncompletedOtherUnitSpec)
@@ -912,9 +916,11 @@ func TestExecuteWorkloadReconcileUncompletedGuardAllThreeSites(t *testing.T) {
 	// Site 1b: initial read uncompleted owned unit -> fail-closed; uncompleted UNRELATED unit must NOT poison.
 	t.Run("InitialReadOwnedVsUnrelatedUnit", func(t *testing.T) {
 		tc := newTestCluster(t, "acme", 1022)
-		if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v1", nil)); err != nil {
+		wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v1", nil))
+		if err != nil {
 			t.Fatalf("create wl: %v", err)
 		}
+		uncompletedOwnedUnitDoc := uncompletedOwnedUnitDocFor(controller.EnvelopeUID(wlDoc))
 		// Inject uncompleted unrelated unit into List: reconcile MUST succeed!
 		lb := &listOverrideBackend{
 			Backend: tc.backend,
@@ -982,9 +988,11 @@ func TestExecuteWorkloadReconcileUncompletedGuardAllThreeSites(t *testing.T) {
 	// Site 3: status retry checkThenUpdateStatus sees uncompleted owned unit -> fail-closed, no second status write.
 	t.Run("StatusRetryUncompletedUnit", func(t *testing.T) {
 		tc := newTestCluster(t, "acme", 1024)
-		if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v1", nil)); err != nil {
+		wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v1", nil))
+		if err != nil {
 			t.Fatalf("create wl: %v", err)
 		}
+		uncompletedOwnedUnitDoc := uncompletedOwnedUnitDocFor(controller.EnvelopeUID(wlDoc))
 		listCalls := 0
 		lb := &listOverrideBackend{Backend: tc.backend}
 		lb.onList = func(callCtx context.Context, tn, g, k string, opts resource.ListOptions) (resource.ListResult, error) {
@@ -1007,7 +1015,7 @@ func TestExecuteWorkloadReconcileUncompletedGuardAllThreeSites(t *testing.T) {
 			Scope: controller.WorkloadControllerScope("acme"), Principal: pWorkload, Backend: fb,
 			Clock: &instantSimClock{now: tc.clock.Now()}, Rand: tc.rand,
 		})
-		err := controller.ExecuteWorkloadReconcile(ctx, cl, "acme", "web")
+		err = controller.ExecuteWorkloadReconcile(ctx, cl, "acme", "web")
 		if !errors.Is(err, controller.ErrUncompletedDocument) {
 			t.Fatalf("status retry err = %v, want ErrUncompletedDocument", err)
 		}

@@ -56,6 +56,8 @@ type Config struct {
 	Snapshotter             string
 	Runtimes                map[string]string
 	CDISpecDirs             []string
+	MountPolicy             *node.MountPolicy
+	HostPathVerifier        node.HostPathVerifier
 	CleanupTimeout          time.Duration
 	IOCreator               cio.Creator
 	Clock                   sim.Clock
@@ -82,6 +84,7 @@ func (c Config) withDefaults() Config {
 		c.Runtimes = maps.Clone(c.Runtimes)
 	}
 	c.CDISpecDirs = slices.Clone(c.CDISpecDirs)
+	c.MountPolicy = node.CloneMountPolicy(c.MountPolicy)
 	if c.CleanupTimeout <= 0 {
 		c.CleanupTimeout = defaultCleanupTimeout
 	}
@@ -162,6 +165,7 @@ func configureCDI(dirs []string) error {
 type Adapter struct {
 	client            *client.Client
 	cfg               Config
+	ownedVerifier     io.Closer
 	mu                sync.Mutex
 	tasks             map[string]client.Task
 	snapSeq           atomic.Uint64
@@ -180,6 +184,9 @@ func New(cfg Config) (*Adapter, error) {
 		return nil, err
 	}
 	if err := validateCDISpecDirs(cfg.CDISpecDirs); err != nil {
+		return nil, err
+	}
+	if err := node.ValidateMountPolicy(cfg.MountPolicy); err != nil {
 		return nil, err
 	}
 	c, err := client.New(cfg.Address, client.WithDefaultNamespace(cfg.Namespace))
@@ -206,13 +213,26 @@ func NewWithClient(c *client.Client, cfg Config) (*Adapter, error) {
 	if err := validateCDISpecDirs(cfg.CDISpecDirs); err != nil {
 		return nil, err
 	}
+	if err := node.ValidateMountPolicy(cfg.MountPolicy); err != nil {
+		return nil, err
+	}
 	if err := configureCDI(cfg.CDISpecDirs); err != nil {
 		return nil, err
 	}
+	var ownedVerifier io.Closer
+	if cfg.HostPathVerifier == nil {
+		v, closer, err := newDefaultHostPathVerifier(cfg.MountPolicy)
+		if err != nil {
+			return nil, err
+		}
+		cfg.HostPathVerifier = v
+		ownedVerifier = closer
+	}
 	return &Adapter{
-		client: c,
-		cfg:    cfg,
-		tasks:  make(map[string]client.Task),
+		client:        c,
+		cfg:           cfg,
+		ownedVerifier: ownedVerifier,
+		tasks:         make(map[string]client.Task),
 	}, nil
 }
 
@@ -221,12 +241,20 @@ func (a *Adapter) Client() *client.Client {
 	return a.client
 }
 
-// Close closes the underlying containerd client connection.
+// Close closes owned host-path verifier descriptors and the underlying containerd client connection.
 func (a *Adapter) Close() error {
-	if a.client == nil {
-		return nil
+	var errs []error
+	if a.ownedVerifier != nil {
+		if err := a.ownedVerifier.Close(); err != nil {
+			errs = append(errs, err)
+		}
 	}
-	return a.client.Close()
+	if a.client != nil {
+		if err := a.client.Close(); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
 }
 
 func (a *Adapter) nsContext(ctx context.Context) context.Context {
@@ -345,14 +373,10 @@ func BuildSpecOpts(img client.Image, spec node.ContainerSpec, shimRuntime string
 	if len(spec.Mounts) > 0 {
 		mounts := make([]specs.Mount, len(spec.Mounts))
 		for i, m := range spec.Mounts {
-			mType := m.Type
-			if mType == "" {
-				mType = "bind"
-			}
 			mounts[i] = specs.Mount{
 				Source:      m.Source,
 				Destination: m.Destination,
-				Type:        mType,
+				Type:        m.Type,
 				Options:     slices.Clone(m.Options),
 			}
 		}
@@ -416,10 +440,36 @@ func (a *Adapter) CreateContainer(ctx context.Context, spec node.ContainerSpec) 
 	if err := precheckCDIDevices(spec.CDIDevices); err != nil {
 		return err
 	}
-	if a.createContainerFn != nil {
-		return a.createContainerFn(ctx, spec, runtimeName)
+	evaluatedMounts, err := node.EvaluateMounts(a.cfg.MountPolicy, spec.Tenant, spec.Mounts)
+	if err != nil {
+		return err
 	}
-	return a.createContainerInDaemon(ctx, spec, runtimeName)
+	normalizedSpec := spec
+	if len(evaluatedMounts) > 0 {
+		normalizedMounts := make([]node.Mount, len(evaluatedMounts))
+		for i, em := range evaluatedMounts {
+			m := em.Mount
+			if m.Type == "bind" {
+				if a.cfg.HostPathVerifier == nil {
+					return fmt.Errorf("%w: host path verifier is not configured", node.ErrMountSourceEscape)
+				}
+				verified, err := a.cfg.HostPathVerifier.VerifyHostPath(em.AllowedRoot, m.Source)
+				if err != nil {
+					return err
+				}
+				if verified != m.Source {
+					return fmt.Errorf("%w: verified host path %q does not match requested %q", node.ErrMountSourceEscape, verified, m.Source)
+				}
+				m.Source = verified
+			}
+			normalizedMounts[i] = m
+		}
+		normalizedSpec.Mounts = normalizedMounts
+	}
+	if a.createContainerFn != nil {
+		return a.createContainerFn(ctx, normalizedSpec, runtimeName)
+	}
+	return a.createContainerInDaemon(ctx, normalizedSpec, runtimeName)
 }
 
 func (a *Adapter) createContainerInDaemon(ctx context.Context, spec node.ContainerSpec, runtimeName string) error {

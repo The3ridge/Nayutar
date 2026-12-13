@@ -20,6 +20,9 @@ inductive Op where
   | parse (raw expectedTD : String)
   | fromPrincipal (pType pID expectedTD : String)
   | checkTenant (zero : Bool) (kind td tenant unit name targetTenant : String)
+  | defaultActorID (pType pID expectedTD : String)
+  | userActorID (zero : Bool) (kind td tenant unit name fieldManager : String)
+  | validateActorBinding (pType pID expectedTD actor : String)
 
 structure Case where
   id : Nat
@@ -60,6 +63,12 @@ def parseCase (line : String) : Except String Case := do
       pure (.fromPrincipal (← str j "principal_type") (← str j "principal_id") (← str j "expected_td"))
     | "check_tenant" =>
       pure (.checkTenant (← bool j "zero") (← str j "kind") (← str j "td") (← str j "tenant") (← str j "unit") (← str j "name") (← str j "target_tenant"))
+    | "default_actor_id" =>
+      pure (.defaultActorID (← str j "principal_type") (← str j "principal_id") (← str j "expected_td"))
+    | "user_actor_id" =>
+      pure (.userActorID (← bool j "zero") (← str j "kind") (← str j "td") (← str j "tenant") (← str j "unit") (← str j "name") (← str j "field_manager"))
+    | "validate_actor_binding" =>
+      pure (.validateActorBinding (← str j "principal_type") (← str j "principal_id") (← str j "expected_td") (← str j "actor"))
     | other =>
       throw s!"unknown op: {other}"
   return { id := id, op := op }
@@ -178,5 +187,25 @@ def caseToJson (c : Case) : Json :=
         match checkTenant id targetTenant with
         | .ok () => resultJson c.id true "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" false
         | .error e => errJson c.id e
+  | .defaultActorID pType pID expectedTD =>
+    match defaultActorID { type := pType, id := pID } expectedTD with
+    | .ok actor => resultJson c.id true "" "" "" "" "" "" "" "" "" "" "" "" actor "" "" false
+    | .error e => errJson c.id e
+  | .userActorID zero kind td tenant unit name fieldManager =>
+    if zero then
+      match zeroID.userActorID fieldManager with
+      | .ok actor => resultJson c.id true "" "" "" "" "" "" "" "" "" "" "" "" actor "" "" false
+      | .error e => errJson c.id e
+    else
+      match buildIDForCheck kind td tenant unit name with
+      | .error e => errJson c.id e
+      | .ok id =>
+        match id.userActorID fieldManager with
+        | .ok actor => resultJson c.id true "" "" "" "" "" "" "" "" "" "" "" "" actor "" "" false
+        | .error e => errJson c.id e
+  | .validateActorBinding pType pID expectedTD actor =>
+    match validateActorBinding { type := pType, id := pID } expectedTD actor with
+    | .ok () => resultJson c.id true "" "" "" "" "" "" "" "" "" "" "" "" "" "" "" false
+    | .error e => errJson c.id e
 
 end Nayutar.Drt.Identity

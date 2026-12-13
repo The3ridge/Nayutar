@@ -27,48 +27,77 @@ func UnitName(workloadName string, index int) string {
 }
 
 // ReconcileWorkload computes the deterministic declarative actions needed to converge
-// child work.nayutar/unit objects and work.nayutar/workload status toward snap.Workload.
-// It touches only the 11 parent-owned unit spec rules (spec/owner, spec/containers/**,
-// spec/runtimeClass, spec/restart, spec/stopGraceMs, spec/backoffBaseMs,
-// spec/backoffMaxMs, spec/backoffResetMs, spec/devices/**, spec/deviceTopology/**,
-// spec/refs/**), emitting ActionApply for absent units and ActionApplyExact for existing
-// divergent units, never emitting spec/placement or unit status writes.
+// child work.nayutar/unit objects and work.nayutar/workload status toward snap.Workload,
+// or collect orphan child units via ActionDeleteOrphan when snap.Workload == nil or
+// when existing units carry a stale spec/ownerUid.
+// It touches only the 12 parent-owned unit spec rules (spec/owner, spec/ownerUid,
+// spec/containers/**, spec/runtimeClass, spec/restart, spec/stopGraceMs,
+// spec/backoffBaseMs, spec/backoffMaxMs, spec/backoffResetMs, spec/devices/**,
+// spec/deviceTopology/**, spec/refs/**), emitting ActionApply for absent units,
+// ActionApplyExact for existing divergent units, ActionDelete for surplus current-incarnation
+// units, and ActionDeleteOrphan for absent-parent or stale-UID orphan units, never emitting
+// spec/placement or unit status writes.
 //
 // Callers must pass schema-default-completed (store-originated or schema.Complete'd)
 // workload and unit templates; uncompleted Devices/DeviceTopology or future defaulted
 // fields are not normalized as equivalent.
 func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
-	wl := snap.Workload
 	if err := keyspace.ValidateTenant(snap.Tenant); err != nil {
 		return nil, fmt.Errorf("controller: invalid tenant %q: %w", snap.Tenant, err)
 	}
-	if err := keyspace.ValidateName(wl.Name); err != nil {
-		return nil, fmt.Errorf("controller: invalid workload name %q: %w", wl.Name, err)
+	if err := keyspace.ValidateName(snap.WorkloadName); err != nil {
+		return nil, fmt.Errorf("controller: invalid workload name %q: %w", snap.WorkloadName, err)
+	}
+
+	ownerRef := lkal.Ref{work.QualifiedWorkload, snap.WorkloadName}
+	allOwned := CollectOwnedUnits(snap.WorkloadName, snap.Units)
+
+	if snap.Workload == nil {
+		actions := make([]Action, 0, len(allOwned))
+		for _, u := range allOwned {
+			actions = append(actions, Action{
+				Kind:        ActionDeleteOrphan,
+				Tenant:      snap.Tenant,
+				Object:      keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: u.Name},
+				ExpectedRev: u.Revision,
+				ExpectedUID: u.UID,
+			})
+		}
+		return actions, nil
+	}
+
+	wl := *snap.Workload
+	if wl.Name != snap.WorkloadName {
+		return nil, fmt.Errorf("controller: workload name %q does not match snapshot workloadName %q", wl.Name, snap.WorkloadName)
+	}
+	if wl.UID == "" {
+		return nil, fmt.Errorf("controller: workload %q missing meta/uid", wl.Name)
 	}
 	if wl.Spec.Replicas < 0 {
 		return nil, fmt.Errorf("controller: workload %q replicas %d must be >= 0", wl.Name, wl.Spec.Replicas)
 	}
 
-	ownerRef := lkal.Ref{work.QualifiedWorkload, wl.Name}
 	desiredUnitSpec := work.UnitSpecFromTemplate(ownerRef, wl.Spec.Template, wl.Spec.Refs, nil)
+	desiredUnitSpec.OwnerUID = wl.UID
 	desiredUnitSpecRec, err := work.EncodeUnitSpec(desiredUnitSpec)
 	if err != nil {
 		return nil, fmt.Errorf("controller: encode desired unit spec for workload %q: %w", wl.Name, err)
 	}
 
-	// Collect child units owned by wl.Name, sorted deterministically by name.
+	// Partition units referencing ownerRef into current-incarnation owned and stale-UID orphans.
 	owned := make(map[string]UnitItem)
 	ownedNames := make([]string, 0)
-	for _, u := range snap.Units {
-		if !slices.Equal(u.Spec.Owner, ownerRef) {
-			continue
-		}
-		if _, dup := owned[u.Name]; !dup {
+	staleOwned := make(map[string]UnitItem)
+	staleOwnedNames := make([]string, 0)
+	for _, u := range allOwned {
+		if u.Spec.OwnerUID == wl.UID {
+			owned[u.Name] = u
 			ownedNames = append(ownedNames, u.Name)
+		} else {
+			staleOwned[u.Name] = u
+			staleOwnedNames = append(staleOwnedNames, u.Name)
 		}
-		owned[u.Name] = u
 	}
-	slices.Sort(ownedNames)
 
 	desiredSet := make(map[string]struct{}, int(wl.Spec.Replicas))
 	actions := make([]Action, 0)
@@ -76,10 +105,16 @@ func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 	var readyCount int64
 
 	// 1. Ensure each desired child unit exists and matches the parent-owned spec subtree.
+	// Suppress CreateOnly Apply while a stale-UID orphan still occupies uName.
 	for i := range int(wl.Spec.Replicas) {
 		uName := UnitName(wl.Name, i)
 		desiredSet[uName] = struct{}{}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: uName}
+
+		if _, isStale := staleOwned[uName]; isStale {
+			specChanged = true
+			continue
+		}
 
 		existing, exists := owned[uName]
 		if !exists {
@@ -111,7 +146,7 @@ func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 		}
 	}
 
-	// 2. Delete surplus owned units in deterministic ascending name order.
+	// 2. Delete surplus current-incarnation owned units in deterministic ascending name order.
 	for _, uName := range ownedNames {
 		if _, keep := desiredSet[uName]; keep {
 			continue
@@ -122,11 +157,25 @@ func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 			Tenant:      snap.Tenant,
 			Object:      keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: uName},
 			ExpectedRev: u.Revision,
+			ExpectedUID: u.UID,
 		})
 		specChanged = true
 	}
 
-	// 3. Reconcile workload status counters and Ready/Progressing conditions.
+	// 3. Collect stale-UID orphan units in deterministic ascending name order without adoption.
+	for _, uName := range staleOwnedNames {
+		u := staleOwned[uName]
+		actions = append(actions, Action{
+			Kind:        ActionDeleteOrphan,
+			Tenant:      snap.Tenant,
+			Object:      keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: uName},
+			ExpectedRev: u.Revision,
+			ExpectedUID: u.UID,
+		})
+		specChanged = true
+	}
+
+	// 4. Reconcile workload status counters and Ready/Progressing conditions.
 	failReasons := normalizeFailureReasons(snap.SpecFailureReasons)
 	desiredUnits := wl.Spec.Replicas
 	currentUnits := int64(len(ownedNames))
@@ -174,10 +223,13 @@ func ReconcileWorkload(snap WorkloadSnapshot) ([]Action, error) {
 	return actions, nil
 }
 
-// unitOwnedSpecMatches reports whether current's parent-owned fields (owner, unit template, refs)
+// unitOwnedSpecMatches reports whether current's parent-owned fields (owner, ownerUid, unit template, refs)
 // equal desired, ignoring spec/placement and normalizing unit-template and mount defaults.
 func unitOwnedSpecMatches(desired, current work.UnitSpec) bool {
 	if !slices.Equal(desired.Owner, current.Owner) {
+		return false
+	}
+	if desired.OwnerUID != current.OwnerUID {
 		return false
 	}
 	if !refMapEqual(desired.Refs, current.Refs) {

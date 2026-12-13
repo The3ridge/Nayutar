@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import math
 import re
@@ -39,6 +40,7 @@ IGNORED_INSTRUCTION_DIRS: frozenset[str] = frozenset(
 CLAUDE_SETTINGS_REL = ".claude/settings.json"
 CODEX_HOOKS_REL = ".codex/hooks.json"
 GO_LAUNCHER_REL = "scripts/agent-harness/nayutar-harness"
+SOURCE_MANIFEST_REL = "scripts/agent-harness/sources.sha256"
 
 
 @dataclass(frozen=True)
@@ -115,7 +117,7 @@ REQUIRED_POST_HOOKS: dict[str, tuple[HookRequirement, ...]] = {
             py_script="post_edit_checks.py",
             python_cmd='python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/post_edit_checks.py"',
             go_cmd='"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook post-edit || exit 2',
-            tools=("Edit", "MultiEdit", "Write"),
+            tools=("Edit", "MultiEdit", "Write", "NotebookEdit"),
         ),
     ),
     CODEX_HOOKS_REL: (
@@ -138,6 +140,56 @@ REQUIRED_CLAUDE_DENY: tuple[str, ...] = (
     "Edit(spec/lakefile.lean)",
     "Edit(spec/lake-manifest.json)",
     "Edit(spec/lean-toolchain)",
+    "Edit(internal/agentharness/**)",
+    "Edit(cmd/nayutar-harness/**)",
+    "Edit(scripts/agent-harness/**)",
+    "Edit(scripts/tests/**)",
+    "Edit(.claude/settings.json)",
+    "Edit(.claude/settings.local.json)",
+    "Edit(.codex/hooks.json)",
+    "Edit(.agents/hooks.json)",
+    "Edit(.github/**)",
+    "Edit(core/theoremguard.go)",
+    "Edit(core/theoremguard_test.go)",
+    "Edit(core/theoremguard_fuzz_test.go)",
+    "Edit(core/doc.go)",
+    "Edit(core/ci_test.go)",
+    "Edit(cmd/check-protected-theorems/**)",
+)
+
+TRUST_ROOT_CODEOWNERS_PATHS: tuple[str, ...] = (
+    ".agents/hooks.json",
+    ".claude/settings.json",
+    ".claude/settings.local.json",
+    ".codex/hooks.json",
+    ".github/CODEOWNERS",
+    ".github/dependabot.yml",
+    ".github/workflows/ci.yml",
+    "cmd/check-protected-theorems/main.go",
+    "cmd/nayutar-harness/main.go",
+    "core/ci_test.go",
+    "core/doc.go",
+    "core/theoremguard.go",
+    "core/theoremguard_fuzz_test.go",
+    "core/theoremguard_test.go",
+    "internal/agentharness/policy/paths.go",
+    "scripts/agent-harness/nayutar-harness",
+    "scripts/agent-harness/sources.sha256",
+    "scripts/tests/test-agent-harness.py",
+)
+
+MANIFEST_HEX_RE = re.compile(r"^[0-9a-f]{64}$")
+MANIFEST_PATH_RE = re.compile(r"^[A-Za-z0-9._/-]+$")
+MANIFEST_GO_DIRS: tuple[str, ...] = (
+    "cmd/nayutar-harness",
+    "internal/agentharness",
+)
+MANIFEST_REQUIRED_CORE_FILES: tuple[str, ...] = (
+    "core/doc.go",
+    "core/theoremguard.go",
+)
+MANIFEST_FORBIDDEN_BASENAMES: frozenset[str] = frozenset(
+    {"go.mod", "go.sum", "go.work", "go.work.sum"}
 )
 
 
@@ -332,33 +384,35 @@ def _check_protected_model_closure_sync(
     claude_deny_set: set[str] | None,
     findings: list[Finding],
 ) -> None:
-    if not has_spec_project(root):
-        return
-    models, err = protected_model_closure(root)
-    if err is not None:
-        findings.append(
-            Finding(
-                "H9",
-                "spec/Nayutar/Statements.lean",
-                f"could not compute protected model closure: {err}",
-            )
-        )
-        return
-
-    sorted_models = sorted(models)
-    if claude_deny_set is not None:
-        for rel_model in sorted_models:
-            if not _edit_deny_covers(claude_deny_set, rel_model):
-                findings.append(
-                    Finding(
-                        "H9",
-                        CLAUDE_SETTINGS_REL,
-                        f"permissions.deny does not cover protected model '{rel_model}' (add 'Edit({rel_model})')",
-                    )
+    has_spec = has_spec_project(root)
+    sorted_models: list[str] = []
+    if has_spec:
+        models, err = protected_model_closure(root)
+        if err is not None:
+            findings.append(
+                Finding(
+                    "H9",
+                    "spec/Nayutar/Statements.lean",
+                    f"could not compute protected model closure: {err}",
                 )
+            )
+        else:
+            sorted_models = sorted(models)
+            if claude_deny_set is not None:
+                for rel_model in sorted_models:
+                    if not _edit_deny_covers(claude_deny_set, rel_model):
+                        findings.append(
+                            Finding(
+                                "H9",
+                                CLAUDE_SETTINGS_REL,
+                                f"permissions.deny does not cover protected model '{rel_model}' (add 'Edit({rel_model})')",
+                            )
+                        )
 
     codeowners_rel = ".github/CODEOWNERS"
     codeowners_path = root / codeowners_rel
+    if not has_spec and not codeowners_path.is_file():
+        return
     if not codeowners_path.is_file():
         findings.append(Finding("H9", codeowners_rel, f"{codeowners_rel} is missing"))
         return
@@ -368,31 +422,129 @@ def _check_protected_model_closure_sync(
         findings.append(Finding("H9", codeowners_rel, f"could not read {codeowners_rel}: {exc}"))
         return
     rules = _parse_codeowners(codeowners_text)
-    for rel_model in sorted_models:
-        if not _codeowners_covers(rules, rel_model):
+    targets = sorted(set(sorted_models) | set(TRUST_ROOT_CODEOWNERS_PATHS))
+    for rel_path in targets:
+        if not _codeowners_covers(rules, rel_path):
             findings.append(
                 Finding(
                     "H9",
                     codeowners_rel,
-                    f"CODEOWNERS does not cover protected model '{rel_model}'",
+                    f"CODEOWNERS does not cover protected model '{rel_path}'",
                 )
             )
 
 
-def _check_hook_file(root: Path, rel_label: str, findings: list[Finding]) -> tuple[int, set[str] | None]:
+def _is_valid_manifest_rel_path(rel: str) -> bool:
+    if not rel or MANIFEST_PATH_RE.fullmatch(rel) is None:
+        return False
+    if rel.startswith("/") or rel.endswith("/"):
+        return False
+    if "//" in rel or ".." in rel:
+        return False
+    if "/./" in f"/{rel}/":
+        return False
+    return PurePosixPath(rel).name not in MANIFEST_FORBIDDEN_BASENAMES
+
+
+def _check_source_manifest(root: Path, findings: list[Finding]) -> None:
+    manifest_path = root / SOURCE_MANIFEST_REL
+    if not manifest_path.exists() and not manifest_path.is_symlink():
+        findings.append(Finding("H11", SOURCE_MANIFEST_REL, f"{SOURCE_MANIFEST_REL} is missing"))
+        return
+    if manifest_path.is_symlink() or not manifest_path.is_file():
+        findings.append(Finding("H11", SOURCE_MANIFEST_REL, f"{SOURCE_MANIFEST_REL} must be a regular file"))
+        return
+    try:
+        text = manifest_path.read_bytes().decode("utf-8")
+    except (OSError, UnicodeDecodeError):
+        findings.append(Finding("H11", SOURCE_MANIFEST_REL, f"could not read {SOURCE_MANIFEST_REL}"))
+        return
+    body = text[:-1] if text.endswith("\n") else text
+    if not body:
+        findings.append(Finding("H11", SOURCE_MANIFEST_REL, f"{SOURCE_MANIFEST_REL} is empty"))
+        return
+
+    entries: list[tuple[str, str]] = []
+    manifest_set: set[str] = set()
+    prev_rel = ""
+    for idx, line in enumerate(body.split("\n")):
+        line_no = idx + 1
+        if len(line) < 67 or line[64:66] != "  ":
+            findings.append(Finding("H11", SOURCE_MANIFEST_REL, f"invalid manifest entry on line {line_no}"))
+            return
+        hex_digest = line[:64]
+        rel = line[66:]
+        if MANIFEST_HEX_RE.fullmatch(hex_digest) is None or not _is_valid_manifest_rel_path(rel):
+            findings.append(Finding("H11", SOURCE_MANIFEST_REL, f"invalid manifest entry on line {line_no}"))
+            return
+        if prev_rel and rel <= prev_rel:
+            findings.append(
+                Finding(
+                    "H11",
+                    SOURCE_MANIFEST_REL,
+                    f"manifest entry on line {line_no} is not strictly sorted: '{rel}'",
+                )
+            )
+            return
+        prev_rel = rel
+        entries.append((hex_digest, rel))
+        manifest_set.add(rel)
+
+    for expected_hex, rel in entries:
+        target = root / rel
+        if not target.exists() and not target.is_symlink():
+            findings.append(Finding("H11", rel, f"listed in {SOURCE_MANIFEST_REL} but missing"))
+            continue
+        if target.is_symlink() or not target.is_file():
+            findings.append(Finding("H11", rel, f"listed in {SOURCE_MANIFEST_REL} but not a regular file"))
+            continue
+        try:
+            file_bytes = target.read_bytes()
+        except OSError:
+            findings.append(Finding("H11", rel, f"listed in {SOURCE_MANIFEST_REL} but unreadable"))
+            continue
+        if hashlib.sha256(file_bytes).hexdigest() != expected_hex:
+            findings.append(Finding("H11", rel, f"SHA-256 mismatch against {SOURCE_MANIFEST_REL}"))
+
+    required_set: set[str] = set(MANIFEST_REQUIRED_CORE_FILES)
+
+    def _walk_go_dir(rel_dir: str) -> None:
+        abs_dir = root / rel_dir
+        if abs_dir.is_symlink() or not abs_dir.is_dir():
+            return
+        try:
+            children = sorted(abs_dir.iterdir(), key=lambda p: p.name)
+        except OSError:
+            return
+        for entry in children:
+            child_rel = f"{rel_dir}/{entry.name}"
+            if not entry.is_symlink() and entry.is_dir():
+                _walk_go_dir(child_rel)
+            elif entry.name.endswith(".go") and not entry.name.endswith("_test.go"):
+                required_set.add(child_rel)
+
+    for dir_rel in MANIFEST_GO_DIRS:
+        _walk_go_dir(dir_rel)
+
+    for rel in sorted(required_set):
+        if rel not in manifest_set:
+            findings.append(Finding("H11", rel, f"missing from {SOURCE_MANIFEST_REL}"))
+
+
+def _check_hook_file(root: Path, rel_label: str, findings: list[Finding]) -> tuple[int, set[str] | None, bool]:
     path = root / rel_label
     if not path.is_file():
         findings.append(Finding("H4", rel_label, f"{rel_label} is missing"))
-        return 0, None
+        return 0, None, False
     try:
         cfg = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError) as exc:
         findings.append(Finding("H4", rel_label, f"could not parse hook config: {exc}"))
-        return 0, None
+        return 0, None, False
     hooks_map = cfg.get("hooks") if isinstance(cfg, dict) else None
     if not isinstance(hooks_map, dict):
         findings.append(Finding("H4", rel_label, "missing 'hooks' object"))
-        return 0, None
+        return 0, None, False
 
     is_claude = rel_label == CLAUDE_SETTINGS_REL
     deny_set: set[str] | None = None
@@ -508,7 +660,7 @@ def _check_hook_file(root: Path, rel_label: str, findings: list[Finding]) -> tup
                 f"harness launcher '{GO_LAUNCHER_REL}' must exist and be executable by its owner",
             )
         )
-    return total, deny_set
+    return total, deny_set, uses_go_launcher
 
 
 def _expand_braces(pattern: str) -> list[str]:
@@ -749,10 +901,13 @@ def run_selfcheck(root: Path) -> tuple[list[Finding], dict[str, Any]]:
     findings: list[Finding] = []
     tracked_files = _git_ls_files(root)
 
-    # H1-H4, H9: hook configs for both agents and protected model closure sync
-    claude_hooks, claude_deny_set = _check_hook_file(root, CLAUDE_SETTINGS_REL, findings)
-    codex_hooks, _ = _check_hook_file(root, CODEX_HOOKS_REL, findings)
+    # H1-H4, H9, H11: hook configs for both agents, protected model closure sync, and source manifest
+    claude_hooks, claude_deny_set, claude_uses_go = _check_hook_file(root, CLAUDE_SETTINGS_REL, findings)
+    codex_hooks, _, codex_uses_go = _check_hook_file(root, CODEX_HOOKS_REL, findings)
     _check_protected_model_closure_sync(root, claude_deny_set, findings)
+    launcher_path = root / GO_LAUNCHER_REL
+    if claude_uses_go or codex_uses_go or launcher_path.exists() or launcher_path.is_symlink():
+        _check_source_manifest(root, findings)
 
     # H5: .claude/rules frontmatter paths: entries match at least one tracked file
     rules_dir = root / ".claude" / "rules"

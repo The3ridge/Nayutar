@@ -27,8 +27,11 @@ if str(HARNESS_DIR) not in sys.path:
     sys.path.insert(0, str(HARNESS_DIR))
 
 import guard_protected_paths as gpp  # noqa: E402
+import guard_push_commands as gpc  # noqa: E402
 import harness_selfcheck as selfcheck  # noqa: E402
 from hook_payload import HookPayloadError, parse_hook_stdin  # noqa: E402
+
+BYPASS_CORPUS_PATH = ROOT / "internal" / "agentharness" / "policy" / "testdata" / "shell_guard_bypass_corpus.json"
 
 FIXED_INDIVIDUAL_MODEL_DENIES: frozenset[str] = frozenset(
     {
@@ -294,6 +297,15 @@ def test_protected_paths(tmp: pathlib.Path) -> None:
     (sym_dir / "to_manifest.txt").symlink_to(ROOT / "spec" / "lake-manifest.json")
     (sym_dir / "to_toolchain.txt").symlink_to(ROOT / "spec" / "lean-toolchain")
     (sym_dir / "fixture_dir").symlink_to(ROOT / "spec" / "Nayutar" / "Fixture")
+    (sym_dir / "to_harness_go.txt").symlink_to(ROOT / "internal" / "agentharness" / "policy" / "paths.go")
+    (sym_dir / "to_harness_manifest.txt").symlink_to(ROOT / "scripts" / "agent-harness" / "sources.sha256")
+    (sym_dir / "to_claude_settings.txt").symlink_to(ROOT / ".claude" / "settings.json")
+    (sym_dir / "to_codex_hooks.txt").symlink_to(ROOT / ".codex" / "hooks.json")
+    (sym_dir / "to_agents_hooks.txt").symlink_to(ROOT / ".agents" / "hooks.json")
+    (sym_dir / "to_ci_yml.txt").symlink_to(ROOT / ".github" / "workflows" / "ci.yml")
+    (sym_dir / "github_dir").symlink_to(ROOT / ".github")
+    (sym_dir / "to_theoremguard.txt").symlink_to(ROOT / "core" / "theoremguard.go")
+    (sym_dir / "check_theorems_dir").symlink_to(ROOT / "cmd" / "check-protected-theorems")
 
     symlink_blocked = {
         "symlink to .env": claude_edit("Edit", str(sym_dir / "to_env.txt")),
@@ -311,6 +323,17 @@ def test_protected_paths(tmp: pathlib.Path) -> None:
         "symlink to lake manifest": claude_edit("Edit", str(sym_dir / "to_manifest.txt")),
         "symlink to lean toolchain": claude_edit("Edit", str(sym_dir / "to_toolchain.txt")),
         "file through symlinked Fixture dir": claude_edit("Edit", str(sym_dir / "fixture_dir" / "Register.lean")),
+        "symlink to internal/agentharness file": claude_edit("Edit", str(sym_dir / "to_harness_go.txt")),
+        "symlink to sources.sha256": claude_edit("Edit", str(sym_dir / "to_harness_manifest.txt")),
+        "symlink to .claude/settings.json": claude_edit("Edit", str(sym_dir / "to_claude_settings.txt")),
+        "symlink to .codex/hooks.json": claude_edit("Edit", str(sym_dir / "to_codex_hooks.txt")),
+        "symlink to .agents/hooks.json": claude_edit("Edit", str(sym_dir / "to_agents_hooks.txt")),
+        "symlink to .github/workflows/ci.yml": claude_edit("Edit", str(sym_dir / "to_ci_yml.txt")),
+        "file through symlinked .github dir": claude_edit("Edit", str(sym_dir / "github_dir" / "CODEOWNERS")),
+        "symlink to core/theoremguard.go": claude_edit("Edit", str(sym_dir / "to_theoremguard.txt")),
+        "file through symlinked check-protected-theorems dir": claude_edit(
+            "Edit", str(sym_dir / "check_theorems_dir" / "main.go")
+        ),
     }
     for name, payload in symlink_blocked.items():
         ok, stderr = blocked(payload)
@@ -390,19 +413,107 @@ def test_protected_paths(tmp: pathlib.Path) -> None:
         "absolute repo .yaml": claude_edit("Write", str(ROOT / "manifest.yaml")),
         "MultiEdit repo .yaml": claude_multiedit("config/app.yaml", [{"old_string": "a", "new_string": "b"}]),
         "codex patch repo .yml": codex_patch("config/app.yml"),
-        "non-workflow .github yaml": claude_edit("Write", ".github/labeler.yml"),
-        "dependabot .yaml spelling": claude_edit("Write", ".github/dependabot.yaml"),
-        "dependabot.yml in a subdirectory of .github": claude_edit("Write", ".github/sub/dependabot.yml"),
-        "dependabot.yml outside .github": claude_edit("Write", "sub/.github/dependabot.yml"),
         "dependabot.yml at the root": claude_edit("Write", "dependabot.yml"),
-        "absolute nested dependabot.yml": claude_edit("Write", str(ROOT / "sub" / ".github" / "dependabot.yml")),
-        "codex patch dependabot.yaml": codex_patch(".github/dependabot.yaml"),
-        "nested workflow subdir yaml": claude_edit("Write", ".github/workflows/sub/extra.yml"),
         "symlink targeting repo .yaml": claude_edit("Write", str(sym_dir / "to_repo_yaml.txt")),
     }
     for name, payload in yaml_blocked.items():
         ok, stderr = blocked(payload)
         check(f"blocks {name} with LKAL guidance", ok and ".lkal" in stderr, stderr.strip())
+
+    trust_root_blocked = {
+        "Group A internal/agentharness file": claude_edit("Edit", "internal/agentharness/policy/paths.go"),
+        "Group A internal/agentharness subdir": claude_edit("Write", "internal/agentharness/newpkg/x.go"),
+        "Group A cmd/nayutar-harness file": claude_edit("Edit", "cmd/nayutar-harness/main.go"),
+        "Group A scripts/agent-harness launcher": claude_edit("Edit", "scripts/agent-harness/nayutar-harness"),
+        "Group A scripts/agent-harness manifest": claude_edit("Edit", "scripts/agent-harness/sources.sha256"),
+        "Group A scripts/agent-harness .bin": claude_edit("Write", "scripts/agent-harness/.bin/nayutar-harness"),
+        "Group A scripts/tests file": claude_edit("Edit", "scripts/tests/test-agent-harness.py"),
+        "Group B .claude/settings.json": claude_edit("Edit", ".claude/settings.json"),
+        "Group B .claude/settings.local.json": claude_edit("Write", ".claude/settings.local.json"),
+        "Group B .codex/hooks.json": claude_edit("Edit", ".codex/hooks.json"),
+        "Group B .agents/hooks.json": claude_edit("Edit", ".agents/hooks.json"),
+        "Group C .github/workflows/ci.yml": claude_edit("Edit", ".github/workflows/ci.yml"),
+        "Group C .github/workflows/release.yaml": claude_edit("Write", ".github/workflows/release.yaml"),
+        "Group C .github/dependabot.yml": claude_edit("Write", ".github/dependabot.yml"),
+        "Group C absolute .github/dependabot.yml": claude_edit("Write", str(ROOT / ".github" / "dependabot.yml")),
+        "Group C codex patch .github/dependabot.yml": codex_patch(".github/dependabot.yml"),
+        "Group C .github/CODEOWNERS": claude_edit("Edit", ".github/CODEOWNERS"),
+        "Group C non-workflow .github yaml": claude_edit("Write", ".github/labeler.yml"),
+        "Group C dependabot .yaml spelling": claude_edit("Write", ".github/dependabot.yaml"),
+        "Group C dependabot.yml in .github subdir": claude_edit("Write", ".github/sub/dependabot.yml"),
+        "Group C codex patch .github/dependabot.yaml": codex_patch(".github/dependabot.yaml"),
+        "Group C nested workflow subdir yaml": claude_edit("Write", ".github/workflows/sub/extra.yml"),
+        "Group D core/theoremguard.go": claude_edit("Edit", "core/theoremguard.go"),
+        "Group D core/theoremguard_test.go": claude_edit("Edit", "core/theoremguard_test.go"),
+        "Group D core/theoremguard_fuzz_test.go": claude_edit("Edit", "core/theoremguard_fuzz_test.go"),
+        "Group D core/doc.go": claude_edit("Edit", "core/doc.go"),
+        "Group D core/ci_test.go": claude_edit("Edit", "core/ci_test.go"),
+        "Group D cmd/check-protected-theorems": claude_edit("Edit", "cmd/check-protected-theorems/main.go"),
+        "in-repo worktree Group A paths.go": claude_edit("Edit", ".claude/worktrees/w/internal/agentharness/policy/paths.go"),
+        "in-repo worktree Group A sources.sha256": claude_edit("Edit", ".claude/worktrees/w/scripts/agent-harness/sources.sha256"),
+        "in-repo worktree Group B .claude/settings.json": claude_edit("Edit", ".claude/worktrees/w/.claude/settings.json"),
+        "in-repo worktree Group C .github/workflows/ci.yml": claude_edit("Edit", ".claude/worktrees/w/.github/workflows/ci.yml"),
+        "nested sub/.github/dependabot.yml": claude_edit("Write", "sub/.github/dependabot.yml"),
+        "absolute nested sub/.github/dependabot.yml": claude_edit("Write", str(ROOT / "sub" / ".github" / "dependabot.yml")),
+        "in-repo worktree Group D core/theoremguard.go": claude_edit("Edit", ".claude/worktrees/w/core/theoremguard.go"),
+    }
+    for name, payload in trust_root_blocked.items():
+        ok, stderr = blocked(payload)
+        check(
+            f"blocks {name} via trust-root rule (before YAML rule)",
+            ok and "trust root" in stderr and ".lkal" not in stderr,
+            stderr.strip(),
+        )
+
+    # Linked worktree outside repo discovered via .git/worktrees/*/gitdir and commondir
+    wt_base = tmp / "linked_worktrees"
+    wt_main = wt_base / "main_repo"
+    wt_outside = wt_base / "wt_outside"
+    wt_sibling = wt_base / "wt_sibling"
+    _write(wt_main, ".git/HEAD", "ref: refs/heads/main\n")
+    _write(wt_main, ".git/worktrees/x/gitdir", str(wt_outside / ".git") + "\n")
+    _write(wt_main, ".git/worktrees/x/commondir", "../..\n")
+    _write(wt_main, ".git/worktrees/y/gitdir", str(wt_sibling / ".git") + "\n")
+    _write(wt_main, ".git/worktrees/y/commondir", "../..\n")
+    _write(wt_outside, ".git", f"gitdir: {wt_main / '.git' / 'worktrees' / 'x'}\n")
+    _write(wt_outside, "internal/agentharness/policy/paths.go", "")
+    _write(wt_outside, ".claude/settings.json", "{}")
+    _write(wt_outside, "README.md", "")
+    _write(wt_sibling, ".git", f"gitdir: {wt_main / '.git' / 'worktrees' / 'y'}\n")
+    _write(wt_sibling, "scripts/agent-harness/nayutar-harness", "")
+    for rel_target in (
+        "../wt_outside/internal/agentharness/policy/paths.go",
+        "../wt_outside/.claude/settings.json",
+        str(wt_sibling / "scripts" / "agent-harness" / "nayutar-harness"),
+    ):
+        res = run_script(PROTECTED_SCRIPT, claude_edit("Edit", rel_target), cwd=wt_main)
+        check(
+            f"blocks edit to outside worktree protected path {rel_target}",
+            res.returncode == 2 and "trust root" in res.stderr,
+            res.stderr.strip(),
+        )
+    res = run_script(PROTECTED_SCRIPT, claude_edit("Edit", "../wt_outside/README.md"), cwd=wt_main)
+    check("allows edit to outside worktree README.md", res.returncode == 0, res.stderr.strip())
+    res = run_script(
+        PROTECTED_SCRIPT,
+        claude_edit("Edit", "../wt_sibling/scripts/agent-harness/nayutar-harness"),
+        cwd=wt_outside,
+    )
+    check(
+        "from linked worktree blocks sibling worktree via commondir",
+        res.returncode == 2 and "trust root" in res.stderr,
+        res.stderr.strip(),
+    )
+    res = run_script(
+        PROTECTED_SCRIPT,
+        claude_edit("Edit", "../main_repo/.claude/settings.json"),
+        cwd=wt_outside,
+    )
+    check(
+        "from linked worktree blocks main repo via commondir",
+        res.returncode == 2 and "trust root" in res.stderr,
+        res.stderr.strip(),
+    )
 
     cases_allowed = {
         "env example": claude_edit("Write", str(ROOT / ".env.example")),
@@ -433,16 +544,14 @@ def test_protected_paths(tmp: pathlib.Path) -> None:
         "other lean-toolchain": claude_edit("Write", "other/lean-toolchain"),
         "other lake-manifest": claude_edit("Write", "other/lake-manifest.json"),
         "root lakefile": claude_edit("Write", "lakefile.toml"),
-        "dependabot.yml": claude_edit("Write", ".github/dependabot.yml"),
-        "absolute dependabot.yml": claude_edit("Write", str(ROOT / ".github" / "dependabot.yml")),
-        "codex patch dependabot.yml": codex_patch(".github/dependabot.yml"),
         "docs Statements notes": claude_edit("Write", "docs/Statements/notes.md"),
         "other comparator.json": claude_edit("Write", "other/comparator.json"),
         "StatementsHelper": claude_edit("Write", "spec/Nayutar/StatementsHelper.lean"),
         "docdag.yaml": claude_edit("Edit", "docdag.yaml"),
         "absolute docdag.yaml": claude_edit("Edit", str(ROOT / "docdag.yaml")),
-        "GitHub workflow .yml": claude_edit("Edit", ".github/workflows/ci.yml"),
-        "GitHub workflow .yaml": claude_edit("Write", ".github/workflows/release.yaml"),
+        "unprotected core/store file": claude_edit("Edit", "core/store/store.go"),
+        "unprotected .claude/rules file": claude_edit("Edit", ".claude/rules/ci-workflows.md"),
+        "unprotected .agents/skills file": claude_edit("Edit", ".agents/skills/nayutar-mode/SKILL.md"),
         "temporary yaml outside repo": claude_edit("Write", str(tmp / "scratch.yaml")),
     }
     for name, payload in cases_allowed.items():
@@ -1169,6 +1278,210 @@ def test_push_commands(tmp: pathlib.Path) -> None:
             decision_reason(res),
         )
 
+    # ADR 0130 Decision 1 Layer 2: Groups A-D shell mutations blocked, reads allowed
+    bash_trust_root_denied = [
+        "echo x > internal/agentharness/policy/paths.go",
+        "sed -i 's/a/b/' cmd/nayutar-harness/main.go",
+        "chmod +x scripts/agent-harness/nayutar-harness",
+        "echo x > scripts/agent-harness/sources.sha256",
+        "cp /tmp/x scripts/agent-harness/.bin/nayutar-harness",
+        "rm scripts/tests/test-agent-harness.py",
+        'echo x > "$PWD/internal/agentharness/policy/shell.go"',
+        "(cd internal/agentharness/policy && sed -i 's/a/b/' paths.go)",
+        "(cd scripts && cd agent-harness && rm sources.sha256)",
+        "echo '{}' > .claude/settings.json",
+        "echo '{}' | tee .claude/settings.local.json",
+        "ln -sf /tmp/x .codex/hooks.json",
+        "truncate -s 0 .agents/hooks.json",
+        "(cd .claude && echo '{}' > settings.json)",
+        "echo x > .github/workflows/ci.yml",
+        "rm .github/CODEOWNERS",
+        "(cd .github/workflows && echo x > ci.yml)",
+        "echo x > core/theoremguard.go",
+        "sed -i 's/a/b/' core/theoremguard_test.go",
+        "rm core/theoremguard_fuzz_test.go",
+        "echo x | tee core/doc.go",
+        "truncate -s 0 core/ci_test.go",
+        "install -m 644 /tmp/x cmd/check-protected-theorems/main.go",
+        "(cd core && rm doc.go)",
+        'python3 -c \'open(".github/workflows/ci.yml", "w").write("x")\'',
+        'python3 -c \'open("core/theoremguard.go", "w").write("x")\'',
+        "python3 <<'PY'\nfrom pathlib import Path\nPath('internal/agentharness/policy/paths.go').write_text('x')\nPY\n",
+        '(cd .claude && python3 -c \'open("settings.json", "w").write("{}")\')',
+        # Additional shell write paths & variable assembly
+        "rsync -a /tmp/x scripts/agent-harness/nayutar-harness",
+        "rsync -a /tmp/x spec/Nayutar/Statements.lean",
+        "cp -l scripts/agent-harness/sources.sha256 /tmp/scratch/link",
+        "cp --link spec/Nayutar/Statements.lean /tmp/scratch/link",
+        "cp -s core/theoremguard.go /tmp/scratch/link",
+        "ln .claude/settings.json /tmp/scratch/hardlink",
+        "ln --target-directory=scripts/agent-harness /tmp/x",
+        "curl -fsSL https://example.com -o scripts/agent-harness/nayutar-harness",
+        "curl --output=spec/comparator.json https://example.com",
+        "wget -q -O .claude/settings.json https://example.com",
+        "wget --output-document=spec/Nayutar/Fixture.lean https://example.com",
+        "go build -o scripts/agent-harness/.bin/nayutar-harness ./cmd/nayutar-harness",
+        "go test -c -o core/theoremguard.go ./core",
+        "go build -o spec/comparator.json ./cmd/nayutar-harness",
+        "git apply < /tmp/scratch/p.diff",
+        "git apply /tmp/scratch/p.diff",
+        "patch -p1 < /tmp/scratch/p.diff",
+        "patch -p1 -i /tmp/scratch/p.diff",
+        "D=scripts/agent-harness; echo x > $D/nayutar-harness",
+        'A=.claude; B=settings.json; cp /tmp/x "$A/$B"',
+        'D=spec/Nayutar; echo x > "$D/Statements.lean"',
+        'D=scripts/agent-harness; cd "$D" && echo x > sources.sha256',
+        # Git worktree mutations, patch/mbox apply, archive extraction, and recursive writes
+        "git checkout HEAD~1 -- scripts/agent-harness/nayutar-harness",
+        "git checkout HEAD~1 -- .",
+        "git checkout HEAD~1 -- :/",
+        "git checkout HEAD~1 -- scripts",
+        "git checkout HEAD~1",
+        "git checkout --detach HEAD~1",
+        "git switch --detach HEAD~1",
+        "git checkout scripts/agent-harness/nayutar-harness",
+        "git checkout .",
+        "git restore --source=HEAD~1 .claude/settings.json",
+        "git restore -s HEAD~1 scripts/agent-harness/nayutar-harness",
+        "git restore --source=HEAD~1",
+        "git restore --staged --worktree .",
+        "git restore .claude",
+        "git reset HEAD~1 -- scripts/agent-harness/nayutar-harness",
+        "git reset HEAD~1 -- .",
+        "git reset --hard HEAD~1",
+        "git am /tmp/scratch/evil.mbox",
+        "git am < /tmp/scratch/evil.mbox",
+        "git apply --stat --apply p.patch",
+        "git -C ../wt apply p.patch",
+        "tar -xf x.tar -C .",
+        "tar -xf x.tar --directory=scripts",
+        "tar -xf x.tar",
+        "unzip -d .claude x.zip",
+        "unzip x.zip",
+        "rsync -a /tmp/src/ .",
+        "rsync -a /tmp/src/ scripts",
+        "cp -r /tmp/src internal",
+        "cp -r /tmp/src .",
+        "mv /tmp/src .claude",
+        "mv /tmp/src .",
+    ]
+    for cmd in bash_trust_root_denied:
+        res = run_script(PUSH_SCRIPT, shell(cmd))
+        check(
+            f"denies trust-root bash `{cmd.splitlines()[0]}`",
+            decision(res) == "deny" and "protected" in decision_reason(res).lower(),
+            decision_reason(res),
+        )
+
+    bash_trust_root_allowed = [
+        "cat internal/agentharness/policy/paths.go",
+        "grep -n CheckEditPath internal/agentharness/policy/paths.go",
+        "sed -n '1,20p' .github/workflows/ci.yml",
+        "go test ./internal/agentharness/...",
+        "python3 scripts/tests/test-agent-harness.py",
+        f"go build -o {tmp}/nayutar-harness ./cmd/nayutar-harness",
+        "git diff .github/workflows/ci.yml",
+        "git diff core/theoremguard.go",
+        "echo x > core/store/store.go",
+        "echo x > .claude/rules/ci-workflows.md",
+        'python3 -c \'print(open(".github/workflows/ci.yml").read())\'',
+        f"rsync -a /tmp/src {tmp}/dst",
+        f"curl -fsSL https://example.com -o {tmp}/out.txt",
+        f"wget -q -O {tmp}/out.txt https://example.com",
+        f"go test -c -o {tmp}/policy.test ./internal/agentharness/policy",
+        "git apply --check /tmp/scratch/p.diff",
+        "patch --dry-run -p1 -i /tmp/scratch/p.diff",
+        f'D={tmp}; echo x > "$D/out.txt"',
+        # Allowed git checkout/restore/branch, read-only git apply, archive/recursive scratch, and worktree commands
+        "git checkout -- README.md",
+        "git restore docs/x.md",
+        "git checkout -b feature",
+        "git switch -c x",
+        "git checkout main",
+        "git checkout feature/foo",
+        "git checkout -",
+        "git switch main",
+        "git switch -",
+        "git switch feature/foo",
+        "git apply --stat p.patch",
+        "git apply --numstat p.patch",
+        "git apply --summary p.patch",
+        "git apply --check p.patch",
+        "tar -xf x.tar -C /tmp/claude-1000/x",
+        "unzip -d /tmp/claude-1000/x x.zip",
+        "cp -r docs/internal/a docs/internal/b",
+        "rsync -a docs/internal/a/ /tmp/claude-1000/y/",
+        "git worktree add --detach ../wt HEAD",
+        "git -C ../wt status",
+        "git -C ../wt diff --stat",
+    ]
+    for cmd in bash_trust_root_allowed:
+        res = run_script(PUSH_SCRIPT, shell(cmd))
+        check(
+            f"allows trust-root read/unrelated bash `{cmd}`",
+            res.returncode == 0 and decision(res) is None,
+            res.stdout.strip(),
+        )
+
+    # Shared ADR 0129 bypass & false-positive regression corpus
+    corpus = json.loads(BYPASS_CORPUS_PATH.read_text(encoding="utf-8"))
+    check("shared bypass corpus version is 1", corpus.get("version") == 1 and bool(corpus.get("cases")))
+    seen_ids: set[str] = set()
+    prev_cwd = os.getcwd()
+    try:
+        os.chdir(ROOT)
+        hook_smoke_ids = {
+            "wrapper_exec_git_push",
+            "wrapper_sudo_git_push",
+            "wrapper_setsid_git_push",
+            "wrapper_stdbuf_git_push",
+            "find_exec_git_push",
+            "git_c_alias_push",
+            "git_config_global_alias_push",
+            "git_subtree_push",
+            "gh_api_post_pulls",
+            "gh_api_put_merge",
+            "env_git_config_count_hookspath",
+            "dynamic_cmd_var_push",
+            "inline_python_subprocess_git_push",
+            "depth_10_eval_git_push",
+            "redir_glued_herestring_bash",
+            "cmdsubst_dq_comment_close_paren",
+            "brace_git_commit_no_verify",
+            "git_commit_short_u_no_verify",
+            "git_config_hookspath_value_dash_l",
+            "shell_bash_shopt_O_c_push",
+            "pipe_to_subshell_bash",
+            "cluster_gh_api_iX_post",
+            "nonascii_ansic_hex_ff_secrets",
+        }
+        for tc in corpus["cases"]:
+            cid = tc["id"]
+            assert cid not in seen_ids, f"duplicate corpus id: {cid}"
+            seen_ids.add(cid)
+            cmd = tc["command"]
+            expect = tc["expect"]
+            want_sub = tc.get("reason_contains", "")
+            direct = gpc.check_shell_command(cmd)
+            direct_deny = direct is not None
+            want_deny = expect == "deny"
+            ok_direct = direct_deny == want_deny and (
+                not want_sub or (direct is not None and want_sub.lower() in direct.lower())
+            )
+            check(f"corpus direct [{cid}] ({expect})", ok_direct, f"got={direct!r}")
+            if cid in hook_smoke_ids or cid.startswith("fp_"):
+                res = run_script(PUSH_SCRIPT, shell(cmd), cwd=ROOT)
+                hook_deny = decision(res) == "deny"
+                hook_reason = decision_reason(res)
+                ok_hook = (
+                    res.returncode == 0
+                    and hook_deny == want_deny
+                    and (not want_sub or want_sub.lower() in hook_reason.lower())
+                )
+                check(f"corpus hook [{cid}] ({expect})", ok_hook, f"got={hook_reason!r}")
+    finally:
+        os.chdir(prev_cwd)
+
 
 def _write(root: pathlib.Path, rel: str, text: str) -> None:
     path = root / rel
@@ -1249,6 +1562,12 @@ if "REWRITTEN_SETTLED_BODY" in text:
 if "DRAFT_INCOMPLETE" in text:
     sys.stdout.write(f"{{touching}}:4: ERROR missing_section: draft missing section\\n")
     sys.exit(1)
+if "CLI_ERROR" in text:
+    sys.stderr.write("docdag: unknown flag --immutable-since\\n")
+    sys.exit(2)
+if "GIT_ERROR" in text:
+    sys.stderr.write("docdag: fatal: bad revision HEAD\\n")
+    sys.exit(3)
 sys.exit(0)
 """,
     )
@@ -1415,6 +1734,34 @@ sys.exit(0)
     )
     check("allows draft ADR edit without immutable_violation", res.returncode == 0, res.stderr.strip())
 
+    cli_err_adr = post_repo / "docs" / "ADR" / "0101-cli-err.md"
+    _write(post_repo, "docs/ADR/0101-cli-err.md", "CLI_ERROR\n")
+    res = run_script(
+        POST_EDIT_SCRIPT,
+        claude_edit("Edit", str(cli_err_adr), event="PostToolUse"),
+        env=fake_env,
+        cwd=post_repo,
+    )
+    check(
+        "fails closed with exit 2 when docdag exits 2 without immutable_violation",
+        res.returncode == 2 and "exit 2" in res.stderr and "unknown flag --immutable-since" in res.stderr,
+        res.stderr.strip(),
+    )
+
+    git_err_adr = post_repo / "docs" / "ADR" / "0102-git-err.md"
+    _write(post_repo, "docs/ADR/0102-git-err.md", "GIT_ERROR\n")
+    res = run_script(
+        POST_EDIT_SCRIPT,
+        claude_edit("Edit", str(git_err_adr), event="PostToolUse"),
+        env=fake_env,
+        cwd=post_repo,
+    )
+    check(
+        "fails closed with exit 2 when docdag exits 3 without immutable_violation",
+        res.returncode == 2 and "exit 3" in res.stderr and "fatal: bad revision HEAD" in res.stderr,
+        res.stderr.strip(),
+    )
+
     res = run_script(
         POST_EDIT_SCRIPT,
         claude_edit("Edit", str(settled_adr), event="PostToolUse"),
@@ -1529,6 +1876,14 @@ def _copy_harness_scripts(root: pathlib.Path) -> None:
     )
 
 
+def _copy_harness_manifest_and_sources(root: pathlib.Path) -> None:
+    manifest_text = (ROOT / "scripts/agent-harness/sources.sha256").read_text(encoding="utf-8")
+    _write(root, "scripts/agent-harness/sources.sha256", manifest_text)
+    for line in manifest_text.rstrip("\n").split("\n"):
+        rel = line[66:]
+        _write(root, rel, (ROOT / rel).read_text(encoding="utf-8"))
+
+
 def test_selfcheck(tmp: pathlib.Path) -> None:
     print("harness_selfcheck.py")
     res = run_script(SELFCHECK_SCRIPT, args=["--root", str(ROOT)])
@@ -1597,6 +1952,7 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
         "H4 flags a matcher that skips MultiEdit": "no PreToolUse hook runs guard_protected_paths.py for the MultiEdit tool",
         "H4 flags a matcher that skips NotebookEdit": "no PreToolUse hook runs guard_protected_paths.py for the NotebookEdit tool",
         "H4 flags Claude PostToolUse skipping MultiEdit": "no PostToolUse hook runs post_edit_checks.py for the MultiEdit tool",
+        "H4 flags Claude PostToolUse skipping NotebookEdit": "no PostToolUse hook runs post_edit_checks.py for the NotebookEdit tool",
         "H4 flags Codex without the push guard": "H4 .codex/hooks.json: no PreToolUse hook runs guard_push_commands.py for the Bash tool",
         "H4 flags Codex without post_edit_checks.py": "H4 .codex/hooks.json: no PostToolUse hook runs post_edit_checks.py for the apply_patch tool",
         "H5 flags a rule path matching nothing": "paths entry 'nowhere/**' matches no tracked file",
@@ -1628,6 +1984,21 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
         "Edit(spec/lakefile.lean)",
         "Edit(spec/lake-manifest.json)",
         "Edit(spec/lean-toolchain)",
+        "Edit(internal/agentharness/**)",
+        "Edit(cmd/nayutar-harness/**)",
+        "Edit(scripts/agent-harness/**)",
+        "Edit(scripts/tests/**)",
+        "Edit(.claude/settings.json)",
+        "Edit(.claude/settings.local.json)",
+        "Edit(.codex/hooks.json)",
+        "Edit(.agents/hooks.json)",
+        "Edit(.github/**)",
+        "Edit(core/theoremguard.go)",
+        "Edit(core/theoremguard_test.go)",
+        "Edit(core/theoremguard_fuzz_test.go)",
+        "Edit(core/doc.go)",
+        "Edit(core/ci_test.go)",
+        "Edit(cmd/check-protected-theorems/**)",
     )
     check(
         "the self-check requires exactly the statement, model and build deny rules",
@@ -1722,6 +2093,7 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
     ):
         _write(sync_repo, rel, (ROOT / rel).read_text(encoding="utf-8"))
     _copy_harness_scripts(sync_repo)
+    _copy_harness_manifest_and_sources(sync_repo)
     _write(sync_repo, "AGENTS.md", "# Map\n")
     _write(
         sync_repo,
@@ -1870,12 +2242,32 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
         res.stdout.strip(),
     )
 
+    # H9 CODEOWNERS coverage for trust-root Groups A-D
+    _write(sync_repo, "spec/Nayutar/Statements.lean", "import Nayutar.Statements.S\n")
+    intact_codeowners = (ROOT / ".github/CODEOWNERS").read_text(encoding="utf-8")
+    for remove_line, expected_path in (
+        ("/internal/agentharness/ @Kaikei-e\n", "internal/agentharness/policy/paths.go"),
+        ("/.claude/settings.local.json @Kaikei-e\n", ".claude/settings.local.json"),
+        ("/.github/ @Kaikei-e\n", ".github/workflows/ci.yml"),
+        ("/core/doc.go @Kaikei-e\n", "core/doc.go"),
+        ("/core/theoremguard_fuzz_test.go @Kaikei-e\n", "core/theoremguard_fuzz_test.go"),
+    ):
+        _write(sync_repo, ".github/CODEOWNERS", intact_codeowners.replace(remove_line, "", 1))
+        res = run_script(SELFCHECK_SCRIPT, args=["--root", str(sync_repo)])
+        check(
+            f"H9 flags missing CODEOWNERS coverage for {expected_path}",
+            res.returncode == 1 and f"CODEOWNERS does not cover protected model '{expected_path}'" in res.stdout,
+            res.stdout.strip(),
+        )
+    _write(sync_repo, ".github/CODEOWNERS", intact_codeowners)
+
     go_wired = tmp / "go_wired"
     _write(go_wired, "CLAUDE.md", (ROOT / "CLAUDE.md").read_text(encoding="utf-8"))
     _write_executable(
         go_wired / "scripts/agent-harness/nayutar-harness",
         (ROOT / "scripts/agent-harness/nayutar-harness").read_text(encoding="utf-8"),
     )
+    _copy_harness_manifest_and_sources(go_wired)
     _write(go_wired, "AGENTS.md", "# Map\n")
 
     go_claude = json.loads((ROOT / ".claude/settings.json").read_text(encoding="utf-8"))
@@ -2134,6 +2526,99 @@ def test_selfcheck(tmp: pathlib.Path) -> None:
         res.stdout.strip(),
     )
     os.chmod(launcher_path, 0o755)
+
+    # H11 source manifest checks when Go launcher wiring is active
+    orig_manifest = (go_wired / "scripts/agent-harness/sources.sha256").read_text(encoding="utf-8")
+    tampered_manifest = ("1" if orig_manifest[0] == "0" else "0") + orig_manifest[1:]
+    _write(go_wired, "scripts/agent-harness/sources.sha256", tampered_manifest)
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check(
+        "H11 flags tampered digest in sources.sha256",
+        res.returncode == 1 and "H11 cmd/nayutar-harness/main.go: SHA-256 mismatch against scripts/agent-harness/sources.sha256" in res.stdout,
+        res.stdout.strip(),
+    )
+
+    _write(go_wired, "scripts/agent-harness/sources.sha256", orig_manifest)
+    orig_doc = (go_wired / "core/doc.go").read_text(encoding="utf-8")
+    _write(go_wired, "core/doc.go", orig_doc + " ")
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check(
+        "H11 flags modified listed source file",
+        res.returncode == 1 and "H11 core/doc.go: SHA-256 mismatch against scripts/agent-harness/sources.sha256" in res.stdout,
+        res.stdout.strip(),
+    )
+    _write(go_wired, "core/doc.go", orig_doc)
+
+    (go_wired / "scripts/agent-harness/sources.sha256").unlink()
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check(
+        "H11 flags missing sources.sha256",
+        res.returncode == 1 and "H11 scripts/agent-harness/sources.sha256: scripts/agent-harness/sources.sha256 is missing" in res.stdout,
+        res.stdout.strip(),
+    )
+
+    _write(go_wired, "scripts/agent-harness/sources.sha256", "nothex  cmd/nayutar-harness/main.go\n")
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check(
+        "H11 flags malformed sources.sha256",
+        res.returncode == 1 and "H11 scripts/agent-harness/sources.sha256: invalid manifest entry on line 1" in res.stdout,
+        res.stdout.strip(),
+    )
+
+    _write(go_wired, "scripts/agent-harness/sources.sha256", orig_manifest)
+    _write(go_wired, "internal/agentharness/policy/unlisted.go", "package policy\n")
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check(
+        "H11 flags unlisted non-test .go file under internal/agentharness",
+        res.returncode == 1 and "H11 internal/agentharness/policy/unlisted.go: missing from scripts/agent-harness/sources.sha256" in res.stdout,
+        res.stdout.strip(),
+    )
+    (go_wired / "internal/agentharness/policy/unlisted.go").unlink()
+
+    _write(go_wired, "internal/agentharness/policy/unlisted_test.go", "package policy\n")
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(go_wired)])
+    check(
+        "H11 ignores unlisted _test.go files",
+        res.returncode == 0,
+        res.stdout.strip(),
+    )
+    (go_wired / "internal/agentharness/policy/unlisted_test.go").unlink()
+
+    # H11 runs when launcher exists even if Claude/Codex still use Python wiring (e.g. only agy wired to Go)
+    agy_only_go = tmp / "agy_only_go_launcher"
+    _write(agy_only_go, "CLAUDE.md", "@AGENTS.md\n")
+    _write(agy_only_go, "AGENTS.md", "# Map\n")
+    for name in ("harness_selfcheck.py", "guard_push_commands.py", "guard_protected_paths.py", "post_edit_checks.py"):
+        _write(agy_only_go, f"scripts/agent-harness/{name}", "#!/usr/bin/env python3\n")
+    _write(agy_only_go, "scripts/agent-harness/nayutar-harness", "#!/bin/sh\n")
+    os.chmod(agy_only_go / "scripts/agent-harness/nayutar-harness", 0o755)
+    _write(agy_only_go, ".claude/settings.json", json.dumps({
+        "permissions": {"deny": expected_deny_rules},
+        "hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": 'python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/harness_selfcheck.py" --hook', "timeout": 30}]}],
+            "PreToolUse": [
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": 'python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/guard_push_commands.py"', "timeout": 10, "onFailure": "block"}]},
+                {"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hooks": [{"type": "command", "command": 'python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/guard_protected_paths.py"', "timeout": 10, "onFailure": "block"}]},
+            ],
+            "PostToolUse": [{"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hooks": [{"type": "command", "command": 'python3 "$CLAUDE_PROJECT_DIR/scripts/agent-harness/post_edit_checks.py"', "timeout": 30}]}],
+        },
+    }))
+    _write(agy_only_go, ".codex/hooks.json", json.dumps({
+        "hooks": {
+            "SessionStart": [{"hooks": [{"type": "command", "command": 'python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/harness_selfcheck.py" --hook', "timeout": 30}]}],
+            "PreToolUse": [
+                {"matcher": "apply_patch|Edit|Write", "hooks": [{"type": "command", "command": 'python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/guard_protected_paths.py"', "timeout": 10}]},
+                {"matcher": "Bash", "hooks": [{"type": "command", "command": 'python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/guard_push_commands.py"', "timeout": 10}]},
+            ],
+            "PostToolUse": [{"matcher": "apply_patch|Edit|Write", "hooks": [{"type": "command", "command": 'python3 "$(git rev-parse --show-toplevel)/scripts/agent-harness/post_edit_checks.py"', "timeout": 30}]}],
+        },
+    }))
+    res = run_script(SELFCHECK_SCRIPT, args=["--root", str(agy_only_go)])
+    check(
+        "H11 runs when launcher exists even with Python Claude/Codex wiring",
+        res.returncode == 1 and "H11 scripts/agent-harness/sources.sha256: scripts/agent-harness/sources.sha256 is missing" in res.stdout,
+        res.stdout.strip(),
+    )
 
 
 def main() -> int:

@@ -66,6 +66,7 @@ func int64Ptr(v int64) *int64 { return &v }
 func TestRunMainHostPortsFromWorkUnitSchemaAndRouteLocalnet(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		env := startWireTestEnv(t, "alpha")
+		env.net.SetLocalAddrs(netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.10"))
 		_, fence := env.createPlacedUnit(t, "alpha", "web-0", "node-a", 1, map[string]work.ContainerSpec{
 			"first": {
 				Order: 10,
@@ -198,8 +199,8 @@ hostPorts {
 			`iifname "nbr-*" ip daddr 127.0.0.0/8 ct direction original drop`,
 			`chain forward_dispatch {`,
 			`ip daddr 10.40.0.10 tcp dport 8443 jump tenant_alpha_in`,
-			`ip daddr 127.0.0.1 tcp dport 18080 dnat ip to 10.40.0.10:8080`,
-			`ip daddr 192.0.2.10 tcp dport 18443 dnat ip to 10.40.0.10:8443`,
+			`ip daddr 127.0.0.1 fib daddr type local tcp dport 18080 dnat ip to 10.40.0.10:8080`,
+			`ip daddr 192.0.2.10 fib daddr type local tcp dport 18443 dnat ip to 10.40.0.10:8443`,
 			`ip saddr 127.0.0.0/8 oifname "` + alphaBr + `" ct status dnat masquerade`,
 			`iifname "` + alphaBr + `" oifname "` + alphaBr + `" ct status dnat masquerade`,
 			`ct status dnat return`,
@@ -246,6 +247,7 @@ func TestRunMainHostPortsLoopbackAndNonLoopback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			synctest.Test(t, func(t *testing.T) {
 				env := startWireTestEnv(t, "alpha")
+				env.net.SetLocalAddrs(netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.10"))
 				_, fence := env.createPlacedUnit(t, "alpha", "api-0", "node-a", 1, map[string]work.ContainerSpec{
 					"app": {
 						Order: 10,
@@ -911,7 +913,7 @@ func TestRunMainHostPortsSourcePolicy(t *testing.T) {
 			},
 			wantCode:     0,
 			wantNFTCalls: 3,
-			wantDNATLine: `ip daddr 127.0.0.1 tcp dport 18080 dnat ip to 10.40.0.10:8080`,
+			wantDNATLine: `ip daddr 127.0.0.1 fib daddr type local tcp dport 18080 dnat ip to 10.40.0.10:8080`,
 		},
 		{
 			name:             "neither_supplies_ports_standalone",
@@ -1312,6 +1314,410 @@ netpol { policyFile = "/sim/netpol.lkal" }
 						}
 					}
 					return
+				}
+				if err := world.AssertClean(); err != nil {
+					t.Fatal(err)
+				}
+			})
+		})
+	}
+}
+
+type hookCNIRunner struct {
+	inner     node.CNIRunner
+	onLastAdd func()
+}
+
+func (h *hookCNIRunner) Count() int { return h.inner.Count() }
+
+func (h *hookCNIRunner) Add(ctx context.Context, step int, containerID, netnsPath string, prevResult []byte) ([]byte, error) {
+	if step == h.inner.Count()-1 && h.onLastAdd != nil {
+		h.onLastAdd()
+	}
+	return h.inner.Add(ctx, step, containerID, netnsPath, prevResult)
+}
+
+func (h *hookCNIRunner) Del(ctx context.Context, step int, containerID, netnsPath string, prevResult []byte) error {
+	return h.inner.Del(ctx, step, containerID, netnsPath, prevResult)
+}
+
+func TestRunMainHostPortsLocalAddrPreflightAndTOCTOU(t *testing.T) {
+	if defaultDeps().net == nil {
+		t.Fatal("defaultDeps().net must not be nil")
+	}
+
+	const policyBody = `@lkal "0.1"
+tenants "alpha" {
+  cidrs = ["10.40.0.0/24"]
+}
+`
+	preflightCases := []struct {
+		name         string
+		hostIP       string
+		hostPortsCfg string
+		hasNetpol    bool
+		setLocal     bool
+		localAddrs   []netip.Addr
+		probeErr     error
+		wantErrSubs  []string
+	}{
+		{
+			name:         "non_local_ipv4_rejected_before_netpol_and_adapters",
+			hostIP:       "192.0.2.10",
+			hostPortsCfg: "hostPorts { allowedRanges \"app\" { min = 18000, max = 18999 } }\n",
+			hasNetpol:    true,
+			wantErrSubs:  []string{"HostIPNotLocal", hostport.ErrHostIPNotLocal.Error()},
+		},
+		{
+			name:         "missing_loopback_rejected_before_netpol_and_adapters",
+			hostIP:       "",
+			hostPortsCfg: "hostPorts { allowedRanges \"app\" { min = 18000, max = 18999 } }\n",
+			hasNetpol:    true,
+			setLocal:     true,
+			localAddrs:   nil,
+			wantErrSubs:  []string{"HostIPNotLocal", hostport.ErrHostIPNotLocal.Error()},
+		},
+		{
+			name:         "disallowed_port_not_masked_by_non_local_hostIP",
+			hostIP:       "192.0.2.10",
+			hostPortsCfg: "hostPorts { allowedRanges \"app\" { min = 19000, max = 19999 } }\n",
+			hasNetpol:    true,
+			wantErrSubs:  []string{"HostPortNotAllowed", hostport.ErrHostPortNotAllowed.Error()},
+		},
+		{
+			name:         "tenant_cidr_hostIP_not_masked_by_non_local_hostIP",
+			hostIP:       "10.40.0.1",
+			hostPortsCfg: "hostPorts { allowedRanges \"app\" { min = 18000, max = 18999 } }\n",
+			hasNetpol:    true,
+			wantErrSubs:  []string{hostport.ErrInvalidHostIP.Error(), "tenant CIDR"},
+		},
+		{
+			name:         "probe_error_fails_closed_before_netpol_and_adapters",
+			hostIP:       "127.0.0.1",
+			hostPortsCfg: "hostPorts { allowedRanges \"app\" { min = 18000, max = 18999 } }\n",
+			hasNetpol:    true,
+			probeErr:     errors.New("interface probe failed"),
+			wantErrSubs:  []string{"interface probe failed"},
+		},
+		{
+			name:         "tenanted_missing_netpol_rejected_at_decode_config",
+			hostIP:       "127.0.0.1",
+			hostPortsCfg: "hostPorts { allowedRanges \"app\" { min = 18000, max = 18999 } }\n",
+			hasNetpol:    false,
+			probeErr:     errors.New("must not probe when netpol is absent"),
+			wantErrSubs:  []string{"netpol"},
+		},
+	}
+
+	for _, tc := range preflightCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := startWireTestEnv(t, "alpha")
+				if tc.setLocal {
+					env.net.SetLocalAddrs(tc.localAddrs...)
+				}
+				if tc.probeErr != nil {
+					env.net.SetInterfaceAddrsErr(tc.probeErr)
+				}
+				_, fence := env.createPlacedUnit(t, "alpha", "web-0", "node-a", 1, map[string]work.ContainerSpec{
+					"app": {
+						Order: 10,
+						Image: "oci.local/app:v1",
+						Ports: map[string]work.ContainerPort{
+							"http": {ContainerPort: 8080, Protocol: "tcp", HostPort: int64Ptr(18080), HostIP: tc.hostIP},
+						},
+					},
+				}, true)
+
+				disk := sim.NewMemDisk()
+				writeMemFile(t, disk, "/sim/netpol.lkal", policyBody)
+				netpolCfg := ""
+				if tc.hasNetpol {
+					netpolCfg = "netpol { policyFile = \"/sim/netpol.lkal\" }\n"
+				}
+				cfgBody := `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.40.0.0/24", gateway = "10.40.0.1" } }
+unit {
+  id = "web-0"
+  tenant = "alpha"
+  restart = .never
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
+}
+` + netpolCfg + tc.hostPortsCfg
+				writeMemFile(t, disk, "/sim/cfg.lkal", cfgBody)
+
+				fakeNft := &netpol.FakeNftRunner{}
+				adaptersCalled := false
+				deps := runtimeDeps{
+					checkCgroupV2: func() error { return nil },
+					signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+						return context.WithCancel(p)
+					},
+					buildNetpol: func(_ node.NetpolConfig) (netpol.NftRunner, error) { return fakeNft, nil },
+					buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+						adaptersCalled = true
+						return nil, nil, nil, nil, nil
+					},
+					clock:  node.RealClock(),
+					rand:   sim.NewDetRand(11),
+					net:    env.net,
+					disk:   disk,
+					sysctl: sim.NewMemDisk(),
+				}
+				var stdout, stderr bytes.Buffer
+				args := []string{
+					"-config", "/sim/cfg.lkal",
+					"-control-plane", env.baseURL,
+					"-node-name", "node-a",
+					"-unit-uid", fence.UnitUID,
+					"-placement-epoch", "1",
+					"-unit-generation", "1",
+				}
+				if code := runMain(context.Background(), args, &stdout, &stderr, deps); code != 1 {
+					t.Fatalf("exit code = %d, want 1 (stderr=%s)", code, stderr.String())
+				}
+				if fakeNft.CallCount() != 0 || adaptersCalled {
+					t.Fatalf("must fail closed before netpol/adapters: nftCalls=%d adaptersCalled=%v", fakeNft.CallCount(), adaptersCalled)
+				}
+				for _, sub := range tc.wantErrSubs {
+					if !strings.Contains(stderr.String(), sub) {
+						t.Fatalf("stderr = %q, want substring %q", stderr.String(), sub)
+					}
+				}
+			})
+		})
+	}
+
+	t.Run("standalone_without_netpol_skips_interface_addrs_probe", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			memNet := sim.NewMemNet()
+			memNet.SetInterfaceAddrsErr(errors.New("must not probe when netpol is absent"))
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/cfg.lkal", `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.40.0.0/24", gateway = "10.40.0.1" } }
+unit {
+  id = "web-0"
+  restart = .never
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
+}
+`)
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 5 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return world, world, world, nil, nil
+				},
+				clock:  node.RealClock(),
+				rand:   sim.NewDetRand(11),
+				net:    memNet,
+				disk:   disk,
+				sysctl: sim.NewMemDisk(),
+			}
+			var stdout, stderr bytes.Buffer
+			if code := runMain(context.Background(), []string{"-config", "/sim/cfg.lkal"}, &stdout, &stderr, deps); code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr=%s)", code, stderr.String())
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	t.Run("preflight_host_ports_without_netpol_rejects_without_local_addrs", func(t *testing.T) {
+		specs := []hostport.PortSpec{{
+			Name:          "http",
+			ContainerPort: 8080,
+			Protocol:      hostport.ProtocolTCP,
+			HostPort:      18080,
+			HostIP:        "127.0.0.1",
+		}}
+		allowed := hostport.AllowedRanges{"app": {Min: 18000, Max: 18999}}
+		err := preflightHostPorts("alpha", specs, false, nil, nil, allowed, nil)
+		if err == nil || !strings.Contains(err.Error(), "netpol") || errors.Is(err, hostport.ErrHostIPNotLocal) {
+			t.Fatalf("preflightHostPorts(..., hasNetpol=false, localAddrs=nil) = %v, want missing-netpol error", err)
+		}
+	})
+
+	t.Run("no_active_host_ports_skips_interface_addrs_probe", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			env := startWireTestEnv(t, "alpha")
+			env.net.SetInterfaceAddrsErr(errors.New("must not probe without active hostPorts"))
+			_, fence := env.createPlacedUnit(t, "alpha", "web-0", "node-a", 1, map[string]work.ContainerSpec{
+				"app": {
+					Order: 10,
+					Image: "oci.local/app:v1",
+					Ports: map[string]work.ContainerPort{
+						"metrics": {ContainerPort: 9090, Protocol: "tcp"},
+					},
+				},
+			}, true)
+
+			disk := sim.NewMemDisk()
+			writeMemFile(t, disk, "/sim/netpol.lkal", policyBody)
+			writeMemFile(t, disk, "/sim/cfg.lkal", `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.40.0.0/24", gateway = "10.40.0.1" } }
+unit {
+  id = "web-0"
+  tenant = "alpha"
+  restart = .never
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
+}
+netpol { policyFile = "/sim/netpol.lkal" }
+`)
+			f := nodesim.DefaultFaults()
+			f.TaskBehavior = func(_ int, _ node.ContainerSpec) nodesim.TaskScript {
+				return nodesim.TaskScript{RunDuration: 5 * time.Millisecond, ExitCode: 0}
+			}
+			world := nodesim.NewWorld(node.RealClock(), 2, f)
+			fakeNft := &netpol.FakeNftRunner{}
+			deps := runtimeDeps{
+				checkCgroupV2: func() error { return nil },
+				signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+					return context.WithCancel(p)
+				},
+				buildNetpol: func(_ node.NetpolConfig) (netpol.NftRunner, error) { return fakeNft, nil },
+				buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+					return world, world, world, nil, nil
+				},
+				clock:  node.RealClock(),
+				rand:   sim.NewDetRand(11),
+				net:    env.net,
+				disk:   disk,
+				sysctl: sim.NewMemDisk(),
+			}
+			var stdout, stderr bytes.Buffer
+			args := []string{
+				"-config", "/sim/cfg.lkal",
+				"-control-plane", env.baseURL,
+				"-node-name", "node-a",
+				"-unit-uid", fence.UnitUID,
+				"-placement-epoch", "1",
+				"-unit-generation", "1",
+			}
+			if code := runMain(context.Background(), args, &stdout, &stderr, deps); code != 0 {
+				t.Fatalf("exit code = %d, want 0 (stderr=%s)", code, stderr.String())
+			}
+			if err := world.AssertClean(); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+
+	toctouCases := []struct {
+		name       string
+		mutateNet  func(*sim.MemNet)
+		wantErrSub string
+	}{
+		{
+			name: "address_removed_between_preflight_and_cni_add",
+			mutateNet: func(mn *sim.MemNet) {
+				mn.SetLocalAddrs(netip.MustParseAddr("127.0.0.1"))
+			},
+			wantErrSub: hostport.ErrHostIPNotLocal.Error(),
+		},
+		{
+			name: "probe_error_between_preflight_and_cni_add",
+			mutateNet: func(mn *sim.MemNet) {
+				mn.SetInterfaceAddrsErr(errors.New("re-probe failed"))
+			},
+			wantErrSub: "re-probe failed",
+		},
+	}
+
+	for _, tc := range toctouCases {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				env := startWireTestEnv(t, "alpha")
+				env.net.SetLocalAddrs(netip.MustParseAddr("127.0.0.1"), netip.MustParseAddr("192.0.2.10"))
+				_, fence := env.createPlacedUnit(t, "alpha", "web-0", "node-a", 1, map[string]work.ContainerSpec{
+					"app": {
+						Order: 10,
+						Image: "oci.local/app:v1",
+						Ports: map[string]work.ContainerPort{
+							"edge": {ContainerPort: 8443, Protocol: "tcp", HostPort: int64Ptr(18443), HostIP: "192.0.2.10"},
+						},
+					},
+				}, true)
+
+				disk := sim.NewMemDisk()
+				writeMemFile(t, disk, "/sim/netpol.lkal", policyBody)
+				writeMemFile(t, disk, "/sim/cfg.lkal", `@lkal "0.1"
+containerd {}
+cni { ranges "r0" { subnet = "10.40.0.0/24", gateway = "10.40.0.1" } }
+unit {
+  id = "web-0"
+  tenant = "alpha"
+  restart = .never
+  containers "app" {
+    order = 10
+    image = "oci.local/app:v1"
+  }
+}
+netpol { policyFile = "/sim/netpol.lkal" }
+hostPorts { allowedRanges "app" { min = 18000, max = 18999 } }
+`)
+				world := nodesim.NewWorld(node.RealClock(), 2, nodesim.DefaultFaults())
+				fakeNft := &netpol.FakeNftRunner{}
+				deps := runtimeDeps{
+					checkCgroupV2: func() error { return nil },
+					signalContext: func(p context.Context) (context.Context, context.CancelFunc) {
+						return context.WithCancel(p)
+					},
+					buildNetpol: func(_ node.NetpolConfig) (netpol.NftRunner, error) { return fakeNft, nil },
+					buildAdapters: func(_ node.Config) (node.Runtime, node.NetnsManager, node.CNIRunner, func() error, error) {
+						inner := &cni100Wrapper{inner: world, ips: []string{"10.40.0.10/24"}}
+						return world, world, &hookCNIRunner{
+							inner: inner,
+							onLastAdd: func() {
+								tc.mutateNet(env.net)
+							},
+						}, nil, nil
+					},
+					clock:  node.RealClock(),
+					rand:   sim.NewDetRand(11),
+					net:    env.net,
+					disk:   disk,
+					sysctl: sim.NewMemDisk(),
+				}
+				var stdout, stderr bytes.Buffer
+				args := []string{
+					"-config", "/sim/cfg.lkal",
+					"-control-plane", env.baseURL,
+					"-node-name", "node-a",
+					"-unit-uid", fence.UnitUID,
+					"-placement-epoch", "1",
+					"-unit-generation", "1",
+				}
+				if code := runMain(context.Background(), args, &stdout, &stderr, deps); code != 1 {
+					t.Fatalf("exit code = %d, want 1 (stderr=%s)", code, stderr.String())
+				}
+				if !strings.Contains(stderr.String(), tc.wantErrSub) {
+					t.Fatalf("stderr = %q, want substring %q", stderr.String(), tc.wantErrSub)
+				}
+				if fakeNft.CallCount() != 1 {
+					t.Fatalf("nft calls = %d, want 1 (only baseline; host-port batch must not be applied)", fakeNft.CallCount())
+				}
+				if strings.Contains(fakeNft.LastScript(), "chain nat_output {") {
+					t.Fatalf("DNAT batch must not be applied after TOCTOU address removal:\n%s", fakeNft.LastScript())
 				}
 				if err := world.AssertClean(); err != nil {
 					t.Fatal(err)

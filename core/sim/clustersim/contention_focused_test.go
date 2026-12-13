@@ -168,24 +168,38 @@ func TestControllerContentionScopeRejection(t *testing.T) {
 			if err != nil {
 				t.Fatalf("encode other workload: %v", err)
 			}
-			if _, err := alphaObjs.Create(ctx, ctrlAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec)); err != nil {
+			alphaOtherWl, err := alphaObjs.Create(ctx, ctrlAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec))
+			if err != nil {
 				t.Fatalf("create alpha/other workload: %v", err)
 			}
-			if _, err := betaObjs.Create(ctx, ctrlAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec)); err != nil {
+			betaOtherWl, err := betaObjs.Create(ctx, ctrlAdmin, controller.BuildSpecEnvelope(otherWlObj, 0, otherWlSpec))
+			if err != nil {
 				t.Fatalf("create beta/other workload: %v", err)
 			}
-			otherUnitSpec, err := work.EncodeUnitSpec(singleContainerUnitSpec(
+			alphaOtherUnit := singleContainerUnitSpec(
 				lkal.Ref{work.QualifiedWorkload, "other"},
 				"ghcr.io/example/other:v1",
 				nil,
-			))
+			)
+			alphaOtherUnit.OwnerUID = controller.EnvelopeUID(alphaOtherWl)
+			alphaOtherUnitSpec, err := work.EncodeUnitSpec(alphaOtherUnit)
 			if err != nil {
-				t.Fatalf("encode other unit: %v", err)
+				t.Fatalf("encode alpha other unit: %v", err)
 			}
-			if _, err := alphaObjs.Create(ctx, ctrlAdmin, controller.BuildSpecEnvelope(foreignUnitObj, 0, otherUnitSpec)); err != nil {
+			betaOtherUnit := singleContainerUnitSpec(
+				lkal.Ref{work.QualifiedWorkload, "other"},
+				"ghcr.io/example/other:v1",
+				nil,
+			)
+			betaOtherUnit.OwnerUID = controller.EnvelopeUID(betaOtherWl)
+			betaOtherUnitSpec, err := work.EncodeUnitSpec(betaOtherUnit)
+			if err != nil {
+				t.Fatalf("encode beta other unit: %v", err)
+			}
+			if _, err := alphaObjs.Create(ctx, ctrlAdmin, controller.BuildSpecEnvelope(foreignUnitObj, 0, alphaOtherUnitSpec)); err != nil {
 				t.Fatalf("create alpha/other-0: %v", err)
 			}
-			if _, err := betaObjs.Create(ctx, ctrlAdmin, controller.BuildSpecEnvelope(betaUnitObj, 0, otherUnitSpec)); err != nil {
+			if _, err := betaObjs.Create(ctx, ctrlAdmin, controller.BuildSpecEnvelope(betaUnitObj, 0, betaOtherUnitSpec)); err != nil {
 				t.Fatalf("create beta/beta-0: %v", err)
 			}
 			secretSpec := lkal.Record{Fields: []lkal.Field{

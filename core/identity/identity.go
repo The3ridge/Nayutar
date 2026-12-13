@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"unicode/utf8"
 
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 )
@@ -13,6 +14,7 @@ import (
 const (
 	Scheme                  = "spiffe"
 	MaxIDLen                = 2048
+	MaxActorIDLen           = MaxIDLen
 	MaxTrustDomainLen       = 255
 	MinUnitIDLen            = 26
 	MaxGateIDLen            = 333
@@ -30,12 +32,19 @@ const (
 	PrincipalTypeUser       = "Nayutar::User"
 	PrincipalTypeUnit       = "Nayutar::Unit"
 	EntityTypeTenant        = "Nayutar::Tenant"
+	ActorPrefixSPIFFE       = "spiffe://"
+	ActorPrefixController   = "controller:"
+	ActorPrefixNode         = "node:"
+	ActorPrefixUser         = "user:"
+	ActorPrefixSystem       = "system:"
+	ActorPrefixExternal     = "ext:"
 )
 
 const (
-	schemePrefix           = Scheme + "://"
+	schemePrefix           = ActorPrefixSPIFFE
 	nayutarNamespacePrefix = "Nayutar::"
-	schedulerActorID       = "controller:unit-placement"
+	schedulerActorID       = ActorPrefixController + "unit-placement"
+	anonymousActorID       = ActorPrefixSystem + "anonymous"
 )
 
 // IsReservedPrincipalType reports whether typ is in the Nayutar:: namespace
@@ -45,6 +54,16 @@ func IsReservedPrincipalType(typ string) bool {
 		return false
 	}
 	return typ != PrincipalTypeUnit && typ != PrincipalTypeUser
+}
+
+// IsReservedActorPrefix reports whether actor starts with one of the six reserved ActorID prefixes.
+func IsReservedActorPrefix(actor string) bool {
+	return strings.HasPrefix(actor, ActorPrefixSPIFFE) ||
+		strings.HasPrefix(actor, ActorPrefixController) ||
+		strings.HasPrefix(actor, ActorPrefixNode) ||
+		strings.HasPrefix(actor, ActorPrefixUser) ||
+		strings.HasPrefix(actor, ActorPrefixSystem) ||
+		strings.HasPrefix(actor, ActorPrefixExternal)
 }
 
 var (
@@ -62,6 +81,8 @@ var (
 	ErrInvalidUnit        = errors.New("identity: invalid unit")
 	ErrInvalidPrincipal   = errors.New("identity: invalid principal")
 	ErrTenantMismatch     = errors.New("identity: tenant mismatch")
+	ErrNoActorID          = errors.New("identity: identity kind has no ownership actor ID")
+	ErrActorMismatch      = errors.New("identity: actor ID does not match principal")
 )
 
 // TrustDomain is a validated canonical SPIFFE trust domain.
@@ -501,16 +522,154 @@ func (id ID) ActorID() string {
 	case KindGate, KindLive:
 		return ""
 	case KindController:
-		return "controller:" + id.name
+		return ActorPrefixController + id.name
 	case KindScheduler:
 		return schedulerActorID
 	case KindNode:
-		return "node:" + id.name
+		return ActorPrefixNode + id.name
 	case KindUser:
-		return "user:" + id.name
+		return ActorPrefixUser + id.name
 	default:
 		return ""
 	}
+}
+
+// ValidateUserFieldManager validates a user fieldManager suffix as an RFC 1123 label (1-63 bytes).
+func ValidateUserFieldManager(fm string) error {
+	if err := keyspace.ValidateTenant(fm); err != nil {
+		return fmt.Errorf("%w: invalid field manager: %v", ErrInvalidUser, err)
+	}
+	return nil
+}
+
+// UserActorID returns the ownership ActorID for a KindUser identity with an optional fieldManager suffix.
+func (id ID) UserActorID(fieldManager string) (string, error) {
+	if id.IsZero() || id.kind != KindUser {
+		return "", fmt.Errorf("%w: user actor ID requires KindUser", ErrInvalidPrincipal)
+	}
+	if fieldManager == "" {
+		return ActorPrefixUser + id.name, nil
+	}
+	if err := ValidateUserFieldManager(fieldManager); err != nil {
+		return "", err
+	}
+	return ActorPrefixUser + id.name + "/" + fieldManager, nil
+}
+
+func validatePrincipalPart(s string) bool {
+	if !utf8.ValidString(s) {
+		return false
+	}
+	allSpace := true
+	for i := range len(s) {
+		b := s[i]
+		if b <= 0x1F || b == 0x7F || b == '#' {
+			return false
+		}
+		if b != ' ' {
+			allSpace = false
+		}
+	}
+	return !allSpace
+}
+
+func isSPIFFEPrincipalPath(p Principal) bool {
+	return isKnownPrincipalType(p.Type) && (p.Type != PrincipalTypeUser || strings.HasPrefix(p.ID, ActorPrefixSPIFFE))
+}
+
+func externalActorID(p Principal) (string, error) {
+	actor := fmt.Sprintf("%s%d:%s:%s", ActorPrefixExternal, len(p.Type), p.Type, p.ID)
+	if len(actor) > MaxActorIDLen {
+		return "", fmt.Errorf("%w: actor ID length %d exceeds %d", ErrInvalidPrincipal, len(actor), MaxActorIDLen)
+	}
+	return actor, nil
+}
+
+// DefaultActorID maps a Principal to its unique, prefix-partitioned default ownership ActorID.
+func DefaultActorID(p Principal, expectedTD TrustDomain) (string, error) {
+	if strings.HasPrefix(p.Type, nayutarNamespacePrefix) && !isKnownPrincipalType(p.Type) {
+		return "", fmt.Errorf("%w: unsupported principal type %q", ErrUnknownKind, p.Type)
+	}
+	if p.Type == "" && p.ID == "" {
+		return anonymousActorID, nil
+	}
+	if p.Type == "" || p.ID == "" {
+		return "", fmt.Errorf("%w: principal type and ID must both be empty or non-empty", ErrInvalidPrincipal)
+	}
+	if !validatePrincipalPart(p.Type) || !validatePrincipalPart(p.ID) {
+		return "", fmt.Errorf("%w: invalid principal characters", ErrInvalidPrincipal)
+	}
+	if p.Type != PrincipalTypeUnit && strings.HasPrefix(p.Type+":"+p.ID, ActorPrefixSPIFFE) {
+		return "", fmt.Errorf("%w: spiffe prefix reserved for unit principal", ErrInvalidPrincipal)
+	}
+	if isSPIFFEPrincipalPath(p) {
+		id, err := FromPrincipal(p, expectedTD)
+		if err != nil {
+			return "", err
+		}
+		actor := id.ActorID()
+		if actor == "" {
+			return "", fmt.Errorf("%w: %s", ErrNoActorID, id.kind)
+		}
+		return actor, nil
+	}
+	return externalActorID(p)
+}
+
+// ValidateActorBinding verifies that actor is a permitted ownership ActorID bound to p under expectedTD.
+func ValidateActorBinding(p Principal, expectedTD TrustDomain, actor string) error {
+	if strings.HasPrefix(p.Type, nayutarNamespacePrefix) && !isKnownPrincipalType(p.Type) {
+		return fmt.Errorf("%w: unsupported principal type %q", ErrUnknownKind, p.Type)
+	}
+	if p.Type == "" && p.ID == "" {
+		if actor != anonymousActorID {
+			return fmt.Errorf("%w: empty principal must bind to %q", ErrActorMismatch, anonymousActorID)
+		}
+		return nil
+	}
+	if p.Type == "" || p.ID == "" {
+		return fmt.Errorf("%w: principal type and ID must both be empty or non-empty", ErrInvalidPrincipal)
+	}
+	if !validatePrincipalPart(p.Type) || !validatePrincipalPart(p.ID) {
+		return fmt.Errorf("%w: invalid principal characters", ErrInvalidPrincipal)
+	}
+	if p.Type != PrincipalTypeUnit && strings.HasPrefix(p.Type+":"+p.ID, ActorPrefixSPIFFE) {
+		return fmt.Errorf("%w: spiffe prefix reserved for unit principal", ErrInvalidPrincipal)
+	}
+	if isSPIFFEPrincipalPath(p) {
+		id, err := FromPrincipal(p, expectedTD)
+		if err != nil {
+			return err
+		}
+		base := id.ActorID()
+		if base == "" {
+			return fmt.Errorf("%w: %s", ErrNoActorID, id.kind)
+		}
+		if len(actor) > MaxActorIDLen || strings.IndexByte(actor, '#') >= 0 {
+			return fmt.Errorf("%w: invalid actor ID format", ErrActorMismatch)
+		}
+		if id.kind == KindUser {
+			if actor == base {
+				return nil
+			}
+			if fm, ok := strings.CutPrefix(actor, base+"/"); ok && ValidateUserFieldManager(fm) == nil {
+				return nil
+			}
+			return fmt.Errorf("%w: actor ID %q does not match user %q", ErrActorMismatch, actor, id.name)
+		}
+		if actor != base {
+			return fmt.Errorf("%w: actor ID %q does not match %q", ErrActorMismatch, actor, base)
+		}
+		return nil
+	}
+	want, err := externalActorID(p)
+	if err != nil {
+		return err
+	}
+	if len(actor) > MaxActorIDLen || strings.IndexByte(actor, '#') >= 0 || actor != want {
+		return fmt.Errorf("%w: actor ID %q does not match %q", ErrActorMismatch, actor, want)
+	}
+	return nil
 }
 
 // Principal returns the one-to-one Cedar Principal for id, or the zero Principal if id is zero.

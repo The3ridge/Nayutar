@@ -2,6 +2,7 @@ package core
 
 import (
 	"encoding/json"
+	"fmt"
 	"maps"
 	"os"
 	"path/filepath"
@@ -27,12 +28,16 @@ func TestSpecIsIndependentLakeProjectDependingOnKisage(t *testing.T) {
 		t.Errorf("lean-toolchain = %q, want leanprover/lean4:v4.35.0", toolchain)
 	}
 
+	const (
+		kisageURL = "https://github.com/Kaikei-e/kisage.git"
+		kisageRev = "v0.1.2"
+	)
 	lake := readRepoFile(t, "spec/lakefile.toml")
 	for _, needle := range []string{
 		`name = "nayutar"`,
 		`name = "kisage"`,
-		`git = "https://github.com/Kaikei-e/kisage.git"`,
-		`rev = "v0.1.2"`,
+		`git = "` + kisageURL + `"`,
+		`rev = "` + kisageRev + `"`,
 		`name = "Nayutar"`,
 		`name = "nayutar-drt"`,
 		`root = "Nayutar.Drt"`,
@@ -43,8 +48,8 @@ func TestSpecIsIndependentLakeProjectDependingOnKisage(t *testing.T) {
 	}
 
 	manifest := readRepoFile(t, "spec/lake-manifest.json")
-	if !strings.Contains(manifest, `"kisage"`) {
-		t.Error("lake-manifest.json does not lock the kisage package")
+	if err := checkKisageLakeManifest([]byte(manifest), kisageURL, kisageRev); err != nil {
+		t.Error(err)
 	}
 
 	sources := leanSources(t, root)
@@ -95,6 +100,122 @@ func TestSpecIsIndependentLakeProjectDependingOnKisage(t *testing.T) {
 	}
 	if !imported {
 		t.Error("no Lean module under spec/ imports Kisage")
+	}
+}
+
+type lakeManifest struct {
+	Packages []lakeManifestPackage `json:"packages"`
+}
+
+type lakeManifestPackage struct {
+	Name     string `json:"name"`
+	URL      string `json:"url"`
+	Rev      string `json:"rev"`
+	InputRev string `json:"inputRev"`
+}
+
+func checkKisageLakeManifest(manifest []byte, wantURL, wantInputRev string) error {
+	var parsed lakeManifest
+	if err := json.Unmarshal(manifest, &parsed); err != nil {
+		return fmt.Errorf("parse lake-manifest.json: %w", err)
+	}
+	var matches []lakeManifestPackage
+	for _, pkg := range parsed.Packages {
+		if pkg.Name == "kisage" {
+			matches = append(matches, pkg)
+		}
+	}
+	if len(matches) == 0 {
+		return fmt.Errorf("lake-manifest.json does not lock the kisage package")
+	}
+	if len(matches) > 1 {
+		return fmt.Errorf("lake-manifest.json has %d entries for kisage, want 1", len(matches))
+	}
+	pkg := matches[0]
+	if pkg.URL != wantURL {
+		return fmt.Errorf("kisage manifest url = %q, want %q", pkg.URL, wantURL)
+	}
+	if pkg.InputRev != wantInputRev {
+		return fmt.Errorf("kisage manifest inputRev = %q, want %q", pkg.InputRev, wantInputRev)
+	}
+	if !isLowerHexSHA(pkg.Rev) {
+		return fmt.Errorf("kisage manifest rev = %q, want 40-character lowercase hex SHA", pkg.Rev)
+	}
+	return nil
+}
+
+func isLowerHexSHA(s string) bool {
+	if len(s) != 40 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+			return false
+		}
+	}
+	return true
+}
+
+func TestSpecCheckKisageLakeManifest(t *testing.T) {
+	const (
+		wantURL      = "https://github.com/Kaikei-e/kisage.git"
+		wantInputRev = "v0.1.2"
+		validSHA     = "82b0731f022a5028a2d43dd0a24703608b962c55"
+	)
+	cases := []struct {
+		name     string
+		manifest []byte
+		wantErr  string
+	}{
+		{
+			name:     "valid",
+			manifest: []byte(`{"version":"1.3.0","packages":[{"name":"kisage","url":"` + wantURL + `","rev":"` + validSHA + `","inputRev":"` + wantInputRev + `"}]}`),
+		},
+		{
+			name:     "mismatched inputRev",
+			manifest: []byte(`{"version":"1.3.0","packages":[{"name":"kisage","url":"` + wantURL + `","rev":"` + validSHA + `","inputRev":"v0.1.1"}]}`),
+			wantErr:  "inputRev",
+		},
+		{
+			name:     "short rev",
+			manifest: []byte(`{"version":"1.3.0","packages":[{"name":"kisage","url":"` + wantURL + `","rev":"82b0731f","inputRev":"` + wantInputRev + `"}]}`),
+			wantErr:  "40-character lowercase hex SHA",
+		},
+		{
+			name:     "uppercase rev",
+			manifest: []byte(`{"version":"1.3.0","packages":[{"name":"kisage","url":"` + wantURL + `","rev":"82B0731F022A5028A2D43DD0A24703608B962C55","inputRev":"` + wantInputRev + `"}]}`),
+			wantErr:  "40-character lowercase hex SHA",
+		},
+		{
+			name:     "other url",
+			manifest: []byte(`{"version":"1.3.0","packages":[{"name":"kisage","url":"https://example.com/other/kisage.git","rev":"` + validSHA + `","inputRev":"` + wantInputRev + `"}]}`),
+			wantErr:  "url",
+		},
+		{
+			name:     "missing kisage",
+			manifest: []byte(`{"version":"1.3.0","packages":[{"name":"other","url":"` + wantURL + `","rev":"` + validSHA + `","inputRev":"` + wantInputRev + `"}]}`),
+			wantErr:  "does not lock the kisage package",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := checkKisageLakeManifest(tc.manifest, wantURL, wantInputRev)
+			if tc.wantErr == "" {
+				if err != nil {
+					t.Fatalf("unexpected error: %v", err)
+				}
+				return
+			}
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.wantErr)
+			}
+			t.Logf("rejected %s: %v", tc.name, err)
+			if !strings.Contains(err.Error(), tc.wantErr) {
+				t.Fatalf("error = %q, want substring %q", err.Error(), tc.wantErr)
+			}
+		})
 	}
 }
 

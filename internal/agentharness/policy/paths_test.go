@@ -179,26 +179,96 @@ func TestCheckEditPath(t *testing.T) {
 		{name: "repo_relative_yml", src: "test_protected_paths:389", path: "deploy/service.yml", wantDeny: true, wantSubstr: ".lkal"},
 		{name: "repo_uppercase_yaml", src: "scripts/agent-harness/AGENTS.md:7", path: "config/X.YAML", wantDeny: true, wantSubstr: ".lkal"},
 		{name: "absolute_repo_yaml", src: "test_protected_paths:390", path: r + "/manifest.yaml", wantDeny: true, wantSubstr: ".lkal"},
-		{name: "non_workflow_github_yml", src: "test_protected_paths:393", path: ".github/labeler.yml", wantDeny: true, wantSubstr: ".lkal"},
-		{name: "dependabot_yaml_spelling", src: "test_protected_paths:394", path: ".github/dependabot.yaml", wantDeny: true, wantSubstr: ".lkal"},
-		{name: "dependabot_in_github_subdir", src: "test_protected_paths:395", path: ".github/sub/dependabot.yml", wantDeny: true, wantSubstr: ".lkal"},
-		{name: "dependabot_outside_github", src: "test_protected_paths:396", path: "sub/.github/dependabot.yml", wantDeny: true, wantSubstr: ".lkal"},
+		{name: "non_workflow_github_yml", src: "ADR 0130 decision 1 (before YAML rule)", path: ".github/labeler.yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "dependabot_yaml_spelling", src: "ADR 0130 decision 1 (before YAML rule)", path: ".github/dependabot.yaml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "dependabot_in_github_subdir", src: "ADR 0130 decision 1 (before YAML rule)", path: ".github/sub/dependabot.yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "dependabot_outside_github", src: "ADR 0130 decision 1: trust-root paths at any depth (before YAML rule)", path: "sub/.github/dependabot.yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
 		{name: "dependabot_at_root", src: "test_protected_paths:397", path: "dependabot.yml", wantDeny: true, wantSubstr: ".lkal"},
-		{name: "abs_nested_dependabot_yml", src: "test_protected_paths:398", path: r + "/sub/.github/dependabot.yml", wantDeny: true, wantSubstr: ".lkal"},
-		{name: "nested_workflow_subdir_yml", src: "test_protected_paths:400", path: ".github/workflows/sub/extra.yml", wantDeny: true, wantSubstr: ".lkal"},
+		{name: "abs_nested_dependabot_yml", src: "ADR 0130 decision 1: trust-root paths at any depth (before YAML rule)", path: r + "/sub/.github/dependabot.yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "nested_workflow_subdir_yml", src: "ADR 0130 decision 1 (before YAML rule)", path: ".github/workflows/sub/extra.yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
 		{name: "yaml_in_rules_dir_denied", src: "AGENTS.md (YAML policy)", path: ".claude/rules/extra.yml", wantDeny: true, wantSubstr: ".lkal"},
 		{name: "docdag_yaml_allowed", src: "test_protected_paths:442", path: "docdag.yaml", wantDeny: false},
 		{name: "abs_docdag_yaml_allowed", src: "test_protected_paths:443", path: r + "/docdag.yaml", wantDeny: false},
-		{name: "dependabot_yml_allowed", src: "test_protected_paths:436", path: ".github/dependabot.yml", wantDeny: false},
-		{name: "abs_dependabot_yml_allowed", src: "test_protected_paths:437", path: r + "/.github/dependabot.yml", wantDeny: false},
-		{name: "github_workflow_yml_allowed", src: "test_protected_paths:444", path: ".github/workflows/ci.yml", wantDeny: false},
-		{name: "github_workflow_yaml_allowed", src: "test_protected_paths:445", path: ".github/workflows/release.yaml", wantDeny: false},
+		{name: "dependabot_yml_denied", src: "ADR 0130 decision 1 (Group C)", path: ".github/dependabot.yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "abs_dependabot_yml_denied", src: "ADR 0130 decision 1 (Group C)", path: r + "/.github/dependabot.yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "github_workflow_yml_denied", src: "ADR 0130 decision 1 (Group C)", path: ".github/workflows/ci.yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "github_workflow_yaml_denied", src: "ADR 0130 decision 1 (Group C)", path: ".github/workflows/release.yaml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
 		{name: "adr_frontmatter_md_allowed", src: "test_protected_paths:411", path: r + "/docs/ADR/0002-x.md", wantDeny: false},
 		{name: "claude_skill_frontmatter_md_allowed", src: "AGENTS.md (skill/rule frontmatter)", path: ".claude/skills/grill-with-docs/SKILL.md", wantDeny: false},
 		{name: "claude_rule_frontmatter_md_allowed", src: "AGENTS.md (skill/rule frontmatter)", path: ".claude/rules/ci-workflows.md", wantDeny: false},
 		{name: "agents_skill_frontmatter_md_allowed", src: "AGENTS.md (skill/rule frontmatter)", path: ".agents/skills/nayutar-mode/SKILL.md", wantDeny: false},
 		{name: "dot_yaml_dotfile_allowed", src: "scripts/agent-harness/AGENTS.md:7", path: ".yaml", wantDeny: false},
 		{name: "yaml_lkal_extension_allowed", src: "scripts/agent-harness/AGENTS.md:7", path: "x.yaml.lkal", wantDeny: false},
+
+		// --- ADR 0130 Decision 1: Groups A-D trust root (direct, subpaths, relative, symlinks) ---
+		// Group A: harness implementation, launcher, manifest, cache, tests
+		{name: "group_a_internal_agentharness_file", src: "ADR 0130 decision 1 (Group A)", path: "internal/agentharness/policy/paths.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_internal_agentharness_dir", src: "ADR 0130 decision 1 (Group A)", path: "internal/agentharness", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_internal_agentharness_new_sub", src: "ADR 0130 decision 1 (Group A)", path: "internal/agentharness/newpkg/x.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_cmd_nayutar_harness_main", src: "ADR 0130 decision 1 (Group A)", path: "cmd/nayutar-harness/main.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_cmd_nayutar_harness_dir", src: "ADR 0130 decision 1 (Group A)", path: "cmd/nayutar-harness", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_scripts_agent_harness_launcher", src: "ADR 0130 decision 1 (Group A)", path: "scripts/agent-harness/nayutar-harness", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_scripts_agent_harness_manifest", src: "ADR 0130 decision 1 (Group A)", path: "scripts/agent-harness/sources.sha256", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_scripts_agent_harness_bin", src: "ADR 0130 decision 1 (Group A)", path: "scripts/agent-harness/.bin/nayutar-harness", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_scripts_agent_harness_stamp", src: "ADR 0130 decision 1 (Group A)", path: "scripts/agent-harness/.bin/nayutar-harness.stamp", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_scripts_agent_harness_py", src: "ADR 0130 decision 1 (Group A)", path: "scripts/agent-harness/guard_protected_paths.py", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_scripts_agent_harness_agents_md", src: "ADR 0130 decision 1 (Group A)", path: "scripts/agent-harness/AGENTS.md", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_scripts_tests_harness", src: "ADR 0130 decision 1 (Group A)", path: "scripts/tests/test-agent-harness.py", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_scripts_tests_comparator", src: "ADR 0130 decision 1 (Group A)", path: "scripts/tests/test-comparator-rejections.sh", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_abs_harness_file", src: "ADR 0130 decision 1 (Group A)", path: r + "/internal/agentharness/policy/shell.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_cwd_subdir_harness", src: "ADR 0130 decision 1 (Group A)", cwd: r + "/internal/agentharness/policy", path: "paths.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_dotdot_harness", src: "ADR 0130 decision 1 (Group A)", cwd: otherDir, path: "../scripts/agent-harness/sources.sha256", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_symlink_repo_harness", src: "ADR 0130 decision 1 (Group A)", path: "links/to-harness-go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_symlink_repo_launcher", src: "ADR 0130 decision 1 (Group A)", path: "links/to-launcher", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_symlink_ext_harness", src: "ADR 0130 decision 1 (Group A)", path: f.symDir + "/to_harness_go.txt", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_a_symlink_ext_bin", src: "ADR 0130 decision 1 (Group A)", path: f.symDir + "/to_harness_bin.txt", wantDeny: true, wantSubstr: "trust root"},
+		// Group B: hook wiring
+		{name: "group_b_claude_settings", src: "ADR 0130 decision 1 (Group B)", path: ".claude/settings.json", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_b_claude_settings_local", src: "ADR 0130 decision 1 (Group B)", path: ".claude/settings.local.json", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_b_codex_hooks", src: "ADR 0130 decision 1 (Group B)", path: ".codex/hooks.json", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_b_agents_hooks", src: "ADR 0130 decision 1 (Group B)", path: ".agents/hooks.json", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_b_cwd_claude_settings", src: "ADR 0130 decision 1 (Group B)", cwd: r + "/.claude", path: "settings.json", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_b_symlink_repo_claude", src: "ADR 0130 decision 1 (Group B)", path: "links/to-claude-settings", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_b_symlink_ext_claude", src: "ADR 0130 decision 1 (Group B)", path: f.symDir + "/to_claude_settings.txt", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_b_symlink_ext_codex", src: "ADR 0130 decision 1 (Group B)", path: f.symDir + "/to_codex_hooks.txt", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_b_symlink_ext_agents", src: "ADR 0130 decision 1 (Group B)", path: f.symDir + "/to_agents_hooks.txt", wantDeny: true, wantSubstr: "trust root"},
+		// Group C: .github/
+		{name: "group_c_github_codeowners", src: "ADR 0130 decision 1 (Group C)", path: ".github/CODEOWNERS", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_c_github_dir", src: "ADR 0130 decision 1 (Group C)", path: ".github", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_c_github_new_file", src: "ADR 0130 decision 1 (Group C)", path: ".github/ISSUE_TEMPLATE/bug.md", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_c_cwd_workflows_ci", src: "ADR 0130 decision 1 (Group C)", cwd: r + "/.github/workflows", path: "ci.yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "group_c_symlink_repo_ci", src: "ADR 0130 decision 1 (Group C)", path: "links/to-ci-yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "group_c_symlink_repo_github_dir", src: "ADR 0130 decision 1 (Group C)", path: "links/to-github-dir/CODEOWNERS", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_c_symlink_ext_ci", src: "ADR 0130 decision 1 (Group C)", path: f.symDir + "/to_ci_yml.txt", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "group_c_symlink_ext_codeowners", src: "ADR 0130 decision 1 (Group C)", path: f.symDir + "/to_codeowners.txt", wantDeny: true, wantSubstr: "trust root"},
+		// Group D: theorem guard & CI shape tests
+		{name: "group_d_core_theoremguard", src: "ADR 0130 decision 1 (Group D)", path: "core/theoremguard.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_d_core_theoremguard_test", src: "ADR 0130 decision 1 (Group D)", path: "core/theoremguard_test.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_d_core_theoremguard_fuzz_test", src: "ADR 0130 decision 1 (Group D)", path: "core/theoremguard_fuzz_test.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_d_core_doc", src: "ADR 0130 decision 1 (Group D)", path: "core/doc.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_d_core_ci_test", src: "ADR 0130 decision 1 (Group D)", path: "core/ci_test.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_d_cmd_check_protected_theorems", src: "ADR 0130 decision 1 (Group D)", path: "cmd/check-protected-theorems/main.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_d_cmd_check_protected_theorems_dir", src: "ADR 0130 decision 1 (Group D)", path: "cmd/check-protected-theorems", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_d_cwd_core_doc", src: "ADR 0130 decision 1 (Group D)", cwd: r + "/core", path: "doc.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_d_symlink_repo_theoremguard", src: "ADR 0130 decision 1 (Group D)", path: "links/to-theoremguard", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_d_symlink_ext_core_doc", src: "ADR 0130 decision 1 (Group D)", path: f.symDir + "/to_core_doc.txt", wantDeny: true, wantSubstr: "trust root"},
+		{name: "group_d_symlink_ext_check_theorems_dir", src: "ADR 0130 decision 1 (Group D)", path: f.symDir + "/check_theorems_dir/main.go", wantDeny: true, wantSubstr: "trust root"},
+		// Unprotected siblings remain allowed
+		{name: "unprotected_core_store_allowed", src: "ADR 0130 decision 1 (non-protected sibling)", path: "core/store/store.go", wantDeny: false},
+		// In-repo worktree trust-root paths matched at any depth below a repo root
+		{name: "worktree_group_a_paths_go", src: "ADR 0130 decision 1: trust-root paths at any depth", path: ".claude/worktrees/w/internal/agentharness/policy/paths.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "worktree_group_a_sources_sha256", src: "ADR 0130 decision 1: trust-root paths at any depth", path: ".claude/worktrees/w/scripts/agent-harness/sources.sha256", wantDeny: true, wantSubstr: "trust root"},
+		{name: "worktree_group_b_claude_settings", src: "ADR 0130 decision 1: trust-root paths at any depth", path: ".claude/worktrees/w/.claude/settings.json", wantDeny: true, wantSubstr: "trust root"},
+		{name: "worktree_group_b_agents_hooks", src: "ADR 0130 decision 1: trust-root paths at any depth", path: ".claude/worktrees/w/.agents/hooks.json", wantDeny: true, wantSubstr: "trust root"},
+		{name: "worktree_group_c_github_ci", src: "ADR 0130 decision 1: trust-root paths at any depth", path: ".claude/worktrees/w/.github/workflows/ci.yml", wantDeny: true, wantSubstr: "trust root", wantNotSubstr: ".lkal"},
+		{name: "worktree_group_d_theoremguard", src: "ADR 0130 decision 1: trust-root paths at any depth", path: ".claude/worktrees/w/core/theoremguard.go", wantDeny: true, wantSubstr: "trust root"},
+		{name: "worktree_unprotected_file_allowed", src: "ADR 0130 decision 1: trust-root paths at any depth", path: ".claude/worktrees/w/core/store/store.go", wantDeny: false},
+		{name: "unprotected_core_boundaries_test_allowed", src: "ADR 0130 decision 1 (non-protected sibling)", path: "core/boundaries_test.go", wantDeny: false},
+		{name: "unprotected_core_doc_test_allowed", src: "ADR 0130 decision 1 (non-protected sibling)", path: "core/doc_test.go", wantDeny: false},
+		{name: "unprotected_internal_prefix_sibling_allowed", src: "ADR 0130 decision 1 (non-protected sibling)", path: "internal/agentharnessx/x.go", wantDeny: false},
+		{name: "unprotected_cmd_lk_node_allowed", src: "ADR 0130 decision 1 (non-protected sibling)", path: "cmd/lk-node/main.go", wantDeny: false},
+		{name: "unprotected_scripts_other_allowed", src: "ADR 0130 decision 1 (non-protected sibling)", path: "scripts/other.sh", wantDeny: false},
+		{name: "unprotected_outside_core_doc_allowed", src: "ADR 0130 decision 1 (outside repo)", path: f.root + "/outside/core/doc.go", wantDeny: false},
 
 		// --- Paths outside the repository ---
 		{name: "outside_repo_scratch_yaml_allowed", src: "test_protected_paths:446", path: f.root + "/scratch.yaml", wantDeny: false},
@@ -322,6 +392,86 @@ func TestCheckEditPathKisageConfigVariants(t *testing.T) {
 		}
 		if got := env.CheckEditPath(f.home + "/.config/kisage/nayutar.json"); got == "" {
 			t.Errorf("expected expanded default kisage host config to be blocked")
+		}
+	})
+}
+
+func TestCheckEditPathLinkedWorktrees(t *testing.T) {
+	f := newPolicyFixture()
+	wt1 := f.root + "/wt1"
+	wt2 := f.root + "/wt2"
+	other := f.root + "/unrelated-outside"
+
+	// Main repo registers two outside linked worktrees under .git/worktrees/*/gitdir.
+	f.fs.addFile(f.repo+"/.git/worktrees/wt1/gitdir", wt1+"/.git\n")
+	f.fs.addFile(f.repo+"/.git/worktrees/wt1/commondir", "../..\n")
+	f.fs.addFile(f.repo+"/.git/worktrees/wt2/gitdir", wt2+"/.git\n")
+	f.fs.addFile(f.repo+"/.git/worktrees/wt2/commondir", "../..\n")
+
+	f.fs.addFile(wt1+"/.git", "gitdir: "+f.repo+"/.git/worktrees/wt1\n")
+	f.fs.addFile(wt1+"/internal/agentharness/policy/paths.go", "")
+	f.fs.addFile(wt1+"/.claude/settings.json", "{}")
+	f.fs.addFile(wt1+"/.github/workflows/ci.yml", "")
+	f.fs.addFile(wt1+"/core/theoremguard.go", "")
+	f.fs.addFile(wt1+"/README.md", "")
+
+	f.fs.addFile(wt2+"/.git", "gitdir: "+f.repo+"/.git/worktrees/wt2\n")
+	f.fs.addFile(wt2+"/scripts/agent-harness/nayutar-harness", "")
+	f.fs.addFile(wt2+"/README.md", "")
+
+	f.fs.addFile(other+"/internal/agentharness/policy/paths.go", "")
+	f.fs.addFile(other+"/core/doc.go", "")
+
+	t.Run("from_main_repo_blocks_linked_worktree_protected_paths", func(t *testing.T) {
+		env := f.env(f.repo)
+		for _, p := range []string{
+			"../wt1/internal/agentharness/policy/paths.go",
+			"../wt1/.claude/settings.json",
+			"../wt1/.github/workflows/ci.yml",
+			"../wt1/core/theoremguard.go",
+			wt1 + "/scripts/agent-harness/sources.sha256",
+			wt2 + "/scripts/agent-harness/nayutar-harness",
+			"../wt1/config/bad.yaml",
+		} {
+			if got := env.CheckEditPath(p); got == "" {
+				t.Errorf("CheckEditPath(%q) = allow, want deny for linked worktree protected path", p)
+			}
+		}
+		for _, p := range []string{
+			"../wt1/README.md",
+			wt1 + "/docs/notes.md",
+			wt2 + "/README.md",
+			other + "/internal/agentharness/policy/paths.go",
+			other + "/core/doc.go",
+		} {
+			if got := env.CheckEditPath(p); got != "" {
+				t.Errorf("CheckEditPath(%q) = %q, want allow", p, got)
+			}
+		}
+	})
+
+	t.Run("from_linked_worktree_blocks_main_and_sibling_worktree_protected_paths", func(t *testing.T) {
+		env := f.env(wt1)
+		env.HarnessRoot = wt1
+		for _, p := range []string{
+			"internal/agentharness/policy/paths.go",
+			"../repo/.claude/settings.json",
+			"../repo/scripts/agent-harness/nayutar-harness",
+			"../wt2/scripts/agent-harness/nayutar-harness",
+			wt2 + "/core/theoremguard.go",
+		} {
+			if got := env.CheckEditPath(p); got == "" {
+				t.Errorf("CheckEditPath(%q) from linked worktree = allow, want deny", p)
+			}
+		}
+		for _, p := range []string{
+			"README.md",
+			"../repo/README.md",
+			"../wt2/README.md",
+		} {
+			if got := env.CheckEditPath(p); got != "" {
+				t.Errorf("CheckEditPath(%q) from linked worktree = %q, want allow", p, got)
+			}
 		}
 	})
 }

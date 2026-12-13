@@ -1,8 +1,10 @@
 #!/bin/sh
-# Runs the Go agent harness, building it first when its sources are newer than
-# the binary. Every failure here returns the fail-closed reply for the tool and
-# event without falling back to Python or to a previously built binary.
-set -u
+# Runs the Go agent harness, verifying every listed source against the
+# user-recorded SHA-256 manifest and building in an isolated staging directory
+# when the cached binary or stamp is missing, invalid, or mismatched. Every
+# failure returns the fail-closed reply for the tool and event without falling
+# back to Python or to a previously built binary.
+set -fu
 
 tool="${1:-}"
 event=''
@@ -10,13 +12,25 @@ case "$tool" in
 agy-hook|claude-hook|codex-hook) event="${2:-}" ;;
 esac
 
+stage=''
+cleanup() {
+	[ -n "$stage" ] && rm -rf -- "$stage"
+	stage=''
+}
+
+on_signal() {
+	cleanup
+	exit 1
+}
+
 fail() {
+	cleanup
 	printf 'nayutar-harness: %s\n' "$1" >&2
 	case "$tool" in
 	claude-hook|codex-hook)
 		case "$event" in
 		pre-shell)
-			printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"BLOCKED: the push guard could not read this shell command, so it fails closed. Report the payload problem to the user."}}\n'
+			printf '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"BLOCKED: %s"}}\n' "$1"
 			exit 0
 			;;
 		session-start)
@@ -39,25 +53,234 @@ fail() {
 	esac
 }
 
-root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P) || fail 'the harness launcher could not find the repository, so the hook fails closed'
-bin="$root/scripts/agent-harness/.bin/nayutar-harness"
+trap cleanup EXIT
+trap on_signal HUP INT TERM
 
-stale() {
-	[ -x "$bin" ] || return 0
-	newer=$(find "$root/core" -prune -newer "$bin" 2>/dev/null) || return 0
-	[ -n "$newer" ] && return 0
-	newer=$(find "$root/go.mod" "$root/cmd/nayutar-harness" "$root/internal/agentharness" "$root"/core/*.go -newer "$bin" 2>/dev/null) || return 0
-	[ -n "$newer" ]
+if command -v sha256sum >/dev/null 2>&1; then
+	hash_cmd='sha256sum'
+elif command -v shasum >/dev/null 2>&1; then
+	hash_cmd='shasum'
+else
+	fail 'neither sha256sum nor shasum is available, so the hook fails closed'
+fi
+
+is_hex64() {
+	[ "${#1}" -eq 64 ] || return 1
+	case "$1" in
+	*[!0123456789abcdef]*) return 1 ;;
+	esac
+	return 0
 }
 
-if stale; then
-	tmp="$bin.$$"
-	if mkdir -p "${bin%/*}" && (cd "$root" && go build -o "$tmp" ./cmd/nayutar-harness) >&2 && mv -f "$tmp" "$bin"; then
-		:
+hash_file() {
+	[ -f "$1" ] && [ ! -L "$1" ] && [ -r "$1" ] || return 1
+	case "$hash_cmd" in
+	sha256sum) out=$(sha256sum < "$1" 2>/dev/null) || return 1 ;;
+	shasum)    out=$(shasum -a 256 < "$1" 2>/dev/null) || return 1 ;;
+	*)         return 1 ;;
+	esac
+	digest="${out%%[ 	]*}"
+	is_hex64 "$digest" || return 1
+	printf '%s\n' "$digest"
+}
+
+hash_rel_files() {
+	dir="$1"
+	shift
+	case "$hash_cmd" in
+	sha256sum) (CDPATH='' cd -- "$dir" && sha256sum -- "$@") 2>/dev/null ;;
+	shasum)    (CDPATH='' cd -- "$dir" && shasum -a 256 -- "$@") 2>/dev/null ;;
+	*)         return 1 ;;
+	esac
+}
+
+ascii_order='-./0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ_abcdefghijklmnopqrstuvwxyz'
+
+str_lt() {
+	a="$1"
+	b="$2"
+	[ "$a" = "$b" ] && return 1
+	while [ -n "$a" ] && [ -n "$b" ]; do
+		rest="${a#?}"
+		ca="${a%"$rest"}"
+		rest="${b#?}"
+		cb="${b%"$rest"}"
+		if [ "$ca" != "$cb" ]; then
+			case "$ascii_order" in
+			*"$ca"*"$cb"*) return 0 ;;
+			*) return 1 ;;
+			esac
+		fi
+		a="${a#?}"
+		b="${b#?}"
+	done
+	[ -z "$a" ] && [ -n "$b" ]
+}
+
+verify_tree_against_manifest() {
+	dir="$1"
+	set --
+	old_ifs="$IFS"
+	IFS='
+'
+	for rel in $manifest_paths; do
+		if [ ! -f "$dir/$rel" ] || [ -L "$dir/$rel" ] || [ ! -r "$dir/$rel" ]; then
+			IFS="$old_ifs"
+			return 1
+		fi
+		set -- "$@" "$rel"
+	done
+	IFS="$old_ifs"
+	[ "$#" -gt 0 ] || return 1
+	actual=$(hash_rel_files "$dir" "$@") || return 1
+	[ "$actual" = "$manifest_expected" ]
+}
+
+root=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P) || fail 'the harness launcher could not find the repository, so the hook fails closed'
+manifest="$root/scripts/agent-harness/sources.sha256"
+bin_dir="$root/scripts/agent-harness/.bin"
+bin="$bin_dir/nayutar-harness"
+stamp="$bin_dir/nayutar-harness.stamp"
+
+[ -f "$manifest" ] && [ ! -L "$manifest" ] && [ -r "$manifest" ] || fail 'the harness source manifest is missing or unreadable, so the hook fails closed'
+
+nl='
+'
+manifest_paths=''
+manifest_expected=''
+prev_rel=''
+entry_count=0
+while IFS= read -r line || [ -n "$line" ]; do
+	[ -n "$line" ] || fail 'the harness source manifest is invalid, so the hook fails closed'
+	hex="${line%%  *}"
+	is_hex64 "$hex" || fail 'the harness source manifest is invalid, so the hook fails closed'
+	case "$line" in
+	"$hex  "*) rel="${line#"$hex  "}" ;;
+	*) fail 'the harness source manifest is invalid, so the hook fails closed' ;;
+	esac
+	[ -n "$rel" ] || fail 'the harness source manifest is invalid, so the hook fails closed'
+	case "$rel" in
+	*[!ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._/-]*)
+		fail 'the harness source manifest is invalid, so the hook fails closed'
+		;;
+	/*|*/|*//*|*..*)
+		fail 'the harness source manifest is invalid, so the hook fails closed'
+		;;
+	go.mod|go.sum|go.work|go.work.sum|*/go.mod|*/go.sum|*/go.work|*/go.work.sum)
+		fail 'the harness source manifest is invalid, so the hook fails closed'
+		;;
+	esac
+	case "/$rel/" in
+	*/./*)
+		fail 'the harness source manifest is invalid, so the hook fails closed'
+		;;
+	esac
+	if [ -n "$prev_rel" ]; then
+		str_lt "$prev_rel" "$rel" || fail 'the harness source manifest is invalid, so the hook fails closed'
+		manifest_paths="${manifest_paths}${nl}${rel}"
+		manifest_expected="${manifest_expected}${nl}${hex}  ${rel}"
 	else
-		rm -f "$tmp"
+		manifest_paths="$rel"
+		manifest_expected="${hex}  ${rel}"
+	fi
+	prev_rel="$rel"
+	entry_count=$((entry_count + 1))
+done < "$manifest"
+[ "$entry_count" -gt 0 ] || fail 'the harness source manifest is invalid, so the hook fails closed'
+
+verify_tree_against_manifest "$root" || fail 'the harness sources do not match the source manifest, so the hook fails closed'
+manifest_sha=$(hash_file "$manifest") || fail 'the harness source manifest could not be hashed, so the hook fails closed'
+
+cache_is_valid() {
+	[ -f "$stamp" ] && [ ! -L "$stamp" ] && [ -r "$stamp" ] || return 1
+	[ -f "$bin" ] && [ ! -L "$bin" ] && [ -x "$bin" ] || return 1
+	stamp_lines=0
+	stamp_line=''
+	while IFS= read -r sline || [ -n "$sline" ]; do
+		stamp_lines=$((stamp_lines + 1))
+		if [ "$stamp_lines" -eq 1 ]; then
+			stamp_line="$sline"
+		else
+			return 1
+		fi
+	done < "$stamp"
+	[ "$stamp_lines" -eq 1 ] || return 1
+	stamp_manifest="${stamp_line%% *}"
+	stamp_bin="${stamp_line#* }"
+	case "$stamp_line" in
+	"$stamp_manifest $stamp_bin") ;;
+	*) return 1 ;;
+	esac
+	is_hex64 "$stamp_manifest" || return 1
+	is_hex64 "$stamp_bin" || return 1
+	[ "$stamp_manifest" = "$manifest_sha" ] || return 1
+	bin_sha=$(hash_file "$bin") || return 1
+	[ "$bin_sha" = "$stamp_bin" ]
+}
+
+need_build=1
+if cache_is_valid; then
+	need_build=0
+fi
+
+if [ "$need_build" -eq 1 ]; then
+	old_umask=$(umask)
+	umask 077
+	if [ -L "$bin_dir" ] || { [ -e "$bin_dir" ] && [ ! -d "$bin_dir" ]; }; then
+		fail 'the harness cache directory is invalid, so the hook fails closed'
+	fi
+	mkdir -p -- "$bin_dir" || fail 'the harness binary could not be built, so the hook fails closed'
+	i=0
+	while :; do
+		cand="$bin_dir/.stage.$$.$i"
+		if mkdir -- "$cand" 2>/dev/null; then
+			stage="$cand"
+			break
+		fi
+		i=$((i + 1))
+		[ "$i" -lt 100 ] || fail 'the harness binary could not be built, so the hook fails closed'
+	done
+
+	old_ifs="$IFS"
+	IFS='
+'
+	for rel in $manifest_paths; do
+		IFS="$old_ifs"
+		case "$rel" in
+		*/*)
+			mkdir -p -- "$stage/${rel%/*}" || fail 'the harness binary could not be built, so the hook fails closed'
+			;;
+		esac
+		cp -- "$root/$rel" "$stage/$rel" || fail 'the harness binary could not be built, so the hook fails closed'
+	done
+	IFS="$old_ifs"
+
+	verify_tree_against_manifest "$stage" || fail 'the harness sources changed during build, so the hook fails closed'
+
+	printf 'module github.com/Kaikei-e/Nayutar\n\ngo 1.27.3\n' > "$stage/go.mod" || fail 'the harness binary could not be built, so the hook fails closed'
+
+	tmp_bin="$stage/nayutar-harness"
+	tmp_stamp="$stage/nayutar-harness.stamp"
+	if (CDPATH='' cd -- "$stage" && GOENV=off GOWORK=off GOFLAGS= GOCACHEPROG= GOTOOLCHAIN=local go build -trimpath -buildvcs=false -o "$tmp_bin" ./cmd/nayutar-harness) >&2; then
+		new_bin_sha=$(hash_file "$tmp_bin") || fail 'the harness binary could not be built, so the hook fails closed'
+		printf '%s %s\n' "$manifest_sha" "$new_bin_sha" > "$tmp_stamp" || fail 'the harness binary could not be built, so the hook fails closed'
+		if [ -L "$bin" ]; then
+			rm -f -- "$bin" || fail 'the harness binary could not be built, so the hook fails closed'
+		elif [ -d "$bin" ]; then
+			fail 'the harness binary could not be built, so the hook fails closed'
+		fi
+		if [ -L "$stamp" ]; then
+			rm -f -- "$stamp" || fail 'the harness binary could not be built, so the hook fails closed'
+		elif [ -d "$stamp" ]; then
+			fail 'the harness binary could not be built, so the hook fails closed'
+		fi
+		mv -f -- "$tmp_bin" "$bin" || fail 'the harness binary could not be built, so the hook fails closed'
+		mv -f -- "$tmp_stamp" "$stamp" || fail 'the harness binary could not be built, so the hook fails closed'
+	else
 		fail 'the harness binary could not be built, so the hook fails closed'
 	fi
+	cleanup
+	umask "$old_umask"
 fi
 
 case "$tool" in

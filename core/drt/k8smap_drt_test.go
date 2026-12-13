@@ -147,7 +147,6 @@ var (
 	kmBadCIDRs              = []string{"10.0.0.1/24", "10.0.0.0/33", "256.0.0.0/8", "10.0.0.0", "2001:db8::1/64", "2001::db8::/64"}
 	kmEnvKeys               = []string{"PORT", "LOG_LEVEL", "APP_ENV", "MODE", "_INTERNAL"}
 	kmDataKeys              = []string{"db.url", "token", "app_cfg", "cert-pem", "key1"}
-	kmMountKeys             = []string{"data", "cache-dir", "cfg.vol", "logs_0"}
 	kmNodes                 = []string{"node-0", "node-1", "worker-a"}
 	kmDottedNodes           = []string{"ip-10-0-0-1.ec2.internal", "worker-0.us-east.cluster.local", "k8s.node.1"}
 	kmSecretPlain           = []string{"", "secret", "admin", "p@ss!word", "日本語"}
@@ -285,7 +284,6 @@ func genKMUnitTemplateAndRefs(rng *rand.Rand, requireAlwaysRestart bool) ([]lkal
 		n = 32
 	}
 	cNames := genKMContainerNames(rng, n)
-	shareVol := n >= 2 && n <= 4 && chance(rng, 55)
 
 	cFields := make([]lkal.Field, 0, n)
 	usedEnv0 := map[string]bool{}
@@ -313,39 +311,6 @@ func genKMUnitTemplateAndRefs(rng *rand.Rand, requireAlwaysRestart bool) ([]lkal
 					ef = append(ef, envField(keys[j], lkal.String(pick(rng, []string{"8080", "info", "prod", ""}))))
 				}
 				cf = append(cf, envField("env", envShuffleRecord(rng, lkal.Record{Fields: ef})))
-			}
-			var mf []lkal.Field
-			if shareVol && (i == 0 || i == 1) {
-				mRec := []lkal.Field{
-					envField("source", lkal.String("/var/lib/shared")),
-					envField("destination", lkal.String(fmt.Sprintf("/mnt/shared-%d", i))),
-				}
-				if i == 1 {
-					mRec = append(mRec, envField("options", lkal.List{lkal.String("ro")}))
-				}
-				mf = append(mf, envField("shared-vol", envShuffleRecord(rng, lkal.Record{Fields: mRec})))
-			}
-			if chance(rng, 45) {
-				nm := 1 + rng.IntN(2)
-				mkeys := slices.Clone(kmMountKeys)
-				rng.Shuffle(len(mkeys), func(a, b int) { mkeys[a], mkeys[b] = mkeys[b], mkeys[a] })
-				for j := range nm {
-					mk := fmt.Sprintf("%s-%d", mkeys[j], i)
-					mRec := []lkal.Field{
-						envField("source", lkal.String(fmt.Sprintf("/var/lib/%s", mk))),
-						envField("destination", lkal.String(fmt.Sprintf("/mnt/%s", mk))),
-					}
-					if chance(rng, 30) {
-						mRec = append(mRec, envField("type", lkal.String("bind")))
-					}
-					if chance(rng, 50) {
-						mRec = append(mRec, envField("options", lkal.List{lkal.String("ro")}))
-					}
-					mf = append(mf, envField(mk, envShuffleRecord(rng, lkal.Record{Fields: mRec})))
-				}
-			}
-			if len(mf) > 0 {
-				cf = append(cf, envField("mounts", envShuffleRecord(rng, lkal.Record{Fields: mf})))
 			}
 			if chance(rng, 30) {
 				cf = append(cf, envField("workingDir", lkal.String("/app")))
@@ -691,7 +656,7 @@ func genIndependentKRM(rng *rand.Rand, kind k8smap.ResourceKind, mode k8smap.Mod
 			n = 32
 		}
 		cNames := genKMContainerNames(rng, n)
-		shareVol := n >= 2 && n <= 4 && chance(rng, 55)
+		shareVol := oracle && n >= 2 && n <= 4 && chance(rng, 55)
 		cArr := make(k8smap.KrmArray, 0, n)
 		for i, cName := range cNames {
 			cFields := []k8smap.KrmField{
@@ -2608,9 +2573,10 @@ func k8sMapPinnedEdgeCases(startID int) []k8sMapCase {
 	)
 
 	return []k8sMapCase{
-		// Valid 32 containers (toKRM & fromKRM), shared volumes, runtimeClass variants, multi-container status
+		// Valid 32 containers (toKRM & fromKRM), runtimeClass variants, multi-container status
 		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", lkal.Record{Fields: c32LKAL})}, nil)},
 		{ID: nextID(), Op: "fromKRM", Mode: k8smap.ModeStrict, Krm: podObj([]k8smap.KrmField{krmFld("containers", c32KRM)}, nil)},
+		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL), envField("runtimeClass", lkal.String("kata"))}, &statusMixed)},
 		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", sharedLKAL), envField("runtimeClass", lkal.String("kata"))}, &statusMixed)},
 		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL), envField("runtimeClass", lkal.String("runc"))}, &statusSucceeded)},
 		{ID: nextID(), Op: "toKRM", Tenant: "alpha", Doc: unitDoc([]lkal.Field{envField("containers", twoLKAL)}, nil)},
@@ -3173,8 +3139,9 @@ type k8sMapHooks struct {
 	toKRMAllowNonStep10Order             bool
 	toKRMDropRuntimeClass                bool
 	toKRMEmitRuncRuntimeClass            bool
-	toKRMIgnoreConflictingSharedVol      bool
+	toKRMAllowMounts                     bool
 	toKRMAllowRefsWithTwoContainers      bool
+	fromKRMAllowHostPathStrict           bool
 	fromKRMLeakNamespace                 bool
 	fromKRMAllowStrictAnnotations        bool
 	fromKRMForgetDroppedFields           bool
@@ -3352,43 +3319,21 @@ func runK8sMapCase(tc k8sMapCase, hooks k8sMapHooks) (k8sMapResult, error) {
 				return lkal.Record{Fields: fields}
 			})
 		}
-		if hooks.toKRMIgnoreConflictingSharedVol {
+		if hooks.toKRMAllowMounts {
 			doc = rewriteEnvelopeContainers(doc, func(cs lkal.Record) lkal.Record {
 				es, err := orderedset.Entries(cs)
 				if err != nil {
 					return cs
 				}
-				firstSrc := map[string]string{}
 				changed := false
 				fields := make([]lkal.Field, len(es))
 				for i, e := range es {
 					cRec := envCloneRecord(e.Value)
-					if mRec, ok := envGetRecord(cRec, "mounts"); ok {
-						mClone := envCloneRecord(mRec)
-						for j, mf := range mClone.Fields {
-							mr, ok := mf.Value.(lkal.Record)
-							if !ok {
-								continue
-							}
-							sv, ok := envGetField(mr, "source")
-							if !ok {
-								continue
-							}
-							src, ok := sv.(lkal.String)
-							if !ok {
-								continue
-							}
-							if prev, exists := firstSrc[mf.Key]; exists {
-								if prev != string(src) {
-									mClone.Fields[j].Value = envSetField(mr, "source", lkal.String(prev))
-									changed = true
-								}
-							} else {
-								firstSrc[mf.Key] = string(src)
-							}
-						}
-						cRec = envSetField(cRec, "mounts", mClone)
+					if _, hasM := envGetField(cRec, "mounts"); hasM {
+						cRec = envDropField(cRec, "mounts")
+						changed = true
 					}
+					cRec = envSetField(cRec, "order", lkal.Int(e.Order))
 					fields[i] = envField(e.Key, cRec)
 				}
 				if !changed {
@@ -3479,6 +3424,22 @@ func runK8sMapCase(tc k8sMapCase, hooks k8sMapHooks) (k8sMapResult, error) {
 				if mo, ok := m.(k8smap.KrmObject); ok {
 					if _, has := mo.Get("annotations"); has {
 						mode = k8smap.ModeOracleProject
+					}
+				}
+			}
+		}
+		if hooks.fromKRMAllowHostPathStrict && mode == k8smap.ModeStrict {
+			if psp, ok := krmPodSpec(krm); ok {
+				if volsVal, has := psp.Get("volumes"); has {
+					if volsArr, ok := volsVal.(k8smap.KrmArray); ok {
+						for _, elem := range volsArr {
+							if vo, ok := elem.(k8smap.KrmObject); ok {
+								if _, hasHP := vo.Get("hostPath"); hasHP {
+									mode = k8smap.ModeOracleProject
+									break
+								}
+							}
+						}
 					}
 				}
 			}
@@ -4247,35 +4208,6 @@ func k8sMapCoverageTags(tc k8sMapCase, res k8sMapResult) []string {
 				if n == 32 {
 					tags = append(tags, "valid/toKRM-32-containers")
 				}
-				seenVol := map[string]string{}
-				for _, cf := range cRec.Fields {
-					cr, ok := cf.Value.(lkal.Record)
-					if !ok {
-						continue
-					}
-					mr, ok := envGetRecord(cr, "mounts")
-					if !ok {
-						continue
-					}
-					for _, mf := range mr.Fields {
-						mv, ok := mf.Value.(lkal.Record)
-						if !ok {
-							continue
-						}
-						sv, ok := envGetField(mv, "source")
-						if !ok {
-							continue
-						}
-						src, ok := sv.(lkal.String)
-						if !ok {
-							continue
-						}
-						if prev, dup := seenVol[mf.Key]; dup && prev == string(src) {
-							tags = append(tags, "valid/toKRM-shared-hostPath")
-						}
-						seenVol[mf.Key] = string(src)
-					}
-				}
 			}
 			if hasTmpl {
 				outPodSpec, hasOutPodSpec := krmPodSpec(res.Primary)
@@ -4318,22 +4250,10 @@ func k8sMapCoverageTags(tc k8sMapCase, res k8sMapResult) []string {
 							break
 						}
 					}
-					seenVol := map[string]string{}
 					for _, e := range es {
-						if mr, ok := envGetRecord(e.Value, "mounts"); ok {
-							for _, mf := range mr.Fields {
-								if mv, ok := mf.Value.(lkal.Record); ok {
-									if sv, ok := envGetField(mv, "source"); ok {
-										if src, ok := sv.(lkal.String); ok {
-											if prev, exists := seenVol[mf.Key]; exists && prev != string(src) {
-												tags = append(tags, "fail/conflicting-shared-volume")
-											} else {
-												seenVol[mf.Key] = string(src)
-											}
-										}
-									}
-								}
-							}
+						if mr, ok := envGetRecord(e.Value, "mounts"); ok && len(mr.Fields) > 0 {
+							tags = append(tags, "fail/toKRM-mounts-unsupported")
+							break
 						}
 					}
 				}
@@ -4384,8 +4304,13 @@ func k8sMapCoverageTags(tc k8sMapCase, res k8sMapResult) []string {
 			if len(cArr) == 32 {
 				tags = append(tags, "valid/fromKRM-32-containers")
 			}
-			if hasSharedHostPathKRM(podSpec, cArr) {
-				tags = append(tags, "valid/fromKRM-shared-hostPath")
+			if tc.Mode == k8smap.ModeOracleProject && hasSharedHostPathKRM(podSpec, cArr) {
+				for _, df := range res.DroppedFields {
+					if strings.Contains(df, ".volumes.") {
+						tags = append(tags, "fail/fromKRM-hostPath-oracle")
+						break
+					}
+				}
 			}
 		}
 		if hasPodSpec {
@@ -4545,6 +4470,9 @@ func k8sMapCoverageTags(tc k8sMapCase, res k8sMapResult) []string {
 			if _, has := podSpec.Get("ephemeralContainers"); has {
 				tags = append(tags, "fail/ephemeralContainers")
 			}
+			if tc.Mode == k8smap.ModeStrict && hasCArr && hasSharedHostPathKRM(podSpec, cArr) {
+				tags = append(tags, "fail/fromKRM-hostPath-strict")
+			}
 			if rc, has := podSpec.Get("runtimeClassName"); has && rc == k8smap.KrmString("runc") && tc.Mode == k8smap.ModeStrict {
 				tags = append(tags, "fail/explicit-runc-strict")
 			}
@@ -4622,8 +4550,6 @@ var k8sMapExpectedCoverageTags = []string{
 	"valid/runtimeClass-runc",
 	"valid/toKRM-runtimeClass-custom",
 	"valid/fromKRM-runtimeClass-custom",
-	"valid/toKRM-shared-hostPath",
-	"valid/fromKRM-shared-hostPath",
 	"valid/unit-status-containers",
 	"valid/pod-multi-containerStatuses",
 	"fail/toKRM-0-containers",
@@ -4639,7 +4565,9 @@ var k8sMapExpectedCoverageTags = []string{
 	"fail/dotted-runtimeClass-oracle",
 	"fail/invalid-runtimeClass-malformed",
 	"fail/non-step10-order",
-	"fail/conflicting-shared-volume",
+	"fail/toKRM-mounts-unsupported",
+	"fail/fromKRM-hostPath-strict",
+	"fail/fromKRM-hostPath-oracle",
 	"fail/refs-multi-container-toKRM",
 	"fail/refs-multi-container-fromKRM-strict",
 	"fail/refs-multi-container-fromKRM-oracle",
@@ -4975,8 +4903,9 @@ func k8sMapBrokenVariants() []struct {
 		{"toKRM allow non-step-10 container order", k8sMapHooks{toKRMAllowNonStep10Order: true}},
 		{"toKRM drop runtimeClass", k8sMapHooks{toKRMDropRuntimeClass: true}},
 		{"toKRM emit runtimeClassName runc", k8sMapHooks{toKRMEmitRuncRuntimeClass: true}},
-		{"toKRM ignore conflicting shared volume source", k8sMapHooks{toKRMIgnoreConflictingSharedVol: true}},
+		{"toKRM allow mounts by stripping them", k8sMapHooks{toKRMAllowMounts: true}},
 		{"toKRM allow refs with 2 containers", k8sMapHooks{toKRMAllowRefsWithTwoContainers: true}},
+		{"fromKRM allow hostPath in strict mode", k8sMapHooks{fromKRMAllowHostPathStrict: true}},
 		{"fromKRM leak meta/namespace", k8sMapHooks{fromKRMLeakNamespace: true}},
 		{"fromKRM allow annotations in strict mode", k8sMapHooks{fromKRMAllowStrictAnnotations: true}},
 		{"fromKRM forget droppedFields", k8sMapHooks{fromKRMForgetDroppedFields: true}},
