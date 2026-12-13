@@ -87,6 +87,7 @@ func TestRenderNftWithHostPortsGoldenDualStack(t *testing.T) {
 		AllowedRanges: hostport.AllowedRanges{
 			"edge": {Min: 5000, Max: 9999},
 		},
+		LocalAddrs: []netip.Addr{must("127.0.0.1"), must("192.0.2.10"), must("fd00:99::1")},
 	}
 
 	got, err := netpol.RenderNftWithHostPorts(cp, hp)
@@ -182,10 +183,10 @@ table inet nayutar {
   }
   chain nat_prerouting {
     type nat hook prerouting priority dstnat; policy accept;
-    iifname != "nbr-*" ip saddr != { 10.40.0.0/24, 10.41.0.0/24 } ip daddr 192.0.2.10 tcp dport 8081 dnat ip to 10.40.0.10:8080
-    iifname "@A@" ip daddr 192.0.2.10 tcp dport 8081 dnat ip to 10.40.0.10:8080
-    iifname != "nbr-*" ip6 saddr != { fd00:40::/64 } ip6 daddr fd00:99::1 tcp dport 8443 dnat ip6 to [fd00:40::11]:443
-    iifname "@A@" ip6 daddr fd00:99::1 tcp dport 8443 dnat ip6 to [fd00:40::11]:443
+    iifname != "nbr-*" ip saddr != { 10.40.0.0/24, 10.41.0.0/24 } ip daddr 192.0.2.10 fib daddr type local tcp dport 8081 dnat ip to 10.40.0.10:8080
+    iifname "@A@" ip daddr 192.0.2.10 fib daddr type local tcp dport 8081 dnat ip to 10.40.0.10:8080
+    iifname != "nbr-*" ip6 saddr != { fd00:40::/64 } ip6 daddr fd00:99::1 fib daddr type local tcp dport 8443 dnat ip6 to [fd00:40::11]:443
+    iifname "@A@" ip6 daddr fd00:99::1 fib daddr type local tcp dport 8443 dnat ip6 to [fd00:40::11]:443
     iifname != "nbr-*" ip6 saddr != { fd00:40::/64 } fib daddr type local ip6 daddr != { ::1, fd00:40::/64 } udp dport 5353 dnat ip6 to [fd00:40::10]:5353
     iifname "@A@" fib daddr type local ip6 daddr != { ::1, fd00:40::/64 } udp dport 5353 dnat ip6 to [fd00:40::10]:5353
     iifname != "nbr-*" ip saddr != { 10.40.0.0/24, 10.41.0.0/24 } fib daddr type local ip daddr != { 127.0.0.0/8, 10.40.0.0/24, 10.41.0.0/24 } tcp dport 9000 dnat ip to 10.41.0.20:9000
@@ -193,9 +194,9 @@ table inet nayutar {
   }
   chain nat_output {
     type nat hook output priority dstnat; policy accept;
-    ip daddr 127.0.0.1 tcp dport 8080 dnat ip to 10.40.0.10:80
-    ip daddr 192.0.2.10 tcp dport 8081 dnat ip to 10.40.0.10:8080
-    ip6 daddr fd00:99::1 tcp dport 8443 dnat ip6 to [fd00:40::11]:443
+    ip daddr 127.0.0.1 fib daddr type local tcp dport 8080 dnat ip to 10.40.0.10:80
+    ip daddr 192.0.2.10 fib daddr type local tcp dport 8081 dnat ip to 10.40.0.10:8080
+    ip6 daddr fd00:99::1 fib daddr type local tcp dport 8443 dnat ip6 to [fd00:40::11]:443
     fib daddr type local ip6 daddr != { ::1, fd00:40::/64 } udp dport 5353 dnat ip6 to [fd00:40::10]:5353
     fib daddr type local ip daddr != { 10.40.0.0/24, 10.41.0.0/24 } tcp dport 9000 dnat ip to 10.41.0.20:9000
   }
@@ -278,6 +279,7 @@ func TestRenderNftWithHostPortsGoldenSingleFamilyEmptyPeerSet(t *testing.T) {
 			},
 			LocalSubnets:  netpol.SingleNodeLocalSubnets(cp),
 			AllowedRanges: hostport.AllowedRanges{"local": {Min: 8080, Max: 8080, Protocols: []hostport.Protocol{hostport.ProtocolTCP}}},
+			LocalAddrs:    []netip.Addr{must("127.0.0.1")},
 		})
 		if err != nil {
 			t.Fatalf("RenderNftWithHostPorts: %v", err)
@@ -341,7 +343,7 @@ table inet nayutar {
   }
   chain nat_output {
     type nat hook output priority dstnat; policy accept;
-    ip daddr 127.0.0.1 tcp dport 8080 dnat ip to 10.40.0.10:80
+    ip daddr 127.0.0.1 fib daddr type local tcp dport 8080 dnat ip to 10.40.0.10:80
   }
   chain nat_postrouting {
     type nat hook postrouting priority srcnat; policy accept;
@@ -370,6 +372,7 @@ table inet nayutar {
 			},
 			LocalSubnets:  netpol.SingleNodeLocalSubnets(cp),
 			AllowedRanges: hostport.AllowedRanges{"tls": {Min: 8443, Max: 8443}},
+			LocalAddrs:    []netip.Addr{must("fd00:99::1")},
 		})
 		if err != nil {
 			t.Fatalf("RenderNftWithHostPorts: %v", err)
@@ -431,12 +434,12 @@ table inet nayutar {
   }
   chain nat_prerouting {
     type nat hook prerouting priority dstnat; policy accept;
-    iifname != "nbr-*" ip6 saddr != { fd00:40::/64 } ip6 daddr fd00:99::1 tcp dport 8443 dnat ip6 to [fd00:40::10]:443
-    iifname "@A@" ip6 daddr fd00:99::1 tcp dport 8443 dnat ip6 to [fd00:40::10]:443
+    iifname != "nbr-*" ip6 saddr != { fd00:40::/64 } ip6 daddr fd00:99::1 fib daddr type local tcp dport 8443 dnat ip6 to [fd00:40::10]:443
+    iifname "@A@" ip6 daddr fd00:99::1 fib daddr type local tcp dport 8443 dnat ip6 to [fd00:40::10]:443
   }
   chain nat_output {
     type nat hook output priority dstnat; policy accept;
-    ip6 daddr fd00:99::1 tcp dport 8443 dnat ip6 to [fd00:40::10]:443
+    ip6 daddr fd00:99::1 fib daddr type local tcp dport 8443 dnat ip6 to [fd00:40::10]:443
   }
   chain nat_postrouting {
     type nat hook postrouting priority srcnat; policy accept;
@@ -465,6 +468,7 @@ func TestRenderNftWithHostPortsDeterministicUnderShuffle(t *testing.T) {
 		Bindings:      base,
 		LocalSubnets:  netpol.SingleNodeLocalSubnets(cp),
 		AllowedRanges: hostport.AllowedRanges{"all": {Min: 5000, Max: 9999}},
+		LocalAddrs:    []netip.Addr{must("127.0.0.1"), must("192.0.2.10"), must("fd00:99::1")},
 	}
 	want, err := netpol.RenderNftWithHostPorts(cp, hp)
 	if err != nil {
@@ -478,6 +482,7 @@ func TestRenderNftWithHostPortsDeterministicUnderShuffle(t *testing.T) {
 			Bindings:      shuffled,
 			LocalSubnets:  hp.LocalSubnets,
 			AllowedRanges: hp.AllowedRanges,
+			LocalAddrs:    hp.LocalAddrs,
 		})
 		if err != nil {
 			t.Fatalf("shuffled RenderNftWithHostPorts: %v", err)
@@ -498,6 +503,7 @@ func TestRenderNftWithHostPortsDeduplicatesHostPortIn(t *testing.T) {
 		},
 		LocalSubnets:  netpol.SingleNodeLocalSubnets(cp),
 		AllowedRanges: hostport.AllowedRanges{"web": {Min: 8080, Max: 8080}},
+		LocalAddrs:    []netip.Addr{must("192.0.2.10"), must("192.0.2.11")},
 	})
 	if err != nil {
 		t.Fatalf("RenderNftWithHostPorts: %v", err)
@@ -531,6 +537,7 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 		"tcp-app": {Min: 8080, Max: 8090, Protocols: []hostport.Protocol{hostport.ProtocolTCP}},
 	}
 	must := netip.MustParseAddr
+	defaultLocal := []netip.Addr{must("127.0.0.1"), must("192.0.2.10"), must("fd00:99::1")}
 
 	cases := []struct {
 		name      string
@@ -544,6 +551,7 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 			hp: netpol.HostPortConfig{
 				Bindings:     []hostport.HostPortBinding{{Tenant: "alpha", UnitIP: must("10.40.1.10"), HostIP: must("127.0.0.1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP}},
 				LocalSubnets: localSubnets,
+				LocalAddrs:   defaultLocal,
 			},
 			wantInner: hostport.ErrHostPortNotAllowed,
 		},
@@ -554,6 +562,7 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 				Bindings:      []hostport.HostPortBinding{{Tenant: "alpha", UnitIP: must("10.40.1.10"), HostIP: must("127.0.0.1"), HostPort: 9000, ContainerPort: 80, Protocol: hostport.ProtocolTCP}},
 				LocalSubnets:  localSubnets,
 				AllowedRanges: allowed,
+				LocalAddrs:    defaultLocal,
 			},
 			wantInner: hostport.ErrHostPortNotAllowed,
 		},
@@ -564,6 +573,7 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 				Bindings:      []hostport.HostPortBinding{{Tenant: "alpha", UnitIP: must("10.40.1.10"), HostIP: must("127.0.0.1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolUDP}},
 				LocalSubnets:  localSubnets,
 				AllowedRanges: allowed,
+				LocalAddrs:    defaultLocal,
 			},
 			wantInner: hostport.ErrHostPortNotAllowed,
 		},
@@ -574,6 +584,7 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 				Bindings:      []hostport.HostPortBinding{{Tenant: "alpha", UnitIP: must("fd00:40:0:1::10"), HostIP: must("::1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP}},
 				LocalSubnets:  localSubnets,
 				AllowedRanges: allowed,
+				LocalAddrs:    defaultLocal,
 			},
 			wantInner: hostport.ErrInvalidHostIP,
 		},
@@ -584,6 +595,7 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 				Bindings:      []hostport.HostPortBinding{{Tenant: "alpha", UnitIP: must("10.40.1.10"), HostIP: must("10.41.0.5"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP}},
 				LocalSubnets:  localSubnets,
 				AllowedRanges: allowed,
+				LocalAddrs:    []netip.Addr{must("10.41.0.5")},
 			},
 			wantInner: hostport.ErrInvalidHostIP,
 		},
@@ -594,6 +606,7 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 				Bindings:      []hostport.HostPortBinding{{Tenant: "alpha", UnitIP: must("10.40.2.10"), HostIP: must("127.0.0.1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP}},
 				LocalSubnets:  localSubnets,
 				AllowedRanges: allowed,
+				LocalAddrs:    defaultLocal,
 			},
 			wantInner: hostport.ErrCrossNodeTarget,
 		},
@@ -606,6 +619,7 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 					"alpha": {netip.MustParsePrefix("10.99.0.0/24")},
 				},
 				AllowedRanges: allowed,
+				LocalAddrs:    defaultLocal,
 			},
 			wantInner: hostport.ErrCrossNodeTarget,
 		},
@@ -616,6 +630,7 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 				Bindings:      []hostport.HostPortBinding{{Tenant: "alpha", UnitIP: must("fd00:40:0:1::10"), HostIP: must("127.0.0.1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP}},
 				LocalSubnets:  localSubnets,
 				AllowedRanges: allowed,
+				LocalAddrs:    defaultLocal,
 			},
 			wantInner: hostport.ErrFamilyMismatch,
 		},
@@ -626,6 +641,7 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 				Bindings:      []hostport.HostPortBinding{{Tenant: "ghost", UnitIP: must("10.40.1.10"), HostIP: must("127.0.0.1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP}},
 				LocalSubnets:  localSubnets,
 				AllowedRanges: allowed,
+				LocalAddrs:    defaultLocal,
 			},
 			wantInner: hostport.ErrInvalidInput,
 		},
@@ -639,12 +655,64 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 				},
 				LocalSubnets:  localSubnets,
 				AllowedRanges: allowed,
+				LocalAddrs:    defaultLocal,
 			},
 			wantInner: hostport.ErrHostPortConflict,
+		},
+		{
+			name: "nil LocalAddrs rejects loopback hostIP",
+			cp:   cp,
+			hp: netpol.HostPortConfig{
+				Bindings:      []hostport.HostPortBinding{{Tenant: "alpha", UnitIP: must("10.40.1.10"), HostIP: must("127.0.0.1"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP}},
+				LocalSubnets:  localSubnets,
+				AllowedRanges: allowed,
+			},
+			wantInner: hostport.ErrHostIPNotLocal,
+		},
+		{
+			name: "empty LocalAddrs rejects specific ipv4 hostIP",
+			cp:   cp,
+			hp: netpol.HostPortConfig{
+				Bindings:      []hostport.HostPortBinding{{Tenant: "alpha", UnitIP: must("10.40.1.10"), HostIP: must("192.0.2.10"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP}},
+				LocalSubnets:  localSubnets,
+				AllowedRanges: allowed,
+				LocalAddrs:    []netip.Addr{},
+			},
+			wantInner: hostport.ErrHostIPNotLocal,
+		},
+		{
+			name: "missing specific ipv6 hostIP in LocalAddrs rejected",
+			cp:   cp,
+			hp: netpol.HostPortConfig{
+				Bindings:      []hostport.HostPortBinding{{Tenant: "alpha", UnitIP: must("fd00:40:0:1::10"), HostIP: must("fd00:99::2"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP}},
+				LocalSubnets:  localSubnets,
+				AllowedRanges: allowed,
+				LocalAddrs:    defaultLocal,
+			},
+			wantInner: hostport.ErrHostIPNotLocal,
+		},
+		{
+			name: "invalid LocalAddrs rejected even with no bindings",
+			cp:   cp,
+			hp: netpol.HostPortConfig{
+				LocalAddrs: []netip.Addr{must("::ffff:127.0.0.1")},
+			},
+			wantInner: hostport.ErrInvalidInput,
 		},
 	}
 
 	for _, tc := range cases {
+		if err := netpol.CheckDeployableWithHostPorts(tc.cp.Tenants, tc.hp); err == nil {
+			t.Fatalf("%s: CheckDeployableWithHostPorts = nil, want error", tc.name)
+		} else {
+			var derr *netpol.DeployError
+			if !errors.As(err, &derr) || derr.Code != netpol.ErrInvalidHostPort {
+				t.Fatalf("%s: CheckDeployableWithHostPorts err = %v, want DeployError(%s)", tc.name, err, netpol.ErrInvalidHostPort)
+			}
+			if tc.wantInner != nil && !errors.Is(err, tc.wantInner) {
+				t.Fatalf("%s: CheckDeployableWithHostPorts err = %v, want wrapped %v", tc.name, err, tc.wantInner)
+			}
+		}
 		script, err := netpol.RenderNftWithHostPorts(tc.cp, tc.hp)
 		if err == nil || script != "" {
 			t.Fatalf("%s: RenderNftWithHostPorts = (%q, %v), want error", tc.name, script, err)
@@ -656,6 +724,17 @@ func TestHostPortDeployableFailClosed(t *testing.T) {
 		if tc.wantInner != nil && !errors.Is(err, tc.wantInner) {
 			t.Fatalf("%s: err = %v, want wrapped %v", tc.name, err, tc.wantInner)
 		}
+	}
+
+	if _, err := netpol.RenderNftWithHostPorts(cp, netpol.HostPortConfig{
+		Bindings: []hostport.HostPortBinding{
+			{Tenant: "alpha", UnitIP: must("10.40.1.10"), HostIP: must("0.0.0.0"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
+			{Tenant: "alpha", UnitIP: must("fd00:40:0:1::10"), HostIP: must("::"), HostPort: 8080, ContainerPort: 80, Protocol: hostport.ProtocolTCP},
+		},
+		LocalSubnets:  localSubnets,
+		AllowedRanges: allowed,
+	}); err != nil {
+		t.Fatalf("wildcard bindings with nil LocalAddrs unexpectedly failed: %v", err)
 	}
 
 	if _, err := netpol.RenderNftWithHostPorts(nil, netpol.HostPortConfig{}); err == nil {
@@ -726,14 +805,28 @@ func TestEnforcerHostPortsAndRouteLocalnet(t *testing.T) {
 		Bindings:      bindings,
 		LocalSubnets:  netpol.SingleNodeLocalSubnets(cp),
 		AllowedRanges: hostport.AllowedRanges{"edge": {Min: 8000, Max: 9999}},
+		LocalAddrs:    []netip.Addr{must("127.0.0.1"), must("fd00:99::1")},
 	}
 
 	// Invalid config fails closed without calling runner.
 	if err := enf.ApplyCompiledWithHostPorts(t.Context(), cp, netpol.HostPortConfig{
 		Bindings:     bindings,
 		LocalSubnets: hp.LocalSubnets,
+		LocalAddrs:   hp.LocalAddrs,
 	}); !errors.Is(err, hostport.ErrHostPortNotAllowed) {
 		t.Fatalf("missing allowedRanges err = %v, want ErrHostPortNotAllowed", err)
+	}
+	if err := enf.ApplyCompiledWithHostPorts(t.Context(), cp, netpol.HostPortConfig{
+		Bindings:      bindings,
+		LocalSubnets:  hp.LocalSubnets,
+		AllowedRanges: hp.AllowedRanges,
+	}); !errors.Is(err, hostport.ErrHostIPNotLocal) {
+		t.Fatalf("missing LocalAddrs err = %v, want ErrHostIPNotLocal", err)
+	} else {
+		var derr *netpol.DeployError
+		if !errors.As(err, &derr) || derr.Code != netpol.ErrInvalidHostPort {
+			t.Fatalf("missing LocalAddrs err = %v, want DeployError(%s)", err, netpol.ErrInvalidHostPort)
+		}
 	}
 	if runner.CallCount() != 0 || enf.Applied() != nil || len(enf.AppliedHostPorts()) != 0 {
 		t.Fatalf("failed apply must leave enforcer and runner untouched")

@@ -288,12 +288,16 @@ func newNayutarHarness(t *testing.T, cacheCfg watchcache.Config) *nayutarHarness
 	}
 	rootScope := ownership.MustNewScope(rootRule)
 	scopeResolver := func(p identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
-		actor := ownership.ActorID(p.Type + ":" + p.ID)
+		actorStr, err := identity.DefaultActorID(p, identity.TrustDomain{})
+		if err != nil {
+			return "", ownership.Scope{}, err
+		}
+		actor := ownership.ActorID(actorStr)
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
-			if actor == "controller:workload" {
+			if p.Type == "controller" && p.ID == "workload" {
 				return actor, work.WorkloadUnitScope(), nil
 			}
-			if actor == "controller:unit-placement" {
+			if p.Type == "controller" && p.ID == "unit-placement" {
 				return actor, work.PlacementUnitScope(), nil
 			}
 		}

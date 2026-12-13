@@ -36,6 +36,7 @@ var (
 	ErrListenPortOverlap  = errors.New("hostport: allowed range overlaps node listen port")
 	ErrCrossNodeTarget    = errors.New("hostport: target unitIP outside local subnets")
 	ErrInvalidHostIP      = errors.New("hostport: invalid host IP")
+	ErrHostIPNotLocal     = errors.New("hostport: host IP is not assigned to a local interface")
 	ErrInvalidPort        = errors.New("hostport: invalid port")
 	ErrInvalidProtocol    = errors.New("hostport: invalid protocol")
 	ErrInvalidKey         = errors.New("hostport: invalid key")
@@ -552,6 +553,7 @@ func ValidateDeployable(
 	tenantCIDRs []netip.Prefix,
 	localSubnets map[string][]netip.Prefix,
 	allowedRanges AllowedRanges,
+	localAddrs []netip.Addr,
 ) error {
 	for _, pfx := range tenantCIDRs {
 		if err := validatePrefix(pfx, "tenant CIDR"); err != nil {
@@ -575,6 +577,13 @@ func ValidateDeployable(
 	}
 	if err := allowedRanges.Validate(); err != nil {
 		return err
+	}
+	localSet := make(map[netip.Addr]struct{}, len(localAddrs))
+	for _, addr := range localAddrs {
+		if !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() {
+			return fmt.Errorf("%w: invalid local address %q", ErrInvalidInput, addr)
+		}
+		localSet[addr] = struct{}{}
 	}
 	seen := make(map[portKey][]netip.Addr)
 	for _, b := range bindings {
@@ -628,6 +637,11 @@ func ValidateDeployable(
 		}
 		if len(seen[pk]) >= MaxHostPortsPerUnit {
 			return fmt.Errorf("%w: %s/%d exceeds %d bindings", ErrTooManyBindings, b.Protocol, b.HostPort, MaxHostPortsPerUnit)
+		}
+		if !b.HostIP.IsUnspecified() {
+			if _, ok := localSet[b.HostIP]; !ok {
+				return fmt.Errorf("%w: hostIP %s is not assigned to a local interface", ErrHostIPNotLocal, b.HostIP)
+			}
 		}
 		seen[pk] = append(seen[pk], b.HostIP)
 	}

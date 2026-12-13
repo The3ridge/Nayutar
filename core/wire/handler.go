@@ -402,18 +402,25 @@ func (h *Handler) authorizePrincipal(principal identity.Principal, routeTenant s
 			Message: "forbidden",
 		}
 	}
-	if principal.Type != identity.PrincipalTypeUnit {
+	if principal.Type == identity.PrincipalTypeUnit {
+		id, err := identity.FromPrincipal(principal, h.trustDomain)
+		if err != nil {
+			return &Error{
+				Kind:    KindForbidden,
+				Status:  http.StatusForbidden,
+				Message: "forbidden",
+			}
+		}
+		if err := id.CheckTenant(routeTenant); err != nil {
+			return &Error{
+				Kind:    KindForbidden,
+				Status:  http.StatusForbidden,
+				Message: "forbidden",
+			}
+		}
 		return nil
 	}
-	id, err := identity.FromPrincipal(principal, h.trustDomain)
-	if err != nil {
-		return &Error{
-			Kind:    KindForbidden,
-			Status:  http.StatusForbidden,
-			Message: "forbidden",
-		}
-	}
-	if err := id.CheckTenant(routeTenant); err != nil {
+	if _, err := identity.DefaultActorID(principal, h.trustDomain); err != nil {
 		return &Error{
 			Kind:    KindForbidden,
 			Status:  http.StatusForbidden,

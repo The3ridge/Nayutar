@@ -115,7 +115,11 @@ func TestWorkloadMetaNameBoundWireRoundTrip(t *testing.T) {
 		if err != nil {
 			t.Fatalf("envelope.Create(legacy): %v", err)
 		}
-		actor := ownership.ActorID(principal.Type + ":" + principal.ID)
+		actorStr, err := identity.DefaultActorID(principal, identity.TrustDomain{})
+		if err != nil {
+			t.Fatalf("DefaultActorID(legacy): %v", err)
+		}
+		actor := ownership.ActorID(actorStr)
 		rawOwn, err := ownership.Create(actor, ownership.RootScope(ownership.PermRegular), legacyCand)
 		if err != nil {
 			t.Fatalf("ownership.Create(legacy): %v", err)

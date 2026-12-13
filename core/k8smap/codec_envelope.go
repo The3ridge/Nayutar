@@ -347,7 +347,6 @@ func extractCompletedUnitTemplate(rec lkal.Record, prefix string, requireAlwaysR
 	if err != nil {
 		return unitTemplateIR{}, &Error{Kind: ErrMalformed, Path: containersPath, Detail: err.Error()}
 	}
-	volSources := make(map[string]string)
 	containers := make([]containerSpecIR, len(es))
 	for i, e := range es {
 		cPath := containersPath + "/" + e.Key
@@ -355,7 +354,7 @@ func extractCompletedUnitTemplate(rec lkal.Record, prefix string, requireAlwaysR
 		if e.Order != wantOrder {
 			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: cPath + "/order", Detail: "container orders must be sequential Step=10"})
 		}
-		containers[i] = extractCompletedContainer(e.Key, cPath, e.Value, volSources, recordUnsupported)
+		containers[i] = extractCompletedContainer(e.Key, cPath, e.Value, recordUnsupported)
 	}
 
 	return unitTemplateIR{
@@ -366,7 +365,7 @@ func extractCompletedUnitTemplate(rec lkal.Record, prefix string, requireAlwaysR
 	}, nil
 }
 
-func extractCompletedContainer(name, cPath string, rec lkal.Record, volSources map[string]string, recordUnsupported func(*Error)) containerSpecIR {
+func extractCompletedContainer(name, cPath string, rec lkal.Record, recordUnsupported func(*Error)) containerSpecIR {
 	iv, _ := getLKALField(rec, "image")
 	out := containerSpecIR{
 		name:  name,
@@ -391,21 +390,7 @@ func extractCompletedContainer(name, cPath string, rec lkal.Record, volSources m
 		out.env = pairs
 	}
 	if mRec, ok := getLKALRecord(rec, "mounts"); ok && len(mRec.Fields) > 0 {
-		mounts := make([]mountIR, len(mRec.Fields))
-		for i, mf := range mRec.Fields {
-			entryRec := mf.Value.(lkal.Record)
-			mPath := cPath + "/mounts/" + mf.Key
-			m := extractCompletedMount(mPath, mf.Key, entryRec, recordUnsupported)
-			if prevSrc, exists := volSources[mf.Key]; exists {
-				if prevSrc != m.source {
-					recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: mPath + "/source", Detail: "shared mount key has conflicting source paths across containers"})
-				}
-			} else {
-				volSources[mf.Key] = m.source
-			}
-			mounts[i] = m
-		}
-		out.mounts = mounts
+		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: cPath + "/mounts", Detail: "container mounts are not representable in KRM"})
 	}
 	if wv, ok := getLKALField(rec, "workingDir"); ok {
 		out.workingDir = string(wv.(lkal.String))
@@ -413,35 +398,6 @@ func extractCompletedContainer(name, cPath string, rec lkal.Record, volSources m
 	}
 
 	return out
-}
-
-func extractCompletedMount(path, key string, rec lkal.Record, recordUnsupported func(*Error)) mountIR {
-	sv, _ := getLKALField(rec, "source")
-	dv, _ := getLKALField(rec, "destination")
-	if tv, ok := getLKALField(rec, "type"); ok && string(tv.(lkal.String)) != defaultMountType {
-		recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: path + "/type", Detail: "only bind mounts are representable as hostPath"})
-	}
-	readOnly := false
-	if ov, ok := getLKALField(rec, "options"); ok {
-		opts := extractLKALStringList(ov.(lkal.List))
-		switch len(opts) {
-		case 0:
-		case 1:
-			if opts[0] != "ro" {
-				recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: path + "/options", Detail: "only [\"ro\"] mount option is representable in KRM"})
-			} else {
-				readOnly = true
-			}
-		default:
-			recordUnsupported(&Error{Kind: ErrUnsupportedFeature, Path: path + "/options", Detail: "mount options other than [\"ro\"] are not representable in KRM"})
-		}
-	}
-	return mountIR{
-		key:         key,
-		source:      string(sv.(lkal.String)),
-		destination: string(dv.(lkal.String)),
-		readOnly:    readOnly,
-	}
 }
 
 func decodeCompletedRefsMap(refRec lkal.Record, env []kvPair, recordUnsupported func(*Error)) ([]refIR, error) {
@@ -814,8 +770,8 @@ func encodeStringListLKAL(xs []string) lkal.List {
 func encodeEnvelopeContainers(containers []containerSpecIR) lkal.Record {
 	keyed := make([]lkal.Record, len(containers))
 	for i, c := range containers {
-		// args < command < env < image < mounts < name < workingDir
-		fields := make([]lkal.Field, 0, 7)
+		// args < command < env < image < name < workingDir
+		fields := make([]lkal.Field, 0, 6)
 		if len(c.args) > 0 {
 			fields = append(fields, lkal.Field{Key: "args", Value: encodeStringListLKAL(c.args)})
 		}
@@ -826,24 +782,6 @@ func encodeEnvelopeContainers(containers []containerSpecIR) lkal.Record {
 			fields = append(fields, lkal.Field{Key: "env", Value: encodeKVRecord(c.env)})
 		}
 		fields = append(fields, lkal.Field{Key: "image", Value: lkal.String(c.image)})
-		if len(c.mounts) > 0 {
-			sorted := slices.Clone(c.mounts)
-			slices.SortFunc(sorted, func(a, b mountIR) int {
-				return strings.Compare(a.key, b.key)
-			})
-			mFields := make([]lkal.Field, len(sorted))
-			for j, m := range sorted {
-				// destination < options < source
-				ef := make([]lkal.Field, 0, 3)
-				ef = append(ef, lkal.Field{Key: "destination", Value: lkal.String(m.destination)})
-				if m.readOnly {
-					ef = append(ef, lkal.Field{Key: "options", Value: lkal.List{lkal.String("ro")}})
-				}
-				ef = append(ef, lkal.Field{Key: "source", Value: lkal.String(m.source)})
-				mFields[j] = lkal.Field{Key: m.key, Value: lkal.Record{Fields: ef}}
-			}
-			fields = append(fields, lkal.Field{Key: "mounts", Value: lkal.Record{Fields: mFields}})
-		}
 		fields = append(fields, lkal.Field{Key: "name", Value: lkal.String(c.name)})
 		if c.hasWorkingDir {
 			fields = append(fields, lkal.Field{Key: "workingDir", Value: lkal.String(c.workingDir)})

@@ -11,8 +11,10 @@ import (
 	"math/rand/v2"
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	"github.com/Kaikei-e/Nayutar/core/identity"
+	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 )
 
 type identityCase struct {
@@ -29,6 +31,8 @@ type identityCase struct {
 	PrincipalID   string
 	Zero          bool
 	TargetTenant  string
+	FieldManager  string
+	Actor         string
 }
 
 func (c identityCase) MarshalJSON() ([]byte, error) {
@@ -81,6 +85,35 @@ func (c identityCase) MarshalJSON() ([]byte, error) {
 			Name         string `json:"name"`
 			TargetTenant string `json:"target_tenant"`
 		}{c.ID, c.Op, c.Zero, c.Kind, c.TD, c.Tenant, c.Unit, c.Name, c.TargetTenant})
+	case "default_actor_id":
+		return json.Marshal(struct {
+			ID            int    `json:"id"`
+			Op            string `json:"op"`
+			PrincipalType string `json:"principal_type"`
+			PrincipalID   string `json:"principal_id"`
+			ExpectedTD    string `json:"expected_td"`
+		}{c.ID, c.Op, c.PrincipalType, c.PrincipalID, c.ExpectedTD})
+	case "user_actor_id":
+		return json.Marshal(struct {
+			ID           int    `json:"id"`
+			Op           string `json:"op"`
+			Zero         bool   `json:"zero"`
+			Kind         string `json:"kind"`
+			TD           string `json:"td"`
+			Tenant       string `json:"tenant"`
+			Unit         string `json:"unit"`
+			Name         string `json:"name"`
+			FieldManager string `json:"field_manager"`
+		}{c.ID, c.Op, c.Zero, c.Kind, c.TD, c.Tenant, c.Unit, c.Name, c.FieldManager})
+	case "validate_actor_binding":
+		return json.Marshal(struct {
+			ID            int    `json:"id"`
+			Op            string `json:"op"`
+			PrincipalType string `json:"principal_type"`
+			PrincipalID   string `json:"principal_id"`
+			ExpectedTD    string `json:"expected_td"`
+			Actor         string `json:"actor"`
+		}{c.ID, c.Op, c.PrincipalType, c.PrincipalID, c.ExpectedTD, c.Actor})
 	default:
 		return nil, fmt.Errorf("unknown identity op %q", c.Op)
 	}
@@ -120,6 +153,9 @@ var (
 		"parse",
 		"from_principal",
 		"check_tenant",
+		"default_actor_id",
+		"user_actor_id",
+		"validate_actor_binding",
 	}
 
 	identityKinds = []string{
@@ -157,6 +193,8 @@ var (
 		"invalid_unit",
 		"invalid_principal",
 		"tenant_mismatch",
+		"no_actor_id",
+		"actor_mismatch",
 	}
 
 	identityTDChars = "abcdefghijklmnopqrstuvwxyz0123456789._-"
@@ -700,10 +738,194 @@ func generateIdentityCases(seed uint64, n int) []identityCase {
 					tc.TargetTenant = genDifferentTenant(rng, tenant)
 				}
 			}
+		case "default_actor_id":
+			tc.PrincipalType, tc.PrincipalID, tc.ExpectedTD = genDefaultActorIDInput(rng, td)
+		case "user_actor_id":
+			if chance(rng, 45) {
+				spec := genValidIDForKind(rng, td, "user")
+				tc.Zero = false
+				tc.Kind = "user"
+				tc.TD = td
+				tc.Name = spec.name
+				if chance(rng, 40) {
+					tc.FieldManager = ""
+				} else {
+					tc.FieldManager = genIdentityLabel(rng)
+				}
+			} else {
+				switch rng.IntN(3) {
+				case 0:
+					tc.Zero = true
+					tc.FieldManager = genIdentityLabel(rng)
+				case 1:
+					nonUserKind := pick(rng, []string{"gate", "controller", "scheduler", "live", "node", "unit"})
+					spec := genValidIDForKind(rng, td, nonUserKind)
+					tc.Zero = false
+					tc.Kind = nonUserKind
+					tc.TD = td
+					tc.Tenant = spec.tenant
+					tc.Unit = spec.unit
+					tc.Name = spec.name
+					tc.FieldManager = ""
+				default:
+					spec := genValidIDForKind(rng, td, "user")
+					tc.Zero = false
+					tc.Kind = "user"
+					tc.TD = td
+					tc.Name = spec.name
+					tc.FieldManager = pick(rng, []string{"Bad", "a/b", "a#b", "a.b", "-fm", "fm-", strings.Repeat("m", 64)})
+				}
+			}
+		case "validate_actor_binding":
+			tc.PrincipalType, tc.PrincipalID, tc.ExpectedTD, tc.Actor = genValidateActorBindingInput(rng, td)
 		}
 		cases[i] = tc
 	}
 	return cases
+}
+
+func genDefaultActorIDInput(rng *rand.Rand, td string) (pType, pID, expTD string) {
+	r := rng.IntN(100)
+	switch {
+	case r < 30:
+		kind := pick(rng, []string{"unit", "controller", "scheduler", "node", "user"})
+		spec := genValidIDForKind(rng, td, kind)
+		return spec.principalType, spec.uri, td
+	case r < 40:
+		// Gate or Live -> no_actor_id
+		kind := pick(rng, []string{"gate", "live"})
+		spec := genValidIDForKind(rng, td, kind)
+		return spec.principalType, spec.uri, td
+	case r < 54:
+		// Empty or non-SPIFFE valid principals (with either valid td or empty td).
+		if chance(rng, 50) {
+			expTD = td
+		}
+		switch rng.IntN(8) {
+		case 0:
+			return "", "", expTD
+		case 1:
+			return "User", pick(rng, []string{"alice", "bob", "a:b"}), expTD
+		case 2:
+			return identity.PrincipalTypeUser, pick(rng, []string{"alice", "ops-1"}), expTD
+		case 3:
+			return "controller", pick(rng, []string{"workload", "unit-placement"}), expTD
+		case 4:
+			return "a:b", "c", expTD
+		case 5:
+			return "a", "b:c", expTD
+		default:
+			return pick(rng, []string{"αβ", "利用者"}), pick(rng, []string{"alice", "花子"}), expTD
+		}
+	case r < 66:
+		// Unknown Nayutar::* -> unknown_kind
+		return pick(rng, []string{"Nayutar::Tenant", "Nayutar::Group", "Nayutar::Object", "Nayutar::Action", "Nayutar::Admin"}),
+			pick(rng, []string{"", "acme", "ops"}), td
+	case r < 82:
+		// Half-empty or invalid characters or spiffe:// spoof -> invalid_principal
+		switch rng.IntN(9) {
+		case 0:
+			return "", "alice", td
+		case 1:
+			return "User", "", td
+		case 2:
+			return "User", "alice#fm", td
+		case 3:
+			return "   ", "alice", td
+		case 4:
+			return "User", "al\x00ice", td
+		case 5, 6, 7:
+			return "spiffe", "//" + td + "/tenant/acme/unit/web-0", td
+		default:
+			return "a", strings.Repeat("x", identity.MaxActorIDLen), ""
+		}
+	case r < 91:
+		// Zero expected_td on SPIFFE principal -> invalid_trust_domain
+		kind := pick(rng, identityKinds)
+		spec := genValidIDForKind(rng, td, kind)
+		return spec.principalType, spec.uri, ""
+	default:
+		// Mutated SPIFFE principal
+		pType = pick(rng, identityPrincipalTypes)
+		raw, _ := genMutatedParseInput(rng, td)
+		return pType, raw, td
+	}
+}
+
+func genValidateActorBindingInput(rng *rand.Rand, td string) (pType, pID, expTD, actor string) {
+	r := rng.IntN(100)
+	switch {
+	case r < 35:
+		// Valid bindings across empty, SPIFFE kinds (including user with fieldManager), and non-SPIFFE.
+		switch rng.IntN(5) {
+		case 0:
+			return "", "", "", "system:anonymous"
+		case 1:
+			spec := genValidIDForKind(rng, td, "user")
+			fm := genIdentityLabel(rng)
+			if chance(rng, 40) {
+				return spec.principalType, spec.uri, td, "user:" + spec.name
+			}
+			return spec.principalType, spec.uri, td, "user:" + spec.name + "/" + fm
+		case 2:
+			kind := pick(rng, []string{"unit", "controller", "scheduler", "node"})
+			spec := genValidIDForKind(rng, td, kind)
+			parsedTD, _ := identity.ParseTrustDomain(td)
+			def, _ := identity.DefaultActorID(identity.Principal{Type: spec.principalType, ID: spec.uri}, parsedTD)
+			return spec.principalType, spec.uri, td, def
+		case 3:
+			p := identity.Principal{Type: "User", ID: "alice"}
+			return p.Type, p.ID, "", "ext:4:User:alice"
+		default:
+			p := identity.Principal{Type: identity.PrincipalTypeUser, ID: "alice"}
+			return p.Type, p.ID, "", "ext:13:Nayutar::User:alice"
+		}
+	case r < 72:
+		// Valid principal paired with mismatched/forged actor -> actor_mismatch
+		switch rng.IntN(5) {
+		case 0:
+			return "", "", "", pick(rng, []string{"", "ext:0::", "controller:workload"})
+		case 1:
+			spec := genValidIDForKind(rng, td, "user")
+			return spec.principalType, spec.uri, td, pick(rng, []string{
+				"user:" + spec.name + "/",
+				"user:" + spec.name + "/bad#fm",
+				"user:" + spec.name + "/../bob",
+				"user:" + spec.name + "/Bad",
+				"user:" + spec.name + "/-bad",
+				"user:other",
+				"controller:workload",
+			})
+		case 2:
+			spec := genValidIDForKind(rng, td, "unit")
+			return spec.principalType, spec.uri, td, pick(rng, []string{
+				"controller:workload",
+				"spiffe://" + td + "/tenant/other/unit/x",
+				spec.uri + "#frag",
+			})
+		case 3:
+			if chance(rng, 50) {
+				return "User", "alice", td, "User:alice"
+			}
+			return "User", "alice", td, pick(rng, []string{
+				"controller:workload",
+				"controller:unit-placement",
+				"node:n1",
+				"user:alice",
+				"system:anonymous",
+				"spiffe://" + td + "/tenant/acme/unit/web-0",
+				"ext:4:User:bob",
+				strings.Repeat("a", identity.MaxActorIDLen+1),
+			})
+		default:
+			spec := genValidIDForKind(rng, td, pick(rng, []string{"controller", "scheduler", "node"}))
+			return spec.principalType, spec.uri, td, pick(rng, []string{"controller:other", "node:other", "ext:1:a:b"})
+		}
+	default:
+		// Invalid principal (including gate/live -> no_actor_id, unknown_kind, invalid_principal, etc.)
+		pType, pID, expTD = genDefaultActorIDInput(rng, td)
+		return pType, pID, expTD, pick(rng, []string{"controller:workload", "ext:4:User:alice", "system:anonymous", ""})
+	}
 }
 
 func encodeIdentityCases(t *testing.T, cases []identityCase) [][]byte {
@@ -720,6 +942,8 @@ func encodeIdentityCases(t *testing.T, cases []identityCase) [][]byte {
 		assertValidUTF8(t, tc.ID, "principal_type", tc.PrincipalType)
 		assertValidUTF8(t, tc.ID, "principal_id", tc.PrincipalID)
 		assertValidUTF8(t, tc.ID, "target_tenant", tc.TargetTenant)
+		assertValidUTF8(t, tc.ID, "field_manager", tc.FieldManager)
+		assertValidUTF8(t, tc.ID, "actor", tc.Actor)
 		b, err := json.Marshal(tc)
 		if err != nil {
 			t.Fatal(err)
@@ -761,6 +985,10 @@ func identityErrorCode(err error) (string, error) {
 		return "invalid_principal", nil
 	case errors.Is(err, identity.ErrTenantMismatch):
 		return "tenant_mismatch", nil
+	case errors.Is(err, identity.ErrNoActorID):
+		return "no_actor_id", nil
+	case errors.Is(err, identity.ErrActorMismatch):
+		return "actor_mismatch", nil
 	default:
 		return "", fmt.Errorf("unclassified error: %v", err)
 	}
@@ -823,17 +1051,96 @@ func buildIdentityForCheck(tc identityCase) (identity.ID, error) {
 	}
 }
 
-func runIdentityCase(tc identityCase) (identityResult, error) {
+type identityHooks struct {
+	parseTDAcceptsUppercase         bool
+	newControllerAllowsReserved     bool
+	newNodeAcceptsSubdomain         bool
+	newUserRequiresSingleLabel      bool
+	newUnitChecksUnitBeforeTenant   bool
+	schedulerUsesOwnNameActorID     bool
+	gateLiveHasActorID              bool
+	parseSkipsForeignTDCheck        bool
+	parseChecksForeignTDBeforePath  bool
+	parseAcceptsTrailingSlashOrCase bool
+	fromPrincipalIgnoresKindMatch   bool
+	checkTenantIgnoresUnitScope     bool
+	checkTenantSkipsTargetCheck     bool
+	userActorIDSkipsFMValidation    bool
+	externalActorLenInRunes         bool
+	actorSkipsReservedNamespace     bool
+	actorSkipsReservedSPIFFEPrefix  bool
+	actorAcceptsHalfEmptyPrincipal  bool
+	actorSkipsTrustDomainCheck      bool
+	validateBindingSkipsFMCheck     bool
+	validateBindingAcceptsRawExt    bool
+	actorAllowsNoActorIDKind        bool
+}
+
+func applyIdentityResultHooks(res identityResult, hooks identityHooks) identityResult {
+	if !res.OK {
+		return res
+	}
+	if hooks.schedulerUsesOwnNameActorID && res.Kind == "scheduler" {
+		res.ActorID = identity.ActorPrefixController + res.Scheduler
+	}
+	if hooks.gateLiveHasActorID && (res.Kind == "gate" || res.Kind == "live") {
+		res.ActorID = res.Kind + ":" + res.Instance
+	}
+	return res
+}
+
+func extractSPIFFETD(raw string) (identity.TrustDomain, bool) {
+	if !strings.HasPrefix(raw, identity.ActorPrefixSPIFFE) {
+		return identity.TrustDomain{}, false
+	}
+	tdStr, _, _ := strings.Cut(raw[len(identity.ActorPrefixSPIFFE):], "/")
+	td, err := identity.ParseTrustDomain(tdStr)
+	if err != nil {
+		return identity.TrustDomain{}, false
+	}
+	return td, true
+}
+
+func parseIdentityWithHooks(raw string, expectedTD identity.TrustDomain, tdValid bool, hooks identityHooks) (identity.ID, error) {
+	if hooks.parseAcceptsTrailingSlashOrCase {
+		if len(raw) >= len(identity.ActorPrefixSPIFFE) && strings.EqualFold(raw[:len(identity.ActorPrefixSPIFFE)], identity.ActorPrefixSPIFFE) {
+			raw = identity.ActorPrefixSPIFFE + raw[len(identity.ActorPrefixSPIFFE):]
+		}
+		raw = strings.TrimSuffix(raw, "/")
+	}
+	if hooks.parseChecksForeignTDBeforePath && tdValid && len(raw) <= identity.MaxIDLen {
+		if foreignTD, ok := extractSPIFFETD(raw); ok && foreignTD != expectedTD {
+			return identity.ID{}, identity.ErrForeignTrustDomain
+		}
+	}
+	id, err := identity.Parse(raw, expectedTD)
+	if err != nil && hooks.parseSkipsForeignTDCheck && errors.Is(err, identity.ErrForeignTrustDomain) {
+		if foreignTD, ok := extractSPIFFETD(raw); ok {
+			id, err = identity.Parse(raw, foreignTD)
+		}
+	}
+	return id, err
+}
+
+func runIdentityCase(tc identityCase, hooks identityHooks) (identityResult, error) {
 	switch tc.Op {
 	case "parse_trust_domain":
-		td, err := identity.ParseTrustDomain(tc.Raw)
+		raw := tc.Raw
+		if hooks.parseTDAcceptsUppercase {
+			raw = strings.ToLower(raw)
+		}
+		td, err := identity.ParseTrustDomain(raw)
 		if err != nil {
 			return identityErrResult(tc.ID, err)
+		}
+		tdOut := td.String()
+		if hooks.parseTDAcceptsUppercase {
+			tdOut = tc.Raw
 		}
 		return identityResult{
 			ID:          tc.ID,
 			OK:          true,
-			TrustDomain: td.String(),
+			TrustDomain: tdOut,
 		}, nil
 	case "new_gate":
 		td, _ := identity.ParseTrustDomain(tc.TD)
@@ -841,64 +1148,120 @@ func runIdentityCase(tc identityCase) (identityResult, error) {
 		if err != nil {
 			return identityErrResult(tc.ID, err)
 		}
-		return identityOKResult(tc.ID, id), nil
+		return applyIdentityResultHooks(identityOKResult(tc.ID, id), hooks), nil
 	case "new_controller":
-		td, _ := identity.ParseTrustDomain(tc.TD)
+		td, tdErr := identity.ParseTrustDomain(tc.TD)
+		if hooks.newControllerAllowsReserved && tdErr == nil && (tc.Name == "unit-placement" || tc.Name == "live") {
+			uri := identity.ActorPrefixSPIFFE + td.String() + "/controller/" + tc.Name
+			return identityResult{
+				ID:            tc.ID,
+				OK:            true,
+				TrustDomain:   td.String(),
+				Kind:          "controller",
+				Controller:    tc.Name,
+				Path:          "/controller/" + tc.Name,
+				Canonical:     uri,
+				ActorID:       identity.ActorPrefixController + tc.Name,
+				PrincipalType: identity.PrincipalTypeController,
+				PrincipalID:   uri,
+			}, nil
+		}
 		id, err := identity.NewController(td, tc.Name)
 		if err != nil {
 			return identityErrResult(tc.ID, err)
 		}
-		return identityOKResult(tc.ID, id), nil
+		return applyIdentityResultHooks(identityOKResult(tc.ID, id), hooks), nil
 	case "new_scheduler":
 		td, _ := identity.ParseTrustDomain(tc.TD)
 		id, err := identity.NewScheduler(td, tc.Name)
 		if err != nil {
 			return identityErrResult(tc.ID, err)
 		}
-		return identityOKResult(tc.ID, id), nil
+		return applyIdentityResultHooks(identityOKResult(tc.ID, id), hooks), nil
 	case "new_live":
 		td, _ := identity.ParseTrustDomain(tc.TD)
 		id, err := identity.NewLive(td, tc.Name)
 		if err != nil {
 			return identityErrResult(tc.ID, err)
 		}
-		return identityOKResult(tc.ID, id), nil
+		return applyIdentityResultHooks(identityOKResult(tc.ID, id), hooks), nil
 	case "new_node":
-		td, _ := identity.ParseTrustDomain(tc.TD)
+		td, tdErr := identity.ParseTrustDomain(tc.TD)
 		id, err := identity.NewNode(td, tc.Name)
 		if err != nil {
+			if hooks.newNodeAcceptsSubdomain && tdErr == nil && keyspace.ValidateName(tc.Name) == nil {
+				uri := identity.ActorPrefixSPIFFE + td.String() + "/node/" + tc.Name
+				return identityResult{
+					ID:            tc.ID,
+					OK:            true,
+					TrustDomain:   td.String(),
+					Kind:          "node",
+					Node:          tc.Name,
+					Path:          "/node/" + tc.Name,
+					Canonical:     uri,
+					ActorID:       identity.ActorPrefixNode + tc.Name,
+					PrincipalType: identity.PrincipalTypeNode,
+					PrincipalID:   uri,
+				}, nil
+			}
 			return identityErrResult(tc.ID, err)
 		}
-		return identityOKResult(tc.ID, id), nil
+		return applyIdentityResultHooks(identityOKResult(tc.ID, id), hooks), nil
 	case "new_user":
-		td, _ := identity.ParseTrustDomain(tc.TD)
+		td, tdErr := identity.ParseTrustDomain(tc.TD)
+		if hooks.newUserRequiresSingleLabel && tdErr == nil && keyspace.ValidateTenant(tc.Name) != nil {
+			return identityErrResult(tc.ID, identity.ErrInvalidUser)
+		}
 		id, err := identity.NewUser(td, tc.Name)
 		if err != nil {
 			return identityErrResult(tc.ID, err)
 		}
-		return identityOKResult(tc.ID, id), nil
+		return applyIdentityResultHooks(identityOKResult(tc.ID, id), hooks), nil
 	case "new_unit":
-		td, _ := identity.ParseTrustDomain(tc.TD)
+		td, tdErr := identity.ParseTrustDomain(tc.TD)
+		if hooks.newUnitChecksUnitBeforeTenant && tdErr == nil && keyspace.ValidateName(tc.Unit) != nil {
+			return identityErrResult(tc.ID, identity.ErrInvalidUnit)
+		}
 		id, err := identity.NewUnit(td, tc.Tenant, tc.Unit)
 		if err != nil {
 			return identityErrResult(tc.ID, err)
 		}
-		return identityOKResult(tc.ID, id), nil
+		return applyIdentityResultHooks(identityOKResult(tc.ID, id), hooks), nil
 	case "parse":
-		expectedTD, _ := identity.ParseTrustDomain(tc.ExpectedTD)
-		id, err := identity.Parse(tc.Raw, expectedTD)
+		expectedTD, tdErr := identity.ParseTrustDomain(tc.ExpectedTD)
+		id, err := parseIdentityWithHooks(tc.Raw, expectedTD, tdErr == nil, hooks)
 		if err != nil {
 			return identityErrResult(tc.ID, err)
 		}
-		return identityOKResult(tc.ID, id), nil
+		return applyIdentityResultHooks(identityOKResult(tc.ID, id), hooks), nil
 	case "from_principal":
-		expectedTD, _ := identity.ParseTrustDomain(tc.ExpectedTD)
+		expectedTD, tdErr := identity.ParseTrustDomain(tc.ExpectedTD)
 		p := identity.Principal{Type: tc.PrincipalType, ID: tc.PrincipalID}
+		if (hooks.fromPrincipalIgnoresKindMatch || hooks.parseAcceptsTrailingSlashOrCase || hooks.parseChecksForeignTDBeforePath || hooks.parseSkipsForeignTDCheck) &&
+			tdErr == nil && p.Type != "" && p.ID != "" {
+			known := false
+			for _, pt := range identityPrincipalTypes {
+				if p.Type == pt {
+					known = true
+					break
+				}
+			}
+			if known {
+				id, err := parseIdentityWithHooks(p.ID, expectedTD, true, hooks)
+				if err != nil {
+					return identityErrResult(tc.ID, err)
+				}
+				if !hooks.fromPrincipalIgnoresKindMatch && id.Principal().Type != p.Type {
+					return identityErrResult(tc.ID, identity.ErrInvalidPrincipal)
+				}
+				return applyIdentityResultHooks(identityOKResult(tc.ID, id), hooks), nil
+			}
+		}
 		id, err := identity.FromPrincipal(p, expectedTD)
 		if err != nil {
 			return identityErrResult(tc.ID, err)
 		}
-		return identityOKResult(tc.ID, id), nil
+		return applyIdentityResultHooks(identityOKResult(tc.ID, id), hooks), nil
 	case "check_tenant":
 		var id identity.ID
 		if !tc.Zero {
@@ -908,7 +1271,128 @@ func runIdentityCase(tc identityCase) (identityResult, error) {
 				return identityErrResult(tc.ID, err)
 			}
 		}
+		if hooks.checkTenantSkipsTargetCheck && !id.IsZero() && !id.IsTenantScoped() {
+			return identityResult{ID: tc.ID, OK: true}, nil
+		}
+		if hooks.checkTenantIgnoresUnitScope && !id.IsZero() && keyspace.ValidateTenant(tc.TargetTenant) == nil {
+			return identityResult{ID: tc.ID, OK: true}, nil
+		}
 		if err := id.CheckTenant(tc.TargetTenant); err != nil {
+			return identityErrResult(tc.ID, err)
+		}
+		return identityResult{ID: tc.ID, OK: true}, nil
+	case "default_actor_id":
+		expectedTD, _ := identity.ParseTrustDomain(tc.ExpectedTD)
+		p := identity.Principal{Type: tc.PrincipalType, ID: tc.PrincipalID}
+		if hooks.actorSkipsTrustDomainCheck {
+			if derivedTD, ok := extractSPIFFETD(p.ID); ok {
+				expectedTD = derivedTD
+			}
+		}
+		if hooks.actorAcceptsHalfEmptyPrincipal && (p.Type == "") != (p.ID == "") && !strings.HasPrefix(p.Type, "Nayutar::") {
+			actor := fmt.Sprintf("%s%d:%s:%s", identity.ActorPrefixExternal, len(p.Type), p.Type, p.ID)
+			return identityResult{ID: tc.ID, OK: true, ActorID: actor}, nil
+		}
+		if hooks.actorSkipsReservedSPIFFEPrefix && p.Type != "" && p.ID != "" && p.Type != identity.PrincipalTypeUnit &&
+			strings.HasPrefix(p.Type+":"+p.ID, identity.ActorPrefixSPIFFE) {
+			actor := fmt.Sprintf("%s%d:%s:%s", identity.ActorPrefixExternal, len(p.Type), p.Type, p.ID)
+			if len(actor) <= identity.MaxActorIDLen {
+				return identityResult{ID: tc.ID, OK: true, ActorID: actor}, nil
+			}
+		}
+		actor, err := identity.DefaultActorID(p, expectedTD)
+		if err != nil && hooks.actorSkipsReservedNamespace && errors.Is(err, identity.ErrUnknownKind) && p.ID != "" {
+			ext := fmt.Sprintf("%s%d:%s:%s", identity.ActorPrefixExternal, len(p.Type), p.Type, p.ID)
+			if len(ext) <= identity.MaxActorIDLen {
+				return identityResult{ID: tc.ID, OK: true, ActorID: ext}, nil
+			}
+		}
+		if err != nil && hooks.actorAllowsNoActorIDKind && errors.Is(err, identity.ErrNoActorID) {
+			return identityResult{ID: tc.ID, OK: true, ActorID: ""}, nil
+		}
+		if err != nil {
+			return identityErrResult(tc.ID, err)
+		}
+		if hooks.externalActorLenInRunes && strings.HasPrefix(actor, identity.ActorPrefixExternal) {
+			actor = fmt.Sprintf("%s%d:%s:%s", identity.ActorPrefixExternal, utf8.RuneCountInString(p.Type), p.Type, p.ID)
+		}
+		if hooks.schedulerUsesOwnNameActorID && p.Type == identity.PrincipalTypeScheduler {
+			if id, idErr := identity.FromPrincipal(p, expectedTD); idErr == nil {
+				actor = identity.ActorPrefixController + id.Scheduler()
+			}
+		}
+		return identityResult{ID: tc.ID, OK: true, ActorID: actor}, nil
+	case "user_actor_id":
+		var id identity.ID
+		if !tc.Zero {
+			var err error
+			id, err = buildIdentityForCheck(tc)
+			if err != nil {
+				return identityErrResult(tc.ID, err)
+			}
+		}
+		if hooks.userActorIDSkipsFMValidation && !id.IsZero() && id.Kind() == identity.KindUser && tc.FieldManager != "" {
+			return identityResult{ID: tc.ID, OK: true, ActorID: identity.ActorPrefixUser + id.User() + "/" + tc.FieldManager}, nil
+		}
+		actor, err := id.UserActorID(tc.FieldManager)
+		if err != nil {
+			return identityErrResult(tc.ID, err)
+		}
+		return identityResult{ID: tc.ID, OK: true, ActorID: actor}, nil
+	case "validate_actor_binding":
+		expectedTD, _ := identity.ParseTrustDomain(tc.ExpectedTD)
+		p := identity.Principal{Type: tc.PrincipalType, ID: tc.PrincipalID}
+		if hooks.actorSkipsTrustDomainCheck {
+			if derivedTD, ok := extractSPIFFETD(p.ID); ok {
+				expectedTD = derivedTD
+			}
+		}
+		if hooks.actorAcceptsHalfEmptyPrincipal && (p.Type == "") != (p.ID == "") && !strings.HasPrefix(p.Type, "Nayutar::") {
+			want := fmt.Sprintf("%s%d:%s:%s", identity.ActorPrefixExternal, len(p.Type), p.Type, p.ID)
+			if tc.Actor == want {
+				return identityResult{ID: tc.ID, OK: true}, nil
+			}
+			return identityErrResult(tc.ID, identity.ErrActorMismatch)
+		}
+		if hooks.actorSkipsReservedSPIFFEPrefix && p.Type != "" && p.ID != "" && p.Type != identity.PrincipalTypeUnit &&
+			strings.HasPrefix(p.Type+":"+p.ID, identity.ActorPrefixSPIFFE) {
+			want := fmt.Sprintf("%s%d:%s:%s", identity.ActorPrefixExternal, len(p.Type), p.Type, p.ID)
+			if tc.Actor == want {
+				return identityResult{ID: tc.ID, OK: true}, nil
+			}
+			return identityErrResult(tc.ID, identity.ErrActorMismatch)
+		}
+		if hooks.validateBindingSkipsFMCheck {
+			if id, idErr := identity.FromPrincipal(p, expectedTD); idErr == nil && id.Kind() == identity.KindUser {
+				if strings.HasPrefix(tc.Actor, id.ActorID()+"/") {
+					return identityResult{ID: tc.ID, OK: true}, nil
+				}
+			}
+		}
+		if hooks.actorAllowsNoActorIDKind {
+			if id, idErr := identity.FromPrincipal(p, expectedTD); idErr == nil && id.ActorID() == "" {
+				if tc.Actor == "" {
+					return identityResult{ID: tc.ID, OK: true}, nil
+				}
+				return identityErrResult(tc.ID, identity.ErrActorMismatch)
+			}
+		}
+		if hooks.validateBindingAcceptsRawExt {
+			if def, defErr := identity.DefaultActorID(p, expectedTD); defErr == nil && strings.HasPrefix(def, identity.ActorPrefixExternal) {
+				if tc.Actor == p.Type+":"+p.ID {
+					return identityResult{ID: tc.ID, OK: true}, nil
+				}
+			}
+		}
+		err := identity.ValidateActorBinding(p, expectedTD, tc.Actor)
+		if err != nil && hooks.actorSkipsReservedNamespace && errors.Is(err, identity.ErrUnknownKind) && p.ID != "" {
+			want := fmt.Sprintf("%s%d:%s:%s", identity.ActorPrefixExternal, len(p.Type), p.Type, p.ID)
+			if tc.Actor == want {
+				return identityResult{ID: tc.ID, OK: true}, nil
+			}
+			return identityErrResult(tc.ID, identity.ErrActorMismatch)
+		}
+		if err != nil {
 			return identityErrResult(tc.ID, err)
 		}
 		return identityResult{ID: tc.ID, OK: true}, nil
@@ -1069,7 +1553,7 @@ func TestIdentityMatchesLeanModel(t *testing.T) {
 	repro := fmt.Sprintf("NAYUTAR_DRT_SEED=%d NAYUTAR_DRT_CASES=%d go test -tags drt -run '^TestIdentityMatchesLeanModel$' ./core/drt/...", cfg.Seed, cfg.Cases)
 	accepted := 0
 	for i, tc := range cases {
-		goRes, err := runIdentityCase(tc)
+		goRes, err := runIdentityCase(tc, identityHooks{})
 		if err != nil {
 			t.Fatalf("seed=%d id=%d go error: %v\ncase: %s\nlean: %s\nreproduce: %s",
 				cfg.Seed, tc.ID, err, encoded[i], leanLines[i], repro)
@@ -1209,5 +1693,61 @@ func TestIdentityComparisonDetectsEveryFieldMutation(t *testing.T) {
 		if _, err := decodeIdentityResult([]byte(tc.line)); err == nil {
 			t.Errorf("decodeIdentityResult accepted %s: %s", tc.name, tc.line)
 		}
+	}
+}
+
+func TestIdentityDRTCatchesBrokenImplementations(t *testing.T) {
+	cfg, err := ConfigFromEnv()
+	if err != nil {
+		t.Fatal(err)
+	}
+	cases := generateIdentityCases(cfg.Seed, cfg.Cases)
+	_, _, leanResults := leanIdentityResults(t, cases)
+
+	variants := []struct {
+		name  string
+		hooks identityHooks
+	}{
+		{"parse_trust_domain accepts uppercase", identityHooks{parseTDAcceptsUppercase: true}},
+		{"new_controller allows reserved names", identityHooks{newControllerAllowsReserved: true}},
+		{"new_node accepts dotted subdomain", identityHooks{newNodeAcceptsSubdomain: true}},
+		{"new_user rejects multi-label subdomain", identityHooks{newUserRequiresSingleLabel: true}},
+		{"new_unit checks unit before tenant", identityHooks{newUnitChecksUnitBeforeTenant: true}},
+		{"scheduler actor uses own name instead of unit-placement", identityHooks{schedulerUsesOwnNameActorID: true}},
+		{"gate and live emit non-empty actor IDs", identityHooks{gateLiveHasActorID: true}},
+		{"parse skips foreign trust-domain check", identityHooks{parseSkipsForeignTDCheck: true}},
+		{"parse checks foreign trust domain before path syntax", identityHooks{parseChecksForeignTDBeforePath: true}},
+		{"parse accepts trailing slash or uppercase scheme", identityHooks{parseAcceptsTrailingSlashOrCase: true}},
+		{"from_principal ignores principal type mismatch", identityHooks{fromPrincipalIgnoresKindMatch: true}},
+		{"check_tenant ignores unit tenant scope", identityHooks{checkTenantIgnoresUnitScope: true}},
+		{"check_tenant skips target validation for cluster identities", identityHooks{checkTenantSkipsTargetCheck: true}},
+		{"user_actor_id skips field manager validation", identityHooks{userActorIDSkipsFMValidation: true}},
+		{"default_actor_id counts external type prefix in runes instead of bytes", identityHooks{externalActorLenInRunes: true}},
+		{"actor ops skip reserved Nayutar namespace rejection", identityHooks{actorSkipsReservedNamespace: true}},
+		{"actor ops skip reserved spiffe prefix rejection", identityHooks{actorSkipsReservedSPIFFEPrefix: true}},
+		{"actor ops accept half-empty principals", identityHooks{actorAcceptsHalfEmptyPrincipal: true}},
+		{"actor ops skip expected trust-domain check", identityHooks{actorSkipsTrustDomainCheck: true}},
+		{"validate_actor_binding skips user field manager validation", identityHooks{validateBindingSkipsFMCheck: true}},
+		{"validate_actor_binding accepts unprefixed external actor", identityHooks{validateBindingAcceptsRawExt: true}},
+		{"actor ops skip ErrNoActorID for gate and live", identityHooks{actorAllowsNoActorIDKind: true}},
+	}
+
+	for _, v := range variants {
+		t.Run(v.name, func(t *testing.T) {
+			mismatches := 0
+			for i, tc := range cases {
+				goRes, err := runIdentityCase(tc, v.hooks)
+				if err != nil {
+					t.Fatalf("id=%d: broken implementation failed instead of answering wrongly: %v", tc.ID, err)
+				}
+				if compareIdentityResult(leanResults[i], goRes) != "" {
+					mismatches++
+				}
+			}
+			if mismatches == 0 {
+				t.Fatalf("broken implementation %q had 0 mismatches against the Lean model", v.name)
+			}
+			t.Logf("%d of %d cases differ", mismatches, len(cases))
+		})
 	}
 }

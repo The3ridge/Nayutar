@@ -335,13 +335,6 @@ type metaIR struct {
 	hasRev     bool
 }
 
-type mountIR struct {
-	key         string
-	source      string
-	destination string
-	readOnly    bool
-}
-
 type refTargetKind uint8
 
 const (
@@ -370,7 +363,6 @@ type containerSpecIR struct {
 	command       []string
 	args          []string
 	env           []kvPair
-	mounts        []mountIR
 	workingDir    string
 	hasWorkingDir bool
 }

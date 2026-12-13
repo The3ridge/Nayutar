@@ -31,8 +31,27 @@ def _is_protected_env_name(name: str) -> bool:
     return is_env and not name.endswith(ENV_ALLOWED_SUFFIXES)
 
 
+def _expand_home_tilde(raw: str) -> tuple[str, bool]:
+    if not raw.startswith("~"):
+        return raw, True
+    if raw == "~" or raw.startswith("~/"):
+        home = os.environ.get("HOME", "")
+        if home:
+            expanded = home.rstrip("/") + raw[1:]
+            return (expanded or "/"), True
+    return raw, False
+
+
 def _lexical_abs(raw: str) -> Path:
-    return Path(os.path.abspath(os.path.expanduser(raw)))
+    p, _ = _expand_home_tilde(raw)
+    return Path(os.path.abspath(p))
+
+
+def _lexical_abs_strict(raw: str) -> Path | None:
+    p, ok = _expand_home_tilde(raw)
+    if not ok:
+        return None
+    return Path(os.path.abspath(p))
 
 
 def _resolve(raw: str) -> Path:
@@ -50,13 +69,83 @@ def _git_toplevel_from(start: Path) -> Path | None:
     return None
 
 
+def _discover_worktree_roots(seed: Path) -> list[Path]:
+    dot_git = seed / ".git"
+    try:
+        is_dir = dot_git.is_dir()
+        exists = dot_git.exists()
+    except OSError:
+        return []
+    if not exists:
+        return []
+    common_dir: Path | None = None
+    if is_dir:
+        common_dir = dot_git
+    else:
+        try:
+            first_line = dot_git.read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        except (OSError, IndexError):
+            return []
+        if not first_line.startswith("gitdir:"):
+            return []
+        wt_git_raw = first_line[len("gitdir:") :].strip()
+        if not wt_git_raw:
+            return []
+        wt_git_dir = Path(os.path.normpath(wt_git_raw if os.path.isabs(wt_git_raw) else os.path.join(str(seed), wt_git_raw)))
+        try:
+            cd_line = (wt_git_dir / "commondir").read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        except (OSError, IndexError):
+            return []
+        if not cd_line:
+            return []
+        common_dir = Path(os.path.normpath(cd_line if os.path.isabs(cd_line) else os.path.join(str(wt_git_dir), cd_line)))
+    try:
+        common_dir = common_dir.resolve()
+    except (OSError, RuntimeError):
+        pass
+    found: list[Path] = []
+    if common_dir.name == ".git":
+        main_root = common_dir.parent
+        try:
+            main_root = main_root.resolve()
+        except (OSError, RuntimeError):
+            pass
+        found.append(main_root)
+    wt_parent = common_dir / "worktrees"
+    try:
+        entries = sorted(wt_parent.iterdir(), key=lambda p: p.name)
+    except OSError:
+        return found
+    for entry in entries:
+        try:
+            gd_line = (entry / "gitdir").read_text(encoding="utf-8", errors="replace").splitlines()[0].strip()
+        except (OSError, IndexError):
+            continue
+        if not gd_line:
+            continue
+        gd_path = Path(os.path.normpath(gd_line if os.path.isabs(gd_line) else os.path.join(str(entry), gd_line)))
+        if gd_path.name == ".git":
+            wt_root = gd_path.parent
+            try:
+                wt_root = wt_root.resolve()
+            except (OSError, RuntimeError):
+                pass
+            found.append(wt_root)
+    return found
+
+
 def _discover_repo_roots() -> tuple[Path, ...]:
     roots: list[Path] = []
-    cwd_root = _git_toplevel_from(Path.cwd())
-    if cwd_root is not None:
-        roots.append(cwd_root)
-    if FALLBACK_REPO_ROOT not in roots:
-        roots.append(FALLBACK_REPO_ROOT)
+
+    def add_root(r: Path | None) -> None:
+        if r is not None and r not in roots:
+            roots.append(r)
+
+    add_root(_git_toplevel_from(Path.cwd()))
+    add_root(FALLBACK_REPO_ROOT)
+    for seed in list(roots):
+        for wt in _discover_worktree_roots(seed):
+            add_root(wt)
     return tuple(roots)
 
 
@@ -111,6 +200,36 @@ MODEL_OR_BUILD_PATHS: tuple[tuple[str, ...], ...] = (
     ("spec", "lake-manifest.json"),
     ("spec", "lean-toolchain"),
 )
+TRUST_ROOT_TREES: tuple[tuple[str, ...], ...] = (
+    ("internal", "agentharness"),
+    ("cmd", "nayutar-harness"),
+    ("scripts", "agent-harness"),
+    ("scripts", "tests"),
+    (".github",),
+    ("cmd", "check-protected-theorems"),
+)
+TRUST_ROOT_FILES: tuple[tuple[str, ...], ...] = (
+    (".claude", "settings.json"),
+    (".claude", "settings.local.json"),
+    (".codex", "hooks.json"),
+    (".agents", "hooks.json"),
+    ("core", "theoremguard.go"),
+    ("core", "theoremguard_test.go"),
+    ("core", "theoremguard_fuzz_test.go"),
+    ("core", "doc.go"),
+    ("core", "ci_test.go"),
+)
+
+
+def is_protected_trust_root_rel(rel_posix: str) -> bool:
+    parts = tuple(p for p in rel_posix.split("/") if p and p != ".")
+    if any(parts[-len(f) :] == f for f in TRUST_ROOT_FILES):
+        return True
+    return any(
+        parts[i : i + len(tree)] == tree
+        for tree in TRUST_ROOT_TREES
+        for i in range(len(parts) - len(tree) + 1)
+    )
 
 
 def _is_protected_statement_path(parts: tuple[str, ...]) -> bool:
@@ -786,6 +905,7 @@ def text_mentions_dynamic_model(
         for m in re.finditer(
             r"(?:^|[\s'\"/(,=])(?:spec/)?Nayutar/([^\s'\"\\);|&>,\]]+\.lean)(?:$|[\s'\"\);|&>,\]}])",
             text,
+            re.ASCII,
         ):
             rel = f"spec/Nayutar/{m.group(1)}"
             if not _is_proof_or_drt_rel(rel):
@@ -794,6 +914,7 @@ def text_mentions_dynamic_model(
             for m in re.finditer(
                 r"(?:^|[\s'\"/(,=])([^\s'\"/\\);|&>,\]]+\.lean)(?:$|[\s'\"\);|&>,\]}])",
                 text,
+                re.ASCII,
             ):
                 rel = f"spec/Nayutar/{m.group(1)}"
                 if not _is_proof_or_drt_rel(rel):
@@ -803,12 +924,12 @@ def text_mentions_dynamic_model(
     for rel in sorted(models):
         without_spec = rel[len("spec/") :] if rel.startswith("spec/") else rel
         pat = rf"(?:^|[\s'\"/(,=])(?:spec/)?{re.escape(without_spec)}(?:$|[\s'\"\);|&>,\]}}])"
-        if re.search(pat, text):
+        if re.search(pat, text, re.ASCII):
             return rel
         if cwd_in_nayutar and rel.startswith("spec/Nayutar/"):
             without_nayutar = rel[len("spec/Nayutar/") :]
             pat_local = rf"(?:^|[\s'\"/(,=]){re.escape(without_nayutar)}(?:$|[\s'\"\);|&>,\]}}])"
-            if re.search(pat_local, text):
+            if re.search(pat_local, text, re.ASCII):
                 return rel
     return None
 
@@ -870,7 +991,9 @@ def check_target_path(
     if (msg := _check_name_and_dirs(p.parts, raw_path)) is not None:
         return msg
 
-    lexical_target = _lexical_abs(raw_path)
+    lexical_target = _lexical_abs_strict(raw_path)
+    if lexical_target is None:
+        return f"Blocked edit to {raw_path}: target path could not be safely resolved."
     try:
         target = lexical_target.resolve()
     except (OSError, RuntimeError):
@@ -909,6 +1032,17 @@ def check_target_path(
                 "Change the declaration in config/dev.lkal and reconcile with kisage_plan and "
                 "kisage_apply; drift and ownership conflicts go to the user."
             )
+
+    for root in roots:
+        for candidate in (lexical_target, target):
+            if candidate != root and _inside(candidate, root):
+                rel_posix = candidate.relative_to(root).as_posix()
+                if is_protected_trust_root_rel(rel_posix):
+                    return (
+                        f"Blocked edit to {raw_path}: {rel_posix} is part of the user-owned agent harness, "
+                        "hook wiring, CI workflow, or theorem-guard trust root. "
+                        "Ask the user to apply changes to this file instead of editing it directly."
+                    )
 
     for root in roots:
         for candidate in (lexical_target, target):

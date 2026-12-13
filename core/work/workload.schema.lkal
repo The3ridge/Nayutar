@@ -11,22 +11,28 @@ def "mount" {
     type = .string
     required = true
     min-length = 1
+    max-length = 4096
   }
   field "destination" {
     type = .string
     required = true
     min-length = 1
+    max-length = 4096
   }
   field "type" {
     type = .string
     default = "bind"
     min-length = 1
+    pattern = "bind|tmpfs"
   }
   field "options" {
     type = .list
+    max-items = 16
+    unique = true
     items {
       type = .string
       min-length = 1
+      max-length = 64
     }
   }
 }
@@ -98,6 +104,7 @@ def "projected-mount" {
     type = .string
     required = true
     min-length = 1
+    max-length = 4096
   }
   field "defaultMode" {
     type = .string
@@ -192,6 +199,8 @@ def "container-spec" {
   }
   field "mounts" {
     type = .map
+    min-entries = 1
+    max-entries = 32
     unique-by = ["destination"]
     key {
       min-length = 1

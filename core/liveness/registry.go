@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"slices"
+	"sync"
 	"time"
 
 	"github.com/Kaikei-e/Nayutar/core/liveness/budget"
@@ -14,7 +15,12 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 )
 
-const listPage = 64
+const (
+	listPage            = 64
+	deleteBaseBackoff   = 5 * time.Millisecond
+	deleteMaxBackoff    = 500 * time.Millisecond
+	deleteMaxBackoffExp = 10
+)
 
 // Outcome is the result of a compare-and-swap write.
 type Outcome uint8
@@ -32,21 +38,60 @@ const (
 
 // Registry manages cluster-wide node liveness records and the eviction budget in the store.
 type Registry struct {
-	root  store.Store
-	clock Clock
+	root   store.Store
+	clock  Clock
+	randMu sync.Mutex
+	rand   sim.Rand
 }
 
 // NewRegistry returns a Registry backed by the cluster-wide store root using sim.RealClock().
 func NewRegistry(root store.Store) *Registry {
-	return NewRegistryWithClock(root, nil)
+	return NewRegistryWithClockAndRand(root, nil, nil)
 }
 
 // NewRegistryWithClock returns a Registry backed by root using clock (or sim.RealClock() if nil).
 func NewRegistryWithClock(root store.Store, clock Clock) *Registry {
+	return NewRegistryWithClockAndRand(root, clock, nil)
+}
+
+// NewRegistryWithClockAndRand returns a Registry backed by root using clock (or sim.RealClock() if nil) and rnd (or sim.CryptoRand() if nil).
+func NewRegistryWithClockAndRand(root store.Store, clock Clock, rnd sim.Rand) *Registry {
 	if clock == nil {
 		clock = sim.RealClock()
 	}
-	return &Registry{root: root, clock: clock}
+	if rnd == nil {
+		rnd = sim.CryptoRand()
+	}
+	return &Registry{root: root, clock: clock, rand: rnd}
+}
+
+func (r *Registry) deleteBackoff(attempt int) time.Duration {
+	shift := min(max(attempt, 0), deleteMaxBackoffExp)
+	upper := deleteBaseBackoff << shift
+	if upper <= 0 || upper > deleteMaxBackoff {
+		upper = deleteMaxBackoff
+	}
+	n := int64(upper)
+	if n <= 1 {
+		return upper
+	}
+	half := n / 2
+	r.randMu.Lock()
+	jitter := r.rand.Int64N(n - half)
+	r.randMu.Unlock()
+	return time.Duration(half + jitter)
+}
+
+func (r *Registry) waitBackoff(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.clock.After(d):
+		return nil
+	}
 }
 
 func nodeKey(node string) (string, error) {
@@ -174,7 +219,10 @@ func (r *Registry) Delete(ctx context.Context, node string) error {
 	if err != nil {
 		return err
 	}
-	for {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		kv, _, err := r.root.Get(ctx, key, 0)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -194,6 +242,9 @@ func (r *Registry) Delete(ctx context.Context, node string) error {
 		}
 		if ok {
 			return nil
+		}
+		if err := r.waitBackoff(ctx, r.deleteBackoff(attempt)); err != nil {
+			return err
 		}
 	}
 }

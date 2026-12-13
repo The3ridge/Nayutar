@@ -7,6 +7,7 @@ import (
 	"net"
 	"net/netip"
 	"net/url"
+	"path"
 	"path/filepath"
 	"slices"
 	"strings"
@@ -158,6 +159,7 @@ type Config struct {
 	Runtimes      map[string]string
 	CDISpecDirs   []string
 	DeviceCatalog map[string]DeviceCatalogEntry
+	MountPolicy   *MountPolicy
 	Unit          UnitSpec
 	Netpol        *NetpolConfig
 	HostPorts     HostPortsConfig
@@ -397,6 +399,24 @@ func DecodeConfig(name string, src []byte) (Config, error) {
 		cfg.Logs = &logsCfg
 	}
 
+	if mpRec, ok := recordField(root, "mountPolicy"); ok {
+		mp, err := decodeMountPolicy(mpRec)
+		if err != nil {
+			return Config{}, fmt.Errorf("validate %s: mountPolicy: %w", name, err)
+		}
+		cfg.MountPolicy = mp
+	}
+
+	infraDirs := make([]string, 0, 4+len(cfg.CDISpecDirs))
+	infraDirs = append(infraDirs, path.Dir(path.Clean(cfg.Containerd.Socket)), cfg.CNI.BinDir, cfg.CNI.NetnsDir)
+	if cfg.CNI.DataDir != "" {
+		infraDirs = append(infraDirs, cfg.CNI.DataDir)
+	}
+	infraDirs = append(infraDirs, cfg.CDISpecDirs...)
+	if err := ValidateMountPolicyAgainstInfraDirs(cfg.MountPolicy, infraDirs); err != nil {
+		return Config{}, fmt.Errorf("validate %s: mountPolicy: %w", name, err)
+	}
+
 	if err := validateDistinctNodeListenPorts(cfg.ListenPorts()); err != nil {
 		return Config{}, fmt.Errorf("validate %s: %w", name, err)
 	}
@@ -416,6 +436,9 @@ func DecodeConfig(name string, src []byte) (Config, error) {
 		cSpec, err := decodeUnitContainer(name, entry)
 		if err != nil {
 			return Config{}, err
+		}
+		if _, err := EvaluateMounts(cfg.MountPolicy, unitTenant, cSpec.Mounts); err != nil {
+			return Config{}, fmt.Errorf("validate %s: unit.containers.%s.mounts: %w", name, cSpec.Name, err)
 		}
 		containers[i] = cSpec
 	}
@@ -461,15 +484,6 @@ func decodeUnitContainer(cfgName string, entry orderedset.Entry) (UnitContainerS
 				Destination: mustStringField(mRec, "destination"),
 				Type:        mustStringField(mRec, "type"),
 				Options:     optionalStringList(mRec, "options"),
-			}
-			if !strings.HasPrefix(m.Destination, "/") || filepath.Clean(m.Destination) != m.Destination {
-				return UnitContainerSpec{}, fmt.Errorf("validate %s: unit.containers.%s.mounts.%s.destination %q must be a clean absolute path", cfgName, cname, mf.Key, m.Destination)
-			}
-			if filepath.Clean(m.Destination) == "/" {
-				return UnitContainerSpec{}, fmt.Errorf("validate %s: unit.containers.%s.mounts.%s.destination must not be root \"/\"", cfgName, cname, mf.Key)
-			}
-			if m.Type == "bind" && (!filepath.IsAbs(m.Source) || filepath.Clean(m.Source) != m.Source) {
-				return UnitContainerSpec{}, fmt.Errorf("validate %s: unit.containers.%s.mounts.%s.source %q must be a clean absolute path for bind mount", cfgName, cname, mf.Key, m.Source)
 			}
 			namedMounts = append(namedMounts, namedMount{name: mf.Key, m: m})
 		}
@@ -1018,6 +1032,40 @@ func mustIntField(rec lkal.Record, key string) int64 {
 		}
 	}
 	return 0
+}
+
+func mustBoolField(rec lkal.Record, key string) bool {
+	for _, f := range rec.Fields {
+		if f.Key == key {
+			return bool(f.Value.(lkal.Bool))
+		}
+	}
+	return false
+}
+
+func decodeMountPolicy(rec lkal.Record) (*MountPolicy, error) {
+	mp := &MountPolicy{
+		AllowTmpfs:            mustBoolField(rec, "allowTmpfs"),
+		AllowTmpfsExec:        mustBoolField(rec, "allowTmpfsExec"),
+		DefaultTmpfsSizeBytes: mustIntField(rec, "defaultTmpfsSizeBytes"),
+		MaxTmpfsSizeBytes:     mustIntField(rec, "maxTmpfsSizeBytes"),
+	}
+	if ahpRec, ok := recordField(rec, "allowedHostPaths"); ok && len(ahpRec.Fields) > 0 {
+		mp.AllowedHostPaths = make(map[string]AllowedHostPath, len(ahpRec.Fields))
+		for _, fld := range ahpRec.Fields {
+			entryRec := fld.Value.(lkal.Record)
+			mp.AllowedHostPaths[fld.Key] = AllowedHostPath{
+				PathPrefix: mustStringField(entryRec, "pathPrefix"),
+				Tenant:     mustStringField(entryRec, "tenant"),
+				ReadOnly:   mustBoolField(entryRec, "readOnly"),
+				AllowExec:  mustBoolField(entryRec, "allowExec"),
+			}
+		}
+	}
+	if err := ValidateMountPolicy(mp); err != nil {
+		return nil, err
+	}
+	return mp, nil
 }
 
 func optionalIntField(rec lkal.Record, key string) (int64, bool) {

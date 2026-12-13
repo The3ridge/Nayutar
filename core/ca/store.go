@@ -19,9 +19,28 @@ import (
 
 const listPageSize = 64
 
+type SignerStore interface {
+	store.Store
+	ShouldEncrypt(key string) bool
+}
+
 func checkStore(st store.Store) error {
 	if st == nil {
 		return fmt.Errorf("%w: nil store", ErrInvalidInput)
+	}
+	return nil
+}
+
+func checkSignerStore(st SignerStore) error {
+	if st == nil {
+		return fmt.Errorf("%w: nil store", ErrInvalidInput)
+	}
+	return nil
+}
+
+func requireEncryptedSignerKey(st SignerStore, key string) error {
+	if !st.ShouldEncrypt(key) {
+		return fmt.Errorf("%w: %s", ErrUnencryptedSignerStore, key)
 	}
 	return nil
 }
@@ -57,12 +76,15 @@ func GetBundle(ctx context.Context, st store.Store) (BundleRecord, bool, error) 
 }
 
 // GetSigner reads and decodes /sys/ca/signers/<id>.
-func GetSigner(ctx context.Context, st store.Store, id string) (SignerRecord, bool, error) {
-	if err := checkStore(st); err != nil {
+func GetSigner(ctx context.Context, st SignerStore, id string) (SignerRecord, bool, error) {
+	if err := checkSignerStore(st); err != nil {
 		return SignerRecord{}, false, err
 	}
 	key, err := SignerKey(id)
 	if err != nil {
+		return SignerRecord{}, false, err
+	}
+	if err := requireEncryptedSignerKey(st, key); err != nil {
 		return SignerRecord{}, false, err
 	}
 	kv, _, err := st.Get(ctx, key, 0)
@@ -81,8 +103,22 @@ func GetSigner(ctx context.Context, st store.Store, id string) (SignerRecord, bo
 
 // InitCA atomically creates the initial /sys/ca/bundle (generation 1) and active signer records.
 // If root.KeyPEM is empty (offline root mode), only the intermediate signer record is written.
-func InitCA(ctx context.Context, st store.Store, td identity.TrustDomain, root, intermediate SignerMaterial) (BundleRecord, store.Rev, error) {
-	if err := checkStore(st); err != nil {
+func InitCA(ctx context.Context, st SignerStore, td identity.TrustDomain, root, intermediate SignerMaterial) (BundleRecord, store.Rev, error) {
+	if err := checkSignerStore(st); err != nil {
+		return BundleRecord{}, 0, err
+	}
+	interKey, err := SignerKey(intermediate.ID)
+	if err != nil {
+		return BundleRecord{}, 0, err
+	}
+	if err := requireEncryptedSignerKey(st, interKey); err != nil {
+		return BundleRecord{}, 0, err
+	}
+	rootKey, err := SignerKey(root.ID)
+	if err != nil {
+		return BundleRecord{}, 0, err
+	}
+	if err := requireEncryptedSignerKey(st, rootKey); err != nil {
 		return BundleRecord{}, 0, err
 	}
 	if err := validateExpectedTD(td); err != nil {
@@ -118,10 +154,6 @@ func InitCA(ctx context.Context, st store.Store, td identity.TrustDomain, root, 
 	if err != nil {
 		return BundleRecord{}, 0, err
 	}
-	interKey, err := SignerKey(intermediate.ID)
-	if err != nil {
-		return BundleRecord{}, 0, err
-	}
 	interRec := intermediate.ToRecord(StateActive)
 	interRec.Role = RoleIntermediate
 	if interRec.ChainPEM == "" {
@@ -146,10 +178,6 @@ func InitCA(ctx context.Context, st store.Store, td identity.TrustDomain, root, 
 		{Type: store.OpPut, Key: interKey, Value: interVal},
 	}
 	if root.KeyPEM != "" {
-		rootKey, err := SignerKey(root.ID)
-		if err != nil {
-			return BundleRecord{}, 0, err
-		}
 		rootRec := root.ToRecord(StateActive)
 		rootRec.Role = RoleRoot
 		rootVal, err := EncodeSigner(rootRec)
@@ -449,7 +477,17 @@ func ApplyPruneIntermediate(cur BundleRecord, oldID string) (BundleRecord, error
 
 // PrepareRoot executes Phase 1 of Root CA rotation: appends newRoot as verifying to /sys/ca/bundle
 // (incrementing generation) and stores /sys/ca/signers/<id> when newRoot.KeyPEM is non-empty.
-func PrepareRoot(ctx context.Context, st store.Store, newRoot SignerMaterial) (BundleRecord, store.Rev, error) {
+func PrepareRoot(ctx context.Context, st SignerStore, newRoot SignerMaterial) (BundleRecord, store.Rev, error) {
+	if err := checkSignerStore(st); err != nil {
+		return BundleRecord{}, 0, err
+	}
+	sKey, err := SignerKey(newRoot.ID)
+	if err != nil {
+		return BundleRecord{}, 0, err
+	}
+	if err := requireEncryptedSignerKey(st, sKey); err != nil {
+		return BundleRecord{}, 0, err
+	}
 	cur, ok, err := GetBundle(ctx, st)
 	if err != nil {
 		return BundleRecord{}, 0, err
@@ -477,10 +515,6 @@ func PrepareRoot(ctx context.Context, st store.Store, newRoot SignerMaterial) (B
 	ops := []store.Op{{Type: store.OpPut, Key: BundleKey, Value: bundleVal}}
 
 	if newRoot.KeyPEM != "" {
-		sKey, err := SignerKey(newRoot.ID)
-		if err != nil {
-			return BundleRecord{}, 0, err
-		}
 		sRec := newRoot.ToRecord(StateVerifying)
 		sRec.Role = RoleRoot
 		sVal, err := EncodeSigner(sRec)
@@ -505,8 +539,15 @@ func PrepareRoot(ctx context.Context, st store.Store, newRoot SignerMaterial) (B
 // PrepareIntermediate executes Phase 1 of Intermediate CA rotation by verifying newInter
 // against an active or verifying root in /sys/ca/bundle, appending it as verifying to
 // /sys/ca/bundle activeIntermediates (incrementing generation), and storing /sys/ca/signers/<id>.
-func PrepareIntermediate(ctx context.Context, st store.Store, td identity.TrustDomain, newInter SignerMaterial) (store.Rev, error) {
-	if err := checkStore(st); err != nil {
+func PrepareIntermediate(ctx context.Context, st SignerStore, td identity.TrustDomain, newInter SignerMaterial) (store.Rev, error) {
+	if err := checkSignerStore(st); err != nil {
+		return 0, err
+	}
+	sKey, err := SignerKey(newInter.ID)
+	if err != nil {
+		return 0, err
+	}
+	if err := requireEncryptedSignerKey(st, sKey); err != nil {
 		return 0, err
 	}
 	if err := validateExpectedTD(td); err != nil {
@@ -559,10 +600,6 @@ func PrepareIntermediate(ctx context.Context, st store.Store, td identity.TrustD
 	if err != nil {
 		return 0, err
 	}
-	sKey, err := SignerKey(newInter.ID)
-	if err != nil {
-		return 0, err
-	}
 	sRec := newInter.ToRecord(StateVerifying)
 	sRec.Role = RoleIntermediate
 	if sRec.ChainPEM == "" {
@@ -599,8 +636,8 @@ func PrepareIntermediate(ctx context.Context, st store.Store, td identity.TrustD
 // PromoteSigner executes Phase 2 of CA rotation in a single CAS Txn: flips oldID (active -> retiring)
 // and newID (verifying -> active) in /sys/ca/signers/* and /sys/ca/bundle (roots or activeIntermediates).
 // Absent root signer keys (offline root mode) are guarded with ModRev == 0.
-func PromoteSigner(ctx context.Context, st store.Store, role SignerRole, oldID, newID string) (store.Rev, error) {
-	if err := checkStore(st); err != nil {
+func PromoteSigner(ctx context.Context, st SignerStore, role SignerRole, oldID, newID string) (store.Rev, error) {
+	if err := checkSignerStore(st); err != nil {
 		return 0, err
 	}
 	if err := validateSignerRole(role); err != nil {
@@ -613,8 +650,14 @@ func PromoteSigner(ctx context.Context, st store.Store, role SignerRole, oldID, 
 	if err != nil {
 		return 0, err
 	}
+	if err := requireEncryptedSignerKey(st, oldKey); err != nil {
+		return 0, err
+	}
 	newKey, err := SignerKey(newID)
 	if err != nil {
+		return 0, err
+	}
+	if err := requireEncryptedSignerKey(st, newKey); err != nil {
 		return 0, err
 	}
 
@@ -706,7 +749,17 @@ func PromoteSigner(ctx context.Context, st store.Store, role SignerRole, oldID, 
 
 // PruneRoot executes Phase 4 of Root CA rotation: removes retiring oldID from /sys/ca/bundle
 // (incrementing generation) and deletes /sys/ca/signers/<oldID> atomically if present.
-func PruneRoot(ctx context.Context, st store.Store, oldID string) (BundleRecord, store.Rev, error) {
+func PruneRoot(ctx context.Context, st SignerStore, oldID string) (BundleRecord, store.Rev, error) {
+	if err := checkSignerStore(st); err != nil {
+		return BundleRecord{}, 0, err
+	}
+	sKey, err := SignerKey(oldID)
+	if err != nil {
+		return BundleRecord{}, 0, err
+	}
+	if err := requireEncryptedSignerKey(st, sKey); err != nil {
+		return BundleRecord{}, 0, err
+	}
 	cur, ok, err := GetBundle(ctx, st)
 	if err != nil {
 		return BundleRecord{}, 0, err
@@ -723,10 +776,6 @@ func PruneRoot(ctx context.Context, st store.Store, oldID string) (BundleRecord,
 		return BundleRecord{}, 0, err
 	}
 
-	sKey, err := SignerKey(oldID)
-	if err != nil {
-		return BundleRecord{}, 0, err
-	}
 	cmps := []store.Cmp{{Key: BundleKey, Op: store.CmpEqual, ModRev: cur.ModRev}}
 	ops := []store.Op{{Type: store.OpPut, Key: BundleKey, Value: bundleVal}}
 
@@ -757,7 +806,17 @@ func PruneRoot(ctx context.Context, st store.Store, oldID string) (BundleRecord,
 
 // PruneIntermediate executes Phase 4 of Intermediate CA rotation: removes retiring oldID from
 // /sys/ca/bundle activeIntermediates (incrementing generation) and deletes /sys/ca/signers/<oldID> atomically.
-func PruneIntermediate(ctx context.Context, st store.Store, oldID string) (store.Rev, error) {
+func PruneIntermediate(ctx context.Context, st SignerStore, oldID string) (store.Rev, error) {
+	if err := checkSignerStore(st); err != nil {
+		return 0, err
+	}
+	sKey, err := SignerKey(oldID)
+	if err != nil {
+		return 0, err
+	}
+	if err := requireEncryptedSignerKey(st, sKey); err != nil {
+		return 0, err
+	}
 	cur, ok, err := GetBundle(ctx, st)
 	if err != nil {
 		return 0, err
@@ -770,10 +829,6 @@ func PruneIntermediate(ctx context.Context, st store.Store, oldID string) (store
 		return 0, err
 	}
 	bundleVal, err := EncodeBundle(nextBundle)
-	if err != nil {
-		return 0, err
-	}
-	sKey, err := SignerKey(oldID)
 	if err != nil {
 		return 0, err
 	}
@@ -953,6 +1008,43 @@ func DeleteJoinToken(ctx context.Context, st store.Store, tokenID string) error 
 			return nil
 		}
 	}
+}
+
+// GCJoinTokens deletes /sys/join-tokens/* records with now >= expiresAt + JoinTokenGCGrace
+// using a single ModRev-checked delete per record, skipping records modified concurrently.
+func GCJoinTokens(ctx context.Context, st store.Store, now time.Time) (int, error) {
+	if err := checkStore(st); err != nil {
+		return 0, err
+	}
+	if err := validateTimestamp(now); err != nil {
+		return 0, err
+	}
+	recs, _, err := ListJoinTokens(ctx, st)
+	if err != nil {
+		return 0, err
+	}
+	nowUTC := now.UTC()
+	deleted := 0
+	for _, rec := range recs {
+		if nowUTC.Before(rec.ExpiresAt.Add(JoinTokenGCGrace)) {
+			continue
+		}
+		key, err := JoinTokenKey(rec.TokenID)
+		if err != nil {
+			return deleted, err
+		}
+		ok, _, err := st.Txn(ctx,
+			[]store.Cmp{{Key: key, Op: store.CmpEqual, ModRev: rec.ModRev}},
+			[]store.Op{{Type: store.OpDelete, Key: key}},
+		)
+		if err != nil {
+			return deleted, err
+		}
+		if ok {
+			deleted++
+		}
+	}
+	return deleted, nil
 }
 
 // ConsumeJoinToken verifies rawToken in constant time against /sys/join-tokens/<tokenId>,

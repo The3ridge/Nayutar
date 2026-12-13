@@ -821,6 +821,76 @@ if errors:
 	}
 }
 
+func TestProtectedTrustRootCoversAllFourGroups(t *testing.T) {
+	root := repoRoot(t)
+	paths := []string{
+		// Group A: harness implementation, launcher, manifest, and tests
+		"internal/agentharness/policy/paths.go",
+		"internal/agentharness/selfcheck/selfcheck.go",
+		"cmd/nayutar-harness/main.go",
+		"scripts/agent-harness/nayutar-harness",
+		"scripts/agent-harness/sources.sha256",
+		"scripts/agent-harness/guard_protected_paths.py",
+		"scripts/tests/test-agent-harness.py",
+		// Group B: hook wiring
+		".claude/settings.json",
+		".claude/settings.local.json",
+		".codex/hooks.json",
+		".agents/hooks.json",
+		// Group C: CI, CODEOWNERS, and Dependabot
+		".github/workflows/ci.yml",
+		".github/CODEOWNERS",
+		".github/dependabot.yml",
+		// Group D: theorem-guard and CI-shape checks
+		"core/theoremguard.go",
+		"core/theoremguard_test.go",
+		"core/theoremguard_fuzz_test.go",
+		"core/doc.go",
+		"core/ci_test.go",
+		"cmd/check-protected-theorems/main.go",
+	}
+
+	if errs := checkCodeownersProtection(root, paths); len(errs) > 0 {
+		t.Fatalf(".github/CODEOWNERS coverage errors: %v", errors.Join(errs...))
+	}
+	if errs := checkClaudeSettingsProtection(root, paths); len(errs) > 0 {
+		t.Fatalf(".claude/settings.json permissions.deny coverage errors: %v", errors.Join(errs...))
+	}
+
+	script := `
+import json, pathlib, sys
+sys.path.insert(0, sys.argv[1])
+import guard_protected_paths as gpp
+import guard_push_commands as gpc
+
+root = pathlib.Path(sys.argv[2]).resolve()
+paths = json.loads(sys.argv[3])
+errors = []
+for rel in paths:
+    if gpp.check_target_path(str(root / rel), [], (root,)) is None:
+        errors.append(f"guard_protected_paths allowed {rel}")
+    for cmd in (
+        f"echo x > {rel}",
+        f'echo x > "$PWD/{rel}"',
+        f"python3 -c 'open(\"{rel}\", \"w\").write(\"x\")'",
+    ):
+        if gpc.check_shell_command(cmd) is None:
+            errors.append(f"guard_push_commands allowed {cmd}")
+if errors:
+    print("\n".join(errors), file=sys.stderr)
+    sys.exit(1)
+`
+	pathsJSON, err := json.Marshal(paths)
+	if err != nil {
+		t.Fatal(err)
+	}
+	cmd := exec.Command("python3", "-c", script, filepath.Join(root, "scripts", "agent-harness"), root, string(pathsJSON))
+	cmd.Dir = root
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("live Python guard check for trust-root groups failed: %v\n%s", err, out)
+	}
+}
+
 func runPythonClosure(t *testing.T, repo, target string) []string {
 	t.Helper()
 	script := `

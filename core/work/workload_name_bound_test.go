@@ -102,12 +102,14 @@ func TestWorkloadMetaNameBoundMatchesDerivedUnitFormula(t *testing.T) {
 	}
 
 	name59 := strings.Repeat("a", wantMaxNameLen)
-	unitSpec, err := EncodeUnitSpec(UnitSpecFromTemplate(
+	us := UnitSpecFromTemplate(
 		lkal.Ref{QualifiedWorkload, name59},
 		singleContainerTemplate("ghcr.io/example/app:1.0"),
 		nil,
 		nil,
-	))
+	)
+	us.OwnerUID = "11111111-1111-4111-8111-111111111111"
+	unitSpec, err := EncodeUnitSpec(us)
 	if err != nil {
 		t.Fatalf("EncodeUnitSpec: %v", err)
 	}
@@ -202,7 +204,11 @@ func TestWorkloadNameLengthEnforcedOnlyOnCreate(t *testing.T) {
 		Schemas:    Schemas(),
 		Authorizer: permitAllAuth{},
 		ScopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
-			return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
+			actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+			if err != nil {
+				return "", ownership.Scope{}, err
+			}
+			return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 		},
 	})
 	principal := identity.Principal{Type: "User", ID: "admin"}
@@ -284,7 +290,11 @@ func TestWorkloadNameLengthEnforcedOnlyOnCreate(t *testing.T) {
 	if err != nil {
 		t.Fatalf("envelope.Create(legacy): %v", err)
 	}
-	actor := ownership.ActorID("User:admin")
+	actorStr, err := identity.DefaultActorID(principal, identity.TrustDomain{})
+	if err != nil {
+		t.Fatalf("DefaultActorID(legacy): %v", err)
+	}
+	actor := ownership.ActorID(actorStr)
 	rawOwn, err := ownership.Create(actor, ownership.RootScope(ownership.PermRegular), legacyCand)
 	if err != nil {
 		t.Fatalf("ownership.Create(legacy): %v", err)

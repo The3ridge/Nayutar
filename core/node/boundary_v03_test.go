@@ -121,8 +121,16 @@ func TestDecodeConfigBoundaryCases(t *testing.T) {
 	validCfg := `@lkal "0.1"
 containerd {}
 cni { ranges "r0" { subnet = "10.88.0.0/24", gateway = "10.88.0.1" } }
+netpol { policyFile = "/etc/nayutar/netpol.lkal" }
+mountPolicy {
+  allowedHostPaths "a" {
+    pathPrefix = "/host/a"
+    tenant = "alpha"
+  }
+}
 unit {
   id = "u1"
+  tenant = "alpha"
   containers "app" {
     order = 10
     image = "img:1"

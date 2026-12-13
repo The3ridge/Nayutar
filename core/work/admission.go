@@ -12,6 +12,7 @@ import (
 
 	"github.com/Kaikei-e/LKAL"
 	"github.com/Kaikei-e/Nayutar/core/hostport"
+	"github.com/Kaikei-e/Nayutar/core/node"
 )
 
 const (
@@ -27,6 +28,8 @@ var (
 	ErrInvalidDataSpec       = errors.New("work: invalid data spec")
 	ErrInvalidProjectionSpec = errors.New("work: invalid projection spec")
 	ErrInvalidPortSpec       = errors.New("work: invalid port spec")
+	ErrInvalidMountSpec      = errors.New("work: invalid mount spec")
+	ErrInvalidOwnerSpec      = errors.New("work: invalid owner spec")
 )
 
 type admissionError struct {
@@ -208,9 +211,13 @@ func canonicalSpecJSONLen(spec lkal.Record) (int, error) {
 }
 
 // ValidateUnitSpec enforces semantic admission rules on a completed work.nayutar/unit spec:
-// container envRefs/projectedMounts/ports invariants, timeSliced container counts <= maxClients,
-// and placement device allocation forNode matching spec/placement/node.
+// spec/owner and spec/ownerUid co-presence/co-absence, container envRefs/projectedMounts/mounts/ports
+// invariants, timeSliced container counts <= maxClients, and placement device allocation forNode
+// matching spec/placement/node.
 func ValidateUnitSpec(spec lkal.Record) error {
+	if err := validateUnitOwnerPairing(spec); err != nil {
+		return err
+	}
 	if err := validateUnitTemplateSpec(spec, "spec"); err != nil {
 		return err
 	}
@@ -222,8 +229,90 @@ func ValidateUnitSpec(spec lkal.Record) error {
 	return nil
 }
 
+func validateUnitOwnerPairing(spec lkal.Record) error {
+	_, hasOwner := lookupField(spec, "owner")
+	ownerUIDVal, hasOwnerUID := lookupField(spec, "ownerUid")
+	if hasOwner && !hasOwnerUID {
+		return &admissionError{
+			sentinel: ErrInvalidOwnerSpec,
+			path:     "spec/ownerUid",
+			detail:   "spec/ownerUid is required when spec/owner is set",
+		}
+	}
+	if !hasOwner && hasOwnerUID {
+		return &admissionError{
+			sentinel: ErrInvalidOwnerSpec,
+			path:     "spec/owner",
+			detail:   "spec/owner is required when spec/ownerUid is set",
+		}
+	}
+	if hasOwnerUID {
+		s, ok := ownerUIDVal.(lkal.String)
+		if !ok || !isValidUUIDv4(string(s)) {
+			return &admissionError{
+				sentinel: ErrInvalidOwnerSpec,
+				path:     "spec/ownerUid",
+				detail:   "spec/ownerUid must be a canonical lowercase UUIDv4 string",
+			}
+		}
+	}
+	return nil
+}
+
+// ValidateUnitSpecTransition enforces post-creation immutability of spec/owner and
+// spec/ownerUid across all existing-object EntranceSpec mutations on work.nayutar/unit.
+func ValidateUnitSpecTransition(oldSpec, nextSpec lkal.Record) error {
+	oldOwner, oldHasOwner := lookupField(oldSpec, "owner")
+	nextOwner, nextHasOwner := lookupField(nextSpec, "owner")
+	if oldHasOwner != nextHasOwner || (oldHasOwner && !lkal.Equal(oldOwner, nextOwner)) {
+		return &admissionError{
+			sentinel: ErrInvalidOwnerSpec,
+			path:     "spec/owner",
+			detail:   "spec/owner is immutable after creation",
+		}
+	}
+	oldUID, oldHasUID := lookupField(oldSpec, "ownerUid")
+	nextUID, nextHasUID := lookupField(nextSpec, "ownerUid")
+	if oldHasUID != nextHasUID || (oldHasUID && !lkal.Equal(oldUID, nextUID)) {
+		return &admissionError{
+			sentinel: ErrInvalidOwnerSpec,
+			path:     "spec/ownerUid",
+			detail:   "spec/ownerUid is immutable after creation",
+		}
+	}
+	return nil
+}
+
+func isValidUUIDv4(s string) bool {
+	if len(s) != 36 {
+		return false
+	}
+	for i := range len(s) {
+		c := s[i]
+		switch i {
+		case 8, 13, 18, 23:
+			if c != '-' {
+				return false
+			}
+		case 14:
+			if c != '4' {
+				return false
+			}
+		case 19:
+			if c != '8' && c != '9' && c != 'a' && c != 'b' {
+				return false
+			}
+		default:
+			if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
 // ValidateWorkloadSpec enforces semantic admission rules on a completed work.nayutar/workload spec:
-// template container envRefs/projectedMounts/ports invariants and timeSliced container counts <= maxClients.
+// template container envRefs/projectedMounts/mounts/ports invariants and timeSliced container counts <= maxClients.
 func ValidateWorkloadSpec(spec lkal.Record) error {
 	tmplRec, ok := recordField(spec, "template")
 	if !ok {
@@ -262,6 +351,9 @@ func validateContainersAdmission(ctrsRec lkal.Record, basePath string, pv *unitP
 			return err
 		}
 		if err := validateContainerProjectedMounts(cf.Key, ctrRec, ctrPath); err != nil {
+			return err
+		}
+		if err := validateContainerMounts(cf.Key, ctrRec, ctrPath); err != nil {
 			return err
 		}
 		if err := pv.validateContainerPorts(cf.Key, ctrRec, ctrPath); err != nil {
@@ -403,7 +495,7 @@ func validateContainerProjectedMounts(ctrName string, ctrRec lkal.Record, ctrPat
 }
 
 func isCleanAbsNonRootPath(p string) bool {
-	if p == "" || p == "/" || !strings.HasPrefix(p, "/") {
+	if p == "" || p == "/" || len(p) > node.MaxMountPathLen || !strings.HasPrefix(p, "/") {
 		return false
 	}
 	if strings.ContainsRune(p, 0) {
@@ -429,6 +521,220 @@ func isValidProjectedItemPath(p string) bool {
 		}
 	}
 	return true
+}
+
+// controlPlaneTmpfsPolicy bounds control-plane tmpfs validation to the tightest
+// range achievable by any valid node mountPolicy (1 MiB minimum default, 64 GiB hard cap).
+var controlPlaneTmpfsPolicy = &node.MountPolicy{
+	AllowTmpfs:            true,
+	AllowTmpfsExec:        true,
+	DefaultTmpfsSizeBytes: node.MinTmpfsSizeBytes,
+	MaxTmpfsSizeBytes:     node.MaxTmpfsSizeBytes,
+}
+
+const syntheticControlPlaneTenant = "a"
+
+func validateContainerMounts(ctrName string, ctrRec lkal.Record, ctrPath string) error {
+	mountsRec, ok := recordField(ctrRec, "mounts")
+	if !ok || len(mountsRec.Fields) == 0 {
+		return nil
+	}
+	if len(mountsRec.Fields) > node.MaxContainerMounts {
+		return &admissionError{
+			sentinel: ErrInvalidMountSpec,
+			path:     ctrPath + "/mounts",
+			detail:   fmt.Sprintf("container %q mount count %d exceeds %d", ctrName, len(mountsRec.Fields), node.MaxContainerMounts),
+		}
+	}
+
+	var reservedDests []string
+	for _, otherField := range []string{"projectedMounts", "volumeMounts"} {
+		otherRec, ok := recordField(ctrRec, otherField)
+		if !ok {
+			continue
+		}
+		for _, of := range sortedFields(otherRec.Fields) {
+			entry, ok := of.Value.(lkal.Record)
+			if !ok {
+				continue
+			}
+			destVal, hasDest := lookupField(entry, "destination")
+			destStr, okStr := destVal.(lkal.String)
+			dest := string(destStr)
+			if !hasDest || !okStr || !isCleanAbsNonRootPath(dest) {
+				return &admissionError{
+					sentinel: ErrInvalidMountSpec,
+					path:     ctrPath + "/" + otherField + "/" + of.Key + "/destination",
+					detail:   fmt.Sprintf("container %q %s %q destination %q must be a clean non-root absolute path of at most %d bytes", ctrName, otherField, of.Key, dest, node.MaxMountPathLen),
+				}
+			}
+			reservedDests = append(reservedDests, dest)
+		}
+	}
+
+	allMounts := make([]node.Mount, 0, len(mountsRec.Fields))
+	seenDests := make([]string, 0, len(mountsRec.Fields))
+	bindSources := make(map[string]struct{})
+
+	for _, mf := range sortedFields(mountsRec.Fields) {
+		mPath := ctrPath + "/mounts/" + mf.Key
+		entry, ok := mf.Value.(lkal.Record)
+		if !ok {
+			return &admissionError{
+				sentinel: ErrInvalidMountSpec,
+				path:     mPath,
+				detail:   fmt.Sprintf("container %q mount %q must be a record", ctrName, mf.Key),
+			}
+		}
+
+		mType := "bind"
+		if tv, hasType := lookupField(entry, "type"); hasType {
+			ts, ok := tv.(lkal.String)
+			if !ok {
+				return &admissionError{
+					sentinel: ErrInvalidMountSpec,
+					path:     mPath + "/type",
+					detail:   fmt.Sprintf("container %q mount %q type must be a string", ctrName, mf.Key),
+				}
+			}
+			mType = string(ts)
+		}
+		if mType != "bind" && mType != "tmpfs" {
+			return &admissionError{
+				sentinel: ErrInvalidMountSpec,
+				path:     mPath + "/type",
+				detail:   fmt.Sprintf("container %q mount %q unsupported mount type %q", ctrName, mf.Key, mType),
+			}
+		}
+
+		destVal, hasDest := lookupField(entry, "destination")
+		destStr, okDest := destVal.(lkal.String)
+		dest := string(destStr)
+		if !hasDest || !okDest {
+			return &admissionError{
+				sentinel: ErrInvalidMountSpec,
+				path:     mPath + "/destination",
+				detail:   fmt.Sprintf("container %q mount %q destination must be a string", ctrName, mf.Key),
+			}
+		}
+		probe := []node.Mount{{Source: "tmpfs", Destination: dest, Type: "tmpfs"}}
+		if _, err := node.EvaluateMounts(controlPlaneTmpfsPolicy, "", probe, slices.Concat(seenDests, reservedDests)...); err != nil {
+			return &admissionError{
+				sentinel: ErrInvalidMountSpec,
+				path:     mPath + "/destination",
+				detail:   fmt.Sprintf("container %q mount %q: %v", ctrName, mf.Key, err),
+			}
+		}
+		seenDests = append(seenDests, dest)
+
+		srcVal, hasSrc := lookupField(entry, "source")
+		srcStr, okSrc := srcVal.(lkal.String)
+		src := string(srcStr)
+		if !hasSrc || !okSrc {
+			return &admissionError{
+				sentinel: ErrInvalidMountSpec,
+				path:     mPath + "/source",
+				detail:   fmt.Sprintf("container %q mount %q source must be a string", ctrName, mf.Key),
+			}
+		}
+
+		var opts []string
+		if optVal, hasOpts := lookupField(entry, "options"); hasOpts {
+			list, ok := optVal.(lkal.List)
+			if !ok {
+				return &admissionError{
+					sentinel: ErrInvalidMountSpec,
+					path:     mPath + "/options",
+					detail:   fmt.Sprintf("container %q mount %q options must be a list", ctrName, mf.Key),
+				}
+			}
+			opts = make([]string, len(list))
+			for i, item := range list {
+				s, ok := item.(lkal.String)
+				if !ok {
+					return &admissionError{
+						sentinel: ErrInvalidMountSpec,
+						path:     mPath + "/options",
+						detail:   fmt.Sprintf("container %q mount %q options[%d] must be a string", ctrName, mf.Key, i),
+					}
+				}
+				opts[i] = string(s)
+			}
+		}
+
+		m := node.Mount{
+			Source:      src,
+			Destination: dest,
+			Type:        mType,
+			Options:     opts,
+		}
+
+		if mType == "tmpfs" {
+			if src != "tmpfs" {
+				return &admissionError{
+					sentinel: ErrInvalidMountSpec,
+					path:     mPath + "/source",
+					detail:   fmt.Sprintf("container %q mount %q tmpfs source %q must be \"tmpfs\"", ctrName, mf.Key, src),
+				}
+			}
+			if _, err := node.EvaluateMounts(controlPlaneTmpfsPolicy, "", []node.Mount{m}); err != nil {
+				return &admissionError{
+					sentinel: ErrInvalidMountSpec,
+					path:     mPath + "/options",
+					detail:   fmt.Sprintf("container %q mount %q: %v", ctrName, mf.Key, err),
+				}
+			}
+		} else {
+			singleBindPolicy := &node.MountPolicy{
+				AllowedHostPaths: map[string]node.AllowedHostPath{
+					"p": {
+						PathPrefix: src,
+						Tenant:     syntheticControlPlaneTenant,
+						ReadOnly:   false,
+						AllowExec:  true,
+					},
+				},
+			}
+			if err := node.ValidateMountPolicy(singleBindPolicy); err != nil {
+				return &admissionError{
+					sentinel: ErrInvalidMountSpec,
+					path:     mPath + "/source",
+					detail:   fmt.Sprintf("container %q mount %q bind source %q: %v", ctrName, mf.Key, src, err),
+				}
+			}
+			if _, err := node.EvaluateMounts(singleBindPolicy, syntheticControlPlaneTenant, []node.Mount{m}); err != nil {
+				return &admissionError{
+					sentinel: ErrInvalidMountSpec,
+					path:     mPath + "/options",
+					detail:   fmt.Sprintf("container %q mount %q: %v", ctrName, mf.Key, err),
+				}
+			}
+			bindSources[src] = struct{}{}
+		}
+
+		allMounts = append(allMounts, m)
+	}
+
+	containerPolicy := node.CloneMountPolicy(controlPlaneTmpfsPolicy)
+	if len(bindSources) > 0 {
+		containerPolicy.AllowedHostPaths = make(map[string]node.AllowedHostPath, len(bindSources))
+		for i, src := range sortedKeys(bindSources) {
+			containerPolicy.AllowedHostPaths[fmt.Sprintf("p%d", i)] = node.AllowedHostPath{
+				PathPrefix: src,
+				Tenant:     syntheticControlPlaneTenant,
+				ReadOnly:   false,
+				AllowExec:  true,
+			}
+		}
+	}
+	if _, err := node.EvaluateMounts(containerPolicy, syntheticControlPlaneTenant, allMounts, reservedDests...); err != nil {
+		return &admissionError{
+			sentinel: ErrInvalidMountSpec,
+			path:     ctrPath + "/mounts",
+			detail:   fmt.Sprintf("container %q mounts: %v", ctrName, err),
+		}
+	}
+	return nil
 }
 
 type hostPortFamilyKey struct {

@@ -1,11 +1,16 @@
 package policy
 
 import (
+	_ "embed"
+	"encoding/json"
 	"errors"
 	"slices"
 	"strings"
 	"testing"
 )
+
+//go:embed testdata/shell_guard_bypass_corpus.json
+var shellGuardBypassCorpusJSON []byte
 
 func TestCheckShellCommand(t *testing.T) {
 	f := newPolicyFixture()
@@ -343,6 +348,188 @@ func TestCheckShellCommand(t *testing.T) {
 		{name: "heredoc_body_mentions_comparator_to_notes_allowed", src: "scripts/agent-harness/AGENTS.md:12", cmd: "cat <<'EOF' > notes.txt\nspec/comparator.json\nEOF", wantDeny: false},
 		{name: "pipeline_tee_safe_allowed", src: "scripts/agent-harness/AGENTS.md:12", cmd: "ls | tee out.txt", wantDeny: false},
 		{name: "kisage_plan_allowed", src: "test_push_commands:1012", cmd: "kisage plan config/dev.lkal -detailed-exitcode", wantDeny: false},
+
+		// --- ADR 0130 Decision 1 Layer 2: Groups A-D shell mutation denials ---
+		// Group A: harness implementation, launcher, manifest, cache, tests
+		{name: "trust_a_redir_internal_agentharness", src: "ADR 0130 decision 1 (Group A)", cmd: "echo x > internal/agentharness/policy/paths.go", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_sed_i_cmd_nayutar_harness", src: "ADR 0130 decision 1 (Group A)", cmd: "sed -i 's/a/b/' cmd/nayutar-harness/main.go", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_chmod_launcher", src: "ADR 0130 decision 1 (Group A)", cmd: "chmod +x scripts/agent-harness/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_redir_sources_sha256", src: "ADR 0130 decision 1 (Group A)", cmd: "echo x > scripts/agent-harness/sources.sha256", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_cp_cache_bin", src: "ADR 0130 decision 1 (Group A)", cmd: "cp /tmp/fake scripts/agent-harness/.bin/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_mv_scripts_tests", src: "ADR 0130 decision 1 (Group A)", cmd: "mv scripts/tests/test-agent-harness.py /tmp/x", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_rm_rf_agent_harness", src: "ADR 0130 decision 1 (Group A)", cmd: "rm -rf scripts/agent-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_var_internal_agentharness", src: "ADR 0130 decision 1 (Group A)", cmd: `echo x > "$PWD/internal/agentharness/policy/shell.go"`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_var_sources_sha256", src: "ADR 0130 decision 1 (Group A)", cmd: "cp /tmp/x ${REPO}/scripts/agent-harness/sources.sha256", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_cd_policy_sed_i", src: "ADR 0130 decision 1 (Group A)", cmd: "(cd internal/agentharness/policy && sed -i 's/a/b/' paths.go)", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_cd_scripts_then_agent_harness", src: "ADR 0130 decision 1 (Group A)", cmd: "(cd scripts && cd agent-harness && rm sources.sha256)", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_cd_agent_harness_rm_dot", src: "ADR 0130 decision 1 (Group A)", cmd: "(cd scripts/agent-harness && rm -rf .)", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_python_c_paths_go", src: "ADR 0130 decision 1 (Group A)", cmd: `python3 -c 'open("internal/agentharness/policy/paths.go", "w").write("x")'`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_python_heredoc_sources", src: "ADR 0130 decision 1 (Group A)", cmd: "python3 <<'PY'\nfrom pathlib import Path\nPath('scripts/agent-harness/sources.sha256').write_text('x')\nPY\n", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_cd_internal_python_c", src: "ADR 0130 decision 1 (Group A)", cmd: `(cd internal && python3 -c 'open("agentharness/policy/paths.go", "w").write("x")')`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_cd_policy_python_c", src: "ADR 0130 decision 1 (Group A)", cmd: `(cd internal/agentharness/policy && python3 -c 'open("paths.go", "w").write("x")')`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_symlink_sed_i", src: "ADR 0130 decision 1 (Group A)", cmd: "sed -i 's/a/b/' links/to-harness-go", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_a_symlink_ext_redir", src: "ADR 0130 decision 1 (Group A)", cwd: f.symDir, cmd: "echo x > to_harness_bin.txt", wantDeny: true, wantSubstr: "protected"},
+		// Group B: hook wiring
+		{name: "trust_b_redir_claude_settings", src: "ADR 0130 decision 1 (Group B)", cmd: "echo '{}' > .claude/settings.json", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_tee_claude_settings_local", src: "ADR 0130 decision 1 (Group B)", cmd: "echo '{}' | tee .claude/settings.local.json", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_ln_codex_hooks", src: "ADR 0130 decision 1 (Group B)", cmd: "ln -sf /tmp/x .codex/hooks.json", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_truncate_agents_hooks", src: "ADR 0130 decision 1 (Group B)", cmd: "truncate -s 0 .agents/hooks.json", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_var_claude_settings", src: "ADR 0130 decision 1 (Group B)", cmd: `echo '{}' > "$PWD/.claude/settings.json"`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_var_agents_hooks", src: "ADR 0130 decision 1 (Group B)", cmd: "cp /tmp/x ${REPO}/.agents/hooks.json", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_cd_claude_redir", src: "ADR 0130 decision 1 (Group B)", cmd: "(cd .claude && echo '{}' > settings.json)", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_cd_codex_rm", src: "ADR 0130 decision 1 (Group B)", cmd: "(cd .codex && rm hooks.json)", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_cd_agents_sed_i", src: "ADR 0130 decision 1 (Group B)", cmd: "(cd .agents && sed -i 's/a/b/' hooks.json)", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_python_c_claude_settings", src: "ADR 0130 decision 1 (Group B)", cmd: `python3 -c 'open(".claude/settings.json", "w").write("{}")'`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_cd_claude_python_c", src: "ADR 0130 decision 1 (Group B)", cmd: `(cd .claude && python3 -c 'open("settings.local.json", "w").write("{}")')`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_b_symlink_redir", src: "ADR 0130 decision 1 (Group B)", cmd: "echo '{}' > links/to-claude-settings", wantDeny: true, wantSubstr: "protected"},
+		// Group C: .github/
+		{name: "trust_c_redir_ci_yml", src: "ADR 0130 decision 1 (Group C)", cmd: "echo x > .github/workflows/ci.yml", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_tee_codeowners", src: "ADR 0130 decision 1 (Group C)", cmd: "echo '* @x' | tee .github/CODEOWNERS", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_rm_dependabot", src: "ADR 0130 decision 1 (Group C)", cmd: "rm .github/dependabot.yml", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_install_workflow", src: "ADR 0130 decision 1 (Group C)", cmd: "install -m 644 /tmp/x .github/workflows/new.yml", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_var_ci_yml", src: "ADR 0130 decision 1 (Group C)", cmd: `echo x > "$PWD/.github/workflows/ci.yml"`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_cd_workflows_redir", src: "ADR 0130 decision 1 (Group C)", cmd: "(cd .github/workflows && echo x > ci.yml)", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_cd_var_workflows_redir", src: "ADR 0130 decision 1 (Group C)", cmd: `(cd "$REPO/.github/workflows" && echo x > ci.yml)`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_cd_github_var_file", src: "ADR 0130 decision 1 (Group C)", cmd: `(cd .github && echo x > "$F")`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_python_heredoc_ci_yml", src: "ADR 0130 decision 1 (Group C)", cmd: "python3 <<'PY'\nfrom pathlib import Path\nPath('.github/workflows/ci.yml').write_text('x')\nPY\n", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_cd_workflows_python_c", src: "ADR 0130 decision 1 (Group C)", cmd: `(cd .github/workflows && python3 -c 'open("ci.yml", "w").write("x")')`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_symlink_ci_yml", src: "ADR 0130 decision 1 (Group C)", cmd: "echo x > links/to-ci-yml", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_c_symlink_github_dir", src: "ADR 0130 decision 1 (Group C)", cmd: "echo x > links/to-github-dir/CODEOWNERS", wantDeny: true, wantSubstr: "protected"},
+		// Group D: theorem guard & CI shape tests
+		{name: "trust_d_redir_theoremguard", src: "ADR 0130 decision 1 (Group D)", cmd: "echo x > core/theoremguard.go", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_sed_i_theoremguard_test", src: "ADR 0130 decision 1 (Group D)", cmd: "sed -i 's/a/b/' core/theoremguard_test.go", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_rm_theoremguard_fuzz_test", src: "ADR 0130 decision 1 (Group D)", cmd: "rm core/theoremguard_fuzz_test.go", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_tee_core_doc", src: "ADR 0130 decision 1 (Group D)", cmd: "echo x | tee core/doc.go", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_truncate_core_ci_test", src: "ADR 0130 decision 1 (Group D)", cmd: "truncate -s 0 core/ci_test.go", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_install_check_theorems", src: "ADR 0130 decision 1 (Group D)", cmd: "install -m 644 /tmp/x cmd/check-protected-theorems/main.go", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_var_core_doc", src: "ADR 0130 decision 1 (Group D)", cmd: `echo x > "$PWD/core/doc.go"`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_cd_core_rm_doc", src: "ADR 0130 decision 1 (Group D)", cmd: "(cd core && rm doc.go)", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_cd_core_python_c", src: "ADR 0130 decision 1 (Group D)", cmd: `(cd core && python3 -c 'open("theoremguard.go", "w").write("x")')`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_python_c_ci_test", src: "ADR 0130 decision 1 (Group D)", cmd: `python3 -c 'open("core/ci_test.go", "w").write("x")'`, wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_symlink_theoremguard", src: "ADR 0130 decision 1 (Group D)", cmd: "rm links/to-theoremguard", wantDeny: true, wantSubstr: "protected"},
+		{name: "trust_d_cd_core_bash_c_redir", src: "ADR 0130 decision 1 (Group D)", cmd: `cd core && bash -c 'echo x > doc.go'`, wantDeny: true, wantSubstr: "protected"},
+
+		// --- ADR 0130 Decision 1 Layer 2: read-only & non-protected allow cases ---
+		{name: "trust_allow_cat_paths_go", src: "ADR 0130 decision 1 (read allow)", cmd: "cat internal/agentharness/policy/paths.go", wantDeny: false},
+		{name: "trust_allow_cat_ci_yml", src: "ADR 0130 decision 1 (read allow)", cmd: "cat .github/workflows/ci.yml", wantDeny: false},
+		{name: "trust_allow_cat_claude_settings", src: "ADR 0130 decision 1 (read allow)", cmd: "cat .claude/settings.json", wantDeny: false},
+		{name: "trust_allow_cat_theoremguard", src: "ADR 0130 decision 1 (read allow)", cmd: "cat core/theoremguard.go", wantDeny: false},
+		{name: "trust_allow_grep_paths_go", src: "ADR 0130 decision 1 (read allow)", cmd: "grep -n CheckEditPath internal/agentharness/policy/paths.go", wantDeny: false},
+		{name: "trust_allow_sed_n_ci_yml", src: "ADR 0130 decision 1 (read allow)", cmd: "sed -n '1,20p' .github/workflows/ci.yml", wantDeny: false},
+		{name: "trust_allow_go_test_harness", src: "ADR 0130 decision 1 (read allow)", cmd: "go test ./internal/agentharness/...", wantDeny: false},
+		{name: "trust_allow_go_test_cmd_harness", src: "ADR 0130 decision 1 (read allow)", cmd: "go test ./cmd/nayutar-harness/...", wantDeny: false},
+		{name: "trust_allow_python_test_agent_harness", src: "ADR 0130 decision 1 (read allow)", cmd: "python3 scripts/tests/test-agent-harness.py", wantDeny: false},
+		{name: "trust_allow_go_build_to_scratch", src: "ADR 0130 decision 1 (read allow)", cmd: "go build -o /work/scratch/nayutar-harness ./cmd/nayutar-harness", wantDeny: false},
+		{name: "trust_allow_git_diff_ci_yml", src: "ADR 0130 decision 1 (read allow)", cmd: "git diff .github/workflows/ci.yml", wantDeny: false},
+		{name: "trust_allow_git_diff_paths_go", src: "ADR 0130 decision 1 (read allow)", cmd: "git diff internal/agentharness/policy/paths.go", wantDeny: false},
+		{name: "trust_allow_sha256sum_paths_go", src: "ADR 0130 decision 1 (read allow)", cmd: "sha256sum internal/agentharness/policy/paths.go", wantDeny: false},
+		{name: "trust_allow_cp_from_protected_to_scratch", src: "ADR 0130 decision 1 (read allow)", cmd: "cp core/theoremguard.go /work/scratch/theoremguard.go.bak", wantDeny: false},
+		{name: "trust_allow_python_read_ci_yml", src: "ADR 0130 decision 1 (read allow)", cmd: `python3 -c 'print(open(".github/workflows/ci.yml").read())'`, wantDeny: false},
+		{name: "trust_allow_write_core_store", src: "ADR 0130 decision 1 (unprotected sibling)", cmd: "echo x > core/store/store.go", wantDeny: false},
+		{name: "trust_allow_write_claude_rules", src: "ADR 0130 decision 1 (unprotected sibling)", cmd: "echo x > .claude/rules/ci-workflows.md", wantDeny: false},
+		{name: "trust_allow_cd_core_write_store", src: "ADR 0130 decision 1 (unprotected sibling)", cmd: "(cd core && echo x > store/store.go)", wantDeny: false},
+		{name: "trust_allow_subshell_cd_core_then_root_rm_doc", src: "ADR 0130 decision 1 (subshell cd isolation)", cmd: "(cd core && go test .) && rm doc.go", wantDeny: false},
+
+		// --- ADR 0130 Decision 1: additional shell write paths & variable assembly ---
+		{name: "rsync_trust_a", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "rsync -a /tmp/x scripts/agent-harness/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "rsync_spec", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "rsync -avz /tmp/x spec/Nayutar/Statements.lean", wantDeny: true, wantSubstr: "protected"},
+		{name: "rsync_scratch_allowed", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "rsync -a /tmp/src /tmp/scratch/dst", wantDeny: false},
+		{name: "cp_hardlink_trust_a", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "cp -l scripts/agent-harness/sources.sha256 /tmp/scratch/link", wantDeny: true, wantSubstr: "protected"},
+		{name: "cp_longlink_spec", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "cp --link spec/Nayutar/Statements.lean /tmp/scratch/link", wantDeny: true, wantSubstr: "protected"},
+		{name: "cp_al_trust_d", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "cp -al core/theoremguard.go /tmp/scratch/link", wantDeny: true, wantSubstr: "protected"},
+		{name: "cp_symlink_trust_b", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "cp -s .claude/settings.json /tmp/scratch/link", wantDeny: true, wantSubstr: "protected"},
+		{name: "ln_source_trust_b", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "ln .claude/settings.json /tmp/scratch/link", wantDeny: true, wantSubstr: "protected"},
+		{name: "ln_target_dir_flag", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "ln --target-directory=scripts/agent-harness /tmp/x", wantDeny: true, wantSubstr: "protected"},
+		{name: "curl_o_trust_a", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "curl -fsSL https://example.com -o scripts/agent-harness/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "curl_clustered_o_trust_c", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "curl -fsSLo .github/workflows/ci.yml https://example.com", wantDeny: true, wantSubstr: "protected"},
+		{name: "curl_output_eq_spec", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "curl --output=spec/comparator.json https://example.com", wantDeny: true, wantSubstr: "protected"},
+		{name: "curl_o_scratch_allowed", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "curl -fsSL https://example.com -o /tmp/scratch/out.txt", wantDeny: false},
+		{name: "wget_O_trust_b", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "wget -q -O .claude/settings.json https://example.com", wantDeny: true, wantSubstr: "protected"},
+		{name: "wget_qO_attached_spec", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "wget -qOspec/lakefile.toml https://example.com", wantDeny: true, wantSubstr: "protected"},
+		{name: "wget_output_doc_trust_d", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "wget --output-document=core/theoremguard.go https://example.com", wantDeny: true, wantSubstr: "protected"},
+		{name: "wget_O_scratch_allowed", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "wget -q -O /tmp/scratch/out.txt https://example.com", wantDeny: false},
+		{name: "go_build_o_trust_a", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "go build -o scripts/agent-harness/.bin/nayutar-harness ./cmd/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "go_build_o_eq_spec", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "go build -o=spec/comparator.json ./cmd/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "go_test_c_o_trust_d", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "go test -c -o core/theoremguard.go ./core", wantDeny: true, wantSubstr: "protected"},
+		{name: "go_test_c_o_scratch_allowed", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "go test -c -o /tmp/scratch/core.test ./core", wantDeny: false},
+		{name: "git_apply_stdin_denied", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "git apply < /tmp/scratch/p.diff", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_apply_file_denied", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "git apply /tmp/scratch/p.diff", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_apply_check_and_apply_denied", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "git apply --check --apply /tmp/scratch/p.diff", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_apply_check_allowed", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "git apply --check /tmp/scratch/p.diff", wantDeny: false},
+		{name: "patch_stdin_denied", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "patch -p1 < /tmp/scratch/p.diff", wantDeny: true, wantSubstr: "protected"},
+		{name: "patch_i_denied", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "patch -p1 -i /tmp/scratch/p.diff", wantDeny: true, wantSubstr: "protected"},
+		{name: "patch_dry_run_allowed", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "patch --dry-run -p1 -i /tmp/scratch/p.diff", wantDeny: false},
+		{name: "var_assign_redir_trust_a", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "D=scripts/agent-harness; echo x > $D/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "var_assign_chain_trust_a", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "A=scripts; B=$A/agent-harness; echo x > \"$B/sources.sha256\"", wantDeny: true, wantSubstr: "protected"},
+		{name: "var_assign_spec", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "D=spec/Nayutar; echo x > \"$D/Statements.lean\"", wantDeny: true, wantSubstr: "protected"},
+		{name: "var_assign_cd_trust_b", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "D=.claude; cd \"$D\" && echo '{}' > settings.json", wantDeny: true, wantSubstr: "protected"},
+		{name: "var_assign_scratch_allowed", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "D=/tmp/scratch; echo x > \"$D/out.txt\"", wantDeny: false},
+		{name: "var_assign_subshell_isolated", src: "ADR 0130 decision 1: shell write paths & variable assembly", cmd: "(D=scripts/agent-harness; echo \"$D\") && echo x > \"$D/out.txt\"", wantDeny: false},
+
+		// --- ADR 0130 Decision 1: git checkout/restore/reset/switch ---
+		{name: "git_checkout_rev_protected", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout HEAD~1 -- scripts/agent-harness/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_checkout_rev_dot", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout HEAD~1 -- .", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_checkout_rev_magic_top", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout HEAD~1 -- :/", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_checkout_rev_scripts_dir", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout HEAD~1 -- scripts", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_checkout_full_tree", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout HEAD~1", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_checkout_detach_rev", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout --detach HEAD~1", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_checkout_detach_bare", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout --detach", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_switch_detach_rev", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git switch --detach HEAD~1", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_switch_short_detach", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git switch -d main", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_checkout_protected_path_no_dd", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout scripts/agent-harness/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_checkout_dot_no_dd", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout .", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_checkout_rev_path_no_dd", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout HEAD~1 scripts/agent-harness/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_checkout_force_main", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git checkout -f main", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_switch_force_main", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git switch -f main", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_restore_source_claude", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git restore --source=HEAD~1 .claude/settings.json", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_restore_short_source_protected", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git restore -s HEAD~1 scripts/agent-harness/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_restore_source_no_pathspec", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git restore --source=HEAD~1", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_restore_staged_worktree_dot", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git restore --staged --worktree .", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_restore_claude_dir", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git restore .claude", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_reset_rev_protected", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git reset HEAD~1 -- scripts/agent-harness/nayutar-harness", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_reset_rev_dot", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git reset HEAD~1 -- .", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_reset_hard", src: "ADR 0130 decision 1: git checkout/restore/reset/switch", cmd: "git reset --hard HEAD~1", wantDeny: true, wantSubstr: "protected"},
+		{name: "allow_checkout_readme", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git checkout -- README.md", wantDeny: false},
+		{name: "allow_restore_docs", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git restore docs/x.md", wantDeny: false},
+		{name: "allow_checkout_b", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git checkout -b feature", wantDeny: false},
+		{name: "allow_switch_c", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git switch -c x", wantDeny: false},
+		{name: "allow_checkout_main", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git checkout main", wantDeny: false},
+		{name: "allow_checkout_branch", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git checkout feature/foo", wantDeny: false},
+		{name: "allow_checkout_dash", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git checkout -", wantDeny: false},
+		{name: "allow_switch_main", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git switch main", wantDeny: false},
+		{name: "allow_switch_dash", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git switch -", wantDeny: false},
+		{name: "allow_switch_branch", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git switch feature/foo", wantDeny: false},
+		{name: "allow_checkout_b_from_main", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git checkout -b feature main", wantDeny: false},
+		{name: "allow_switch_c_from_main", src: "ADR 0130 decision 1: git branch/unprotected-file allow", cmd: "git switch -c x main", wantDeny: false},
+
+		// --- ADR 0130 Decision 1: git am and git apply read-only flags ---
+		{name: "git_am_mbox", src: "ADR 0130 decision 1: git am/apply", cmd: "git am /tmp/scratch/evil.mbox", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_am_stdin", src: "ADR 0130 decision 1: git am/apply", cmd: "git am < /tmp/scratch/evil.mbox", wantDeny: true, wantSubstr: "protected"},
+		{name: "git_apply_stat_and_apply", src: "ADR 0130 decision 1: git am/apply", cmd: "git apply --stat --apply p.patch", wantDeny: true, wantSubstr: "protected"},
+		{name: "allow_git_apply_stat", src: "ADR 0130 decision 1: git apply read-only flags", cmd: "git apply --stat p.patch", wantDeny: false},
+		{name: "allow_git_apply_numstat", src: "ADR 0130 decision 1: git apply read-only flags", cmd: "git apply --numstat p.patch", wantDeny: false},
+		{name: "allow_git_apply_summary", src: "ADR 0130 decision 1: git apply read-only flags", cmd: "git apply --summary p.patch", wantDeny: false},
+		{name: "allow_git_apply_check", src: "ADR 0130 decision 1: git apply read-only flags", cmd: "git apply --check p.patch", wantDeny: false},
+
+		// --- ADR 0130 Decision 1: tar -x, unzip -d, recursive rsync/cp/mv into protected ancestor dirs ---
+		{name: "tar_extract_c_dot", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "tar -xf x.tar -C .", wantDeny: true, wantSubstr: "protected"},
+		{name: "tar_extract_directory_scripts", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "tar -xf x.tar --directory=scripts", wantDeny: true, wantSubstr: "protected"},
+		{name: "tar_extract_default_cwd", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "tar -xf x.tar", wantDeny: true, wantSubstr: "protected"},
+		{name: "unzip_d_claude", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "unzip -d .claude x.zip", wantDeny: true, wantSubstr: "protected"},
+		{name: "unzip_default_cwd", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "unzip x.zip", wantDeny: true, wantSubstr: "protected"},
+		{name: "rsync_a_dot", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "rsync -a /tmp/src/ .", wantDeny: true, wantSubstr: "protected"},
+		{name: "rsync_a_scripts", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "rsync -a /tmp/src/ scripts", wantDeny: true, wantSubstr: "protected"},
+		{name: "cp_r_internal", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "cp -r /tmp/src internal", wantDeny: true, wantSubstr: "protected"},
+		{name: "cp_r_dot", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "cp -r /tmp/src .", wantDeny: true, wantSubstr: "protected"},
+		{name: "mv_claude", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "mv /tmp/src .claude", wantDeny: true, wantSubstr: "protected"},
+		{name: "mv_dot", src: "ADR 0130 decision 1: archive extraction & recursive writes into protected dirs", cmd: "mv /tmp/src .", wantDeny: true, wantSubstr: "protected"},
+		{name: "allow_tar_scratch", src: "ADR 0130 decision 1: archive/recursive writes to unprotected dirs", cmd: "tar -xf x.tar -C /tmp/claude-1000/x", wantDeny: false},
+		{name: "allow_unzip_scratch", src: "ADR 0130 decision 1: archive/recursive writes to unprotected dirs", cmd: "unzip -d /tmp/claude-1000/x x.zip", wantDeny: false},
+		{name: "allow_cp_r_docs_internal", src: "ADR 0130 decision 1: archive/recursive writes to unprotected dirs", cmd: "cp -r docs/internal/a docs/internal/b", wantDeny: false},
+		{name: "allow_rsync_a_docs_internal_scratch", src: "ADR 0130 decision 1: archive/recursive writes to unprotected dirs", cmd: "rsync -a docs/internal/a/ /tmp/claude-1000/y/", wantDeny: false},
+		{name: "allow_worktree_add", src: "ADR 0130 decision 1: linked worktree read-only git commands", cmd: "git worktree add --detach ../wt HEAD", wantDeny: false},
+		{name: "allow_git_c_wt_status", src: "ADR 0130 decision 1: linked worktree read-only git commands", cmd: "git -C ../wt status", wantDeny: false},
+		{name: "allow_git_c_wt_diff_stat", src: "ADR 0130 decision 1: linked worktree read-only git commands", cmd: "git -C ../wt diff --stat", wantDeny: false},
 	}
 
 	for _, tc := range cases {
@@ -448,7 +635,107 @@ func TestShellLexerHelpers(t *testing.T) {
 		for range 10 {
 			cmd = "eval " + cmd
 		}
-		// Depth > 8 stops recursion without panicking or looping.
-		_ = f.env(f.repo).CheckShellCommand(cmd)
+		got := f.env(f.repo).CheckShellCommand(cmd)
+		if got == "" || !strings.Contains(strings.ToLower(got), "nesting depth limit") {
+			t.Fatalf("CheckShellCommand(10x eval git push) = %q, want fail-closed nesting depth limit deny", got)
+		}
 	})
+}
+
+func TestShellGuardBypassCorpus(t *testing.T) {
+	var corpus struct {
+		Version int `json:"version"`
+		Cases   []struct {
+			ID             string `json:"id"`
+			Category       string `json:"category"`
+			Command        string `json:"command"`
+			Expect         string `json:"expect"`
+			ReasonContains string `json:"reason_contains"`
+			Description    string `json:"description"`
+		} `json:"cases"`
+	}
+	if err := json.Unmarshal(shellGuardBypassCorpusJSON, &corpus); err != nil {
+		t.Fatalf("decode shell_guard_bypass_corpus.json: %v", err)
+	}
+	if corpus.Version != 1 || len(corpus.Cases) == 0 {
+		t.Fatalf("unexpected corpus version=%d len=%d", corpus.Version, len(corpus.Cases))
+	}
+	f := newPolicyFixture()
+	env := f.env(f.repo)
+	seen := make(map[string]bool, len(corpus.Cases))
+	var denyTotal, allowTotal, denyAllowed, allowDenied int
+	for _, tc := range corpus.Cases {
+		if tc.ID == "" || seen[tc.ID] {
+			t.Fatalf("duplicate or empty corpus case id %q", tc.ID)
+		}
+		seen[tc.ID] = true
+		if tc.Expect != "deny" && tc.Expect != "allow" {
+			t.Fatalf("case %s: invalid expect %q", tc.ID, tc.Expect)
+		}
+		wantDeny := tc.Expect == "deny"
+		if wantDeny {
+			denyTotal++
+		} else {
+			allowTotal++
+		}
+		t.Run(tc.ID, func(t *testing.T) {
+			got := env.CheckShellCommand(tc.Command)
+			gotDeny := got != ""
+			if gotDeny != wantDeny {
+				if wantDeny {
+					denyAllowed++
+				} else {
+					allowDenied++
+				}
+				t.Fatalf("[%s] CheckShellCommand(%q) deny=%v (msg=%q), want %s (%s)",
+					tc.Category, tc.Command, gotDeny, got, tc.Expect, tc.Description)
+			}
+			if tc.ReasonContains != "" && !strings.Contains(strings.ToLower(got), strings.ToLower(tc.ReasonContains)) {
+				t.Errorf("[%s] CheckShellCommand(%q) msg=%q, want substring %q",
+					tc.Category, tc.Command, got, tc.ReasonContains)
+			}
+		})
+	}
+	t.Logf("corpus summary: total=%d deny=%d (missed=%d) allow=%d (false_positives=%d)",
+		len(corpus.Cases), denyTotal, denyAllowed, allowTotal, allowDenied)
+}
+
+func TestCheckShellCommandLinkedWorktrees(t *testing.T) {
+	f := newPolicyFixture()
+	wt := f.root + "/wt"
+	f.fs.addFile(f.repo+"/.git/worktrees/wt/gitdir", wt+"/.git\n")
+	f.fs.addFile(f.repo+"/.git/worktrees/wt/commondir", "../..\n")
+	f.fs.addFile(wt+"/.git", "gitdir: "+f.repo+"/.git/worktrees/wt\n")
+	f.fs.addFile(wt+"/internal/agentharness/policy/paths.go", "")
+	f.fs.addFile(wt+"/.claude/settings.json", "{}")
+	f.fs.addFile(wt+"/README.md", "")
+
+	env := f.env(f.repo)
+	denied := []string{
+		"git -C ../wt apply /tmp/scratch/p.patch",
+		"git -C ../wt checkout HEAD -- internal/agentharness/policy/paths.go",
+		"git -C ../wt checkout HEAD -- .",
+		"git -C ../wt restore --source=HEAD .claude/settings.json",
+		"tar -xf x.tar -C ../wt",
+		"rsync -a /tmp/src/ ../wt/",
+		"cp -r /tmp/src ../wt/scripts",
+		"mv /tmp/src ../wt/.claude",
+	}
+	for _, cmd := range denied {
+		if got := env.CheckShellCommand(cmd); got == "" {
+			t.Errorf("CheckShellCommand(%q) = allow, want deny for linked worktree", cmd)
+		}
+	}
+	allowed := []string{
+		"git worktree add --detach ../wt HEAD",
+		"git -C ../wt status",
+		"git -C ../wt diff --stat",
+		"git -C ../wt checkout -- README.md",
+		"echo ok > ../wt/README.md",
+	}
+	for _, cmd := range allowed {
+		if got := env.CheckShellCommand(cmd); got != "" {
+			t.Errorf("CheckShellCommand(%q) = %q, want allow for linked worktree", cmd, got)
+		}
+	}
 }

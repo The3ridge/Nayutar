@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"errors"
 	"io/fs"
+	"slices"
 	"strings"
 )
 
@@ -16,6 +17,7 @@ type FS interface {
 	Stat(name string) (fs.FileInfo, error)
 	Readlink(name string) (string, error)
 	ReadFile(name string) ([]byte, error)
+	ReadDir(name string) ([]fs.DirEntry, error)
 }
 
 // Env carries everything a verdict depends on besides the path or command.
@@ -69,19 +71,42 @@ func (e *Env) lexists(name string) bool {
 	return err == nil
 }
 
+// expandHomeTilde expands a leading ~ or ~/ using Env.Home. Any other leading
+// tilde path (such as ~user/...) or a tilde path when Home is empty cannot be
+// resolved identically across Go and Python, so ok is false.
+func (e *Env) expandHomeTilde(raw string) (string, bool) {
+	if !strings.HasPrefix(raw, "~") {
+		return raw, true
+	}
+	if (raw == "~" || strings.HasPrefix(raw, "~/")) && e.Home != "" {
+		p := strings.TrimRight(e.Home, "/") + raw[1:]
+		if p == "" {
+			p = "/"
+		}
+		return p, true
+	}
+	return raw, false
+}
+
 // lexicalAbs expands a leading ~ and makes the path absolute against Cwd
 // without touching the filesystem.
 func (e *Env) lexicalAbs(raw string) string {
-	p := raw
-	if (p == "~" || strings.HasPrefix(p, "~/")) && e.Home != "" {
-		if p = strings.TrimRight(e.Home, "/") + p[1:]; p == "" {
-			p = "/"
-		}
-	}
+	p, _ := e.expandHomeTilde(raw)
 	if !strings.HasPrefix(p, "/") {
 		p = e.Cwd + "/" + p
 	}
 	return normpath(p)
+}
+
+func (e *Env) lexicalAbsStrict(raw string) (string, bool) {
+	p, ok := e.expandHomeTilde(raw)
+	if !ok {
+		return "", false
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = e.Cwd + "/" + p
+	}
+	return normpath(p), true
 }
 
 var (
@@ -151,13 +176,120 @@ func (e *Env) gitToplevel(start string) (string, bool) {
 	}
 }
 
+func (e *Env) discoverWorktreeRoots(seed string) []string {
+	dotGit := joinPath(seed, ".git")
+	info, err := e.FS.Stat(dotGit)
+	if err != nil {
+		return nil
+	}
+	commonDir := ""
+	if info.IsDir() {
+		commonDir = dotGit
+	} else {
+		data, err := e.FS.ReadFile(dotGit)
+		if err != nil {
+			return nil
+		}
+		firstLine, _, _ := strings.Cut(string(data), "\n")
+		firstLine = strings.TrimSpace(firstLine)
+		if !strings.HasPrefix(firstLine, "gitdir:") {
+			return nil
+		}
+		wtGitDir := strings.TrimSpace(firstLine[len("gitdir:"):])
+		if wtGitDir == "" {
+			return nil
+		}
+		if !strings.HasPrefix(wtGitDir, "/") {
+			wtGitDir = normpath(joinPath(seed, wtGitDir))
+		} else {
+			wtGitDir = normpath(wtGitDir)
+		}
+		cdData, err := e.FS.ReadFile(joinPath(wtGitDir, "commondir"))
+		if err != nil {
+			return nil
+		}
+		cdLine, _, _ := strings.Cut(string(cdData), "\n")
+		cdLine = strings.TrimSpace(cdLine)
+		if cdLine == "" {
+			return nil
+		}
+		if !strings.HasPrefix(cdLine, "/") {
+			commonDir = normpath(joinPath(wtGitDir, cdLine))
+		} else {
+			commonDir = normpath(cdLine)
+		}
+	}
+	if commonDir == "" {
+		return nil
+	}
+	if real, err := e.realpath(commonDir); err == nil {
+		commonDir = real
+	}
+	var found []string
+	if baseName(commonDir) == ".git" {
+		mainRoot := parentDir(commonDir)
+		if real, err := e.realpath(mainRoot); err == nil {
+			mainRoot = real
+		}
+		if mainRoot != "" {
+			found = append(found, mainRoot)
+		}
+	}
+	wtParent := joinPath(commonDir, "worktrees")
+	entries, err := e.FS.ReadDir(wtParent)
+	if err != nil {
+		return found
+	}
+	names := make([]string, 0, len(entries))
+	for _, ent := range entries {
+		names = append(names, ent.Name())
+	}
+	slices.Sort(names)
+	for _, name := range names {
+		wtMeta := joinPath(wtParent, name)
+		data, err := e.FS.ReadFile(joinPath(wtMeta, "gitdir"))
+		if err != nil {
+			continue
+		}
+		gdLine, _, _ := strings.Cut(string(data), "\n")
+		gdLine = strings.TrimSpace(gdLine)
+		if gdLine == "" {
+			continue
+		}
+		if !strings.HasPrefix(gdLine, "/") {
+			gdLine = normpath(joinPath(wtMeta, gdLine))
+		} else {
+			gdLine = normpath(gdLine)
+		}
+		if baseName(gdLine) == ".git" {
+			wtRoot := parentDir(gdLine)
+			if real, err := e.realpath(wtRoot); err == nil {
+				wtRoot = real
+			}
+			if wtRoot != "" {
+				found = append(found, wtRoot)
+			}
+		}
+	}
+	return found
+}
+
 func (e *Env) repoRoots() []string {
 	var roots []string
-	if root, ok := e.gitToplevel(e.Cwd); ok {
-		roots = append(roots, root)
+	addRoot := func(r string) {
+		if r != "" && !slices.Contains(roots, r) {
+			roots = append(roots, r)
+		}
 	}
-	if e.HarnessRoot != "" && (len(roots) == 0 || roots[0] != e.HarnessRoot) {
-		roots = append(roots, e.HarnessRoot)
+	if root, ok := e.gitToplevel(e.Cwd); ok {
+		addRoot(root)
+	}
+	addRoot(e.HarnessRoot)
+	seeds := slices.Clone(roots)
+	for _, seed := range seeds {
+		for _, wt := range e.discoverWorktreeRoots(seed) {
+			addRoot(wt)
+		}
 	}
 	return roots
 }

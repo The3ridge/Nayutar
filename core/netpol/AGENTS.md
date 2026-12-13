@@ -2,7 +2,7 @@
 
 `core/netpol/` で作業するときの指示。共通の指示はリポジトリのルートの `AGENTS.md` にあり、ここには繰り返さない。
 
-- 決定は ADR 0016（`accepted`）、実現方式は ADR 0033（`accepted`）、実データプレーンの穴を塞ぐ補強は ADR 0034（`accepted`）。`br_netfilter` に依存せず、テナント別 Linux ブリッジ（`nbr-<sha256(tenant)[:11]>`）と非重複テナント CIDR で全テナント越境通信をホスト L3 `table inet nayutar` の `chain forward`（`policy drop`）へ通す。
+- 決定は ADR 0016（`accepted`）、実現方式は ADR 0033（`accepted`）、実データプレーンの穴を塞ぐ補強は ADR 0034（`accepted`）、特定 `hostIP` の hostPort DNAT 規則への `fib daddr type local` 必須付与と `HostPortConfig.LocalAddrs` によるローカルアドレス配備検査は ADR 0128（`accepted`）。`br_netfilter` に依存せず、テナント別 Linux ブリッジ（`nbr-<sha256(tenant)[:11]>`）と非重複テナント CIDR で全テナント越境通信をホスト L3 `table inet nayutar` の `chain forward`（`policy drop`）へ通す。
 - 層は 3 つ。
   1. 純粋核（`prefix.go`・`netpol.go`・`nft.go`）：ゴルーチン・時計・網・ディスク・`os/exec` を持たない決定論的コンパイラ・評価器・`nftables` AST 変換器。Lean 4 モデル `spec/Nayutar/Netpol.lean` と DRT（`nayutar-drt netpol`）で照合する。DRT が比べるのは `Compile` の受理・拒否とエラーコード、`Evaluate` と `EvalNft` の判定、`CompileNft` の表の全体（チェインの順序・名前・既定ポリシーと各規則の一致項目・動作）であり、`RenderNft` の出力テキスト、ガードのチェイン、`bridge` のミラーは比べない（実カーネル試験だけが確かめる）。どちらかを変えるときは両方を変える。Lean に無い入力（未知の `ConnState`・未知の `PeerKind`）は Go だけで fail-closed にする。
   2. スキーマ（`netpol.schema.lkal`・`kind.schema.lkal`・`schema.go`）：スタンドアロン束と `net.nayutar/networkpolicy` `KindSchema`（`order` 必須の順序付き集合、相手テナントは `.string`）。kind は `intraTenant` と許可ルールだけを持ち CIDR は持たず、既定値補完と値検証は `KindSchema` が担う。CIDR を持つのはスタンドアロン束だけで、束復号は `DecodeBundle` に一本化し配備前検査も通す。

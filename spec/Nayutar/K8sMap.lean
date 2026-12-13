@@ -217,6 +217,10 @@ def maxBackoffBaseMs : Int := 3600000
 def maxBackoffMaxMs : Int := 86400000
 def maxBackoffResetMs : Int := 86400000
 def defaultMountType : String := "bind"
+def maxContainerMounts : Nat := 32
+def maxMountOptions : Nat := 16
+def maxMountPathLen : Nat := 4096
+def maxMountOptionLen : Nat := 64
 def minPort : Int := 1
 def maxPort : Int := 65535
 
@@ -684,13 +688,6 @@ structure MetaIR where
   revision : Option Int
   deriving DecidableEq, Repr
 
-structure MountIR where
-  key : String
-  source : String
-  destination : String
-  readOnly : Bool
-  deriving DecidableEq, Repr
-
 inductive RefTargetKind where
   | secret
   | configmap
@@ -718,7 +715,6 @@ structure ContainerSpecIR where
   command : List String
   args : List String
   env : List (String × String)
-  mounts : List MountIR
   workingDir : Option String
   deriving DecidableEq, Repr
 
@@ -826,16 +822,6 @@ def sortKV : List (String × String) → List (String × String)
   | [] => []
   | p :: ps => insertKV p (sortKV ps)
 
-def insertMount (m : MountIR) : List MountIR → List MountIR
-  | [] => [m]
-  | x :: xs =>
-    if Nayutar.Netpol.strLt m.key x.key then m :: x :: xs
-    else x :: insertMount m xs
-
-def sortMounts : List MountIR → List MountIR
-  | [] => []
-  | m :: ms => insertMount m (sortMounts ms)
-
 def insertRef (r : RefIR) : List RefIR → List RefIR
   | [] => [r]
   | x :: xs =>
@@ -937,12 +923,34 @@ def kvMapOk (checkKey : String → Bool) : Fields → Bool
   | .cons k (.str _) rest => checkKey k && kvMapOk checkKey rest
   | .cons _ _ _ => false
 
+def reqBoundedStrOk (lo hi : Nat) : Option Value → Bool
+  | some (.str s) => decide (lo ≤ s.length ∧ s.length ≤ hi)
+  | _ => false
+
+def optMountTypeOk : Option Value → Bool
+  | none => true
+  | some (.str t) => t == "bind" || t == "tmpfs"
+  | some _ => false
+
+def mountOptionsOk (count : Nat) (seen : List String) : Values → Bool
+  | .nil => decide (count ≤ maxMountOptions)
+  | .cons (.str s) rest =>
+    decide (1 ≤ s.length ∧ s.length ≤ maxMountOptionLen) &&
+    !seen.contains s &&
+    mountOptionsOk (count + 1) (s :: seen) rest
+  | .cons _ _ => false
+
+def optMountOptionsOk : Option Value → Bool
+  | none => true
+  | some (.list vs) => mountOptionsOk 0 [] vs
+  | some _ => false
+
 def mountSchemaOk (rec : Fields) : Bool :=
   fieldsKeysAllowed ["source", "destination", "type", "options"] rec &&
-  reqNonEmptyStrOk (rec.get "source") &&
-  reqNonEmptyStrOk (rec.get "destination") &&
-  optNonEmptyStrOk (rec.get "type") &&
-  optStringListOk true (rec.get "options")
+  reqBoundedStrOk 1 maxMountPathLen (rec.get "source") &&
+  reqBoundedStrOk 1 maxMountPathLen (rec.get "destination") &&
+  optMountTypeOk (rec.get "type") &&
+  optMountOptionsOk (rec.get "options")
 
 def mountsSchemaOkAux (seenDest : List String) : Fields → Bool
   | .nil => true
@@ -955,6 +963,13 @@ def mountsSchemaOkAux (seenDest : List String) : Fields → Bool
       | _ => false
   | .cons _ _ _ => false
 
+def mountsMapSchemaOk : Option Value → Bool
+  | none => true
+  | some (.record mfs) =>
+    let n := mfs.length
+    decide (1 ≤ n ∧ n ≤ maxContainerMounts) && mountsSchemaOkAux [] mfs
+  | some _ => false
+
 def containerSpecSchemaOk (c : Fields) : Bool :=
   fieldsKeysAllowed ["order", "image", "command", "args", "env", "mounts", "workingDir"] c &&
   (match c.get "order" with | some (.int n) => Nayutar.OrderedSet.inInt64 n | _ => false) &&
@@ -962,7 +977,7 @@ def containerSpecSchemaOk (c : Fields) : Bool :=
   optStringListOk false (c.get "command") &&
   optStringListOk false (c.get "args") &&
   (match c.get "env" with | none => true | some (.record efs) => kvMapOk isEnvKey efs | some _ => false) &&
-  (match c.get "mounts" with | none => true | some (.record mfs) => mountsSchemaOkAux [] mfs | some _ => false) &&
+  mountsMapSchemaOk (c.get "mounts") &&
   optNonEmptyStrOk (c.get "workingDir")
 
 def containersSchemaOkAux (seenOrders : List Int) : Fields → Bool
@@ -1396,46 +1411,18 @@ def extractEnvelopeMeta (rKind : ResourceKind) (m : Fields) : MetaIR :=
   let rev := match m.get "revision" with | some (.int r) => some r | _ => none
   { kind := rKind, name := name, labels := labels, uid := uid, generation := gen, revision := rev }
 
-def extractCompletedMount (key : String) (rec : Fields) : MountIR × Bool :=
-  let src := match rec.get "source" with | some (.str s) => s | _ => ""
-  let dst := match rec.get "destination" with | some (.str s) => s | _ => ""
-  let uType := match rec.get "type" with | some (.str t) => t != defaultMountType | _ => false
-  let (ro, uOpts) :=
-    match rec.get "options" with
-    | none => (false, false)
-    | some (.list vs) =>
-      match extractStringList vs with
-      | [] => (false, false)
-      | ["ro"] => (true, false)
-      | _ => (false, true)
-    | some _ => (false, false)
-  ({ key := key, source := src, destination := dst, readOnly := ro }, uType || uOpts)
-
-def extractCompletedMountsWithVols (volSources : List (String × String)) :
-    Fields → List MountIR × List (String × String) × Bool
-  | .nil => ([], volSources, false)
-  | .cons k (.record rec) rest =>
-    let (m, um) := extractCompletedMount k rec
-    let (volSources', uConflict) :=
-      match lookupKV k volSources with
-      | some prevSrc => (volSources, prevSrc != m.source)
-      | none => ((k, m.source) :: volSources, false)
-    let (tl, volSources'', utl) := extractCompletedMountsWithVols volSources' rest
-    (m :: tl, volSources'', um || uConflict || utl)
-  | .cons _ _ rest => extractCompletedMountsWithVols volSources rest
-
-def extractCompletedContainer (name : String) (rec : Fields)
-    (volSources : List (String × String)) :
-    ContainerSpecIR × List (String × String) × Bool :=
+def extractCompletedContainer (name : String) (rec : Fields) :
+    ContainerSpecIR × Bool :=
   let image := match rec.get "image" with | some (.str s) => s | _ => ""
   let command := match rec.get "command" with | some (.list vs) => extractStringList vs | _ => []
   let args := match rec.get "args" with | some (.list vs) => extractStringList vs | _ => []
   let env := match rec.get "env" with | some (.record efs) => extractKVFields efs | _ => []
   let uEnv := env.any (fun p => containsDollarParen p.2)
-  let (mounts, volSources', uMounts) :=
+  let uMounts :=
     match rec.get "mounts" with
-    | some (.record mfs) => extractCompletedMountsWithVols volSources mfs
-    | _ => ([], volSources, false)
+    | some (.record .nil) => false
+    | some (.record _) => true
+    | _ => false
   let workingDir := match rec.get "workingDir" with | some (.str w) => some w | _ => none
   let c : ContainerSpecIR := {
     name := name
@@ -1443,18 +1430,17 @@ def extractCompletedContainer (name : String) (rec : Fields)
     command := command
     args := args
     env := env
-    mounts := mounts
     workingDir := workingDir
   }
-  (c, volSources', uEnv || uMounts)
+  (c, uEnv || uMounts)
 
-def extractCompletedContainers (idx : Nat) (volSources : List (String × String)) :
+def extractCompletedContainers (idx : Nat) :
     List Nayutar.OrderedSet.Entry → List ContainerSpecIR × Bool
   | [] => ([], false)
   | e :: es =>
     let uOrder := e.order != Nayutar.OrderedSet.step * (Int.ofNat idx + 1)
-    let (c, volSources', uC) := extractCompletedContainer e.key e.value volSources
-    let (tl, uTl) := extractCompletedContainers (idx + 1) volSources' es
+    let (c, uC) := extractCompletedContainer e.key e.value
+    let (tl, uTl) := extractCompletedContainers (idx + 1) es
     (c :: tl, uOrder || uC || uTl)
 
 def extractCompletedUnitTemplate (rec : Fields) (requireAlwaysRestart : Bool) :
@@ -1474,7 +1460,7 @@ def extractCompletedUnitTemplate (rec : Fields) (requireAlwaysRestart : Bool) :
     match Nayutar.OrderedSet.entries cRec with
     | .ok es => .ok es
     | .error _ => .error .malformed
-  let (containers, uContainers) := extractCompletedContainers 0 [] es
+  let (containers, uContainers) := extractCompletedContainers 0 es
   let tmpl : UnitTemplateIR := {
     containers := containers
     runtimeClass := runtimeClass
@@ -1800,15 +1786,6 @@ def encodeEnvelopeMeta (m : MetaIR) : Fields :=
             (Nayutar.Envelope.optField "revision" (m.revision.map Value.int)
               (Nayutar.Envelope.optField "uid" (m.uid.map Value.str) .nil))))))
 
-def mountToFields (m : MountIR) : Fields :=
-  .cons "destination" (.str m.destination)
-    (Nayutar.Envelope.optField "options" (if m.readOnly then some (.list (.cons (.str "ro") .nil)) else none)
-      (.cons "source" (.str m.source) .nil))
-
-def mountsToFields : List MountIR → Fields
-  | [] => .nil
-  | m :: ms => .cons m.key (.record (mountToFields m)) (mountsToFields ms)
-
 def refsToFields : List RefIR → Fields
   | [] => .nil
   | r :: rs => .cons r.key (.ref r.toSegs) (refsToFields rs)
@@ -1818,9 +1795,8 @@ def containerToKeyedFields (c : ContainerSpecIR) : Fields :=
     (Nayutar.Envelope.optField "command" (if c.command.isEmpty then none else some (.list (stringsToValues c.command)))
       (Nayutar.Envelope.optField "env" (if c.env.isEmpty then none else some (.record (kvToFields (sortKV c.env))))
         (.cons "image" (.str c.image)
-          (Nayutar.Envelope.optField "mounts" (if c.mounts.isEmpty then none else some (.record (mountsToFields (sortMounts c.mounts))))
-            (.cons "name" (.str c.name)
-              (Nayutar.Envelope.optField "workingDir" (c.workingDir.map Value.str) .nil))))))
+          (.cons "name" (.str c.name)
+            (Nayutar.Envelope.optField "workingDir" (c.workingDir.map Value.str) .nil)))))
 
 def encodeEnvelopeContainers (cs : List ContainerSpecIR) : Fields :=
   match Nayutar.OrderedSet.fromKeyedSlice (cs.map containerToKeyedFields) "name" with
@@ -2274,8 +2250,8 @@ def decodeKrmEnvFromAux (mode : Mode) (prefixStr : String) (seenRefKeys : List S
   | _ :: _ => .error .malformed
 
 def decodeKrmVolumesAux (mode : Mode) (prefixStr : String) (seen : List String) :
-    List KrmValue → Except Error (List (String × String) × List String × List String)
-  | [] => .ok ([], [], [])
+    List KrmValue → Except Error (List String × List String)
+  | [] => .ok ([], [])
   | .obj vObj :: rest => do
     let vName : String ←
       match vObj.get "name" with
@@ -2284,73 +2260,40 @@ def decodeKrmVolumesAux (mode : Mode) (prefixStr : String) (seen : List String) 
     if seen.contains vName then .error .malformed
     else
       match vObj.get "hostPath" with
+      | some (.obj hpObj) =>
+        match hpObj.get "path" with
+        | some (.str p) =>
+          if p == "" then .error .malformed
+          else
+            match mode with
+            | .strict => .error .unsupportedFeature
+            | .oracleProject => do
+              let (dvs, dr) ← decodeKrmVolumesAux mode prefixStr (vName :: seen) rest
+              .ok (vName :: dvs, (prefixStr ++ ".volumes." ++ vName) :: dr)
+        | _ => .error .malformed
+      | some _ => .error .malformed
       | none =>
         match mode with
         | .strict => .error .unsupportedFeature
         | .oracleProject => do
-          let (hps, dvs, dr) ← decodeKrmVolumesAux mode prefixStr (vName :: seen) rest
-          .ok (hps, vName :: dvs, (prefixStr ++ ".volumes." ++ vName) :: dr)
-      | some (.obj hpObj) => do
-        let d0 ← checkExtraKrmFields mode (prefixStr ++ ".volumes." ++ vName) ["hostPath", "name"] vObj
-        let d1 ← checkExtraKrmFields mode (prefixStr ++ ".volumes." ++ vName ++ ".hostPath") ["path"] hpObj
-        let pathStr : String ←
-          match hpObj.get "path" with
-          | some (.str p) => if p == "" then .error .malformed else .ok p
-          | _ => .error .malformed
-        let (hps, dvs, dr) ← decodeKrmVolumesAux mode prefixStr (vName :: seen) rest
-        .ok ((vName, pathStr) :: hps, dvs, d0 ++ d1 ++ dr)
-      | some _ => .error .malformed
+          let (dvs, dr) ← decodeKrmVolumesAux mode prefixStr (vName :: seen) rest
+          .ok (vName :: dvs, (prefixStr ++ ".volumes." ++ vName) :: dr)
   | _ :: _ => .error .malformed
 
 def decodeKrmVolumeMountsAux (mode : Mode) (prefixStr : String)
-    (volumes : List (String × String)) (droppedVols : List String)
-    (seenKey seenDest : List String) :
-    List KrmValue → Except Error (List MountIR × List String × List String)
-  | [] => .ok ([], [], [])
+    (droppedVols : List String) :
+    List KrmValue → Except Error (List String)
+  | [] => .ok []
   | .obj mObj :: rest => do
     let mName : String ←
       match mObj.get "name" with
       | some (.str n) => if isMountKey n then .ok n else .error .malformed
       | _ => .error .malformed
     if mode == .oracleProject && droppedVols.contains mName then do
-      let (ms, uv, dr) ← decodeKrmVolumeMountsAux mode prefixStr volumes droppedVols seenKey seenDest rest
-      .ok (ms, uv, (prefixStr ++ "." ++ mName) :: dr)
-    else if seenKey.contains mName then .error .malformed
-    else do
-      let d0 ← checkExtraKrmFields mode (prefixStr ++ "." ++ mName) ["mountPath", "name", "readOnly"] mObj
-      let dest : String ←
-        match mObj.get "mountPath" with
-        | some (.str mp) => if mp == "" then .error .malformed else .ok mp
-        | _ => .error .malformed
-      if seenDest.contains dest then .error .malformed
-      else
-        match lookupKV mName volumes with
-        | none => .error .malformed
-        | some src => do
-          let ro : Bool ←
-            match mObj.get "readOnly" with
-            | none => .ok false
-            | some (.bool b) => .ok b
-            | some _ => .error .malformed
-          let (ms, uv, dr) ←
-            decodeKrmVolumeMountsAux mode prefixStr volumes droppedVols
-              (mName :: seenKey) (dest :: seenDest) rest
-          .ok ({ key := mName, source := src, destination := dest, readOnly := ro } :: ms,
-               mName :: uv, d0 ++ dr)
+      let dr ← decodeKrmVolumeMountsAux mode prefixStr droppedVols rest
+      .ok ((prefixStr ++ "." ++ mName) :: dr)
+    else .error .malformed
   | _ :: _ => .error .malformed
-
-def checkUnmountedVolumes (mode : Mode) (prefixStr : String) (usedVols : List String) :
-    List (String × String) → Except Error (List String)
-  | [] => .ok []
-  | (vName, _) :: rest => do
-    if usedVols.contains vName then
-      checkUnmountedVolumes mode prefixStr usedVols rest
-    else
-      match mode with
-      | .strict => .error .unsupportedFeature
-      | .oracleProject => do
-        let tl ← checkUnmountedVolumes mode prefixStr usedVols rest
-        .ok ((prefixStr ++ ".volumes." ++ vName) :: tl)
 
 def decKrmOptStrList : Option KrmValue → Except Error (List String)
   | none => .ok []
@@ -2438,16 +2381,16 @@ def decKrmOptEnvFrom (mode : Mode) (prefixStr : String) (allowRefs : Bool) (seen
   | some _ => .error .malformed
 
 def decKrmOptVolMounts (mode : Mode) (prefixStr : String)
-    (volumes : List (String × String)) (droppedVols : List String) :
-    Option KrmValue → Except Error (List MountIR × List String × List String)
-  | none => .ok ([], [], [])
+    (droppedVols : List String) :
+    Option KrmValue → Except Error (List String)
+  | none => .ok []
   | some (.arr items) =>
-    decodeKrmVolumeMountsAux mode prefixStr volumes droppedVols [] [] (krmArrayToList items)
+    decodeKrmVolumeMountsAux mode prefixStr droppedVols (krmArrayToList items)
   | some _ => .error .malformed
 
 def decodeKrmContainer (mode : Mode) (prefixStr name : String) (cObj : KrmFields)
-    (allowRefs : Bool) (volumes : List (String × String)) (droppedVols : List String) :
-    Except Error (ContainerSpecIR × List RefIR × List String × List String) := do
+    (allowRefs : Bool) (droppedVols : List String) :
+    Except Error (ContainerSpecIR × List RefIR × List String) := do
   let d0 ← checkExtraKrmFields mode prefixStr
     ["args", "command", "env", "envFrom", "image", "name", "volumeMounts", "workingDir"] cObj
   let image : String ←
@@ -2459,17 +2402,16 @@ def decodeKrmContainer (mode : Mode) (prefixStr name : String) (cObj : KrmFields
   let workingDir ← decKrmOptNonEmptyStr (cObj.get "workingDir")
   let (envPairs, envRefs, d1) ← decKrmOptEnv mode (prefixStr ++ ".env") allowRefs (cObj.get "env")
   let (fromRefs, d2) ← decKrmOptEnvFrom mode (prefixStr ++ ".envFrom") allowRefs (envRefs.map RefIR.key) (cObj.get "envFrom")
-  let (mounts, usedVols, d3) ← decKrmOptVolMounts mode (prefixStr ++ ".volumeMounts") volumes droppedVols (cObj.get "volumeMounts")
+  let d3 ← decKrmOptVolMounts mode (prefixStr ++ ".volumeMounts") droppedVols (cObj.get "volumeMounts")
   let c : ContainerSpecIR := {
     name := name
     image := image
     command := command
     args := args
     env := sortKV envPairs
-    mounts := sortMounts mounts
     workingDir := workingDir
   }
-  .ok (c, sortRefs (envRefs ++ fromRefs), usedVols, d0 ++ d1 ++ d2 ++ d3)
+  .ok (c, sortRefs (envRefs ++ fromRefs), d0 ++ d1 ++ d2 ++ d3)
 
 def decKrmOptEmptyArr (mode : Mode) (path : String) : Option KrmValue → Except Error (List String)
   | none => .ok []
@@ -2481,8 +2423,8 @@ def decKrmOptEmptyArr (mode : Mode) (path : String) : Option KrmValue → Except
   | some _ => .error .malformed
 
 def decKrmOptVolumes (mode : Mode) (prefixStr : String) :
-    Option KrmValue → Except Error (List (String × String) × List String × List String)
-  | none => .ok ([], [], [])
+    Option KrmValue → Except Error (List String × List String)
+  | none => .ok ([], [])
   | some (.arr items) => decodeKrmVolumesAux mode prefixStr [] (krmArrayToList items)
   | some _ => .error .malformed
 
@@ -2543,15 +2485,15 @@ def parseKrmContainersPass1 (seen : List String) :
   | _ :: _ => .error .malformed
 
 def decodeKrmContainersLoop (mode : Mode) (prefixStr : String) (allowRefs : Bool)
-    (volumes : List (String × String)) (droppedVols : List String) (idx : Nat) :
+    (droppedVols : List String) (idx : Nat) :
     List (String × KrmFields) →
-    Except Error (List ContainerSpecIR × List RefIR × List String × List String)
-  | [] => .ok ([], [], [], [])
+    Except Error (List ContainerSpecIR × List RefIR × List String)
+  | [] => .ok ([], [], [])
   | (cName, cObj) :: rest => do
     let cPath := prefixStr ++ ".containers[" ++ natToDecStr idx ++ "]"
-    let (cs, cRefs, uv, dr) ← decodeKrmContainer mode cPath cName cObj allowRefs volumes droppedVols
-    let (csTl, refsTl, uvTl, drTl) ← decodeKrmContainersLoop mode prefixStr allowRefs volumes droppedVols (idx + 1) rest
-    .ok (cs :: csTl, if allowRefs then cRefs else refsTl, uv ++ uvTl, dr ++ drTl)
+    let (cs, cRefs, dr) ← decodeKrmContainer mode cPath cName cObj allowRefs droppedVols
+    let (csTl, refsTl, drTl) ← decodeKrmContainersLoop mode prefixStr allowRefs droppedVols (idx + 1) rest
+    .ok (cs :: csTl, if allowRefs then cRefs else refsTl, dr ++ drTl)
 
 def decKrmRuntimeClassDefault (mode : Mode) (prefixStr : String) :
     Option String → Except Error (String × List String)
@@ -2588,11 +2530,10 @@ def decodeKrmPodSpec (mode : Mode) (prefixStr : String) (allowNodeName requireAl
   if parsedContainers.length > maxContainers then
     .error .unsupportedFeature
   else do
-    let (volumes, droppedVols, d1) ← decKrmOptVolumes mode prefixStr (specObj.get "volumes")
+    let (droppedVols, d1) ← decKrmOptVolumes mode prefixStr (specObj.get "volumes")
     let allowRefs := parsedContainers.length == 1
-    let (containers, refList, usedVols, d2) ←
-      decodeKrmContainersLoop mode prefixStr allowRefs volumes droppedVols 0 parsedContainers
-    let d3 ← checkUnmountedVolumes mode prefixStr usedVols (sortKV volumes)
+    let (containers, refList, d2) ←
+      decodeKrmContainersLoop mode prefixStr allowRefs droppedVols 0 parsedContainers
     let (runtimeClass, dRc) ← decKrmRuntimeClassDefault mode prefixStr rcRaw
     let (placement, d4) ← decKrmOptPlacement mode prefixStr allowNodeName (specObj.get "nodeName")
     let tmpl : UnitTemplateIR := {
@@ -2601,7 +2542,7 @@ def decodeKrmPodSpec (mode : Mode) (prefixStr : String) (allowNodeName requireAl
       restart := restart
       stopGraceMs := stopGraceMs
     }
-    .ok (tmpl, refList, placement, dInit ++ dEph ++ d0 ++ d1 ++ d2 ++ d3 ++ dRc ++ d4)
+    .ok (tmpl, refList, placement, dInit ++ dEph ++ d0 ++ d1 ++ d2 ++ dRc ++ d4)
 
 def decodeKrmReplicaSetSpec (mode : Mode) (tenant metaName : String) (specObj : KrmFields) :
     Except Error (WorkloadSpecIR × List String) := do
@@ -3340,37 +3281,16 @@ def envFromEntry (r : RefIR) : Option (String × KrmValue) :=
 def envFromEntriesForContainer (rs : List RefIR) : List KrmValue :=
   (sortKeyedKrm (rs.filterMap envFromEntry)).map Prod.snd
 
-def mountToKrmVolumeMount (m : MountIR) : KrmValue :=
-  .obj (.cons "mountPath" (.str m.destination)
-    (.cons "name" (.str m.key)
-      (optKrm "readOnly" (if m.readOnly then some (.bool true) else none) .nil)))
-
-def volKVToKrmVolume (kv : String × String) : KrmValue :=
-  .obj (.cons "hostPath" (.obj (.cons "path" (.str kv.2) .nil))
-    (.cons "name" (.str kv.1) .nil))
-
-def collectMountsVolumes (acc : List (String × String)) : List MountIR → List (String × String)
-  | [] => acc
-  | m :: ms =>
-    let acc' := if (lookupKV m.key acc).isSome then acc else (m.key, m.source) :: acc
-    collectMountsVolumes acc' ms
-
-def collectContainersVolumes (acc : List (String × String)) : List ContainerSpecIR → List (String × String)
-  | [] => acc
-  | c :: cs => collectContainersVolumes (collectMountsVolumes acc c.mounts) cs
-
 def encodeKrmContainer (c : ContainerSpecIR) (rs : List RefIR) : KrmFields :=
   let envVals := envEntriesForContainer c.env rs
   let envFromVals := envFromEntriesForContainer rs
-  let vms := (sortMounts c.mounts).map mountToKrmVolumeMount
   optKrm "args" (if c.args.isEmpty then none else some (.arr (stringsToKrmArray c.args)))
     (optKrm "command" (if c.command.isEmpty then none else some (.arr (stringsToKrmArray c.command)))
       (optKrm "env" (if envVals.isEmpty then none else some (.arr (listToKrmArray envVals)))
         (optKrm "envFrom" (if envFromVals.isEmpty then none else some (.arr (listToKrmArray envFromVals)))
           (.cons "image" (.str c.image)
             (.cons "name" (.str c.name)
-              (optKrm "volumeMounts" (if vms.isEmpty then none else some (.arr (listToKrmArray vms)))
-                (optKrm "workingDir" (c.workingDir.map KrmValue.str) .nil)))))))
+              (optKrm "workingDir" (c.workingDir.map KrmValue.str) .nil))))))
 
 def encodeRestartPolicy : String → String
   | "never" => "Never"
@@ -3380,7 +3300,6 @@ def encodeRestartPolicy : String → String
 def encodeKrmPodSpec (t : UnitTemplateIR) (rs : List RefIR) (placement : Option PlacementIR) : KrmFields :=
   let cRefs := if t.containers.length == 1 then rs else []
   let cVals := t.containers.map (fun c => KrmValue.obj (encodeKrmContainer c cRefs))
-  let vols := (sortKV (collectContainersVolumes [] t.containers)).map volKVToKrmVolume
   let rcOpt : Option KrmValue :=
     if t.runtimeClass != "" && t.runtimeClass != defaultRuntimeClass then
       some (.str t.runtimeClass)
@@ -3389,8 +3308,7 @@ def encodeKrmPodSpec (t : UnitTemplateIR) (rs : List RefIR) (placement : Option 
     (optKrm "nodeName" (placement.map (fun p => .str p.node))
       (.cons "restartPolicy" (.str (encodeRestartPolicy t.restart))
         (optKrm "runtimeClassName" rcOpt
-          (.cons "terminationGracePeriodSeconds" (.int (t.stopGraceMs / 1000))
-            (optKrm "volumes" (if vols.isEmpty then none else some (.arr (listToKrmArray vols))) .nil)))))
+          (.cons "terminationGracePeriodSeconds" (.int (t.stopGraceMs / 1000)) .nil))))
 
 def encodeKrmReplicaSetSpec (name : String) (s : WorkloadSpecIR) : KrmFields :=
   let selLabels : KrmValue := .obj (.cons workloadSelectorLabelKey (.str name) .nil)
@@ -3708,22 +3626,13 @@ def normKrmEnvArray : KrmArray → KrmArray
   | .nil => .nil
   | .cons v rest => .cons (normKrmEnvElem v) (normKrmEnvArray rest)
 
-def normKrmVolMountElem : KrmValue → KrmValue
-  | .obj mObj => .obj (stripKrmFieldWhen "readOnly" isFalseKrm mObj)
-  | v => v
-
-def normKrmVolMountsArray : KrmArray → KrmArray
-  | .nil => .nil
-  | .cons v rest => .cons (normKrmVolMountElem v) (normKrmVolMountsArray rest)
-
 def normKrmContainer (cObj : KrmFields) : KrmFields :=
   let c1 := updateKrmField "env" (fun v => match v with | .arr xs => .arr (normKrmEnvArray xs) | x => x) cObj
-  let c2 := updateKrmField "volumeMounts" (fun v => match v with | .arr xs => .arr (normKrmVolMountsArray xs) | x => x) c1
-  let c3 := stripKrmFieldWhen "args" isEmptyKrm c2
-  let c4 := stripKrmFieldWhen "command" isEmptyKrm c3
-  let c5 := stripKrmFieldWhen "env" isEmptyKrm c4
-  let c6 := stripKrmFieldWhen "envFrom" isEmptyKrm c5
-  stripKrmFieldWhen "volumeMounts" isEmptyKrm c6
+  let c2 := stripKrmFieldWhen "args" isEmptyKrm c1
+  let c3 := stripKrmFieldWhen "command" isEmptyKrm c2
+  let c4 := stripKrmFieldWhen "env" isEmptyKrm c3
+  let c5 := stripKrmFieldWhen "envFrom" isEmptyKrm c4
+  stripKrmFieldWhen "volumeMounts" isEmptyKrm c5
 
 def normKrmContainersArray : KrmArray → KrmArray
   | .nil => .nil

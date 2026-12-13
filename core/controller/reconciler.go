@@ -23,6 +23,7 @@ const (
 	ActionUpdateStatus
 	ActionPatchStatus
 	ActionApplyExact
+	ActionDeleteOrphan
 )
 
 // String returns the canonical name of k.
@@ -40,6 +41,8 @@ func (k ActionKind) String() string {
 		return "patchStatus"
 	case ActionApplyExact:
 		return "applyExact"
+	case ActionDeleteOrphan:
+		return "deleteOrphan"
 	default:
 		return fmt.Sprintf("ActionKind(%d)", k)
 	}
@@ -51,6 +54,7 @@ type Action struct {
 	Tenant      string
 	Object      keyspace.Object
 	ExpectedRev int64
+	ExpectedUID string
 	Spec        *lkal.Record
 	Status      *lkal.Record
 	StatusOps   []patch.Op
@@ -86,7 +90,7 @@ func (a Action) ToRequest() Request {
 			decl := BuildSpecEnvelope(a.Object, a.ExpectedRev, *a.Spec)
 			req.Declaration = &decl
 		}
-	case ActionDelete:
+	case ActionDelete, ActionDeleteOrphan:
 		req.Entrance = EntranceSpec
 		req.Verb = VerbDelete
 	case ActionUpdateStatus:
@@ -147,6 +151,7 @@ func DecideRetry(c ErrorClass) RetryDisposition {
 // WorkloadItem is the pure decoded snapshot of one work.nayutar/workload object.
 type WorkloadItem struct {
 	Name       string
+	UID        string
 	Generation int64
 	Revision   int64
 	Spec       work.WorkloadSpec
@@ -157,6 +162,7 @@ type WorkloadItem struct {
 // UnitItem is the pure decoded snapshot of one work.nayutar/unit object.
 type UnitItem struct {
 	Name       string
+	UID        string
 	Generation int64
 	Revision   int64
 	Spec       work.UnitSpec
@@ -168,10 +174,12 @@ type UnitItem struct {
 const ConditionUnitsReconciled = "UnitsReconciled"
 
 // WorkloadSnapshot is the pure observation passed to ReconcileWorkload.
+// Workload == nil represents an absent parent workload whose orphan units must be collected.
 // When SpecFailureReasons is empty, output matches the baseline reconciler with no extra conditions.
 type WorkloadSnapshot struct {
 	Tenant             string
-	Workload           WorkloadItem
+	WorkloadName       string
+	Workload           *WorkloadItem
 	Units              []UnitItem
 	SpecFailureReasons []string
 }
@@ -222,6 +230,7 @@ func DecodeWorkloadItem(doc lkal.Record) (WorkloadItem, error) {
 	}
 	item := WorkloadItem{
 		Name:       obj.Name,
+		UID:        EnvelopeUID(doc),
 		Generation: EnvelopeGeneration(doc),
 		Revision:   EnvelopeRevision(doc),
 		Spec:       spec,
@@ -256,6 +265,7 @@ func DecodeUnitItem(doc lkal.Record) (UnitItem, error) {
 	}
 	item := UnitItem{
 		Name:       obj.Name,
+		UID:        EnvelopeUID(doc),
 		Generation: EnvelopeGeneration(doc),
 		Revision:   EnvelopeRevision(doc),
 		Spec:       spec,
@@ -269,6 +279,22 @@ func DecodeUnitItem(doc lkal.Record) (UnitItem, error) {
 		item.HasStatus = true
 	}
 	return item, nil
+}
+
+// EnvelopeUID returns meta/uid from doc, or "" if absent.
+func EnvelopeUID(doc lkal.Record) string {
+	meta, ok := getRecordField(doc, "meta")
+	if !ok {
+		return ""
+	}
+	for _, f := range meta.Fields {
+		if f.Key == "uid" {
+			if s, ok := f.Value.(lkal.String); ok {
+				return string(s)
+			}
+		}
+	}
+	return ""
 }
 
 // EnvelopeRevision returns meta/revision from doc, or 0 if absent.

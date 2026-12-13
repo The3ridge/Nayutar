@@ -8,6 +8,7 @@ var (
 	ErrConflict                = errors.New("ca: store conflict")
 	ErrBundleNotFound          = errors.New("ca: trust bundle not found")
 	ErrSignerNotFound          = errors.New("ca: signer not found")
+	ErrUnencryptedSignerStore  = errors.New("ca: signer store does not encrypt signer keys")
 	ErrCSRNotFound             = errors.New("ca: csr not found")
 	ErrInvalidStateTransition  = errors.New("ca: invalid state transition")
 	ErrBundleFull              = errors.New("ca: trust bundle at maximum capacity")

@@ -27,6 +27,8 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/identity"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
+	storecrypto "github.com/Kaikei-e/Nayutar/core/store/crypto"
+	"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
 )
@@ -895,7 +897,7 @@ func TestJoinTokensRejectionSamplingAndCAS(t *testing.T) {
 	}
 
 	ctx := context.Background()
-	st := memstore.New()
+	st := mustEncryptedStore(t, memstore.New(), 72, nil)
 	if _, _, err := ca.InitCA(ctx, st, td, pkiRoot, pkiInter); err != nil {
 		t.Fatalf("InitCA: %v", err)
 	}
@@ -1067,7 +1069,7 @@ func TestFourPhaseRootAndIntermediateRotationWithTLS13(t *testing.T) {
 	td := mustTD(t, "cluster.local")
 	clock := sim.NewFakeClock(baseTime)
 	netSim := sim.NewMemNetWithClock(clock)
-	st := memstore.New()
+	st := mustEncryptedStore(t, memstore.New(), 11, nil)
 
 	root1, inter1, rng := mustPKI(t, td, 10, clock.Now())
 	bundle, _, err := ca.InitCA(ctx, st, td, root1, inter1)
@@ -1667,7 +1669,7 @@ func TestOfflineRootRotationAndPrepareIntermediateVerification(t *testing.T) {
 		t.Fatalf("GenerateIntermediateCA inter-1: %v", err)
 	}
 	// PrepareIntermediate before InitCA fails with ErrBundleNotFound.
-	st := memstore.New()
+	st := mustEncryptedStore(t, memstore.New(), 42, nil)
 	if _, err := ca.PrepareIntermediate(ctx, st, td, inter1); !errors.Is(err, ca.ErrBundleNotFound) {
 		t.Fatalf("PrepareIntermediate without bundle: got %v, want ErrBundleNotFound", err)
 	}
@@ -1894,10 +1896,17 @@ func (h *hookStore) Txn(ctx context.Context, cmps []store.Cmp, ops []store.Op) (
 	return h.Store.Txn(ctx, cmps, ops)
 }
 
+func (h *hookStore) ShouldEncrypt(key string) bool {
+	if s, ok := h.Store.(ca.SignerStore); ok {
+		return s.ShouldEncrypt(key)
+	}
+	return false
+}
+
 func TestConsumeJoinTokenReplayErrorOrdering(t *testing.T) {
 	ctx := context.Background()
 	rng := sim.NewDetRand(61)
-	base := memstore.New()
+	base := mustEncryptedStore(t, memstore.New(), 63, nil)
 	btd := mustTD(t, "cluster.local")
 	bRoot, bInter, _ := mustPKI(t, btd, 62, baseTime)
 	if _, _, err := ca.InitCA(ctx, base, btd, bRoot, bInter); err != nil {
@@ -2265,5 +2274,300 @@ func TestNodeIdentitySchemaRevokeAndSerialChecks(t *testing.T) {
 	gotZeroHex, err := ca.CertSerialHex(issuedZero.Cert)
 	if err != nil || gotZeroHex != issuedZero.SerialHex {
 		t.Fatalf("leading-zero serial mismatch: CertSerialHex=%q IssuedCert.SerialHex=%q err=%v", gotZeroHex, issuedZero.SerialHex, err)
+	}
+}
+
+func testKEK(seed byte) []byte {
+	k := make([]byte, storecrypto.KEKSize)
+	for i := range k {
+		k[i] = seed + byte(i*7)
+	}
+	return k
+}
+
+func mustEncryptedStore(t *testing.T, raw store.Store, seed uint64, matcher func(string) bool) *storecrypto.EncryptedStore {
+	t.Helper()
+	ring, err := cryptotest.NewLocalKeyRing("kek-test", map[string][]byte{"kek-test": testKEK(byte(seed))}, sim.NewDetRand(seed))
+	if err != nil {
+		t.Fatalf("NewLocalKeyRing: %v", err)
+	}
+	t.Cleanup(ring.Close)
+	enc, err := cryptotest.New(raw, storecrypto.Options{
+		Wrapper:       ring,
+		ShouldEncrypt: matcher,
+	}, sim.NewDetRand(seed+1))
+	if err != nil {
+		t.Fatalf("crypto.New: %v", err)
+	}
+	return enc
+}
+
+var _ ca.SignerStore = (*storecrypto.EncryptedStore)(nil)
+
+func TestSignerStoreRequiresEncryption(t *testing.T) {
+	ctx := context.Background()
+	td := mustTD(t, "cluster.local")
+	root1, inter1, rng := mustPKI(t, td, 901, baseTime)
+	root2, err := ca.GenerateRootCA("root-2", td, baseTime, rng)
+	if err != nil {
+		t.Fatalf("GenerateRootCA root-2: %v", err)
+	}
+	inter2, err := ca.GenerateIntermediateCA("inter-2", td, root1, baseTime, rng)
+	if err != nil {
+		t.Fatalf("GenerateIntermediateCA inter-2: %v", err)
+	}
+
+	excludeSigners := func(key string) bool {
+		return strings.HasPrefix(key, "/t/")
+	}
+
+	t.Run("matcher excluding signers rejected", func(t *testing.T) {
+		raw := memstore.New()
+		badEnc := mustEncryptedStore(t, raw, 910, excludeSigners)
+
+		if _, _, err := ca.InitCA(ctx, badEnc, td, root1, inter1); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("InitCA: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		offlineRoot := root1
+		offlineRoot.Key = nil
+		offlineRoot.KeyPEM = ""
+		if _, _, err := ca.InitCA(ctx, badEnc, td, offlineRoot, inter1); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("InitCA offline root: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		kvs, _, _, err := raw.Range(ctx, "/sys/", 0, 10, "")
+		if err != nil || len(kvs) != 0 {
+			t.Fatalf("rejected InitCA wrote keys: len=%d err=%v", len(kvs), err)
+		}
+		if _, _, err := ca.GetSigner(ctx, badEnc, root1.ID); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("GetSigner: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, _, err := ca.PrepareRoot(ctx, badEnc, root2); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PrepareRoot: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, err := ca.PrepareIntermediate(ctx, badEnc, td, inter2); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PrepareIntermediate: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, err := ca.PromoteSigner(ctx, badEnc, ca.RoleRoot, root1.ID, root2.ID); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PromoteSigner: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, _, err := ca.PruneRoot(ctx, badEnc, root1.ID); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PruneRoot: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, err := ca.PruneIntermediate(ctx, badEnc, inter1.ID); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PruneIntermediate: got %v, want ErrUnencryptedSignerStore", err)
+		}
+	})
+
+	t.Run("default matcher persists NYTRENC1 ciphertext", func(t *testing.T) {
+		raw := memstore.New()
+		enc := mustEncryptedStore(t, raw, 920, nil)
+
+		assertEncryptedSigner := func(mat ca.SignerMaterial) {
+			t.Helper()
+			sKey, err := ca.SignerKey(mat.ID)
+			if err != nil {
+				t.Fatalf("SignerKey(%s): %v", mat.ID, err)
+			}
+			rawKV, _, err := raw.Get(ctx, sKey, 0)
+			if err != nil {
+				t.Fatalf("raw.Get(%s): %v", sKey, err)
+			}
+			if !bytes.HasPrefix(rawKV.Value, []byte(storecrypto.Magic)) {
+				t.Fatalf("backing store value for %s does not start with %s", sKey, storecrypto.Magic)
+			}
+			if bytes.Contains(rawKV.Value, []byte("PRIVATE KEY")) || bytes.Contains(rawKV.Value, []byte(mat.KeyPEM)) {
+				t.Fatalf("backing store value for %s leaked plaintext private key", sKey)
+			}
+			got, ok, err := ca.GetSigner(ctx, enc, mat.ID)
+			if err != nil || !ok || got.KeyPEM != mat.KeyPEM {
+				t.Fatalf("GetSigner(%s): ok=%v err=%v", mat.ID, ok, err)
+			}
+		}
+
+		if _, _, err := ca.InitCA(ctx, enc, td, root1, inter1); err != nil {
+			t.Fatalf("InitCA: %v", err)
+		}
+		assertEncryptedSigner(root1)
+		assertEncryptedSigner(inter1)
+
+		badEnc := mustEncryptedStore(t, raw, 930, excludeSigners)
+		if _, _, err := ca.GetSigner(ctx, badEnc, root1.ID); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("GetSigner on seeded store: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, _, err := ca.PrepareRoot(ctx, badEnc, root2); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PrepareRoot on seeded store: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, err := ca.PrepareIntermediate(ctx, badEnc, td, inter2); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PrepareIntermediate on seeded store: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, _, err := ca.PrepareRoot(ctx, enc, root2); err != nil {
+			t.Fatalf("PrepareRoot: %v", err)
+		}
+		assertEncryptedSigner(root2)
+		if _, err := ca.PrepareIntermediate(ctx, enc, td, inter2); err != nil {
+			t.Fatalf("PrepareIntermediate: %v", err)
+		}
+		assertEncryptedSigner(inter2)
+		if _, err := ca.PromoteSigner(ctx, badEnc, ca.RoleRoot, root1.ID, root2.ID); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PromoteSigner root: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, err := ca.PromoteSigner(ctx, badEnc, ca.RoleIntermediate, inter1.ID, inter2.ID); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PromoteSigner intermediate: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, err := ca.PromoteSigner(ctx, enc, ca.RoleRoot, root1.ID, root2.ID); err != nil {
+			t.Fatalf("PromoteSigner root: %v", err)
+		}
+		assertEncryptedSigner(root2)
+		if _, err := ca.PromoteSigner(ctx, enc, ca.RoleIntermediate, inter1.ID, inter2.ID); err != nil {
+			t.Fatalf("PromoteSigner intermediate: %v", err)
+		}
+		assertEncryptedSigner(inter2)
+		if _, _, err := ca.PruneRoot(ctx, badEnc, root1.ID); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PruneRoot: got %v, want ErrUnencryptedSignerStore", err)
+		}
+		if _, err := ca.PruneIntermediate(ctx, badEnc, inter1.ID); !errors.Is(err, ca.ErrUnencryptedSignerStore) {
+			t.Fatalf("PruneIntermediate: got %v, want ErrUnencryptedSignerStore", err)
+		}
+	})
+}
+
+type gcHookStore struct {
+	store.Store
+	beforeTxn func(ctx context.Context, ops []store.Op)
+	txnCalls  atomic.Int32
+}
+
+func (h *gcHookStore) Txn(ctx context.Context, cmps []store.Cmp, ops []store.Op) (bool, store.Rev, error) {
+	h.txnCalls.Add(1)
+	if h.beforeTxn != nil {
+		h.beforeTxn(ctx, ops)
+	}
+	return h.Store.Txn(ctx, cmps, ops)
+}
+
+func TestGCJoinTokens(t *testing.T) {
+	ctx := context.Background()
+	creator := "spiffe://cluster.local/user/admin"
+	td := mustTD(t, "cluster.local")
+	root, inter, rng := mustPKI(t, td, 940, baseTime)
+	pinned := []string{ca.SPKISHA256Hex(inter.Cert)}
+
+	st := mustEncryptedStore(t, memstore.New(), 941, nil)
+	if _, _, err := ca.InitCA(ctx, st, td, root, inter); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+
+	if _, err := ca.GCJoinTokens(ctx, nil, baseTime); !errors.Is(err, ca.ErrInvalidInput) {
+		t.Fatalf("nil store: got %v, want ErrInvalidInput", err)
+	}
+	if _, err := ca.GCJoinTokens(ctx, st, time.Time{}); !errors.Is(err, ca.ErrInvalidInput) {
+		t.Fatalf("zero now: got %v, want ErrInvalidInput", err)
+	}
+	if n, err := ca.GCJoinTokens(ctx, st, baseTime); err != nil || n != 0 {
+		t.Fatalf("empty store GCJoinTokens = (%d, %v), want (0, nil)", n, err)
+	}
+
+	_, recUnused, err := ca.GenerateJoinToken("worker-a", creator, pinned, 15*time.Minute, false, baseTime, rng)
+	if err != nil {
+		t.Fatalf("GenerateJoinToken unused: %v", err)
+	}
+	rawUsed, recUsed, err := ca.GenerateJoinToken("worker-b", creator, pinned, 15*time.Minute, false, baseTime, rng)
+	if err != nil {
+		t.Fatalf("GenerateJoinToken used: %v", err)
+	}
+	_, recLater, err := ca.GenerateJoinToken("worker-c", creator, pinned, 30*time.Minute, false, baseTime, rng)
+	if err != nil {
+		t.Fatalf("GenerateJoinToken later: %v", err)
+	}
+	for _, r := range []ca.JoinTokenRecord{recUnused, recUsed, recLater} {
+		if _, err := ca.PutJoinToken(ctx, st, r); err != nil {
+			t.Fatalf("PutJoinToken(%s): %v", r.TokenID, err)
+		}
+	}
+	if _, err := ca.ConsumeJoinToken(ctx, st, rawUsed, "worker-b", "aabbcc", baseTime.Add(time.Minute)); err != nil {
+		t.Fatalf("ConsumeJoinToken: %v", err)
+	}
+
+	expiry := recUnused.ExpiresAt
+
+	n, err := ca.GCJoinTokens(ctx, st, expiry.Add(59*time.Minute+59*time.Second))
+	if err != nil || n != 0 {
+		t.Fatalf("GCJoinTokens at expiry+59m59s = (%d, %v), want (0, nil)", n, err)
+	}
+	for _, id := range []string{recUnused.TokenID, recUsed.TokenID, recLater.TokenID} {
+		if _, ok, err := ca.GetJoinToken(ctx, st, id); err != nil || !ok {
+			t.Fatalf("token %s should be retained at expiry+59m59s: ok=%v err=%v", id, ok, err)
+		}
+	}
+
+	n, err = ca.GCJoinTokens(ctx, st, expiry.Add(time.Hour))
+	if err != nil || n != 2 {
+		t.Fatalf("GCJoinTokens at expiry+1h = (%d, %v), want (2, nil)", n, err)
+	}
+	for _, id := range []string{recUnused.TokenID, recUsed.TokenID} {
+		if _, ok, err := ca.GetJoinToken(ctx, st, id); err != nil || ok {
+			t.Fatalf("token %s should be deleted at expiry+1h: ok=%v err=%v", id, ok, err)
+		}
+	}
+	if _, ok, err := ca.GetJoinToken(ctx, st, recLater.TokenID); err != nil || !ok {
+		t.Fatalf("later token %s should remain: ok=%v err=%v", recLater.TokenID, ok, err)
+	}
+
+	_, recRace1, err := ca.GenerateJoinToken("worker-r1", creator, pinned, 15*time.Minute, false, baseTime, rng)
+	if err != nil {
+		t.Fatalf("GenerateJoinToken r1: %v", err)
+	}
+	_, recRace2, err := ca.GenerateJoinToken("worker-r2", creator, pinned, 15*time.Minute, false, baseTime, rng)
+	if err != nil {
+		t.Fatalf("GenerateJoinToken r2: %v", err)
+	}
+	if recRace1.TokenID > recRace2.TokenID {
+		recRace1, recRace2 = recRace2, recRace1
+	}
+	if _, err := ca.PutJoinToken(ctx, st, recRace1); err != nil {
+		t.Fatalf("PutJoinToken r1: %v", err)
+	}
+	if _, err := ca.PutJoinToken(ctx, st, recRace2); err != nil {
+		t.Fatalf("PutJoinToken r2: %v", err)
+	}
+
+	race1Key, err := ca.JoinTokenKey(recRace1.TokenID)
+	if err != nil {
+		t.Fatalf("JoinTokenKey: %v", err)
+	}
+	var modifiedOnce atomic.Bool
+	raced := &gcHookStore{
+		Store: st,
+		beforeTxn: func(ctx context.Context, ops []store.Op) {
+			if len(ops) == 1 && ops[0].Key == race1Key && modifiedOnce.CompareAndSwap(false, true) {
+				updated := recRace1
+				updated.Used = true
+				updated.ConsumedAt = expiry.Add(-time.Minute)
+				updated.ConsumedSerialHex = "deadbeef"
+				val, eErr := ca.EncodeJoinToken(updated)
+				if eErr != nil {
+					t.Errorf("EncodeJoinToken: %v", eErr)
+					return
+				}
+				if ok, _, tErr := st.Txn(ctx, nil, []store.Op{{Type: store.OpPut, Key: race1Key, Value: val}}); tErr != nil || !ok {
+					t.Errorf("concurrent update failed: ok=%v err=%v", ok, tErr)
+				}
+			}
+		},
+	}
+
+	n, err = ca.GCJoinTokens(ctx, raced, expiry.Add(time.Hour))
+	if err != nil || n != 1 {
+		t.Fatalf("GCJoinTokens with concurrent modification = (%d, %v), want (1, nil)", n, err)
+	}
+	if gotCalls := raced.txnCalls.Load(); gotCalls != 2 {
+		t.Fatalf("GCJoinTokens Txn calls = %d, want 2 (no retry loop)", gotCalls)
+	}
+	kept, ok, err := ca.GetJoinToken(ctx, st, recRace1.TokenID)
+	if err != nil || !ok || !kept.Used || kept.ConsumedSerialHex != "deadbeef" {
+		t.Fatalf("concurrently modified token should be skipped and preserved: ok=%v rec=%+v err=%v", ok, kept, err)
+	}
+	if _, ok, err := ca.GetJoinToken(ctx, st, recRace2.TokenID); err != nil || ok {
+		t.Fatalf("unmodified expired token should be deleted: ok=%v err=%v", ok, err)
 	}
 }

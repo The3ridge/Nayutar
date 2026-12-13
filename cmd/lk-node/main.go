@@ -61,7 +61,19 @@ func defaultDeps() runtimeDeps {
 		},
 		clock: node.RealClock(),
 		rand:  sim.CryptoRand(),
+		net:   sim.RealNet(),
 		disk:  sim.OSDisk(),
+	}
+}
+
+func containerdConfigFromNodeConfig(cfg node.Config) ctrd.Config {
+	return ctrd.Config{
+		Address:     cfg.Containerd.Socket,
+		Namespace:   cfg.Containerd.Namespace,
+		Snapshotter: cfg.Containerd.Snapshotter,
+		Runtimes:    cfg.Runtimes,
+		CDISpecDirs: cfg.CDISpecDirs,
+		MountPolicy: cfg.MountPolicy,
 	}
 }
 
@@ -89,13 +101,7 @@ func buildRealAdapters(cfg node.Config) (node.Runtime, node.NetnsManager, node.C
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
-	adapter, err := ctrd.New(ctrd.Config{
-		Address:     cfg.Containerd.Socket,
-		Namespace:   cfg.Containerd.Namespace,
-		Snapshotter: cfg.Containerd.Snapshotter,
-		Runtimes:    cfg.Runtimes,
-		CDISpecDirs: cfg.CDISpecDirs,
-	})
+	adapter, err := ctrd.New(containerdConfigFromNodeConfig(cfg))
 	if err != nil {
 		return nil, nil, nil, nil, err
 	}
@@ -176,6 +182,10 @@ func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI,
 	if clk == nil {
 		clk = node.RealClock()
 	}
+	netImpl := d.net
+	if netImpl == nil {
+		netImpl = sim.RealNet()
+	}
 
 	runCtx, cancelRun := context.WithCancel(sigCtx)
 	defer cancelRun()
@@ -197,7 +207,6 @@ func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI,
 		}
 		buildClient := d.buildStatusClient
 		if buildClient == nil {
-			netImpl := d.net
 			buildClient = func(endpoint string) (unitStatusAPI, func(), error) {
 				return buildDefaultStatusClient(endpoint, netImpl)
 			}
@@ -280,7 +289,14 @@ func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI,
 		} else if err := cp.ValidateUntenantedSubnets(subnets); err != nil {
 			return 1, err
 		}
-		if err := preflightHostPorts(cfg.Unit.Tenant, portSpecs, true, cp, localSubnets, allowedRanges); err != nil {
+		var localAddrs []netip.Addr
+		if cfg.Unit.Tenant != "" && hasActiveHostPorts(portSpecs) {
+			localAddrs, err = netImpl.InterfaceAddrs()
+			if err != nil {
+				return 1, fmt.Errorf("probe local interface addresses: %w", err)
+			}
+		}
+		if err := preflightHostPorts(cfg.Unit.Tenant, portSpecs, true, cp, localSubnets, allowedRanges, localAddrs); err != nil {
 			return 1, err
 		}
 		buildNP := d.buildNetpol
@@ -312,7 +328,7 @@ func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI,
 		netpolEnforcer = enforcer
 		compiledNetpol = cp
 		netpolSysctl = sysctl
-	} else if err := preflightHostPorts(cfg.Unit.Tenant, portSpecs, false, nil, nil, allowedRanges); err != nil {
+	} else if err := preflightHostPorts(cfg.Unit.Tenant, portSpecs, false, nil, nil, allowedRanges, nil); err != nil {
 		return 1, err
 	}
 
@@ -324,6 +340,7 @@ func runFile(ctx context.Context, configPath string, statusCfg *statusWriterCLI,
 		cniRunner = &hostPortCNIRunner{
 			inner:         cniRunner,
 			enforcer:      netpolEnforcer,
+			net:           netImpl,
 			sysctl:        netpolSysctl,
 			cp:            compiledNetpol,
 			tenant:        cfg.Unit.Tenant,

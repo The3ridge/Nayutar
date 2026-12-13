@@ -192,26 +192,32 @@ private theorem applyWorkloadAction_meta {s sApp : ClusterState} {act : Action}
         | some _ => rw [hf] at h; cases h
   | prune =>
     simp only [hk] at h; cases h
-  | delete =>
+  | delete | deleteOrphan =>
     simp only [hk] at h
-    cases hf : findUnit s.units act.object.name with
-    | none => rw [hf] at h; cases h
-    | some cur =>
-      rw [hf] at h
-      cases hne : (cur.revision != act.expectedRev) <;>
-        simp only [hne, Bool.false_eq_true, ite_false, ite_true] at h
-      · cases h; exact ⟨rfl, rfl⟩
-      · cases h
+    cases hzero : (act.expectedRev == 0 || act.expectedUid == "") <;>
+      simp only [hzero, Bool.false_eq_true, ite_false, ite_true] at h
+    · cases hf : findUnit s.units act.object.name with
+      | none => rw [hf] at h; cases h
+      | some cur =>
+        rw [hf] at h
+        cases hne : (cur.revision != act.expectedRev || cur.uid != act.expectedUid) <;>
+          simp only [hne, Bool.false_eq_true, ite_false, ite_true] at h
+        · cases h; exact ⟨rfl, rfl⟩
+        · cases h
+    · cases h
   | updateStatus =>
     simp only [hk] at h
-    cases hst : act.workloadStatus with
-    | none => rw [hst] at h; cases h
-    | some _ =>
-      rw [hst] at h
-      cases hne : (s.workload.revision != act.expectedRev) <;>
-        simp only [hne, Bool.false_eq_true, ite_false, ite_true] at h
-      · cases h; exact ⟨rfl, rfl⟩
-      · cases h
+    cases hwl : s.workload with
+    | none => simp only [hwl] at h; cases h
+    | some wl =>
+      cases hst : act.workloadStatus with
+      | none => simp only [hwl, hst] at h; cases h
+      | some _ =>
+        simp only [hwl, hst] at h
+        cases hne : (wl.revision != act.expectedRev) <;>
+          simp only [hne, Bool.false_eq_true, ite_false, ite_true] at h
+        · cases h; exact ⟨rfl, rfl⟩
+        · cases h
   | patchStatus =>
     simp only [hk] at h; cases h
   | applyExact =>
@@ -250,6 +256,7 @@ private theorem applyPlacementAction_meta {s sApp : ClusterState} {act : Action}
         | some _ => rw [hpl] at h; cases h; exact ⟨rfl, rfl⟩
       | prune => simp only [hk] at h; cases h; exact ⟨rfl, rfl⟩
       | delete => simp only [hk] at h; cases h
+      | deleteOrphan => simp only [hk] at h; cases h
       | updateStatus => simp only [hk] at h; cases h
       | patchStatus => simp only [hk] at h; cases h; exact ⟨rfl, rfl⟩
       | applyExact => simp only [hk] at h; cases h
@@ -269,10 +276,13 @@ private theorem wlWriteStep_meta {cfg : ClusterConfig} {s s' : ClusterState}
   | none =>
     rw [happ] at hBody
     dsimp only at hBody
-    cases hDel : (act.kind == .delete && (findUnit s.units act.object.name).isNone) <;>
-      simp only [hDel, Bool.false_eq_true, ite_false, ite_true] at hBody
-    · subst hBody; exact ⟨rfl, rfl⟩
-    · subst hBody; exact ⟨rfl, rfl⟩
+    cases hf : findUnit s.units act.object.name with
+    | none =>
+      rw [hf] at hBody; dsimp only at hBody
+      split at hBody <;> (subst hBody; exact ⟨rfl, rfl⟩)
+    | some cur =>
+      rw [hf] at hBody; dsimp only at hBody
+      split at hBody <;> (subst hBody; exact ⟨rfl, rfl⟩)
 
 private theorem plWriteStep_meta {cfg : ClusterConfig} {s s' : ClusterState}
     (h : plWriteStep cfg s s') :
@@ -302,7 +312,9 @@ private theorem commonStep_faultsStopped {cfg : ClusterConfig} {s s' : ClusterSt
     | crashWl hF => rw [hFs] at hF; cases hF
     | crashPl hF => rw [hFs] at hF; cases hF
     | rewindCache _ _ hF _ _ => rw [hFs] at hF; cases hF
-    | mutateDesired _ _ hF _ _ => rw [hFs] at hF; cases hF
+    | mutateDesired _ _ _ hF _ _ _ => rw [hFs] at hF; cases hF
+    | deleteWorkload _ hF _ => rw [hFs] at hF; cases hF
+    | recreateWorkload _ _ hF _ _ _ => rw [hFs] at hF; cases hF
     | stopFaults _ => rfl
 
 private theorem wlOwnStep_faultsStopped {cfg : ClusterConfig} {s s' : ClusterState}
@@ -313,8 +325,9 @@ private theorem wlOwnStep_faultsStopped {cfg : ClusterConfig} {s s' : ClusterSta
   · obtain ⟨_, _, _, _, hs'⟩ := hSW; rw [hs']; exact hFs
   · obtain ⟨_, _, _, _, hs'⟩ := hSU; rw [hs']; exact hFs
   · obtain ⟨_, _, _, hs'⟩ := hSt; rw [hs']; exact hFs
-  · rcases hRd with hRU | hRR
+  · rcases hRd with hRU | hVP | hRR
     · obtain ⟨_, _, _, hs'⟩ := hRU; rw [hs']; exact hFs
+    · obtain ⟨_, _, _, hs'⟩ := hVP; rw [hs']; exact hFs
     · obtain ⟨_, _, _, _, _, _, hs'⟩ := hRR; rw [hs']; exact hFs
   · rw [(wlWriteStep_meta hWr).1]; exact hFs
   · obtain ⟨hF, _⟩ := hFail; rw [hFs] at hF; cases hF
@@ -347,7 +360,7 @@ private theorem openWorkloadNext_faultsStopped {cfg : ClusterConfig} {s s' : Clu
   rcases h with hCom | hWl | hPeer
   · exact commonStep_faultsStopped hCom hFs
   · exact wlOwnStep_faultsStopped hWl hFs
-  · exact hPeer.1.2.2.2.2.2.2.2.2 hFs
+  · exact hPeer.1.2.2.2.2.2.2.2.2.2 hFs
 
 private theorem openPlacementNext_faultsStopped {cfg : ClusterConfig} {s s' : ClusterState}
     (h : OpenPlacementNext cfg s s') (hFs : s.faultsStopped = true) :
@@ -355,7 +368,7 @@ private theorem openPlacementNext_faultsStopped {cfg : ClusterConfig} {s s' : Cl
   rcases h with hCom | hPl | hPeer
   · exact commonStep_faultsStopped hCom hFs
   · exact plOwnStep_faultsStopped hPl hFs
-  · exact hPeer.1.2.2.2.2.2.2.2.2 hFs
+  · exact hPeer.1.2.2.2.2.2.2.2.2.2 hFs
 
 private theorem faultsStopped_iff_wf_stopFaults {cfg : ClusterConfig}
     {NextRel : ClusterState → ClusterState → Prop} {tr : Trace ClusterState}
@@ -492,7 +505,7 @@ theorem spec_machine_closed_proof (cfg : ClusterConfig) (n : Nat) (p : Nat → C
 
 private theorem unitsWorkloadSame_refl : ∀ us : List UnitItem, UnitsWorkloadSame us us
   | [] => .nil
-  | _ :: rest => .cons ⟨rfl, rfl, rfl, rfl, rfl⟩ (unitsWorkloadSame_refl rest)
+  | _ :: rest => .cons ⟨rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩ (unitsWorkloadSame_refl rest)
 
 private theorem unitsPlacementSame_refl : ∀ us : List UnitItem, UnitsPlacementSame us us
   | [] => .nil
@@ -547,8 +560,9 @@ theorem open_workload_spec_machine_closed_proof (cfg : ClusterConfig) (n : Nat)
       rw [hs'] at hPl; cases hPl
     | 5 =>
       refine ⟨Or.inr (Or.inl (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hAct)))))), fun _ hPl => ?_⟩
-      rcases hAct with hRU | hRR
+      rcases hAct with hRU | hVP | hRR
       · obtain ⟨_, _, _, hs'⟩ := hRU; rw [hs'] at hPl; cases hPl
+      · obtain ⟨_, _, _, hs'⟩ := hVP; rw [hs'] at hPl; cases hPl
       · obtain ⟨_, _, _, _, _, _, hs'⟩ := hRR; rw [hs'] at hPl; cases hPl
     | 6 =>
       refine ⟨Or.inr (Or.inl (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl hAct))))))), fun _ hPl => ?_⟩
@@ -640,6 +654,52 @@ theorem open_placement_spec_machine_closed_proof (cfg : ClusterConfig) (n : Nat)
 
 /-! ### Spec Realizability -/
 
+private theorem digitChar_isDigit (n : Nat) (hn : n < 10) : (Nat.digitChar n).isDigit = true := by
+  match n with
+  | 0 | 1 | 2 | 3 | 4 | 5 | 6 | 7 | 8 | 9 => rfl
+  | _ + 10 => omega
+
+private theorem toDigitsCore_all_isDigit (fuel n : Nat) (ds : List Char)
+    (hds : ∀ c ∈ ds, c.isDigit = true) :
+    ∀ c ∈ Nat.toDigitsCore 10 fuel n ds, c.isDigit = true := by
+  induction fuel generalizing n ds with
+  | zero => exact hds
+  | succ f ih =>
+    unfold Nat.toDigitsCore
+    have hd : (Nat.digitChar (n % 10)).isDigit = true :=
+      digitChar_isDigit (n % 10) (Nat.mod_lt n (by decide))
+    dsimp only
+    split
+    · intro c hc
+      rcases List.mem_cons.mp hc with rfl | hmem
+      · exact hd
+      · exact hds c hmem
+    · apply ih
+      intro c hc
+      rcases List.mem_cons.mp hc with rfl | hmem
+      · exact hd
+      · exact hds c hmem
+
+private theorem nat_toString_all_isDigit (k : Nat) :
+    ∀ c ∈ (toString k).toList, c.isDigit = true := by
+  have hEq : (toString k).toList = Nat.toDigits 10 k := by
+    change (String.ofList (Nat.toDigits 10 k)).toList = Nat.toDigits 10 k
+    exact String.toList_ofList
+  rw [hEq]
+  exact toDigitsCore_all_isDigit (k + 1) k [] (fun _ h => by cases h)
+
+private theorem prefixed_nonDigit_ne_nat (pfx suf : String) (c : Char)
+    (hcMem : c ∈ suf.toList) (hcNotDigit : c.isDigit = false) (k : Nat) :
+    pfx ++ suf ≠ toString pfx ++ toString k := by
+  intro h
+  have hList := congrArg String.toList h
+  have hPfx : toString pfx = pfx := rfl
+  rw [hPfx, String.toList_append, String.toList_append] at hList
+  have hSuf : suf.toList = (toString k).toList := List.append_cancel_left hList
+  have hDig : c.isDigit = true := nat_toString_all_isDigit k c (hSuf ▸ hcMem)
+  rw [hcNotDigit] at hDig
+  cases hDig
+
 private theorem defaultTemplate_valid : validUnitTemplate defaultTemplate = true := by decide
 private theorem defaultTemplate_keys_valid : validSpecMapKeys defaultTemplate [] = true := by decide
 
@@ -650,10 +710,16 @@ theorem spec_is_realizable_proof (cfg : ClusterConfig) :
   have hInit : Init cfg s0 := by
     have hTpl : validUnitTemplate defaultTemplate = true := defaultTemplate_valid
     have hKeys : validSpecMapKeys defaultTemplate [] = true := defaultTemplate_keys_valid
-    refine ⟨⟨rfl, rfl, Nat.le_succ 1, Nat.le_refl 2, ⟨Nat.zero_le _, hTpl, hKeys⟩,
+    refine ⟨⟨rfl, rfl, (fun wl hwl => by
+        cases hwl
+        exact ⟨rfl, (by change "wl-init" ≠ ""; decide), Nat.le_succ 1, Nat.le_refl 2, ⟨Nat.zero_le _, hTpl, hKeys⟩⟩),
       trivial, fun _ hu => by cases hu⟩,
       ⟨(fun _ hm => by cases hm), trivial⟩,
-      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+      rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+      (fun wl hwl k _ => by
+        cases hwl
+        exact prefixed_nonDigit_ne_nat "wl-" "init" 'i' (by decide) rfl k),
+      (fun _ hu => by cases hu)⟩
   have hNext : always (liftAction (Next cfg)) tr :=
     fun _ => Or.inl (Or.inl rfl)
   have hFaults : eventually (always (liftState (fun s => s.faultsStopped = true))) tr :=
@@ -680,25 +746,21 @@ theorem spec_is_realizable_proof (cfg : ClusterConfig) :
       have hSnap : lookupSnap (currentStoreSnap s0) s0.wlCacheWlRev s0.history = currentStoreSnap s0 := rfl
       have hSnapU : lookupSnap (currentStoreSnap s0) s0.wlCacheUnitsRev s0.history = currentStoreSnap s0 := rfl
       rw [hSnap, hSnapU]
-      have hLab : isLabel s0.tenant = true := cfg.validTenant
-      have hSub : isSubdomain (currentStoreSnap s0).workload.name = true := cfg.validName
-      have hTpl : validUnitTemplate (currentStoreSnap s0).workload.spec.template = true :=
-        defaultTemplate_valid
-      simp only [hLab, hSub, hTpl, Bool.not_true, Bool.false_eq_true, ite_false]
-      have hOwnNil : collectOwnedUnits (currentStoreSnap s0).workload.name (currentStoreSnap s0).units = [] := rfl
-      have hUNil : wlUnitActs s0.tenant (currentStoreSnap s0).workload [] = [] := rfl
-      have hDNil : wlDeleteActs s0.tenant (currentStoreSnap s0).workload [] = [] := rfl
-      have hSNil : wlStatusActs s0.tenant (currentStoreSnap s0).workload [] false = [] := by
-        unfold wlStatusActs
-        have hHas : (currentStoreSnap s0).workload.hasStatus = true := rfl
-        have hM : workloadStatusMatches (wlDesiredStatus (currentStoreSnap s0).workload [] false)
-            (currentStoreSnap s0).workload.status = true := rfl
-        simp only [hHas, hM, Bool.not_true, Bool.or_self, Bool.false_eq_true, ite_false]
-      simp only [hOwnNil, hUNil, hDNil, List.isEmpty, Bool.not_true, Bool.or_self, hSNil, List.append_nil]
+      have hLab : isLabel cfg.tenant = true := cfg.validTenant
+      have hSub : isSubdomain cfg.workloadName = true := cfg.validName
+      have hTpl : validUnitTemplate defaultTemplate = true := defaultTemplate_valid
+      have hNameNe : (cfg.workloadName != cfg.workloadName) = false := by
+        simp [bne]
+      have hUidNe : ("wl-init" == "") = false := rfl
+      simp only [s0, initState, currentStoreSnap, hLab, hSub, hTpl, hNameNe, hUidNe,
+        Bool.not_true, Bool.false_eq_true, ite_false]
+      have hOwnNil : collectOwnedUnits cfg.workloadName [] = [] := rfl
+      rw [hOwnNil]
+      rfl
     rw [hNil] at hRec; cases hRec
   have hWlRdDis : ¬ enabled (wlReadStep cfg) s0 := by
     intro ⟨_, hRd⟩
-    rcases hRd with ⟨_, _, hPc, _⟩ | ⟨_, _, _, _, _, hPc, _⟩ <;> cases hPc
+    rcases hRd with ⟨_, _, hPc, _⟩ | ⟨_, _, hPc, _⟩ | ⟨_, _, _, _, _, hPc, _⟩ <;> cases hPc
   have hWlWrDis : ¬ enabled (wlWriteStep cfg) s0 := by
     intro ⟨_, _, _, _, _, _, hPc, _⟩; cases hPc
   have hPlStDis : ¬ enabled (plStartStep cfg) s0 := by
@@ -861,7 +923,7 @@ private def wDesiredSpec : WorkloadSpec :=
   { replicas := 1, template := defaultTemplate, refs := [] }
 
 private def wDesired (cfg : ClusterConfig) : DesiredWorkload :=
-  { name := cfg.workloadName, generation := 1, spec := wDesiredSpec }
+  { name := cfg.workloadName, uid := "wl-w", generation := 1, spec := wDesiredSpec }
 
 private def wUName (cfg : ClusterConfig) : String :=
   unitName cfg.workloadName 0
@@ -876,7 +938,7 @@ private def wWlObj (cfg : ClusterConfig) : ObjRef :=
   { group := groupWork, kind := kindWorkload, name := cfg.workloadName }
 
 private def wDesUnitSpec (cfg : ClusterConfig) : UnitSpec :=
-  unitSpecFromTemplate (wOwner cfg) defaultTemplate [] none
+  { unitSpecFromTemplate (wOwner cfg) defaultTemplate [] none with ownerUid := "wl-w" }
 
 private def wLeafPaths (cfg : ClusterConfig) : List (List String) :=
   desiredUnitLeafPaths (wDesUnitSpec cfg)
@@ -906,6 +968,7 @@ private def wStatusReconciling : WorkloadStatus := {
 
 private def wWl2 (cfg : ClusterConfig) : WorkloadItem := {
   name := cfg.workloadName
+  uid := "wl-w"
   generation := 1
   revision := 2
   spec := wDesiredSpec
@@ -918,9 +981,10 @@ private def wWl5 (cfg : ClusterConfig) : WorkloadItem :=
 
 private def wU2 (cfg : ClusterConfig) : UnitItem := {
   name := wUName cfg
+  uid := "unit-w"
   generation := 1
   revision := 2
-  spec := unitSpecFromTemplate (wOwner cfg) wOldTemplate [] none
+  spec := { unitSpecFromTemplate (wOwner cfg) wOldTemplate [] none with ownerUid := "wl-w" }
   status := { phase := .pending, conditions := [] }
   hasStatus := false
 }
@@ -932,7 +996,7 @@ private def wU4 (cfg : ClusterConfig) : UnitItem :=
   { wU3 cfg with
     generation := 2
     revision := 4
-    spec := unitSpecFromTemplate (wOwner cfg) defaultTemplate [] (some wPlacement)
+    spec := { unitSpecFromTemplate (wOwner cfg) defaultTemplate [] (some wPlacement) with ownerUid := "wl-w" }
   }
 
 private def wU6 (cfg : ClusterConfig) : UnitItem :=
@@ -943,19 +1007,19 @@ private def wU6 (cfg : ClusterConfig) : UnitItem :=
   }
 
 private def wSnap2 (cfg : ClusterConfig) : StoreSnap :=
-  { workload := wWl2 cfg, units := [wU2 cfg], nodes := wNodes }
+  { workload := some (wWl2 cfg), units := [wU2 cfg], nodes := wNodes }
 
 private def wSnap3 (cfg : ClusterConfig) : StoreSnap :=
-  { workload := wWl2 cfg, units := [wU3 cfg], nodes := wNodes }
+  { workload := some (wWl2 cfg), units := [wU3 cfg], nodes := wNodes }
 
 private def wSnap4 (cfg : ClusterConfig) : StoreSnap :=
-  { workload := wWl2 cfg, units := [wU4 cfg], nodes := wNodes }
+  { workload := some (wWl2 cfg), units := [wU4 cfg], nodes := wNodes }
 
 private def wSnap5 (cfg : ClusterConfig) : StoreSnap :=
-  { workload := wWl5 cfg, units := [wU4 cfg], nodes := wNodes }
+  { workload := some (wWl5 cfg), units := [wU4 cfg], nodes := wNodes }
 
 private def wSnap6 (cfg : ClusterConfig) : StoreSnap :=
-  { workload := wWl5 cfg, units := [wU6 cfg], nodes := wNodes }
+  { workload := some (wWl5 cfg), units := [wU6 cfg], nodes := wNodes }
 
 private def wHist2 (cfg : ClusterConfig) : List (Nat × StoreSnap) :=
   [(2, wSnap2 cfg)]
@@ -1022,8 +1086,9 @@ private def wActWlStatusAt2 (cfg : ClusterConfig) : Action := {
 
 private def wS0 (cfg : ClusterConfig) : ClusterState := {
   tenant := cfg.tenant
+  workloadName := cfg.workloadName
   rev := 2
-  workload := wWl2 cfg
+  workload := some (wWl2 cfg)
   units := [wU2 cfg]
   nodes := wNodes
   history := wHist2 cfg
@@ -1064,18 +1129,18 @@ private def wS3 (cfg : ClusterConfig) : ClusterState :=
   }
 
 private def wS4 (cfg : ClusterConfig) : ClusterState :=
-  { wS3 cfg with wlPc := .readingUnits (wWl2 cfg), lastActor := none, lastRequest := none }
+  { wS3 cfg with wlPc := .readingUnits (some (wWl2 cfg)), lastActor := none, lastRequest := none }
 
 private def wS5 (cfg : ClusterConfig) : ClusterState :=
   { wS4 cfg with
-    wlPc := .exec (wWl2 cfg) (wActWlApply cfg 2) [wActWlStatusAt2 cfg] 0 false
+    wlPc := .exec (some (wWl2 cfg)) (wActWlApply cfg 2) [wActWlStatusAt2 cfg] 0 false
     lastActor := none
     lastRequest := none
   }
 
 private def wS6 (cfg : ClusterConfig) : ClusterState :=
   { wS5 cfg with
-    wlPc := .exec (wWl2 cfg) (wActWlApply cfg 2) [wActWlStatusAt2 cfg] 1 true
+    wlPc := .exec (some (wWl2 cfg)) (wActWlApply cfg 2) [wActWlStatusAt2 cfg] 1 true
     wlRocRetries := 1
     lastActor := some .workload
     lastRequest := some (wActWlApply cfg 2).toRequest
@@ -1083,7 +1148,7 @@ private def wS6 (cfg : ClusterConfig) : ClusterState :=
 
 private def wS7 (cfg : ClusterConfig) : ClusterState :=
   { wS6 cfg with
-    wlPc := .exec (wWl2 cfg) (wActWlApply cfg 3) [wActWlStatusAt2 cfg] 1 false
+    wlPc := .exec (some (wWl2 cfg)) (wActWlApply cfg 3) [wActWlStatusAt2 cfg] 1 false
     lastActor := none
     lastRequest := none
   }
@@ -1093,7 +1158,7 @@ private def wS8 (cfg : ClusterConfig) : ClusterState :=
     rev := 4
     units := [wU4 cfg]
     history := wHist4 cfg
-    wlPc := .exec (wWl2 cfg) (wActWlStatusAt2 cfg) [] 0 false
+    wlPc := .exec (some (wWl2 cfg)) (wActWlStatusAt2 cfg) [] 0 false
     lastActor := some .workload
     lastRequest := some (wActWlApply cfg 3).toRequest
   }
@@ -1101,7 +1166,7 @@ private def wS8 (cfg : ClusterConfig) : ClusterState :=
 private def wS9 (cfg : ClusterConfig) : ClusterState :=
   { wS8 cfg with
     rev := 5
-    workload := wWl5 cfg
+    workload := some (wWl5 cfg)
     history := wHist5 cfg
     wlPc := .idle
     lastActor := some .workload
@@ -1207,37 +1272,36 @@ private theorem wUnitOwned_u6_true (cfg : ClusterConfig) :
     unitOwnedSpecMatches (wDesUnitSpec cfg) (wU6 cfg).spec = true := by
   unfold unitOwnedSpecMatches
   have hOwn : (wOwner cfg == wOwner cfg) = true := beq_self_eq_true _
+  have hUid : ("wl-w" == "wl-w") = true := rfl
   have hRef : refMapEqual [] [] = true := rfl
   have hTpl : templateEquivalent defaultTemplate defaultTemplate = true := by decide
   simp only [wDesUnitSpec, wU6, wU4, wU3, wU2, unitSpecFromTemplate, UnitSpec.unitTemplate,
-    hOwn, hRef, hTpl, Bool.and_self]
+    hOwn, hUid, hRef, hTpl, Bool.and_self]
 
 private theorem wWlUnitAction_u6 (cfg : ClusterConfig) :
-    wlUnitAction cfg.tenant (wWl5 cfg).name (wDesUnitSpec cfg) (wLeafPaths cfg) [wU6 cfg] 0 = none := by
+    wlUnitAction cfg.tenant (wWl5 cfg).name (wDesUnitSpec cfg) (wLeafPaths cfg) [wU6 cfg] [] 0 = none := by
   have hFind : findUnit [wU6 cfg] (unitName (wWl5 cfg).name 0) = some (wU6 cfg) :=
     wFindUnit_singleton (wU6 cfg)
+  have hNil : findUnit [] (unitName (wWl5 cfg).name 0) = none := rfl
   have hMat := wUnitOwned_u6_true cfg
-  simp only [wlUnitAction, hFind, hMat, Bool.not_true, Bool.false_eq_true, ite_false]
+  simp only [wlUnitAction, hNil, Option.isSome, Bool.false_eq_true, ite_false, hFind, hMat, Bool.not_true]
 
 private theorem wWlUnitAction_u2 (cfg : ClusterConfig) :
-    wlUnitAction cfg.tenant (wWl2 cfg).name (wDesUnitSpec cfg) (wLeafPaths cfg) [wU2 cfg] 0 =
+    wlUnitAction cfg.tenant (wWl2 cfg).name (wDesUnitSpec cfg) (wLeafPaths cfg) [wU2 cfg] [] 0 =
       some (wActWlApply cfg 2) := by
   have hFind : findUnit [wU2 cfg] (unitName (wWl2 cfg).name 0) = some (wU2 cfg) :=
     wFindUnit_singleton (wU2 cfg)
+  have hNil : findUnit [] (unitName (wWl2 cfg).name 0) = none := rfl
   have hMat := wUnitOwned_old_false cfg
-  simp only [wlUnitAction, hFind, hMat, Bool.not_false, ite_true]
+  simp only [wlUnitAction, hNil, Option.isSome, Bool.false_eq_true, ite_false, hFind, hMat, Bool.not_false, ite_true]
   rfl
 
 private theorem wWl5_uActs_nil (cfg : ClusterConfig) :
-    wlUnitActs cfg.tenant (wWl5 cfg) [wU6 cfg] = [] := by
+    wlUnitActs cfg.tenant (wWl5 cfg) [wU6 cfg] [] = [] := by
   have hR1 : List.range (wWl5 cfg).spec.replicas = [0] := rfl
-  have hAct : wlUnitAction cfg.tenant (wWl5 cfg).name
-      (unitSpecFromTemplate [qualifiedWorkload, (wWl5 cfg).name] (wWl5 cfg).spec.template
-        (wWl5 cfg).spec.refs none)
-      (desiredUnitLeafPaths
-        (unitSpecFromTemplate [qualifiedWorkload, (wWl5 cfg).name] (wWl5 cfg).spec.template
-          (wWl5 cfg).spec.refs none))
-      [wU6 cfg] 0 = none := wWlUnitAction_u6 cfg
+  have hAct : wlUnitAction cfg.tenant (wWl5 cfg).name (wlDesiredUnitSpec (wWl5 cfg))
+      (desiredUnitLeafPaths (wlDesiredUnitSpec (wWl5 cfg)))
+      [wU6 cfg] [] 0 = none := wWlUnitAction_u6 cfg
   simp only [wlUnitActs, hR1, List.filterMap, hAct]
 
 private theorem wWl5_dActs_nil (cfg : ClusterConfig) :
@@ -1256,9 +1320,7 @@ private theorem wWl5_sActs_nil (cfg : ClusterConfig) :
     have hR1 : List.range (wWl5 cfg).spec.replicas = [0] := rfl
     have hFind : findUnit [wU6 cfg] (unitName (wWl5 cfg).name 0) = some (wU6 cfg) :=
       wFindUnit_singleton (wU6 cfg)
-    have hMat : unitOwnedSpecMatches
-        (unitSpecFromTemplate [qualifiedWorkload, (wWl5 cfg).name] (wWl5 cfg).spec.template
-          (wWl5 cfg).spec.refs none) (wU6 cfg).spec = true :=
+    have hMat : unitOwnedSpecMatches (wlDesiredUnitSpec (wWl5 cfg)) (wU6 cfg).spec = true :=
       wUnitOwned_u6_true cfg
     have hPh : ((wU6 cfg).status.phase == UnitPhase.running) = false := rfl
     simp only [wlReadyCount, hR1, List.filter, hFind, hMat, hPh, Bool.and_false, List.length_nil]
@@ -1270,25 +1332,27 @@ private theorem wWl5_sActs_nil (cfg : ClusterConfig) :
   simp only [hHas, hDes, hStMatch, Bool.not_true, Bool.or_self, Bool.false_eq_true, ite_false]
 
 private theorem wReconcileWorkload_old (cfg : ClusterConfig) :
-    reconcileWorkload { tenant := cfg.tenant, workload := wWl2 cfg, units := [wU2 cfg] } =
+    reconcileWorkload { tenant := cfg.tenant, workloadName := cfg.workloadName, workload := some (wWl2 cfg), units := [wU2 cfg] } =
       .ok [wActWlApply cfg 2, wActWlStatusAt2 cfg] := by
   unfold reconcileWorkload
   have hLab : isLabel cfg.tenant = true := cfg.validTenant
-  have hSub : isSubdomain (wWl2 cfg).name = true := cfg.validName
+  have hSub : isSubdomain cfg.workloadName = true := cfg.validName
+  have hNameNe : ((wWl2 cfg).name != cfg.workloadName) = false := by
+    simp [wWl2, bne]
+  have hUidE : ((wWl2 cfg).uid == "") = false := rfl
   have hTpl : validUnitTemplate (wWl2 cfg).spec.template = true := defaultTemplate_valid
-  simp only [hLab, hSub, hTpl, Bool.not_true, Bool.false_eq_true, ite_false]
-  have hOwn : collectOwnedUnits (wWl2 cfg).name [wU2 cfg] = [wU2 cfg] :=
+  simp only [hLab, hSub, hNameNe, hUidE, hTpl, Bool.not_true, Bool.false_eq_true, ite_false]
+  have hOwn : collectOwnedUnits cfg.workloadName [wU2 cfg] = [wU2 cfg] :=
     wCollectOwned_singleton cfg (wU2 cfg) rfl
   rw [hOwn]
-  have hUActs : wlUnitActs cfg.tenant (wWl2 cfg) [wU2 cfg] = [wActWlApply cfg 2] := by
+  have hFiltCur : [wU2 cfg].filter (fun u => u.spec.ownerUid == (wWl2 cfg).uid) = [wU2 cfg] := rfl
+  have hFiltStale : [wU2 cfg].filter (fun u => u.spec.ownerUid != (wWl2 cfg).uid) = [] := rfl
+  rw [hFiltCur, hFiltStale]
+  have hUActs : wlUnitActs cfg.tenant (wWl2 cfg) [wU2 cfg] [] = [wActWlApply cfg 2] := by
     have hR1 : List.range (wWl2 cfg).spec.replicas = [0] := rfl
-    have hAct : wlUnitAction cfg.tenant (wWl2 cfg).name
-        (unitSpecFromTemplate [qualifiedWorkload, (wWl2 cfg).name] (wWl2 cfg).spec.template
-          (wWl2 cfg).spec.refs none)
-        (desiredUnitLeafPaths
-          (unitSpecFromTemplate [qualifiedWorkload, (wWl2 cfg).name] (wWl2 cfg).spec.template
-            (wWl2 cfg).spec.refs none))
-        [wU2 cfg] 0 = some (wActWlApply cfg 2) := wWlUnitAction_u2 cfg
+    have hAct : wlUnitAction cfg.tenant (wWl2 cfg).name (wlDesiredUnitSpec (wWl2 cfg))
+        (desiredUnitLeafPaths (wlDesiredUnitSpec (wWl2 cfg)))
+        [wU2 cfg] [] 0 = some (wActWlApply cfg 2) := wWlUnitAction_u2 cfg
     simp only [wlUnitActs, hR1, List.filterMap, hAct]
   have hDActs : wlDeleteActs cfg.tenant (wWl2 cfg) [wU2 cfg] = [] := by
     unfold wlDeleteActs
@@ -1296,6 +1360,7 @@ private theorem wReconcileWorkload_old (cfg : ClusterConfig) :
     rw [hR1]
     have hEq : (unitName (wWl2 cfg).name 0 == (wU2 cfg).name) = true := beq_self_eq_true _
     simp only [List.map, List.filterMap, List.any, hEq, Bool.or_false, ite_true]
+  have hOActs : wlOrphanDeleteActs cfg.tenant [] = [] := rfl
   have hSActs : wlStatusActs cfg.tenant (wWl2 cfg) [wU2 cfg] true = [wActWlStatusAt2 cfg] := by
     unfold wlStatusActs
     have hHas : (wWl2 cfg).hasStatus = false := rfl
@@ -1303,9 +1368,7 @@ private theorem wReconcileWorkload_old (cfg : ClusterConfig) :
       have hR1 : List.range (wWl2 cfg).spec.replicas = [0] := rfl
       have hFind : findUnit [wU2 cfg] (unitName (wWl2 cfg).name 0) = some (wU2 cfg) :=
         wFindUnit_singleton (wU2 cfg)
-      have hMat : unitOwnedSpecMatches
-          (unitSpecFromTemplate [qualifiedWorkload, (wWl2 cfg).name] (wWl2 cfg).spec.template
-            (wWl2 cfg).spec.refs none) (wU2 cfg).spec = false :=
+      have hMat : unitOwnedSpecMatches (wlDesiredUnitSpec (wWl2 cfg)) (wU2 cfg).spec = false :=
         wUnitOwned_old_false cfg
       simp only [wlReadyCount, hR1, List.filter, hFind, hMat, Bool.false_and, List.length_nil]
     have hDes : wlDesiredStatus (wWl2 cfg) [wU2 cfg] true = wStatusReconciling := by
@@ -1314,22 +1377,28 @@ private theorem wReconcileWorkload_old (cfg : ClusterConfig) :
       rfl
     simp only [hHas, hDes, Bool.not_false, Bool.true_or, ite_true]
     rfl
-  rw [hUActs, hDActs]
+  rw [hUActs, hDActs, hOActs]
   simp only [List.isEmpty, Bool.not_false, Bool.not_true, Bool.true_or, hSActs, List.append_nil]
   rfl
 
 private theorem wReconcileWorkload_done (cfg : ClusterConfig) :
-    reconcileWorkload { tenant := cfg.tenant, workload := wWl5 cfg, units := [wU6 cfg] } =
+    reconcileWorkload { tenant := cfg.tenant, workloadName := cfg.workloadName, workload := some (wWl5 cfg), units := [wU6 cfg] } =
       .ok [] := by
   unfold reconcileWorkload
   have hLab : isLabel cfg.tenant = true := cfg.validTenant
-  have hSub : isSubdomain (wWl5 cfg).name = true := cfg.validName
+  have hSub : isSubdomain cfg.workloadName = true := cfg.validName
+  have hNameNe : ((wWl5 cfg).name != cfg.workloadName) = false := by
+    simp [wWl5, wWl2, bne]
+  have hUidE : ((wWl5 cfg).uid == "") = false := rfl
   have hTpl : validUnitTemplate (wWl5 cfg).spec.template = true := defaultTemplate_valid
-  simp only [hLab, hSub, hTpl, Bool.not_true, Bool.false_eq_true, ite_false]
-  have hOwn : collectOwnedUnits (wWl5 cfg).name [wU6 cfg] = [wU6 cfg] :=
+  simp only [hLab, hSub, hNameNe, hUidE, hTpl, Bool.not_true, Bool.false_eq_true, ite_false]
+  have hOwn : collectOwnedUnits cfg.workloadName [wU6 cfg] = [wU6 cfg] :=
     wCollectOwned_singleton cfg (wU6 cfg) rfl
-  rw [hOwn, wWl5_uActs_nil cfg, wWl5_dActs_nil cfg]
-  simp only [List.isEmpty, Bool.not_true, Bool.or_self, wWl5_sActs_nil cfg, List.nil_append]
+  rw [hOwn]
+  have hFiltCur : [wU6 cfg].filter (fun u => u.spec.ownerUid == (wWl5 cfg).uid) = [wU6 cfg] := rfl
+  have hFiltStale : [wU6 cfg].filter (fun u => u.spec.ownerUid != (wWl5 cfg).uid) = [] := rfl
+  rw [hFiltCur, hFiltStale, wWl5_uActs_nil cfg, wWl5_dActs_nil cfg]
+  simp only [wlOrphanDeleteActs, List.map, List.isEmpty, Bool.not_true, Bool.or_self, wWl5_sActs_nil cfg, List.nil_append]
 
 private theorem wReconcilePlacement_u2 (cfg : ClusterConfig) :
     reconcilePlacement { tenant := cfg.tenant, unit := wU2 cfg, nodes := wNodes } =
@@ -1385,7 +1454,7 @@ private theorem wStep_1_2 (cfg : ClusterConfig) : plReadNodesStep cfg (wS1 cfg) 
 private theorem wStep_2_3 (cfg : ClusterConfig) : plWriteStep cfg (wS2 cfg) (wS3 cfg) := by
   refine ⟨rfl, wU2 cfg, wNodes, wActPlApplyAt2 cfg, [wActPlPatch cfg 2], 0, rfl, ?_⟩
   have hApp : applyPlacementAction (wS2 cfg) (wActPlApplyAt2 cfg) =
-      some (commitStore (wS2 cfg) (wWl2 cfg) [wU3 cfg] wNodes
+      some (commitStore (wS2 cfg) (some (wWl2 cfg)) [wU3 cfg] wNodes
         (some .placement) (some (wActPlApplyAt2 cfg).toRequest)) := by
     unfold applyPlacementAction
     have hFind : findUnit [wU2 cfg] (wUName cfg) = some (wU2 cfg) := wFindUnit_singleton (wU2 cfg)
@@ -1396,7 +1465,7 @@ private theorem wStep_2_3 (cfg : ClusterConfig) : plWriteStep cfg (wS2 cfg) (wS3
       | none => none
       | some cur =>
         if cur.revision != 2 then none
-        else some (commitStore (wS2 cfg) (wWl2 cfg)
+        else some (commitStore (wS2 cfg) (some (wWl2 cfg))
           (updateUnitByName (wUName cfg) (fun u =>
             { u with revision := (wS2 cfg).rev + 1, spec := { u.spec with placement := some wPlacement } })
             [wU2 cfg]) wNodes (some .placement) (some (wActPlApplyAt2 cfg).toRequest))) = _
@@ -1410,7 +1479,7 @@ private theorem wStep_2_3 (cfg : ClusterConfig) : plWriteStep cfg (wS2 cfg) (wS3
     unfold plRecomputeFrom
     rw [wReconcilePlacement_u3 cfg]
     rfl
-  change wS3 cfg = { commitStore (wS2 cfg) (wWl2 cfg) [wU3 cfg] wNodes
+  change wS3 cfg = { commitStore (wS2 cfg) (some (wWl2 cfg)) [wU3 cfg] wNodes
       (some .placement) (some (wActPlApplyAt2 cfg).toRequest) with
     plPc := match findUnit [wU3 cfg] (wUName cfg) with
       | some u' => plRecomputeFrom cfg.tenant u' wNodes [wActPlPatch cfg 2]
@@ -1426,12 +1495,14 @@ private theorem wStep_3_4 (cfg : ClusterConfig) : wlStartStep cfg (wS3 cfg) (wS4
   exact wReconcileWorkload_old cfg
 
 private theorem wStep_4_5 (cfg : ClusterConfig) : wlReadUnitsStep cfg (wS4 cfg) (wS5 cfg) := by
-  refine ⟨rfl, wWl2 cfg, rfl, ?_⟩
+  refine ⟨rfl, some (wWl2 cfg), rfl, ?_⟩
   have hRec := wReconcileWorkload_old cfg
   have hU : wlCacheUnits (wS4 cfg) = [wU2 cfg] := rfl
   change wS5 cfg = { wS4 cfg with
-    wlPc := match reconcileWorkload { tenant := cfg.tenant, workload := wWl2 cfg, units := wlCacheUnits (wS4 cfg) } with
-      | .ok acts => wlNextExec (wWl2 cfg) acts
+    wlPc := match reconcileWorkload { tenant := cfg.tenant, workloadName := cfg.workloadName, workload := some (wWl2 cfg), units := wlCacheUnits (wS4 cfg) } with
+      | .ok acts =>
+        if wlHasDeleteOrphan acts then .verifyingParent (wlCacheUnits (wS4 cfg))
+        else wlNextExec (some (wWl2 cfg)) acts
       | .error _ => .idle
     lastActor := none
     lastRequest := none }
@@ -1439,7 +1510,7 @@ private theorem wStep_4_5 (cfg : ClusterConfig) : wlReadUnitsStep cfg (wS4 cfg) 
   rfl
 
 private theorem wStep_5_6 (cfg : ClusterConfig) : wlWriteStep cfg (wS5 cfg) (wS6 cfg) := by
-  refine ⟨rfl, wWl2 cfg, wActWlApply cfg 2, [wActWlStatusAt2 cfg], 0, rfl, ?_⟩
+  refine ⟨rfl, some (wWl2 cfg), wActWlApply cfg 2, [wActWlStatusAt2 cfg], 0, rfl, ?_⟩
   have hApp : applyWorkloadAction (wS5 cfg) (wActWlApply cfg 2) = none := by
     unfold applyWorkloadAction
     have hFind : findUnit [wU3 cfg] (wUName cfg) = some (wU3 cfg) := wFindUnit_singleton (wU3 cfg)
@@ -1452,31 +1523,31 @@ private theorem wStep_5_6 (cfg : ClusterConfig) : wlWriteStep cfg (wS5 cfg) (wS6
   rfl
 
 private theorem wStep_6_7 (cfg : ClusterConfig) : wlRereadStep cfg (wS6 cfg) (wS7 cfg) := by
-  refine ⟨rfl, wWl2 cfg, wActWlApply cfg 2, [wActWlStatusAt2 cfg], 1, rfl, ?_⟩
-  have hRecomp : wlRecomputeAction cfg.tenant (wWl2 cfg) (wActWlApply cfg 2) (wS6 cfg) =
+  refine ⟨rfl, some (wWl2 cfg), wActWlApply cfg 2, [wActWlStatusAt2 cfg], 1, rfl, ?_⟩
+  have hRecomp : wlRecomputeAction cfg.tenant cfg.workloadName (some (wWl2 cfg)) (wActWlApply cfg 2) (wS6 cfg) =
       some (wActWlApply cfg 3) := by
     unfold wlRecomputeAction
     have hFind : findUnit [wU3 cfg] (wUName cfg) = some (wU3 cfg) := wFindUnit_singleton (wU3 cfg)
     change (match findUnit [wU3 cfg] (wUName cfg) with
       | none => none
-      | some cur => if unitOwnedSpecMatches (wDesUnitSpec cfg) cur.spec then none else _) = _
+      | some cur => if cur.spec.ownerUid != "wl-w" then none else if unitOwnedSpecMatches (wDesUnitSpec cfg) cur.spec then none else _) = _
     rw [hFind]
     have hMat := wUnitOwned_u3_false cfg
     simp only [hMat, Bool.false_eq_true, ite_false]
     rfl
   change wS7 cfg = { wS6 cfg with
-    wlPc := match wlRecomputeAction cfg.tenant (wWl2 cfg) (wActWlApply cfg 2) (wS6 cfg) with
-      | some act' => .exec (wWl2 cfg) act' [wActWlStatusAt2 cfg] 1 false
-      | none => wlNextExec (wWl2 cfg) [wActWlStatusAt2 cfg]
+    wlPc := match wlRecomputeAction cfg.tenant cfg.workloadName (some (wWl2 cfg)) (wActWlApply cfg 2) (wS6 cfg) with
+      | some act' => .exec (some (wWl2 cfg)) act' [wActWlStatusAt2 cfg] 1 false
+      | none => wlNextExec (some (wWl2 cfg)) [wActWlStatusAt2 cfg]
     lastActor := none
     lastRequest := none }
   rw [hRecomp]
   rfl
 
 private theorem wStep_7_8 (cfg : ClusterConfig) : wlWriteStep cfg (wS7 cfg) (wS8 cfg) := by
-  refine ⟨rfl, wWl2 cfg, wActWlApply cfg 3, [wActWlStatusAt2 cfg], 1, rfl, ?_⟩
+  refine ⟨rfl, some (wWl2 cfg), wActWlApply cfg 3, [wActWlStatusAt2 cfg], 1, rfl, ?_⟩
   have hApp : applyWorkloadAction (wS7 cfg) (wActWlApply cfg 3) =
-      some (commitStore (wS7 cfg) (wWl2 cfg) [wU4 cfg] wNodes
+      some (commitStore (wS7 cfg) (some (wWl2 cfg)) [wU4 cfg] wNodes
         (some .workload) (some (wActWlApply cfg 3).toRequest)) := by
     unfold applyWorkloadAction
     have hFind : findUnit [wU3 cfg] (wUName cfg) = some (wU3 cfg) := wFindUnit_singleton (wU3 cfg)
@@ -1490,7 +1561,7 @@ private theorem wStep_7_8 (cfg : ClusterConfig) : wlWriteStep cfg (wS7 cfg) (wS8
       | none => none
       | some cur =>
         if cur.revision != 3 then none
-        else some (commitStore (wS7 cfg) (wWl2 cfg)
+        else some (commitStore (wS7 cfg) (some (wWl2 cfg))
           (updateUnitByName (wUName cfg) (fun u =>
             { u with
               generation := u.generation + 1
@@ -1503,9 +1574,9 @@ private theorem wStep_7_8 (cfg : ClusterConfig) : wlWriteStep cfg (wS7 cfg) (wS8
   rfl
 
 private theorem wStep_8_9 (cfg : ClusterConfig) : wlWriteStep cfg (wS8 cfg) (wS9 cfg) := by
-  refine ⟨rfl, wWl2 cfg, wActWlStatusAt2 cfg, [], 0, rfl, ?_⟩
+  refine ⟨rfl, some (wWl2 cfg), wActWlStatusAt2 cfg, [], 0, rfl, ?_⟩
   have hApp : applyWorkloadAction (wS8 cfg) (wActWlStatusAt2 cfg) =
-      some (commitStore (wS8 cfg) (wWl5 cfg) [wU4 cfg] wNodes
+      some (commitStore (wS8 cfg) (some (wWl5 cfg)) [wU4 cfg] wNodes
         (some .workload) (some (wActWlStatusAt2 cfg).toRequest)) := rfl
   rw [hApp]
   rfl
@@ -1555,14 +1626,14 @@ private theorem wStep_11_12 (cfg : ClusterConfig) : plWriteStep cfg (wS11 cfg) (
         status := { u.status with conditions := applyCondOps u.status.conditions wPlStatusOps }
         hasStatus := true }) [wU4 cfg] = [wU6 cfg] := wUpdateUnit_singleton (wU4 cfg) _
   have hApp : applyPlacementAction (wS11 cfg) (wActPlPatch cfg 4) =
-      some (commitStore (wS11 cfg) (wWl5 cfg) [wU6 cfg] wNodes
+      some (commitStore (wS11 cfg) (some (wWl5 cfg)) [wU6 cfg] wNodes
         (some .placement) (some (wActPlPatch cfg 4).toRequest)) := by
     unfold applyPlacementAction
     change (match findUnit [wU4 cfg] (wUName cfg) with
       | none => none
       | some cur =>
         if cur.revision != 4 then none
-        else some (commitStore (wS11 cfg) (wWl5 cfg)
+        else some (commitStore (wS11 cfg) (some (wWl5 cfg))
           (updateUnitByName (wUName cfg) (fun u =>
             { u with
               revision := (wS11 cfg).rev + 1
@@ -1573,7 +1644,7 @@ private theorem wStep_11_12 (cfg : ClusterConfig) : plWriteStep cfg (wS11 cfg) (
     rfl
   rw [hApp]
   have hFind6 : findUnit [wU6 cfg] (wUName cfg) = some (wU6 cfg) := wFindUnit_singleton (wU6 cfg)
-  change wS12 cfg = { commitStore (wS11 cfg) (wWl5 cfg) [wU6 cfg] wNodes
+  change wS12 cfg = { commitStore (wS11 cfg) (some (wWl5 cfg)) [wU6 cfg] wNodes
       (some .placement) (some (wActPlPatch cfg 4).toRequest) with
     plPc := match findUnit [wU6 cfg] (wUName cfg) with
       | some u' => plRecomputeFrom cfg.tenant u' wNodes []
@@ -1590,7 +1661,7 @@ private theorem wTrace_next (cfg : ClusterConfig) (k : Nat) :
   | 3 => exact Or.inr (Or.inl (Or.inr (Or.inr (Or.inr (Or.inl (wStep_3_4 cfg))))))
   | 4 => exact Or.inr (Or.inl (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (Or.inl (wStep_4_5 cfg))))))))
   | 5 => exact Or.inr (Or.inl (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (wStep_5_6 cfg))))))))
-  | 6 => exact Or.inr (Or.inl (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (Or.inr (wStep_6_7 cfg))))))))
+  | 6 => exact Or.inr (Or.inl (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (Or.inr (Or.inr (wStep_6_7 cfg)))))))))
   | 7 => exact Or.inr (Or.inl (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (wStep_7_8 cfg))))))))
   | 8 => exact Or.inr (Or.inl (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (wStep_8_9 cfg))))))))
   | 9 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inr (Or.inl (wStep_9_10 cfg))))))))
@@ -1602,13 +1673,18 @@ private theorem wTrace_next (cfg : ClusterConfig) (k : Nat) :
   | 15 => exact Or.inr (Or.inr (Or.inr (Or.inr (Or.inl ⟨rfl, 6, show 2 < 6 by decide, Nat.le_refl 6, rfl⟩))))
   | _ + 16 => exact Or.inl (Or.inl rfl)
 
-private theorem wStoreWellFormed_mk (cfg : ClusterConfig) (s : ClusterState) (u : UnitItem)
+private theorem wStoreWellFormed_mk (cfg : ClusterConfig) (s : ClusterState)
+    (wl : WorkloadItem) (u : UnitItem)
     (hTen : s.tenant = cfg.tenant)
-    (hWlName : s.workload.name = cfg.workloadName)
-    (hWlRevLo : 1 ≤ s.workload.revision)
-    (hWlRevHi : s.workload.revision ≤ s.rev)
-    (hWlSpec : s.workload.spec = wDesiredSpec)
+    (hWlNameS : s.workloadName = cfg.workloadName)
+    (hWlEq : s.workload = some wl)
+    (hWlName : wl.name = cfg.workloadName)
+    (hWlUid : wl.uid ≠ "")
+    (hWlRevLo : 1 ≤ wl.revision)
+    (hWlRevHi : wl.revision ≤ s.rev)
+    (hWlSpec : wl.spec = wDesiredSpec)
     (hUnits : s.units = [u])
+    (hUUid : u.uid ≠ "")
     (hURevLo : 1 ≤ u.revision)
     (hURevHi : u.revision ≤ s.rev)
     (hUOwn : u.spec.owner = wOwner cfg)
@@ -1618,20 +1694,22 @@ private theorem wStoreWellFormed_mk (cfg : ClusterConfig) (s : ClusterState) (u 
     StoreWellFormed cfg s := by
   unfold StoreWellFormed StoreSnapWellFormed currentStoreSnap
   dsimp only
-  refine ⟨hTen, hWlName, hWlRevLo, hWlRevHi, ?_, ?_, ?_⟩
-  · rw [hWlSpec]
-    exact ⟨by decide, by decide, by decide⟩
+  refine ⟨hTen, hWlNameS, fun w hw => ?_, ?_, ?_⟩
+  · rw [hWlEq] at hw; cases hw
+    exact ⟨hWlName, hWlUid, hWlRevLo, hWlRevHi, by rw [hWlSpec]; exact ⟨by decide, by decide, by decide⟩⟩
   · rw [hUnits]
     exact ⟨rfl, trivial⟩
   · intro x hx
     rw [hUnits, List.mem_singleton] at hx
     subst hx
-    exact ⟨hURevLo, hURevHi, hUOwn, hUTpl, hUPl, by rw [hUName]; exact wUName_isSubdomain cfg⟩
+    exact ⟨hUUid, hURevLo, hURevHi, hUOwn, hUTpl, hUPl, by rw [hUName]; exact wUName_isSubdomain cfg⟩
 
 private theorem wTrace_desiredStable (cfg : ClusterConfig) (k : Nat) :
     workloadDesiredStable cfg (wDesired cfg) (wTrace cfg k) := by
   have hOldOk : validUnitOwnedSpec (wU2 cfg).spec := ⟨wOldTemplate_valid, wOldTemplate_keys_valid⟩
   have hNewOk : validUnitOwnedSpec (wU4 cfg).spec := ⟨defaultTemplate_valid, defaultTemplate_keys_valid⟩
+  have hWlUid : ("wl-w" : String) ≠ "" := by decide
+  have hUUid : ("unit-w" : String) ≠ "" := by decide
   have h12 : 1 ≤ 2 := by decide
   have h22 : 2 ≤ 2 := by decide
   have h23 : 2 ≤ 3 := by decide
@@ -1647,23 +1725,23 @@ private theorem wTrace_desiredStable (cfg : ClusterConfig) (k : Nat) :
   have h16 : 1 ≤ 6 := by decide
   have h66 : 6 ≤ 6 := by decide
   match k with
-  | 0 => exact ⟨wStoreWellFormed_mk cfg (wS0 cfg) (wU2 cfg) rfl rfl h12 h22 rfl rfl h12 h22 rfl hOldOk rfl, rfl, rfl, rfl, rfl⟩
-  | 1 => exact ⟨wStoreWellFormed_mk cfg (wS1 cfg) (wU2 cfg) rfl rfl h12 h22 rfl rfl h12 h22 rfl hOldOk rfl, rfl, rfl, rfl, rfl⟩
-  | 2 => exact ⟨wStoreWellFormed_mk cfg (wS2 cfg) (wU2 cfg) rfl rfl h12 h22 rfl rfl h12 h22 rfl hOldOk rfl, rfl, rfl, rfl, rfl⟩
-  | 3 => exact ⟨wStoreWellFormed_mk cfg (wS3 cfg) (wU3 cfg) rfl rfl h12 h23 rfl rfl h13 h33 rfl hOldOk rfl, rfl, rfl, rfl, rfl⟩
-  | 4 => exact ⟨wStoreWellFormed_mk cfg (wS4 cfg) (wU3 cfg) rfl rfl h12 h23 rfl rfl h13 h33 rfl hOldOk rfl, rfl, rfl, rfl, rfl⟩
-  | 5 => exact ⟨wStoreWellFormed_mk cfg (wS5 cfg) (wU3 cfg) rfl rfl h12 h23 rfl rfl h13 h33 rfl hOldOk rfl, rfl, rfl, rfl, rfl⟩
-  | 6 => exact ⟨wStoreWellFormed_mk cfg (wS6 cfg) (wU3 cfg) rfl rfl h12 h23 rfl rfl h13 h33 rfl hOldOk rfl, rfl, rfl, rfl, rfl⟩
-  | 7 => exact ⟨wStoreWellFormed_mk cfg (wS7 cfg) (wU3 cfg) rfl rfl h12 h23 rfl rfl h13 h33 rfl hOldOk rfl, rfl, rfl, rfl, rfl⟩
-  | 8 => exact ⟨wStoreWellFormed_mk cfg (wS8 cfg) (wU4 cfg) rfl rfl h12 h24 rfl rfl h14 h44 rfl hNewOk rfl, rfl, rfl, rfl, rfl⟩
-  | 9 => exact ⟨wStoreWellFormed_mk cfg (wS9 cfg) (wU4 cfg) rfl rfl h15 h55 rfl rfl h14 h45 rfl hNewOk rfl, rfl, rfl, rfl, rfl⟩
-  | 10 => exact ⟨wStoreWellFormed_mk cfg (wS10 cfg) (wU4 cfg) rfl rfl h15 h55 rfl rfl h14 h45 rfl hNewOk rfl, rfl, rfl, rfl, rfl⟩
-  | 11 => exact ⟨wStoreWellFormed_mk cfg (wS11 cfg) (wU4 cfg) rfl rfl h15 h55 rfl rfl h14 h45 rfl hNewOk rfl, rfl, rfl, rfl, rfl⟩
-  | 12 => exact ⟨wStoreWellFormed_mk cfg (wS12 cfg) (wU6 cfg) rfl rfl h15 h56 rfl rfl h16 h66 rfl hNewOk rfl, rfl, rfl, rfl, rfl⟩
-  | 13 => exact ⟨wStoreWellFormed_mk cfg (wS13 cfg) (wU6 cfg) rfl rfl h15 h56 rfl rfl h16 h66 rfl hNewOk rfl, rfl, rfl, rfl, rfl⟩
-  | 14 => exact ⟨wStoreWellFormed_mk cfg (wS14 cfg) (wU6 cfg) rfl rfl h15 h56 rfl rfl h16 h66 rfl hNewOk rfl, rfl, rfl, rfl, rfl⟩
-  | 15 => exact ⟨wStoreWellFormed_mk cfg (wS15 cfg) (wU6 cfg) rfl rfl h15 h56 rfl rfl h16 h66 rfl hNewOk rfl, rfl, rfl, rfl, rfl⟩
-  | _ + 16 => exact ⟨wStoreWellFormed_mk cfg (wS16 cfg) (wU6 cfg) rfl rfl h15 h56 rfl rfl h16 h66 rfl hNewOk rfl, rfl, rfl, rfl, rfl⟩
+  | 0 => exact ⟨wStoreWellFormed_mk cfg (wS0 cfg) (wWl2 cfg) (wU2 cfg) rfl rfl rfl rfl hWlUid h12 h22 rfl rfl hUUid h12 h22 rfl hOldOk rfl, wWl2 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 1 => exact ⟨wStoreWellFormed_mk cfg (wS1 cfg) (wWl2 cfg) (wU2 cfg) rfl rfl rfl rfl hWlUid h12 h22 rfl rfl hUUid h12 h22 rfl hOldOk rfl, wWl2 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 2 => exact ⟨wStoreWellFormed_mk cfg (wS2 cfg) (wWl2 cfg) (wU2 cfg) rfl rfl rfl rfl hWlUid h12 h22 rfl rfl hUUid h12 h22 rfl hOldOk rfl, wWl2 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 3 => exact ⟨wStoreWellFormed_mk cfg (wS3 cfg) (wWl2 cfg) (wU3 cfg) rfl rfl rfl rfl hWlUid h12 h23 rfl rfl hUUid h13 h33 rfl hOldOk rfl, wWl2 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 4 => exact ⟨wStoreWellFormed_mk cfg (wS4 cfg) (wWl2 cfg) (wU3 cfg) rfl rfl rfl rfl hWlUid h12 h23 rfl rfl hUUid h13 h33 rfl hOldOk rfl, wWl2 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 5 => exact ⟨wStoreWellFormed_mk cfg (wS5 cfg) (wWl2 cfg) (wU3 cfg) rfl rfl rfl rfl hWlUid h12 h23 rfl rfl hUUid h13 h33 rfl hOldOk rfl, wWl2 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 6 => exact ⟨wStoreWellFormed_mk cfg (wS6 cfg) (wWl2 cfg) (wU3 cfg) rfl rfl rfl rfl hWlUid h12 h23 rfl rfl hUUid h13 h33 rfl hOldOk rfl, wWl2 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 7 => exact ⟨wStoreWellFormed_mk cfg (wS7 cfg) (wWl2 cfg) (wU3 cfg) rfl rfl rfl rfl hWlUid h12 h23 rfl rfl hUUid h13 h33 rfl hOldOk rfl, wWl2 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 8 => exact ⟨wStoreWellFormed_mk cfg (wS8 cfg) (wWl2 cfg) (wU4 cfg) rfl rfl rfl rfl hWlUid h12 h24 rfl rfl hUUid h14 h44 rfl hNewOk rfl, wWl2 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 9 => exact ⟨wStoreWellFormed_mk cfg (wS9 cfg) (wWl5 cfg) (wU4 cfg) rfl rfl rfl rfl hWlUid h15 h55 rfl rfl hUUid h14 h45 rfl hNewOk rfl, wWl5 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 10 => exact ⟨wStoreWellFormed_mk cfg (wS10 cfg) (wWl5 cfg) (wU4 cfg) rfl rfl rfl rfl hWlUid h15 h55 rfl rfl hUUid h14 h45 rfl hNewOk rfl, wWl5 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 11 => exact ⟨wStoreWellFormed_mk cfg (wS11 cfg) (wWl5 cfg) (wU4 cfg) rfl rfl rfl rfl hWlUid h15 h55 rfl rfl hUUid h14 h45 rfl hNewOk rfl, wWl5 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 12 => exact ⟨wStoreWellFormed_mk cfg (wS12 cfg) (wWl5 cfg) (wU6 cfg) rfl rfl rfl rfl hWlUid h15 h56 rfl rfl hUUid h16 h66 rfl hNewOk rfl, wWl5 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 13 => exact ⟨wStoreWellFormed_mk cfg (wS13 cfg) (wWl5 cfg) (wU6 cfg) rfl rfl rfl rfl hWlUid h15 h56 rfl rfl hUUid h16 h66 rfl hNewOk rfl, wWl5 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 14 => exact ⟨wStoreWellFormed_mk cfg (wS14 cfg) (wWl5 cfg) (wU6 cfg) rfl rfl rfl rfl hWlUid h15 h56 rfl rfl hUUid h16 h66 rfl hNewOk rfl, wWl5 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | 15 => exact ⟨wStoreWellFormed_mk cfg (wS15 cfg) (wWl5 cfg) (wU6 cfg) rfl rfl rfl rfl hWlUid h15 h56 rfl rfl hUUid h16 h66 rfl hNewOk rfl, wWl5 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
+  | _ + 16 => exact ⟨wStoreWellFormed_mk cfg (wS16 cfg) (wWl5 cfg) (wU6 cfg) rfl rfl rfl rfl hWlUid h15 h56 rfl rfl hUUid h16 h66 rfl hNewOk rfl, wWl5 cfg, rfl, rfl, rfl, rfl, rfl, rfl⟩
 
 private theorem wTrace_nodesStable (cfg : ClusterConfig) (k : Nat) :
     nodesStable wNodes (wTrace cfg k) := by
@@ -1689,22 +1767,24 @@ private theorem weakFairness_of_ge_16_disabled {cfg : ClusterConfig}
 private theorem wS16_workloadMatched (cfg : ClusterConfig) :
     workloadMatched cfg (wDesired cfg) (wS16 cfg) := by
   have hStab := wTrace_desiredStable cfg 16
-  refine ⟨hStab.1, rfl, rfl, rfl, ?_⟩
+  refine ⟨hStab.1, wWl5 cfg, rfl, rfl, rfl, rfl, rfl, ?_⟩
   unfold workloadRank
   have hBad : badDesiredCount (wDesired cfg) [wU6 cfg] = 0 := by
     unfold badDesiredCount
     have hR1 : List.range (wDesired cfg).spec.replicas = [0] := rfl
     rw [hR1]
     have hMatch : unitMatchesDesired (wDesired cfg) [wU6 cfg] (unitName (wDesired cfg).name 0) = true := by
-      unfold unitMatchesDesired
+      unfold unitMatchesDesired currentIncarnationUnits
+      have hOwn : ((wU6 cfg).spec.owner == [qualifiedWorkload, (wDesired cfg).name]) = true :=
+        beq_self_eq_true _
+      have hUid : ((wU6 cfg).spec.ownerUid == (wDesired cfg).uid) = true := rfl
+      have hFilt : List.filter (fun u => u.spec.owner == [qualifiedWorkload, (wDesired cfg).name] && u.spec.ownerUid == (wDesired cfg).uid) [wU6 cfg] = [wU6 cfg] := by
+        simp only [List.filter, hOwn, hUid, Bool.and_self]
+      rw [hFilt]
       have hFind : findUnit [wU6 cfg] (unitName (wDesired cfg).name 0) = some (wU6 cfg) :=
         wFindUnit_singleton (wU6 cfg)
       rw [hFind]
-      have hOwn : ((wU6 cfg).spec.owner == [qualifiedWorkload, (wDesired cfg).name]) = true :=
-        beq_self_eq_true _
-      have hSpec : unitOwnedSpecMatches (desiredUnitSpecOf (wDesired cfg)) (wU6 cfg).spec = true :=
-        wUnitOwned_u6_true cfg
-      simp only [hOwn, hSpec, Bool.and_self]
+      exact wUnitOwned_u6_true cfg
     simp only [List.filter, hMatch, Bool.not_true]
     rfl
   have hSurp : surplusCount (wDesired cfg) [wU6 cfg] = 0 := by
@@ -1714,16 +1794,33 @@ private theorem wS16_workloadMatched (cfg : ClusterConfig) :
     have hEq : (unitName (wDesired cfg).name 0 == (wU6 cfg).name) = true := beq_self_eq_true _
     simp only [List.filter, List.map, List.any, hEq, Bool.or_false, Bool.not_true, Bool.and_false]
     rfl
+  have hStale : staleOwnerCount (wDesired cfg) [wU6 cfg] = 0 := by
+    unfold staleOwnerCount isStaleOwnerUnit
+    simp [wU6, wU4, wU3, wU2, wDesired, bne]
   have hStBad : wlStatusBad (wS16 cfg) = 0 := by
     unfold wlStatusBad workloadStatusSettled
-    have hOwn : collectOwnedUnits (wS16 cfg).workload.name (wS16 cfg).units = [wU6 cfg] :=
+    have hOwn : collectOwnedUnits (wWl5 cfg).name [wU6 cfg] = [wU6 cfg] :=
       wCollectOwned_singleton cfg (wU6 cfg) rfl
-    have hU : wlUnitActs (wS16 cfg).tenant (wS16 cfg).workload [wU6 cfg] = [] := wWl5_uActs_nil cfg
-    have hD : wlDeleteActs (wS16 cfg).tenant (wS16 cfg).workload [wU6 cfg] = [] := wWl5_dActs_nil cfg
-    have hS : wlStatusActs (wS16 cfg).tenant (wS16 cfg).workload [wU6 cfg] false = [] := wWl5_sActs_nil cfg
-    simp only [hOwn, hU, hD, List.isEmpty, Bool.not_true, Bool.or_self, hS, ite_true]
+    have hFiltCur : [wU6 cfg].filter (fun u => u.spec.ownerUid == (wWl5 cfg).uid) = [wU6 cfg] := rfl
+    have hFiltStale : [wU6 cfg].filter (fun u => u.spec.ownerUid != (wWl5 cfg).uid) = [] := rfl
+    have hU : wlUnitActs cfg.tenant (wWl5 cfg) [wU6 cfg] [] = [] := wWl5_uActs_nil cfg
+    have hD : wlDeleteActs cfg.tenant (wWl5 cfg) [wU6 cfg] = [] := wWl5_dActs_nil cfg
+    have hS : wlStatusActs cfg.tenant (wWl5 cfg) [wU6 cfg] false = [] := wWl5_sActs_nil cfg
+    change (if (wlStatusActs cfg.tenant (wWl5 cfg)
+        ((collectOwnedUnits (wWl5 cfg).name [wU6 cfg]).filter (fun u => u.spec.ownerUid == (wWl5 cfg).uid))
+        (!(wlUnitActs cfg.tenant (wWl5 cfg)
+            ((collectOwnedUnits (wWl5 cfg).name [wU6 cfg]).filter (fun u => u.spec.ownerUid == (wWl5 cfg).uid))
+            ((collectOwnedUnits (wWl5 cfg).name [wU6 cfg]).filter (fun u => u.spec.ownerUid != (wWl5 cfg).uid))).isEmpty ||
+         !(wlDeleteActs cfg.tenant (wWl5 cfg)
+            ((collectOwnedUnits (wWl5 cfg).name [wU6 cfg]).filter (fun u => u.spec.ownerUid == (wWl5 cfg).uid))).isEmpty ||
+         !((collectOwnedUnits (wWl5 cfg).name [wU6 cfg]).filter (fun u => u.spec.ownerUid != (wWl5 cfg).uid)).isEmpty)).isEmpty
+      then 0 else 1) = 0
+    rw [hOwn, hFiltCur, hFiltStale, hU, hD]
+    simp only [List.isEmpty, Bool.not_true, Bool.or_self, hS, ite_true]
   have hSpec0 : workloadSpecRank (wDesired cfg) [wU6 cfg] = 0 :=
-    (Nayutar.Esr.ProofBase.workloadSpecRank_eq_zero_iff (wDesired cfg) [wU6 cfg]).mpr ⟨hBad, hSurp⟩
+    (Nayutar.Esr.ProofBase.workloadSpecRank_eq_zero_iff (wDesired cfg) [wU6 cfg]
+      ⟨rfl, trivial⟩
+      (fun u hu => by rw [List.mem_singleton] at hu; subst hu; rfl)).mpr ⟨hBad, hSurp, hStale⟩
   change workloadSpecRank (wDesired cfg) [wU6 cfg] + wlStatusBad (wS16 cfg) = 0
   rw [hSpec0, hStBad]
 
@@ -1748,7 +1845,16 @@ theorem esr_spec_witness_proof (cfg : ClusterConfig) :
     have hInit : Init cfg (wS0 cfg) := by
       have hStab0 := wTrace_desiredStable cfg 0
       exact ⟨hStab0.1, ⟨(fun _ hm => by cases hm), trivial⟩,
-        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl⟩
+        rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl, rfl,
+        (fun wl hwl k _ => by
+          cases hwl
+          exact prefixed_nonDigit_ne_nat "wl-" "w" 'w' (by decide) rfl k),
+        (fun u hu => by
+          change u ∈ [wU2 cfg] at hu
+          rw [List.mem_singleton] at hu
+          subst hu
+          exact ⟨fun k _ => prefixed_nonDigit_ne_nat "unit-" "w" 'w' (by decide) rfl k,
+                 fun k _ => prefixed_nonDigit_ne_nat "wl-" "w" 'w' (by decide) rfl k⟩)⟩
     have hNext : always (liftAction (Next cfg)) (wTrace cfg) := fun k => by
       rw [liftAction_suffix]
       exact wTrace_next cfg k
@@ -1773,7 +1879,7 @@ theorem esr_spec_witness_proof (cfg : ClusterConfig) :
       rw [hNil] at hRec; cases hRec
     have hWlRd : ¬ enabled (wlReadStep cfg) (wS16 cfg) := by
       intro ⟨_, hRd⟩
-      rcases hRd with ⟨_, _, hPc, _⟩ | ⟨_, _, _, _, _, hPc, _⟩ <;> cases hPc
+      rcases hRd with ⟨_, _, hPc, _⟩ | ⟨_, _, hPc, _⟩ | ⟨_, _, _, _, _, hPc, _⟩ <;> cases hPc
     have hWlWr : ¬ enabled (wlWriteStep cfg) (wS16 cfg) := fun ⟨_, _, _, _, _, _, hPc, _⟩ => by cases hPc
     have hPlSt : ¬ enabled (plStartStep cfg) (wS16 cfg) := by
       intro ⟨_, _, _, u, act, rest, hMem, hRec, _⟩

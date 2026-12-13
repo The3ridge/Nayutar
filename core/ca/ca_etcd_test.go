@@ -19,6 +19,7 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/ca"
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
+	storecrypto "github.com/Kaikei-e/Nayutar/core/store/crypto"
 	"github.com/Kaikei-e/Nayutar/core/store/etcdstore"
 	"github.com/Kaikei-e/Nayutar/core/store/etcdstore/etcdtest"
 	"github.com/Kaikei-e/Nayutar/core/store/storetest"
@@ -49,7 +50,7 @@ func runEtcd(m *testing.M) int {
 	return m.Run()
 }
 
-func isolatedEtcdStore(t *testing.T) (store.Store, string) {
+func isolatedEtcdStore(t *testing.T) (*storecrypto.EncryptedStore, string) {
 	t.Helper()
 	inner := etcdstore.New(etcdClient)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -58,8 +59,10 @@ func isolatedEtcdStore(t *testing.T) (store.Store, string) {
 	if err != nil {
 		t.Fatalf("bump revision: %v", err)
 	}
-	prefix := fmt.Sprintf("/nayutar-test/ca-%d/", etcdScopes.Add(1))
-	return storetest.Scope(inner, prefix, base-1), prefix
+	scopeID := etcdScopes.Add(1)
+	prefix := fmt.Sprintf("/nayutar-test/ca-%d/", scopeID)
+	scoped := storetest.Scope(inner, prefix, base-1)
+	return mustEncryptedStore(t, scoped, uint64(scopeID)*2+1000, nil), prefix
 }
 
 func TestEtcdConcurrentConsumeJoinTokenAndNoPlaintextSecret(t *testing.T) {
@@ -72,6 +75,22 @@ func TestEtcdConcurrentConsumeJoinTokenAndNoPlaintextSecret(t *testing.T) {
 	pkiRoot, pkiInter, _ := mustPKI(t, td, 502, baseTime)
 	if _, _, err := ca.InitCA(ctx, st, td, pkiRoot, pkiInter); err != nil {
 		t.Fatalf("InitCA: %v", err)
+	}
+	for _, mat := range []ca.SignerMaterial{pkiRoot, pkiInter} {
+		sKey, err := ca.SignerKey(mat.ID)
+		if err != nil {
+			t.Fatalf("SignerKey(%s): %v", mat.ID, err)
+		}
+		sResp, err := etcdClient.Get(ctx, prefix+sKey)
+		if err != nil || len(sResp.Kvs) != 1 {
+			t.Fatalf("raw etcd Get(%s): len=%d err=%v", prefix+sKey, len(sResp.Kvs), err)
+		}
+		if !bytes.HasPrefix(sResp.Kvs[0].Value, []byte(storecrypto.Magic)) {
+			t.Fatalf("raw etcd signer %s lacks %s prefix", sKey, storecrypto.Magic)
+		}
+		if bytes.Contains(sResp.Kvs[0].Value, []byte("PRIVATE KEY")) || bytes.Contains(sResp.Kvs[0].Value, []byte(mat.KeyPEM)) {
+			t.Fatalf("raw etcd signer %s contains plaintext private key", sKey)
+		}
 	}
 	raw, _, err := ca.IssueJoinToken(ctx, st, "worker-etcd", "spiffe://cluster.local/user/admin", 10*time.Minute, false, baseTime, rng)
 	if err != nil {
@@ -136,7 +155,7 @@ func TestEtcdConcurrentConsumeJoinTokenAndNoPlaintextSecret(t *testing.T) {
 }
 
 func TestEtcdConsumeJoinTokenV2BundleBinding(t *testing.T) {
-	runConsumeV2Scenarios(t, func(t *testing.T) store.Store {
+	runConsumeV2Scenarios(t, func(t *testing.T) ca.SignerStore {
 		st, _ := isolatedEtcdStore(t)
 		return st
 	})
@@ -228,5 +247,30 @@ func TestEtcdFourPhaseRootRotationMonotonicBundle(t *testing.T) {
 	}
 	if _, err := ca.VerifyX509SVIDWithBundle([]*x509.Certificate{leaf1.Cert, inter1.Cert}, b7, td, baseTime); !errors.Is(err, ca.ErrUntrustedChain) {
 		t.Fatalf("old leaf after prune: got %v, want ErrUntrustedChain", err)
+	}
+}
+
+func TestEtcdGCJoinTokens(t *testing.T) {
+	st, _ := isolatedEtcdStore(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	td := mustTD(t, "cluster.local")
+	root, inter, rng := mustPKI(t, td, 510, baseTime)
+	if _, _, err := ca.InitCA(ctx, st, td, root, inter); err != nil {
+		t.Fatalf("InitCA: %v", err)
+	}
+	_, rec, err := ca.IssueJoinToken(ctx, st, "worker-gc", "spiffe://cluster.local/user/admin", 10*time.Minute, false, baseTime, rng)
+	if err != nil {
+		t.Fatalf("IssueJoinToken: %v", err)
+	}
+	if n, err := ca.GCJoinTokens(ctx, st, rec.ExpiresAt.Add(59*time.Minute+59*time.Second)); err != nil || n != 0 {
+		t.Fatalf("GCJoinTokens before grace = (%d, %v), want (0, nil)", n, err)
+	}
+	if n, err := ca.GCJoinTokens(ctx, st, rec.ExpiresAt.Add(time.Hour)); err != nil || n != 1 {
+		t.Fatalf("GCJoinTokens at grace = (%d, %v), want (1, nil)", n, err)
+	}
+	if _, ok, err := ca.GetJoinToken(ctx, st, rec.TokenID); err != nil || ok {
+		t.Fatalf("expected GC'd token absent: ok=%v err=%v", ok, err)
 	}
 }

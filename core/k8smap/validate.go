@@ -23,7 +23,6 @@ var (
 	defaultBackoffBaseMs  int64
 	defaultBackoffMaxMs   int64
 	defaultBackoffResetMs int64
-	defaultMountType      string
 )
 
 func init() {
@@ -44,7 +43,6 @@ func init() {
 	defaultBackoffBaseMs = mustDefaultInt(unitSchema, "spec/backoffBaseMs")
 	defaultBackoffMaxMs = mustDefaultInt(unitSchema, "spec/backoffMaxMs")
 	defaultBackoffResetMs = mustDefaultInt(unitSchema, "spec/backoffResetMs")
-	defaultMountType = mustDefaultString(unitSchema, "spec/containers/c/mounts/m/type")
 }
 
 func mustDefaultInt(s interface {

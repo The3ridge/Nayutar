@@ -4,6 +4,7 @@ namespace Nayutar.Identity
 
 def scheme : String := "spiffe"
 def maxIDLen : Nat := 2048
+def maxActorIDLen : Nat := maxIDLen
 def maxTrustDomainLen : Nat := 255
 def minUnitIDLen : Nat := 26
 def maxGateIDLen : Nat := 333
@@ -21,7 +22,15 @@ def principalTypeNode : String := "Nayutar::Node"
 def principalTypeUser : String := "Nayutar::User"
 def principalTypeUnit : String := "Nayutar::Unit"
 def entityTypeTenant : String := "Nayutar::Tenant"
+def actorPrefixSPIFFE : String := "spiffe://"
+def actorPrefixController : String := "controller:"
+def actorPrefixNode : String := "node:"
+def actorPrefixUser : String := "user:"
+def actorPrefixSystem : String := "system:"
+def actorPrefixExternal : String := "ext:"
 def schedulerActorID : String := "controller:unit-placement"
+def anonymousActorID : String := "system:anonymous"
+private def nayutarNamespacePrefix : String := "Nayutar::"
 
 inductive Error where
   | invalidTrustDomain
@@ -38,6 +47,8 @@ inductive Error where
   | invalidUnit
   | invalidPrincipal
   | tenantMismatch
+  | noActorID
+  | actorMismatch
   deriving Repr, DecidableEq
 
 def Error.code : Error → String
@@ -55,6 +66,8 @@ def Error.code : Error → String
   | .invalidUnit => "invalid_unit"
   | .invalidPrincipal => "invalid_principal"
   | .tenantMismatch => "tenant_mismatch"
+  | .noActorID => "no_actor_id"
+  | .actorMismatch => "actor_mismatch"
 
 inductive Kind where
   | unknown
@@ -452,5 +465,120 @@ def checkTenant (id : ID) (targetTenant : String) : Except Error Unit :=
     .error .tenantMismatch
   else
     .ok ()
+
+private def hasPrefix (s p : String) : Bool :=
+  (stripPrefixBytes p.toUTF8.toList s.toUTF8.toList).isSome
+
+def isReservedPrincipalType (typ : String) : Bool :=
+  hasPrefix typ nayutarNamespacePrefix && typ != principalTypeUnit && typ != principalTypeUser
+
+def isReservedActorPrefix (actor : String) : Bool :=
+  hasPrefix actor actorPrefixSPIFFE ||
+  hasPrefix actor actorPrefixController ||
+  hasPrefix actor actorPrefixNode ||
+  hasPrefix actor actorPrefixUser ||
+  hasPrefix actor actorPrefixSystem ||
+  hasPrefix actor actorPrefixExternal
+
+def validateUserFieldManager (fm : String) : Except Error Unit :=
+  if isLabelBytes fm.toUTF8.toList then
+    .ok ()
+  else
+    .error .invalidUser
+
+def ID.userActorID (id : ID) (fieldManager : String) : Except Error String :=
+  if id.isZero || id.kind != .user then
+    .error .invalidPrincipal
+  else if fieldManager.isEmpty then
+    .ok s!"{actorPrefixUser}{id.name}"
+  else
+    match validateUserFieldManager fieldManager with
+    | .error e => .error e
+    | .ok () => .ok s!"{actorPrefixUser}{id.name}/{fieldManager}"
+
+private def validatePrincipalPartBytes (bs : List UInt8) : Bool :=
+  !bs.isEmpty &&
+  bs.all (fun b => decide (b.toNat > 0x1F) && b != 0x7F && b != 0x23) &&
+  bs.any (fun b => b != 0x20)
+
+private def isSPIFFEPrincipalPath (p : Principal) : Bool :=
+  isKnownPrincipalType p.type && (p.type != principalTypeUser || hasPrefix p.id actorPrefixSPIFFE)
+
+private def externalActorID (p : Principal) : Except Error String :=
+  let actor := s!"{actorPrefixExternal}{p.type.toUTF8.size}:{p.type}:{p.id}"
+  if actor.toUTF8.size > maxActorIDLen then
+    .error .invalidPrincipal
+  else
+    .ok actor
+
+private def containsHash (s : String) : Bool :=
+  s.toUTF8.toList.any (fun b => b == 0x23)
+
+def defaultActorID (p : Principal) (expectedTD : String) : Except Error String :=
+  if hasPrefix p.type nayutarNamespacePrefix && !isKnownPrincipalType p.type then
+    .error .unknownKind
+  else if p.type.isEmpty && p.id.isEmpty then
+    .ok anonymousActorID
+  else if p.type.isEmpty || p.id.isEmpty then
+    .error .invalidPrincipal
+  else if !validatePrincipalPartBytes p.type.toUTF8.toList || !validatePrincipalPartBytes p.id.toUTF8.toList then
+    .error .invalidPrincipal
+  else if p.type != principalTypeUnit && hasPrefix (p.type ++ ":" ++ p.id) actorPrefixSPIFFE then
+    .error .invalidPrincipal
+  else if isSPIFFEPrincipalPath p then
+    match fromPrincipal p expectedTD with
+    | .error e => .error e
+    | .ok id =>
+      let actor := id.actorID
+      if actor.isEmpty then
+        .error .noActorID
+      else
+        .ok actor
+  else
+    externalActorID p
+
+def validateActorBinding (p : Principal) (expectedTD actor : String) : Except Error Unit :=
+  if hasPrefix p.type nayutarNamespacePrefix && !isKnownPrincipalType p.type then
+    .error .unknownKind
+  else if p.type.isEmpty && p.id.isEmpty then
+    if actor == anonymousActorID then
+      .ok ()
+    else
+      .error .actorMismatch
+  else if p.type.isEmpty || p.id.isEmpty then
+    .error .invalidPrincipal
+  else if !validatePrincipalPartBytes p.type.toUTF8.toList || !validatePrincipalPartBytes p.id.toUTF8.toList then
+    .error .invalidPrincipal
+  else if p.type != principalTypeUnit && hasPrefix (p.type ++ ":" ++ p.id) actorPrefixSPIFFE then
+    .error .invalidPrincipal
+  else if isSPIFFEPrincipalPath p then
+    match fromPrincipal p expectedTD with
+    | .error e => .error e
+    | .ok id =>
+      let base := id.actorID
+      if base.isEmpty then
+        .error .noActorID
+      else if actor.toUTF8.size > maxActorIDLen || containsHash actor then
+        .error .actorMismatch
+      else if id.kind == .user then
+        if actor == base then
+          .ok ()
+        else
+          match stripPrefixBytes (base ++ "/").toUTF8.toList actor.toUTF8.toList with
+          | some fmBytes =>
+            if isLabelBytes fmBytes then .ok () else .error .actorMismatch
+          | none => .error .actorMismatch
+      else if actor == base then
+        .ok ()
+      else
+        .error .actorMismatch
+  else
+    match externalActorID p with
+    | .error e => .error e
+    | .ok want =>
+      if actor.toUTF8.size > maxActorIDLen || containsHash actor || actor != want then
+        .error .actorMismatch
+      else
+        .ok ()
 
 end Nayutar.Identity

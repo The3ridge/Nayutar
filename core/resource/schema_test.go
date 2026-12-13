@@ -1333,7 +1333,11 @@ root {
 	cfg.Tenant = "acme"
 	cfg.Authorizer = auth
 	cfg.ScopeResolver = func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
-		return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
+		actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+		if err != nil {
+			return "", ownership.Scope{}, err
+		}
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 	}
 	cfg.Schemas = resource.Schemas{
 		"workload":      boundedKS,
@@ -1455,7 +1459,11 @@ root {
 	if err != nil {
 		t.Fatalf("envelope.Create(legacy): %v", err)
 	}
-	actor := ownership.ActorID(testPrincipal.Type + ":" + testPrincipal.ID)
+	actorStr, err := identity.DefaultActorID(testPrincipal, identity.TrustDomain{})
+	if err != nil {
+		t.Fatalf("DefaultActorID(legacy): %v", err)
+	}
+	actor := ownership.ActorID(actorStr)
 	legacyOwn, err := ownership.Create(actor, ownership.RootScope(ownership.PermAll), legacyCand)
 	if err != nil {
 		t.Fatalf("ownership.Create(legacy): %v", err)

@@ -19,28 +19,29 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
   - ノード死活監視：ADR 0008→0024・0091
   - ノード健全性・cordon：ADR 0092
   - リソース封筒：ADR 0009→0025
-  - ワークロード主体・SPIFFE ID：ADR 0093
+  - ワークロード主体・SPIFFE ID：ADR 0093・0131
   - 参照検査・逆参照索引：ADR 0010→0026（`Binding` 解決と読み取り制限は Export/`Binding` ADR）
   - LKAL v0.3 スキーマ検査・既定値補完・作成時 `meta` 検証：ADR 0027・0088・0095・0101（`/x/` 保存は Export/`Binding` ADR）
   - 順序付きレコード集合（`core/resource/orderedset`）：ADR 0011→0028
   - HTTP/2 LKAL-JSON ワイヤ層（`core/wire`）・2 入口 Patch/Diff（`core/resource/patch`）：ADR 0012→0029（CBOR は G2）
-  - 葉パス所有権（`core/resource/ownership`）・10 入口書き込み契約（`K502`/`ErrReadFailed`/不在版競合/`CreateOnly`）：ADR 0013→0030・0052・0094・0104
-  - containerd v2.3 直接駆動・CNI・netns（`core/node`・`cmd/lk-node`）：ADR 0014→0031・0097・0098（CSI Node は後続）
+  - 葉パス所有権（`core/resource/ownership`）・11 入口書き込み契約（`K502`/`ErrReadFailed`/不在版競合/`CreateOnly`）：ADR 0013→0030・0052・0094・0104
+  - containerd v2.3 直接駆動・CNI・netns（`core/node`・`cmd/lk-node`）：ADR 0014→0031・0097・0098・0127（CSI Node は後続）
   - シミュレーション境界 4 IF・決定論的イベントキュー（`core/sim`・`clustersim`）：ADR 0015→0032
-  - 既定拒否 `nftables` ネットワークポリシー・テナント別ブリッジ（`core/netpol`・`core/node`）：ADR 0016→0033・0034・0100（G2 で `cilium/ebpf` 比較）
+  - 既定拒否 `nftables` ネットワークポリシー・テナント別ブリッジ（`core/netpol`・`core/node`）：ADR 0016→0033・0034・0100・0128（G2 で `cilium/ebpf` 比較）
   - 最小ワークロード種別（`core/work`：`workload`・`unit`・`secret`・`configmap`、59B 名上限）：ADR 0037・0071・0088・0096
-  - コントローラ SDK（`core/controller`：`InScope`・3 類失敗処理・5 入口 RoC・`RunnerCore`・`KindCasConflict`）：ADR 0051・0069・0102（`InScope` はクライアント境界限定、製品実行系未配線、実 etcd 試験は CI で実行）
-  - Lean 4 時相核・2 層 ESR 強化モデル 19 保護定理・`esr` DRT（`spec/Nayutar/{Temporal,Esr}.lean`）および `clustersim` 実行時検証（`core/sim/clustersim`）：ADR 0039・0053〜0057・0062〜0067・0070〜0074・0103・0105（ADR 0066 の rank/述語 `esr` DRT 実照合は CI/`lake` 待ち；ADR 0046 決定 2(e) の `ClassifyWriteError` 統合と置換 ADR まで強い主張は名乗らず）
-  - KRM ↔ LKAL パス写像変換・Lean モデル・DRT（`core/k8smap`・`K8sMap.lean`）：ADR 0040・0047
+  - コントローラ SDK（`core/controller`：`InScope`・3 類失敗処理・5 入口 RoC・`RunnerCore`・`KindCasConflict`）：ADR 0051・0069・0102・0132（孤児 unit 回収・`ownerUid` 固定；`InScope` はクライアント境界限定、製品実行系未配線、実 etcd 試験は CI で実行）
+  - Lean 4 時相核・2 層 ESR 強化モデル 22 保護定理・`esr` DRT（`spec/Nayutar/{Temporal,Esr}.lean`）および `clustersim` 実行時検証（`core/sim/clustersim`）：ADR 0039・0053〜0057・0062〜0067・0070〜0074・0103・0105・0132（ADR 0066 の rank/述語 `esr` DRT 実照合は CI/`lake` 待ち；ADR 0046 決定 2(e) の `ClassifyWriteError` 統合と置換 ADR まで強い主張は名乗らず）
+  - KRM ↔ LKAL パス写像変換・Lean モデル・DRT（`core/k8smap`・`K8sMap.lean`）：ADR 0040・0047・0127
   - `Statements/` 推移的 import 閉包の保護同期・ハーネス配線検査（`core/theoremguard.go`・`cmd/nayutar-harness`）：ADR 0042・0049・0087
   - CI 重複排除・並列化（`core/drt/etcddrt` 等）・テスト専用キャッシュ：ADR 0043・0044
+  - シェルガード強化・ハーネス信頼の根の保護（`internal/agentharness/policy`・`scripts/agent-harness/sources.sha256`）：ADR 0129・0130
 - K8s v1.37 差分オラクル（`core/k8sdiff`・`k8s-diff.yml`、ADR 0041・0045・0058〜0061・0068・0083〜0086）は骨格のみで、CI 実クラスタでは未検証（ADR 0048）。
 - Export と `Binding`、CSI Node、フルスケジューラ、YAML 取り込み CLI は後続 ADR の範囲であり、まだ実装していない。
 - コードを書き始める前に、その決定を ADR として起票する。
 
 ## 領域ごとの指示
 
-次のディレクトリには、その領域だけの指示を書いた `AGENTS.md` がある。**その領域のファイルを読むか変える前に、対応する `AGENTS.md` を読む。** 上位のディレクトリのものも読む（`core/store/watchcache/` なら `core/store/AGENTS.md` も）。
+**その領域のファイルを読む／変える前に、対応する `AGENTS.md` と上位のものも読む**（例：`core/store/watchcache/` なら `core/store/AGENTS.md` も）。
 
 | 領域 | 指示 | 内容 |
 | --- | --- | --- |
@@ -63,10 +64,10 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
 | 開発環境の宣言と kisage | `config/AGENTS.md` | `config/dev.lkal`、開発用 etcd、kisage の使い方と信頼境界 |
 | エージェントハーネス | `scripts/agent-harness/AGENTS.md` | ガードが止めるものの一覧、編集後の検査、自己検査 |
 
-- `.github/workflows/` を変えるときは `.claude/rules/ci-workflows.md` を読む（Claude Code は該当のファイルを開くと読み込む。Codex は自分で開く）。
-- 読み込まれ方はツールで違う。Claude Code は、各ディレクトリの `CLAUDE.md`（中身は `@AGENTS.md` の 1 行）を、その領域のファイルを開いたときに読み込む。Codex は、起動したディレクトリまでの `AGENTS.md` しか読み込まないので、ルートから起動したときは上の表のファイルを自分で開く。
-- 領域を足すときは、`AGENTS.md` と 1 行の `CLAUDE.md` をそのディレクトリに置き、上の表に行を足す。自己検査（`harness_selfcheck.py`）が、表とファイルの対応、`CLAUDE.md` の取り込み、大きさの上限を検査する。
-- ここに書くのは、コードを読んでも分からないことと、例外の無い約束である。コードや ADR を読めば分かることは書かず、場所だけを示す。
+- `.github/workflows/` 変更時は `.claude/rules/ci-workflows.md` を読む（Claude Code は自動読込、Codex は手動）。
+- 読込規則：Claude Code は各ディレクトリの `CLAUDE.md`（`@AGENTS.md` 1 行）をファイル開封時に読込。Codex は起動位置までの `AGENTS.md` のみ読むため、ルート起動時は表のファイルを自分で開く。
+- 領域追加時は `AGENTS.md` と `CLAUDE.md` を置き表に足す（`harness_selfcheck.py` が対応・取込・上限を検査）。
+- ここにはコードや ADR から自明でない約束のみ書き、詳細は場所を示す。
 
 ## 前提から来る作業ルール
 
@@ -76,11 +77,11 @@ Nayutar で作業するコーディングエージェント（Claude Code・Code
 
 ## ハーネスが止めるもの
 
-例外の無い約束は、文章ではなくフックで強制している（Claude Code は `.claude/settings.json`、Codex は `.codex/hooks.json`、agy は `.agents/hooks.json`。本体は `scripts/agent-harness/`）。止められたら、迂回せずにユーザーに渡す（TUI の折り返し改行混入を防ぐため、長大な 1 行コマンドや複数スニペットは避け、リポジトリ外の scratch スクリプト＋65 文字以内の冪等な実行ワンライナー 1 本にして提示する）。
+例外の無い約束はフックで強制する（Claude Code: `.claude/settings.json`、Codex: `.codex/hooks.json`、agy: `.agents/hooks.json`、本体 `scripts/agent-harness/`）。止められたら迂回せずユーザーに渡す（TUI 折り返し防止のため、リポジトリ外の scratch スクリプト＋65 文字以内の冪等ワンライナー 1 本で提示）。
 
-- **ユーザーが所有するファイルは編集しない。** 定理の主張（`spec/Nayutar/Statements.lean`、`spec/Nayutar/Statements/`、`spec/comparator.json`）、主張が import するフィクスチャ（`spec/Nayutar/Fixture.lean`、`spec/Nayutar/Fixture/`）、Lean のビルド設定（`spec/lakefile.toml`、`spec/lakefile.lean`、`spec/lake-manifest.json`、`spec/lean-toolchain`）、kisage の信頼境界、`.env` や鍵、`.git/` の内部、許可された以外の `.yaml` / `.yml`。
+- **ユーザーが所有するファイルは編集しない。** 定理の主張（`spec/Nayutar/Statements.lean`、`spec/Nayutar/Statements/`、`spec/comparator.json`）、主張が import するフィクスチャ（`spec/Nayutar/Fixture.lean`、`spec/Nayutar/Fixture/`）、Lean のビルド設定（`spec/lakefile.toml`、`spec/lakefile.lean`、`spec/lake-manifest.json`、`spec/lean-toolchain`）、ハーネス実装・起動・試験（`internal/agentharness/`、`cmd/nayutar-harness/`、`scripts/agent-harness/`、`scripts/tests/`）、フック配線（`.claude/settings.json`、`.claude/settings.local.json`、`.codex/hooks.json`、`.agents/hooks.json`）、`.github/`（ワークフロー・`CODEOWNERS`・`dependabot.yml` を含む）、定理保護・CI 形検査（`core/theoremguard*.go`、`core/doc.go`、`core/ci_test.go`、`cmd/check-protected-theorems/`）、kisage の信頼境界、`.env` や鍵、`.git/` の内部、許可外の `.yaml` / `.yml`。これらの変更はユーザーが実行するリポジトリ外の scratch スクリプト経由で適用し、ハーネスの Go ソース変更時は `scripts/agent-harness/sources.sha256` を再生成する。
 - **`git push`、PR の作成・マージ、ワークフローの実行・再実行・キャンセルは、ユーザーに実行してもらう。** フックと署名の回避（`--no-verify` など）、`lake comparator --inadvisably-no-sandbox`、`lake update` も拒否する。
-- 保護対象を含むシェルコマンドは、書き込みに見えるだけで拒否されることがある。対象が保護されていないなら、Edit / Write ツールで書く。間接実行や難読化でガードを迂回してはならない。
+- 保護対象を含むシェルは書込に見えるだけで拒否される。非保護対象は Edit / Write ツールを使い、間接実行や難読化で迂回しない。
 - セッション開始時に `agent_harness_selfcheck_FAILED` が出たら、作業の前に直す。
 - 一覧と詳細は `scripts/agent-harness/AGENTS.md` にある。
 
@@ -108,16 +109,16 @@ ADR は `docs/ADR/` にあり、[DocDag](https://github.com/Kaikei-e/DocDag) で
 ```sh
 docdag validate && docdag lint --strict
 lkal check config/*.lkal && lkal fmt -l config/*.lkal && lkal schema check config/dev.schema.lkal && lkal check --schema config/dev.schema.lkal config/dev.lkal
-kisage plan config/dev.lkal -detailed-exitcode   # 0: NoOp, 2: 差分あり, 1: エラー / ブロック。シェルに KISAGE_HOST_CONFIG が要る（ユーザーが設定する）
+kisage plan config/dev.lkal -detailed-exitcode # 0:NoOp, 2:差分, 1:エラー/ブロック（要 KISAGE_HOST_CONFIG、ユーザー設定）
 test -z "$(gofmt -l .)" && go vet ./...
 go test ./...
-govulncheck -test ./... && govulncheck -test -tags drt,etcd ./...   # 既知脆弱性の検査（標準ライブラリの指摘は最新の 1.27 系でないと消えない。v1.10.0 を 1.27 系の toolchain でビルドして入れる）
-go test -tags drt ./core/drt/...   # Lean–Go DRT（lake が必要）
-go test -tags etcd ./core/store/... ./core/liveness/ ./core/nodehealth/... ./core/resource/ ./core/wire/ ./core/controller/ # 契約テスト・線形化可能性検査・障害注入・相乗り計測・ノード登録簿・ノード健全性・封筒・ワイヤ層・コントローラ SDK を 3 メンバー etcd にかける（NAYUTAR_ETCD_BIN か PATH の etcd）
-go test -tags "drt etcd" ./core/drt/...        # Lean–Go DRT を 3 メンバーの etcd にもかける（lake と etcd が必要）
+govulncheck -test ./... && govulncheck -test -tags drt,etcd ./... # 既知脆弱性（最新 Go 1.27 系で v1.10.0 をビルド）
+go test -tags drt ./core/drt/... # Lean–Go DRT（要 lake）
+go test -tags etcd ./core/store/... ./core/liveness/ ./core/nodehealth/... ./core/resource/ ./core/wire/ ./core/controller/ # 3 メンバー etcd 契約・線形化・障害注入・相乗り計測試験（NAYUTAR_ETCD_BIN か PATH）
+go test -tags "drt etcd" ./core/drt/... # 3 メンバー etcd DRT（要 lake・etcd）
 (cd spec && lake build)
-go build -o "${TMPDIR:-/tmp}/check-protected-theorems" ./cmd/check-protected-theorems && "${TMPDIR:-/tmp}/check-protected-theorems" # 欠落を終了コード 1 で拒否する
-(cd spec && lake comparator)          # 定理の主張と公理の検査（bwrap が必要）。欠落時は子プロセスが 134 で panic し、comparator は終了コード 1
+go build -o "${TMPDIR:-/tmp}/check-protected-theorems" ./cmd/check-protected-theorems && "${TMPDIR:-/tmp}/check-protected-theorems" # 欠落は exit 1
+(cd spec && lake comparator) # 定理・公理検査（要 bwrap；欠落時は子 134/exit 1）
 bash scripts/tests/test-comparator-rejections.sh
 python3 scripts/tests/test-agent-harness.py && python3 scripts/agent-harness/harness_selfcheck.py
 ```

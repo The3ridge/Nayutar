@@ -92,12 +92,23 @@ func DefaultAggregatorEngineConfig(id string, aggregators []string) AggregatorEn
 	}
 }
 
+func aggregatorSet(aggs []string) map[string]struct{} {
+	set := make(map[string]struct{}, len(aggs))
+	for _, id := range aggs {
+		if id != "" {
+			set[id] = struct{}{}
+		}
+	}
+	return set
+}
+
 // AggregatorEngine is the pure aggregator-side glue over detector.Core and relay.Relay.
 type AggregatorEngine struct {
-	core    *detector.Core
-	relay   *relay.Relay
-	self    Addr
-	pending []Proposal
+	core        *detector.Core
+	relay       *relay.Relay
+	self        Addr
+	aggregators map[string]struct{}
+	pending     []Proposal
 }
 
 // NewAggregatorEngine validates cfg and constructs an AggregatorEngine.
@@ -128,10 +139,19 @@ func NewAggregatorEngine(cfg AggregatorEngineConfig) (*AggregatorEngine, error) 
 		return nil, errors.New("liveness: ping timeout must be < detector round timeout")
 	}
 	return &AggregatorEngine{
-		core:  core,
-		relay: relay.New(cfg.PingTimeout, cfg.PingInterval),
-		self:  Addr{ID: cfg.ID, Node: false},
+		core:        core,
+		relay:       relay.New(cfg.PingTimeout, cfg.PingInterval),
+		self:        Addr{ID: cfg.ID, Node: false},
+		aggregators: aggregatorSet(aggs),
 	}, nil
+}
+
+func (e *AggregatorEngine) isAggregator(from Addr) bool {
+	if from.Node || from.ID == "" {
+		return false
+	}
+	_, ok := e.aggregators[from.ID]
+	return ok
 }
 
 // Observed feeds a store record update into the detector core.
@@ -154,6 +174,9 @@ func (e *AggregatorEngine) Forgotten(now int64, node string) {
 func (e *AggregatorEngine) Handle(now int64, m Message) []Message {
 	switch m.Kind {
 	case MsgHeartbeat:
+		if !m.From.Node || m.From.ID == "" || m.From.ID != m.Node {
+			return nil
+		}
 		_, actions := e.core.Heartbeat(now, m.From.ID)
 		for _, act := range actions {
 			if act.Kind == detector.ActProposeReady {
@@ -166,6 +189,9 @@ func (e *AggregatorEngine) Handle(now int64, m Message) []Message {
 		}
 		return nil
 	case MsgVoteRequest:
+		if !e.isAggregator(m.From) {
+			return nil
+		}
 		actions := e.core.VoteRequested(now, m.From.ID, m.Node, m.Round)
 		var out []Message
 		for _, act := range actions {
@@ -183,9 +209,15 @@ func (e *AggregatorEngine) Handle(now int64, m Message) []Message {
 		}
 		return out
 	case MsgVote:
+		if !e.isAggregator(m.From) {
+			return nil
+		}
 		e.core.VoteReceived(now, m.From.ID, m.Node, m.Round, m.Suspect, m.Alive)
 		return nil
 	case MsgProbeRequest:
+		if !e.isAggregator(m.From) || m.Node == "" {
+			return nil
+		}
 		token := e.relay.Request(now, m.From.ID, m.From.Node, m.Node, m.Round)
 		return []Message{{
 			Kind:  MsgPing,
@@ -194,6 +226,9 @@ func (e *AggregatorEngine) Handle(now int64, m Message) []Message {
 			Token: token,
 		}}
 	case MsgAck:
+		if !m.From.Node {
+			return nil
+		}
 		res, ok := e.relay.Ack(now, m.From.ID, m.Token)
 		if !ok {
 			return nil
@@ -287,8 +322,9 @@ func (e *AggregatorEngine) Suspended() bool {
 
 // NodeEngine is the pure node-side glue over agent.Agent.
 type NodeEngine struct {
-	agent *agent.Agent
-	self  Addr
+	agent       *agent.Agent
+	self        Addr
+	aggregators map[string]struct{}
 }
 
 // NewNodeEngine validates cfg and constructs a NodeEngine.
@@ -298,9 +334,18 @@ func NewNodeEngine(cfg agent.Config) (*NodeEngine, error) {
 		return nil, err
 	}
 	return &NodeEngine{
-		agent: ag,
-		self:  Addr{ID: cfg.Node, Node: true},
+		agent:       ag,
+		self:        Addr{ID: cfg.Node, Node: true},
+		aggregators: aggregatorSet(cfg.Ranked(cfg.Node)),
 	}, nil
+}
+
+func (e *NodeEngine) isAggregator(from Addr) bool {
+	if from.Node || from.ID == "" {
+		return false
+	}
+	_, ok := e.aggregators[from.ID]
+	return ok
 }
 
 func (e *NodeEngine) translateOuts(outs []agent.Out) []Message {
@@ -351,8 +396,14 @@ func (e *NodeEngine) Handle(now int64, m Message) []Message {
 	case MsgPing:
 		return e.translateOuts(e.agent.Pinged(now, m.From.ID, m.From.Node, m.Token))
 	case MsgProbeRequest:
+		if !e.isAggregator(m.From) || m.Node == "" {
+			return nil
+		}
 		return e.translateOuts(e.agent.ProbeRequested(now, m.From.ID, m.From.Node, m.Node, m.Round))
 	case MsgAck:
+		if !m.From.Node {
+			return nil
+		}
 		return e.translateOuts(e.agent.Acked(now, m.From.ID, m.Token))
 	default:
 		return nil

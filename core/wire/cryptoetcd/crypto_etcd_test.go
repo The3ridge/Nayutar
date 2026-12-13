@@ -21,6 +21,7 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/crypto"
+	"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest"
 	"github.com/Kaikei-e/Nayutar/core/store/etcdstore"
 	"github.com/Kaikei-e/Nayutar/core/store/etcdstore/etcdtest"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
@@ -282,13 +283,13 @@ func TestWireWatchCacheOverEncryptedEtcd(t *testing.T) {
 	k1 := detKey(101)
 	k2 := detKey(102)
 
-	ring1, err := crypto.NewLocalKeyRing("kek-1", map[string][]byte{"kek-1": k1}, sim.NewDetRand(1))
+	ring1, err := cryptotest.NewLocalKeyRing("kek-1", map[string][]byte{"kek-1": k1}, sim.NewDetRand(1))
 	if err != nil {
 		t.Fatalf("NewLocalKeyRing(kek-1): %v", err)
 	}
 	t.Cleanup(ring1.Close)
 
-	enc1, err := crypto.New(scopedRaw, crypto.Options{Wrapper: ring1, Rand: sim.NewDetRand(2)})
+	enc1, err := cryptotest.New(scopedRaw, crypto.Options{Wrapper: ring1}, sim.NewDetRand(2))
 	if err != nil {
 		t.Fatalf("crypto.New(enc1): %v", err)
 	}
@@ -453,13 +454,13 @@ func TestWireWatchCacheOverEncryptedEtcd(t *testing.T) {
 	// Stop the kek-1-only stack before writing kek-2 envelopes so rotation follows the dual-KEK phase.
 	stack1.stop()
 
-	ring2, err := crypto.NewLocalKeyRing("kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, sim.NewDetRand(4))
+	ring2, err := cryptotest.NewLocalKeyRing("kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, sim.NewDetRand(4))
 	if err != nil {
 		t.Fatalf("NewLocalKeyRing(kek-2 dual): %v", err)
 	}
 	t.Cleanup(ring2.Close)
 
-	enc2, err := crypto.New(scopedRaw, crypto.Options{Wrapper: ring2, Rand: sim.NewDetRand(5)})
+	enc2, err := cryptotest.New(scopedRaw, crypto.Options{Wrapper: ring2}, sim.NewDetRand(5))
 	if err != nil {
 		t.Fatalf("crypto.New(enc2): %v", err)
 	}
@@ -492,13 +493,13 @@ func TestWireWatchCacheOverEncryptedEtcd(t *testing.T) {
 	}
 	stack2.stop()
 
-	ring3, err := crypto.NewLocalKeyRing("kek-2", map[string][]byte{"kek-2": k2}, sim.NewDetRand(7))
+	ring3, err := cryptotest.NewLocalKeyRing("kek-2", map[string][]byte{"kek-2": k2}, sim.NewDetRand(7))
 	if err != nil {
 		t.Fatalf("NewLocalKeyRing(kek-2 only): %v", err)
 	}
 	t.Cleanup(ring3.Close)
 
-	enc3, err := crypto.New(scopedRaw, crypto.Options{Wrapper: ring3, Rand: sim.NewDetRand(8)})
+	enc3, err := cryptotest.New(scopedRaw, crypto.Options{Wrapper: ring3}, sim.NewDetRand(8))
 	if err != nil {
 		t.Fatalf("crypto.New(enc3): %v", err)
 	}

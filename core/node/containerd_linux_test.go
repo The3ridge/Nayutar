@@ -62,6 +62,7 @@ type report struct {
 	ServerReply  string ` + "`json:\"serverReply,omitempty\"`" + `
 	EnvValue     string ` + "`json:\"envValue\"`" + `
 	MountInput   string ` + "`json:\"mountInput\"`" + `
+	MountInfo    string ` + "`json:\"mountInfo,omitempty\"`" + `
 }
 
 func checkLoopback() bool {
@@ -199,11 +200,18 @@ func main() {
 		os.Exit(exitCodeEnv())
 
 	default:
+		var mountInfo string
+		if os.Getenv("PROBE_READ_MOUNTINFO") == "1" {
+			if raw, err := os.ReadFile("/proc/self/mountinfo"); err == nil {
+				mountInfo = string(raw)
+			}
+		}
 		writeReport(name, report{
 			LoopbackOK: checkLoopback(),
 			Eth0IP:     eth0IP,
 			EnvValue:   envVal,
 			MountInput: mountInput,
+			MountInfo:  mountInfo,
 		})
 		os.Exit(exitCodeEnv())
 	}
@@ -217,6 +225,7 @@ type probeReport struct {
 	ServerReply  string `json:"serverReply"`
 	EnvValue     string `json:"envValue"`
 	MountInput   string `json:"mountInput"`
+	MountInfo    string `json:"mountInfo"`
 }
 
 type recordingRuntime struct {
@@ -473,7 +482,7 @@ func assertContainerAndSnapshotsAbsent(t *testing.T, ctx context.Context, adapte
 	}
 }
 
-func setupContainerdWithProbeImage(t *testing.T, ctx context.Context, sockPath, nsName string, cdiSpecDirs []string) (*ctrd.Adapter, string) {
+func setupContainerdWithProbeImage(t *testing.T, ctx context.Context, sockPath, nsName string, cdiSpecDirs []string, mountPolicy *node.MountPolicy) (*ctrd.Adapter, string) {
 	t.Helper()
 	const imageRef = "oci.local/nayutar-probe:test"
 
@@ -482,6 +491,7 @@ func setupContainerdWithProbeImage(t *testing.T, ctx context.Context, sockPath, 
 		Namespace:   nsName,
 		Snapshotter: ctrd.DefaultSnapshotter,
 		CDISpecDirs: cdiSpecDirs,
+		MountPolicy: mountPolicy,
 	})
 	if err != nil {
 		t.Fatalf("connect containerd: %v", err)
@@ -549,7 +559,24 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	adapter, imageRef := setupContainerdWithProbeImage(t, ctx, sockPath, nsName, nil)
+	const testTenant = "it-tenant"
+	bindRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	roDir := filepath.Join(bindRoot, "ro-check")
+	if err := os.MkdirAll(roDir, 0o755); err != nil {
+		t.Fatalf("mkdir ro-check: %v", err)
+	}
+	mountPolicy := &node.MountPolicy{
+		AllowedHostPaths: map[string]node.AllowedHostPath{
+			"out": {PathPrefix: bindRoot, Tenant: testTenant, ReadOnly: false, AllowExec: false},
+			"ro":  {PathPrefix: roDir, Tenant: testTenant, ReadOnly: true, AllowExec: false},
+		},
+		AllowTmpfs: true,
+	}
+
+	adapter, imageRef := setupContainerdWithProbeImage(t, ctx, sockPath, nsName, nil, mountPolicy)
 	t.Cleanup(func() {
 		_ = exec.Command("ip", "link", "del", bridgeName).Run()
 	})
@@ -576,7 +603,10 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 
 	t.Run("two_containers_shared_netns_clean_exit_keeps_running_then_stop", func(t *testing.T) {
 		unitID := "probe-shared-netns"
-		outDir := t.TempDir()
+		outDir, err := os.MkdirTemp(bindRoot, "out-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp outDir: %v", err)
+		}
 		if err := os.WriteFile(filepath.Join(outDir, "input.txt"), []byte("hello-bind-mount"), 0o644); err != nil {
 			t.Fatalf("write input.txt: %v", err)
 		}
@@ -591,6 +621,7 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 		runner, err := node.NewRunner(node.RunnerConfig{
 			Unit: node.UnitSpec{
 				ID:           unitID,
+				Tenant:       testTenant,
 				RuntimeClass: node.DefaultRuntimeClass,
 				Containers: []node.UnitContainerSpec{
 					{
@@ -604,7 +635,7 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 							"NAYUTAR_TEST_ENV=server-env",
 						},
 						Mounts: []node.Mount{
-							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rw"}},
 						},
 					},
 					{
@@ -618,7 +649,7 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 							"NAYUTAR_TEST_ENV=client-env",
 						},
 						Mounts: []node.Mount{
-							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rw"}},
 						},
 					},
 				},
@@ -715,12 +746,16 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 
 	t.Run("two_containers_both_exit0_succeeds_and_cleans_up", func(t *testing.T) {
 		unitID := "probe-both-exit0"
-		outDir := t.TempDir()
+		outDir, err := os.MkdirTemp(bindRoot, "out-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp outDir: %v", err)
+		}
 		rec := &recordingRuntime{inner: adapter}
 
 		runner, err := node.NewRunner(node.RunnerConfig{
 			Unit: node.UnitSpec{
 				ID:           unitID,
+				Tenant:       testTenant,
 				RuntimeClass: node.DefaultRuntimeClass,
 				Containers: []node.UnitContainerSpec{
 					{
@@ -729,7 +764,7 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 						Image: imageRef,
 						Env:   []string{"PROBE_NAME=first", "PROBE_MODE=exit0"},
 						Mounts: []node.Mount{
-							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rw"}},
 						},
 					},
 					{
@@ -738,7 +773,7 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 						Image: imageRef,
 						Env:   []string{"PROBE_NAME=second", "PROBE_MODE=exit0"},
 						Mounts: []node.Mount{
-							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rw"}},
 						},
 					},
 				},
@@ -782,12 +817,16 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 
 	t.Run("two_containers_failure_fate_shared_reverse_teardown", func(t *testing.T) {
 		unitID := "probe-fate-shared"
-		outDir := t.TempDir()
+		outDir, err := os.MkdirTemp(bindRoot, "out-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp outDir: %v", err)
+		}
 		rec := &recordingRuntime{inner: adapter}
 
 		runner, err := node.NewRunner(node.RunnerConfig{
 			Unit: node.UnitSpec{
 				ID:           unitID,
+				Tenant:       testTenant,
 				RuntimeClass: node.DefaultRuntimeClass,
 				Containers: []node.UnitContainerSpec{
 					{
@@ -800,7 +839,7 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 							"PROBE_ADDR=127.0.0.1:18081",
 						},
 						Mounts: []node.Mount{
-							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rw"}},
 						},
 					},
 					{
@@ -814,7 +853,7 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 							"PROBE_EXIT_CODE=42",
 						},
 						Mounts: []node.Mount{
-							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rw"}},
 						},
 					},
 				},
@@ -902,6 +941,93 @@ func TestContainerdDirectExecutionEndToEnd(t *testing.T) {
 		}
 		assertFullHostCleanup(t, adapter, nsName, unitID, []string{"main"}, netnsDir, ipamNetDir)
 	})
+
+	t.Run("bind_mount_enforces_ro_nosuid_nodev_noexec_and_private_propagation_in_mountinfo", func(t *testing.T) {
+		unitID := "probe-mountinfo"
+		outDir, err := os.MkdirTemp(bindRoot, "out-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp outDir: %v", err)
+		}
+		runner, err := node.NewRunner(node.RunnerConfig{
+			Unit: node.UnitSpec{
+				ID:           unitID,
+				Tenant:       testTenant,
+				RuntimeClass: node.DefaultRuntimeClass,
+				Containers: []node.UnitContainerSpec{
+					{
+						Name:  "main",
+						Order: 10,
+						Image: imageRef,
+						Env: []string{
+							"PROBE_NAME=main",
+							"PROBE_MODE=exit0",
+							"PROBE_READ_MOUNTINFO=1",
+						},
+						Mounts: []node.Mount{
+							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rw"}},
+							{Source: roDir, Destination: "/rodata", Type: "bind"},
+						},
+					},
+				},
+				Lifecycle: lifecycle.Spec{
+					RestartPolicy:  lifecycle.RestartNever,
+					StopGraceMs:    3000,
+					BackoffBaseMs:  200,
+					BackoffMaxMs:   1000,
+					BackoffResetMs: 5000,
+					CNICount:       2,
+					ContainerCount: 1,
+				},
+			},
+			Runtime: adapter,
+			Netns:   nsMgr,
+			CNI:     cniChain,
+		})
+		if err != nil {
+			t.Fatalf("NewRunner: %v", err)
+		}
+		st, err := runner.Run(ctx)
+		if err != nil || st.Failed || !st.AllCleanExited() {
+			t.Fatalf("Runner.Run failed: st=%+v err=%v", st, err)
+		}
+		raw, err := os.ReadFile(filepath.Join(outDir, "main-report.json"))
+		if err != nil {
+			t.Fatalf("read main-report.json: %v", err)
+		}
+		var rep probeReport
+		if err := json.Unmarshal(raw, &rep); err != nil {
+			t.Fatalf("unmarshal report: %v", err)
+		}
+		var foundLine string
+		for _, line := range strings.Split(rep.MountInfo, "\n") {
+			fields := strings.Fields(line)
+			if len(fields) >= 7 && fields[4] == "/rodata" {
+				foundLine = line
+				opts := strings.Split(fields[5], ",")
+				for _, req := range []string{"ro", "nosuid", "nodev", "noexec"} {
+					if !slices.Contains(opts, req) {
+						t.Fatalf("/rodata mountinfo options %v missing %q (line: %s)", opts, req, line)
+					}
+				}
+				for _, optField := range fields[6:] {
+					if optField == "-" {
+						break
+					}
+					if strings.HasPrefix(optField, "shared:") ||
+						strings.HasPrefix(optField, "master:") ||
+						strings.HasPrefix(optField, "propagate_from:") ||
+						optField == "unbindable" {
+						t.Fatalf("/rodata mountinfo has disallowed propagation field %q (line: %s)", optField, line)
+					}
+				}
+				break
+			}
+		}
+		if foundLine == "" {
+			t.Fatalf("/rodata entry missing in /proc/self/mountinfo:\n%s", rep.MountInfo)
+		}
+		assertFullHostCleanup(t, adapter, nsName, unitID, []string{"main"}, netnsDir, ipamNetDir)
+	})
 }
 
 func TestContainerdUnresolvedCDIDeviceLeavesNothingBehind(t *testing.T) {
@@ -917,7 +1043,7 @@ func TestContainerdUnresolvedCDIDeviceLeavesNothingBehind(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	adapter, imageRef := setupContainerdWithProbeImage(t, ctx, sockPath, nsName, []string{cdiSpecDir})
+	adapter, imageRef := setupContainerdWithProbeImage(t, ctx, sockPath, nsName, []string{cdiSpecDir}, nil)
 
 	unitID := fmt.Sprintf("cdi-precheck-%d-%d", os.Getpid(), time.Now().UnixNano())
 	missingID := node.ContainerID(unitID, "missing")
@@ -1002,7 +1128,7 @@ func TestContainerdUnitDeviceBridgeToCDI(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	adapter, imageRef := setupContainerdWithProbeImage(t, ctx, sockPath, nsName, []string{cdiSpecDir})
+	adapter, imageRef := setupContainerdWithProbeImage(t, ctx, sockPath, nsName, []string{cdiSpecDir}, nil)
 
 	const nodeCfgSrc = `@lkal "0.1"
 containerd {}
@@ -1208,7 +1334,19 @@ func TestContainerdTaskDeletionReliability(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	adapter, imageRef := setupContainerdWithProbeImage(t, ctx, sockPath, nsName, nil)
+	const testTenant = "it-tenant"
+	bindRoot, err := filepath.EvalSymlinks(t.TempDir())
+	if err != nil {
+		t.Fatalf("EvalSymlinks(TempDir): %v", err)
+	}
+	mountPolicy := &node.MountPolicy{
+		AllowedHostPaths: map[string]node.AllowedHostPath{
+			"out": {PathPrefix: bindRoot, Tenant: testTenant, ReadOnly: false, AllowExec: false},
+		},
+		AllowTmpfs: true,
+	}
+
+	adapter, imageRef := setupContainerdWithProbeImage(t, ctx, sockPath, nsName, nil, mountPolicy)
 	t.Cleanup(func() {
 		_ = exec.Command("ip", "link", "del", bridgeName).Run()
 	})
@@ -1236,7 +1374,10 @@ func TestContainerdTaskDeletionReliability(t *testing.T) {
 	t.Run("transient_delete_task_failure_recovers_and_cleans_up", func(t *testing.T) {
 		unitID := "probe-del-retry"
 		cid := node.ContainerID(unitID, "main")
-		outDir := t.TempDir()
+		outDir, err := os.MkdirTemp(bindRoot, "out-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp outDir: %v", err)
+		}
 		injectedErr := errors.New("transient delete task fault")
 		wrapped := &transientDeleteTaskRuntime{
 			inner:     adapter,
@@ -1248,6 +1389,7 @@ func TestContainerdTaskDeletionReliability(t *testing.T) {
 		runner, err := node.NewRunner(node.RunnerConfig{
 			Unit: node.UnitSpec{
 				ID:           unitID,
+				Tenant:       testTenant,
 				RuntimeClass: node.DefaultRuntimeClass,
 				Containers: []node.UnitContainerSpec{
 					{
@@ -1256,7 +1398,7 @@ func TestContainerdTaskDeletionReliability(t *testing.T) {
 						Image: imageRef,
 						Env:   []string{"PROBE_NAME=main", "PROBE_MODE=exit0"},
 						Mounts: []node.Mount{
-							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+							{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rw"}},
 						},
 					},
 				},
@@ -1299,7 +1441,10 @@ func TestContainerdTaskDeletionReliability(t *testing.T) {
 	t.Run("double_delete_task_not_found_idempotent", func(t *testing.T) {
 		unitID := "probe-del-idem"
 		cid := node.ContainerID(unitID, "main")
-		outDir := t.TempDir()
+		outDir, err := os.MkdirTemp(bindRoot, "out-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp outDir: %v", err)
+		}
 		nsCtx := namespaces.WithNamespace(ctx, nsName)
 		t.Cleanup(func() {
 			_ = adapter.DeleteTask(context.Background(), cid)
@@ -1309,12 +1454,13 @@ func TestContainerdTaskDeletionReliability(t *testing.T) {
 		if err := adapter.CreateContainer(ctx, node.ContainerSpec{
 			ID:           cid,
 			UnitID:       unitID,
+			Tenant:       testTenant,
 			Name:         "main",
 			RuntimeClass: node.DefaultRuntimeClass,
 			Image:        imageRef,
 			Env:          []string{"PROBE_NAME=main", "PROBE_MODE=exit0"},
 			Mounts: []node.Mount{
-				{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+				{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rw"}},
 			},
 		}); err != nil {
 			t.Fatalf("CreateContainer: %v", err)
@@ -1349,7 +1495,10 @@ func TestContainerdTaskDeletionReliability(t *testing.T) {
 
 	t.Run("reconcile_unit_cleans_only_target_unit_preserving_bystander", func(t *testing.T) {
 		nsCtx := namespaces.WithNamespace(ctx, nsName)
-		outDir := t.TempDir()
+		outDir, err := os.MkdirTemp(bindRoot, "out-*")
+		if err != nil {
+			t.Fatalf("MkdirTemp outDir: %v", err)
+		}
 		targetUnit := "probe-rec-target"
 		bystanderUnit := "probe-rec-other"
 		targetByID := node.ContainerID(targetUnit, "app")
@@ -1368,6 +1517,7 @@ func TestContainerdTaskDeletionReliability(t *testing.T) {
 			if err := adapter.CreateContainer(ctx, node.ContainerSpec{
 				ID:           cid,
 				UnitID:       unitID,
+				Tenant:       testTenant,
 				Name:         name,
 				RuntimeClass: node.DefaultRuntimeClass,
 				Image:        imageRef,
@@ -1377,7 +1527,7 @@ func TestContainerdTaskDeletionReliability(t *testing.T) {
 					"PROBE_ADDR=127.0.0.1:0",
 				},
 				Mounts: []node.Mount{
-					{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rbind", "rw"}},
+					{Source: outDir, Destination: "/out", Type: "bind", Options: []string{"rw"}},
 				},
 			}); err != nil {
 				t.Fatalf("CreateContainer(%s): %v", cid, err)

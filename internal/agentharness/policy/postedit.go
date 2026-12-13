@@ -67,13 +67,20 @@ func (e *Env) checkLkalFile(target, raw string, run Run) string {
 }
 
 func (e *Env) checkADRImmutability(root, rel, raw string, run Run) string {
-	stdout, stderr, _, found := run(root, "docdag", "validate", "--immutable-since", "HEAD", "--touching", rel)
+	stdout, stderr, code, found := run(root, "docdag", "validate", "--immutable-since", "HEAD", "--touching", rel)
 	if !found {
 		return fmt.Sprintf("post_edit_checks: 'docdag' executable not found on PATH while checking %s. "+
 			"Install docdag so settled ADR immutability can be verified.", raw)
 	}
+	combined := combineOutput(stdout, stderr)
+	if code != 0 && code != 1 {
+		if combined != "" {
+			return fmt.Sprintf("post_edit_checks: docdag validate failed (exit %d) while checking %s:\n%s", code, raw, combined)
+		}
+		return fmt.Sprintf("post_edit_checks: docdag validate failed (exit %d) while checking %s", code, raw)
+	}
 	var violations []string
-	for _, line := range strings.Split(combineOutput(stdout, stderr), "\n") {
+	for _, line := range strings.Split(combined, "\n") {
 		if strings.Contains(line, "immutable_violation") {
 			violations = append(violations, strings.TrimRight(line, "\r"))
 		}

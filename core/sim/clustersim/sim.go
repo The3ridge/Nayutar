@@ -464,17 +464,19 @@ root {
 }
 
 func clusterScopeResolver(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+	actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+	if err != nil {
+		return "", ownership.Scope{}, err
+	}
 	switch p {
-	case actorAlice:
-		return "User:alice", ownership.RootScope(ownership.PermAll), nil
-	case actorBob:
-		return "User:bob", ownership.RootScope(ownership.PermAll), nil
+	case actorAlice, actorBob:
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 	case actorHPA:
 		rule, err := ownership.NewExactRule(ownership.Path{"spec", "replicas"}, ownership.PermSet|ownership.PermDelete|ownership.PermOwn)
 		if err != nil {
 			return "", ownership.Scope{}, err
 		}
-		return "ServiceAccount:hpa", ownership.MustNewScope(rule), nil
+		return ownership.ActorID(actor), ownership.MustNewScope(rule), nil
 	default:
 		return "", ownership.Scope{}, errors.New("unknown actor")
 	}
@@ -1583,9 +1585,9 @@ func (s *Sim) runWorkloadOp() {
 				}
 				var curOwner, nextOwner identity.Principal
 				switch lf.Owner {
-				case "User:alice":
+				case "ext:4:User:alice":
 					curOwner, nextOwner = actorAlice, actorBob
-				case "User:bob":
+				case "ext:4:User:bob":
 					curOwner, nextOwner = actorBob, actorAlice
 				default:
 					continue

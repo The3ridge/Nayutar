@@ -486,19 +486,23 @@ func TestProjectedWorkloadStoreWellFormedAndMatched(t *testing.T) {
 		Template: baseTestTemplate("app:v1"),
 		Refs:     map[string]lkal.Ref{"cfg": {work.QualifiedConfigMap, "cm"}},
 	}
-	desired := controller.DesiredWorkload{Name: "web", Generation: 3, Spec: spec}
+	desired := controller.DesiredWorkload{Name: "web", UID: uidWlV1, Generation: 3, Spec: spec}
 	wl := controller.WorkloadItem{
 		Name:       "web",
+		UID:        uidWlV1,
 		Generation: 3,
 		Revision:   4,
 		Spec:       spec,
 		Status:     settledWorkloadStatus(3, 1),
 		HasStatus:  true,
 	}
+	unitSpec := work.UnitSpecFromTemplate(ownerWeb, spec.Template, spec.Refs, nil)
+	unitSpec.OwnerUID = uidWlV1
 	unit := controller.UnitItem{
 		Name:     "web-0",
+		UID:      uidU0,
 		Revision: 10,
-		Spec:     work.UnitSpecFromTemplate(ownerWeb, spec.Template, spec.Refs, nil),
+		Spec:     unitSpec,
 		Status:   work.UnitStatus{Phase: work.PhaseRunning},
 	}
 	// Duplicate invalid foreign/unowned units are outside the projection and ignored.
@@ -520,12 +524,12 @@ func TestProjectedWorkloadStoreWellFormedAndMatched(t *testing.T) {
 	// 59-byte workload name accepted; 60-byte rejected.
 	name59 := strings.Repeat("a", 59)
 	wl59 := controller.WorkloadItem{
-		Name: name59, Generation: 1, Revision: 1,
+		Name: name59, UID: uidWlV1, Generation: 1, Revision: 1,
 		Spec:      work.WorkloadSpec{Replicas: 0, Template: baseTestTemplate("app:v1")},
 		Status:    settledWorkloadStatus(1, 0),
 		HasStatus: true,
 	}
-	d59 := controller.DesiredWorkload{Name: name59, Generation: 1, Spec: wl59.Spec}
+	d59 := controller.DesiredWorkload{Name: name59, UID: uidWlV1, Generation: 1, Spec: wl59.Spec}
 	if !controller.ProjectedWorkloadMatched("acme", 1, "acme", d59, wl59, nil) {
 		t.Fatal("expected 59-byte workload name to be well-formed and matched")
 	}

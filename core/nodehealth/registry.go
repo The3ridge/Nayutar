@@ -5,13 +5,20 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"sync"
+	"time"
 
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 )
 
-const listPage = 64
+const (
+	listPage            = 64
+	deleteBaseBackoff   = 5 * time.Millisecond
+	deleteMaxBackoff    = 500 * time.Millisecond
+	deleteMaxBackoffExp = 10
+)
 
 type Outcome uint8
 
@@ -22,19 +29,57 @@ const (
 )
 
 type Registry struct {
-	root  store.Store
-	clock sim.Clock
+	root   store.Store
+	clock  sim.Clock
+	randMu sync.Mutex
+	rand   sim.Rand
 }
 
 func NewRegistry(root store.Store) *Registry {
-	return NewRegistryWithClock(root, nil)
+	return NewRegistryWithClockAndRand(root, nil, nil)
 }
 
 func NewRegistryWithClock(root store.Store, clock sim.Clock) *Registry {
+	return NewRegistryWithClockAndRand(root, clock, nil)
+}
+
+func NewRegistryWithClockAndRand(root store.Store, clock sim.Clock, rnd sim.Rand) *Registry {
 	if clock == nil {
 		clock = sim.RealClock()
 	}
-	return &Registry{root: root, clock: clock}
+	if rnd == nil {
+		rnd = sim.CryptoRand()
+	}
+	return &Registry{root: root, clock: clock, rand: rnd}
+}
+
+func (r *Registry) deleteBackoff(attempt int) time.Duration {
+	shift := min(max(attempt, 0), deleteMaxBackoffExp)
+	upper := deleteBaseBackoff << shift
+	if upper <= 0 || upper > deleteMaxBackoff {
+		upper = deleteMaxBackoff
+	}
+	n := int64(upper)
+	if n <= 1 {
+		return upper
+	}
+	half := n / 2
+	r.randMu.Lock()
+	jitter := r.rand.Int64N(n - half)
+	r.randMu.Unlock()
+	return time.Duration(half + jitter)
+}
+
+func (r *Registry) waitBackoff(ctx context.Context, d time.Duration) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	select {
+	case <-ctx.Done():
+		return ctx.Err()
+	case <-r.clock.After(d):
+		return nil
+	}
 }
 
 func cloneRecord(r Record) Record {
@@ -331,7 +376,10 @@ func (r *Registry) Delete(ctx context.Context, node string) error {
 	if err != nil {
 		return err
 	}
-	for {
+	for attempt := 0; ; attempt++ {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		kv, _, err := r.root.Get(ctx, key, 0)
 		if err != nil {
 			if errors.Is(err, store.ErrNotFound) {
@@ -348,6 +396,9 @@ func (r *Registry) Delete(ctx context.Context, node string) error {
 		}
 		if ok {
 			return nil
+		}
+		if err := r.waitBackoff(ctx, r.deleteBackoff(attempt)); err != nil {
+			return err
 		}
 	}
 }

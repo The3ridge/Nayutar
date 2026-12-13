@@ -302,6 +302,36 @@ func TestCheckEditedPath(t *testing.T) {
 				wantErr: false,
 			},
 			{
+				name: "docdag_exit_2_without_immutable_violation_fails_closed",
+				src:  "policy/postedit.go",
+				path: "docs/ADR/0099-settled.md",
+				run: func(dir, name string, args ...string) (string, string, int, bool) {
+					return "", "docdag: unknown flag --immutable-since\n", 2, true
+				},
+				wantErr:     true,
+				wantSubstrs: []string{"exit 2", "unknown flag --immutable-since"},
+			},
+			{
+				name: "docdag_exit_3_without_immutable_violation_fails_closed",
+				src:  "policy/postedit.go",
+				path: "docs/ADR/0099-settled.md",
+				run: func(dir, name string, args ...string) (string, string, int, bool) {
+					return "", "docdag: fatal: bad revision HEAD\n", 3, true
+				},
+				wantErr:     true,
+				wantSubstrs: []string{"exit 3", "fatal: bad revision HEAD"},
+			},
+			{
+				name: "docdag_exit_2_empty_output_fails_closed",
+				src:  "policy/postedit.go",
+				path: "docs/ADR/0099-settled.md",
+				run: func(dir, name string, args ...string) (string, string, int, bool) {
+					return "", "", 2, true
+				},
+				wantErr:     true,
+				wantSubstrs: []string{"exit 2", "docs/ADR/0099-settled.md"},
+			},
+			{
 				name: "docdag_missing_from_PATH_fails_closed",
 				src:  "test_post_edit_checks:1425",
 				path: "docs/ADR/0099-settled.md",

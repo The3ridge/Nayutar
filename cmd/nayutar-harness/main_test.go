@@ -369,6 +369,7 @@ func copyLauncherTree(t *testing.T, repoRoot string) string {
 	copyFileMode(t, filepath.Join(repoRoot, "go.mod"), filepath.Join(dst, "go.mod"), 0o644)
 	copyFileMode(t, filepath.Join(repoRoot, "go.sum"), filepath.Join(dst, "go.sum"), 0o644)
 	copyFileMode(t, filepath.Join(repoRoot, agy.Launcher), filepath.Join(dst, agy.Launcher), 0o755)
+	copyFileMode(t, filepath.Join(repoRoot, sourceManifestRel), filepath.Join(dst, sourceManifestRel), 0o644)
 
 	copyNonTestGoDir := func(relDir string, recursive bool) {
 		srcRoot := filepath.Join(repoRoot, relDir)
@@ -420,12 +421,7 @@ func pathWithTools(t *testing.T, tools []string) string {
 
 func pathWithoutGo(t *testing.T) string {
 	t.Helper()
-	return pathWithTools(t, []string{"sh", "dirname", "find", "mkdir", "mv", "rm"})
-}
-
-func pathWithoutFind(t *testing.T) string {
-	t.Helper()
-	return pathWithTools(t, []string{"sh", "dirname", "mkdir", "mv", "rm", "go"})
+	return pathWithHasher(t, []string{"sh", "dirname", "mkdir", "cp", "mv", "rm"})
 }
 
 func replaceEnv(env []string, key, value string) []string {
@@ -465,6 +461,7 @@ func TestLauncherFailsClosedForClaudeAndCodex(t *testing.T) {
 	if err := os.WriteFile(mainPath, append(origMain, []byte("\nfunc broken(\n")...), 0o644); err != nil {
 		t.Fatal(err)
 	}
+	rewriteManifestForTree(t, brokenRoot)
 
 	noGoRoot := copyLauncherTree(t, repoRoot)
 	noGoEnv := replaceEnv(os.Environ(), "PATH", pathWithoutGo(t))
@@ -479,22 +476,19 @@ func TestLauncherFailsClosedForClaudeAndCodex(t *testing.T) {
 	}
 
 	modes := []struct {
-		mode             string
-		edit             string
-		shell            string
-		unreadableReason string
+		mode  string
+		edit  string
+		shell string
 	}{
 		{
-			mode:             "claude-hook",
-			edit:             `{"tool_name":"Write","tool_input":{"file_path":"notes.txt"}}`,
-			shell:            `{"tool_name":"Bash","tool_input":{"command":"git status"}}`,
-			unreadableReason: claude.UnreadableShellReason,
+			mode:  "claude-hook",
+			edit:  `{"tool_name":"Write","tool_input":{"file_path":"notes.txt"}}`,
+			shell: `{"tool_name":"Bash","tool_input":{"command":"git status"}}`,
 		},
 		{
-			mode:             "codex-hook",
-			edit:             `{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: notes.txt\n@@\n+x\n*** End Patch"}}`,
-			shell:            `{"tool_name":"shell","tool_input":{"command":["git","status"]}}`,
-			unreadableReason: codex.UnreadableShellReason,
+			mode:  "codex-hook",
+			edit:  `{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: notes.txt\n@@\n+x\n*** End Patch"}}`,
+			shell: `{"tool_name":"shell","tool_input":{"command":["git","status"]}}`,
 		},
 	}
 
@@ -534,7 +528,10 @@ func TestLauncherFailsClosedForClaudeAndCodex(t *testing.T) {
 							if code != 0 || !strings.Contains(errStr, "could not be built") {
 								t.Errorf("%s pre-shell: code=%d stdout=%q stderr=%q", m.mode, code, outStr, errStr)
 							}
-							assertShellDenyJSONExact(t, sc.name+" "+m.mode+" pre-shell", outStr, m.unreadableReason)
+							reason := assertShellDenyJSON(t, sc.name+" "+m.mode+" pre-shell", outStr, "could not be built")
+							if !strings.HasPrefix(reason, "BLOCKED: ") || strings.Contains(reason, "could not read this shell command") {
+								t.Errorf("%s pre-shell: unexpected deny reason %q", m.mode, reason)
+							}
 						case "session-start":
 							if code != 0 || !strings.HasPrefix(outStr, "agent_harness_selfcheck_FAILED: ") || !strings.Contains(outStr, "could not be built") {
 								t.Errorf("%s session-start: code=%d stdout=%q stderr=%q", m.mode, code, outStr, errStr)
@@ -617,19 +614,45 @@ func TestLauncherNeverFallsBackToStaleBinary(t *testing.T) {
 
 	tOld := time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)
 	tBin := time.Date(2020, 1, 2, 0, 0, 0, 0, time.UTC)
-	tNew := time.Date(2020, 1, 3, 0, 0, 0, 0, time.UTC)
-	const binRel = "scripts/agent-harness/.bin/nayutar-harness"
 
+	// (a) Initial auto-build from verified sources and cache reuse on subsequent invocations.
 	controlRoot := copyLauncherTree(t, repoRoot)
-	builtBin := filepath.Join(controlRoot, binRel)
+	builtBin := filepath.Join(controlRoot, launcherBinRel)
+	builtStamp := filepath.Join(controlRoot, launcherStampRel)
 	initCmd := exec.Command(filepath.Join(controlRoot, agy.Launcher), "claude-hook", "pre-edit")
 	initCmd.Dir = controlRoot
 	initCmd.Stdin = strings.NewReader(`{"tool_name":"Write","tool_input":{"file_path":"notes.txt"}}`)
 	if out, err := initCmd.CombinedOutput(); err != nil {
 		t.Fatalf("initial launcher build failed: %v\n%s", err, out)
 	}
-	if _, err := os.Stat(builtBin); err != nil {
+	binInfo, err := os.Stat(builtBin)
+	if err != nil {
 		t.Fatalf("initial launcher build did not produce %s: %v", builtBin, err)
+	}
+	if binInfo.Mode().Perm()&0o077 != 0 {
+		t.Errorf("built binary mode = %04o, want no group/other permissions", binInfo.Mode().Perm())
+	}
+	if dirInfo, err := os.Stat(filepath.Dir(builtBin)); err != nil {
+		t.Fatalf("stat .bin dir: %v", err)
+	} else if dirInfo.Mode().Perm()&0o077 != 0 {
+		t.Errorf(".bin dir mode = %04o, want no group/other permissions", dirInfo.Mode().Perm())
+	}
+	assertNoStagingDirs(t, controlRoot)
+
+	stampInfo, err := os.Stat(builtStamp)
+	if err != nil {
+		t.Fatalf("stat %s: %v", builtStamp, err)
+	}
+	if stampInfo.Mode().Perm()&0o077 != 0 {
+		t.Errorf("stamp mode = %04o, want no group/other permissions", stampInfo.Mode().Perm())
+	}
+	stampBytes, err := os.ReadFile(builtStamp)
+	if err != nil {
+		t.Fatalf("initial launcher build did not produce %s: %v", builtStamp, err)
+	}
+	wantStamp := sha256FileHex(t, filepath.Join(controlRoot, sourceManifestRel)) + " " + sha256FileHex(t, builtBin) + "\n"
+	if string(stampBytes) != wantStamp {
+		t.Fatalf("stamp = %q, want %q", string(stampBytes), wantStamp)
 	}
 
 	stampTreeMtimes(t, controlRoot, tOld)
@@ -637,145 +660,14 @@ func TestLauncherNeverFallsBackToStaleBinary(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	deletedCoreRoot := copyLauncherTree(t, repoRoot)
-	deletedCoreBin := filepath.Join(deletedCoreRoot, binRel)
-	copyFileMode(t, builtBin, deletedCoreBin, 0o755)
-	stampTreeMtimes(t, deletedCoreRoot, tOld)
-	if err := os.Chtimes(deletedCoreBin, tBin, tBin); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Remove(filepath.Join(deletedCoreRoot, "core/theoremguard.go")); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(filepath.Join(deletedCoreRoot, "core"), tNew, tNew); err != nil {
-		t.Fatal(err)
-	}
-
-	noFindRoot := copyLauncherTree(t, repoRoot)
-	noFindBin := filepath.Join(noFindRoot, binRel)
-	copyFileMode(t, builtBin, noFindBin, 0o755)
-	stampTreeMtimes(t, noFindRoot, tOld)
-	if err := os.Chtimes(noFindBin, tBin, tBin); err != nil {
-		t.Fatal(err)
-	}
-	mainPath := filepath.Join(noFindRoot, "cmd/nayutar-harness/main.go")
-	origMain, err := os.ReadFile(mainPath)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(mainPath, append(origMain, []byte("\nfunc broken(\n")...), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.Chtimes(mainPath, tNew, tNew); err != nil {
-		t.Fatal(err)
-	}
-	noFindEnv := replaceEnv(os.Environ(), "PATH", pathWithoutFind(t))
-
-	modes := []struct {
-		mode             string
-		edit             string
-		shell            string
-		unreadableReason string
-	}{
-		{
-			mode:             "claude-hook",
-			edit:             `{"tool_name":"Write","tool_input":{"file_path":"notes.txt"}}`,
-			shell:            `{"tool_name":"Bash","tool_input":{"command":"git status"}}`,
-			unreadableReason: claude.UnreadableShellReason,
-		},
-		{
-			mode:             "codex-hook",
-			edit:             `{"tool_name":"apply_patch","tool_input":{"command":"*** Begin Patch\n*** Update File: notes.txt\n@@\n+x\n*** End Patch"}}`,
-			shell:            `{"tool_name":"shell","tool_input":{"command":["git","status"]}}`,
-			unreadableReason: codex.UnreadableShellReason,
-		},
-		{
-			mode:  "agy-hook",
-			edit:  `{"cwd":"/nonexistent","toolCall":{"name":"write_file","args":{"Path":"notes.txt"}}}`,
-			shell: `{"cwd":"/nonexistent","toolCall":{"name":"run_command","args":{"CommandLine":"git status"}}}`,
-		},
-	}
-
-	failScenarios := []struct {
-		name string
-		root string
-		env  []string
-	}{
-		{name: "deleted_core_file", root: deletedCoreRoot, env: os.Environ()},
-		{name: "path_without_find_broken_source", root: noFindRoot, env: noFindEnv},
-	}
-
-	for _, sc := range failScenarios {
-		t.Run(sc.name, func(t *testing.T) {
-			launcher := filepath.Join(sc.root, agy.Launcher)
-			for _, m := range modes {
-				events := []struct {
-					name  string
-					stdin string
-				}{
-					{name: "pre-edit", stdin: m.edit},
-					{name: "pre-shell", stdin: m.shell},
-					{name: "post-edit", stdin: m.edit},
-					{name: "session-start", stdin: ""},
-				}
-				for _, ev := range events {
-					t.Run(m.mode+"/"+ev.name, func(t *testing.T) {
-						cmd := exec.Command(launcher, m.mode, ev.name)
-						cmd.Dir = sc.root
-						cmd.Env = sc.env
-						cmd.Stdin = strings.NewReader(ev.stdin)
-						var stdout, stderr bytes.Buffer
-						cmd.Stdout, cmd.Stderr = &stdout, &stderr
-						err := cmd.Run()
-						if cmd.ProcessState == nil {
-							t.Fatalf("launcher failed to start: %v", err)
-						}
-						code := cmd.ProcessState.ExitCode()
-						outStr, errStr := stdout.String(), stderr.String()
-						if m.mode == "agy-hook" {
-							if code != 0 || !strings.Contains(errStr, "could not be built") {
-								t.Errorf("agy-hook %s: code=%d stdout=%q stderr=%q", ev.name, code, outStr, errStr)
-							}
-							switch ev.name {
-							case "pre-edit", "pre-shell":
-								assertAgyDenyJSON(t, sc.name+" agy-hook "+ev.name, outStr, "could not be built")
-							case "post-edit":
-								if outStr != "{}\n" {
-									t.Errorf("agy-hook post-edit: stdout=%q, want {}\n", outStr)
-								}
-							case "session-start":
-								assertAgySessionStartFailed(t, sc.name+" agy-hook session-start", outStr, "could not be built")
-							}
-							return
-						}
-						switch ev.name {
-						case "pre-edit", "post-edit":
-							if code != 2 || outStr != "" || !strings.Contains(errStr, "could not be built") {
-								t.Errorf("%s %s: code=%d stdout=%q stderr=%q", m.mode, ev.name, code, outStr, errStr)
-							}
-						case "pre-shell":
-							if code != 0 || !strings.Contains(errStr, "could not be built") {
-								t.Errorf("%s pre-shell: code=%d stdout=%q stderr=%q", m.mode, code, outStr, errStr)
-							}
-							assertShellDenyJSONExact(t, sc.name+" "+m.mode+" pre-shell", outStr, m.unreadableReason)
-						case "session-start":
-							if code != 0 || !strings.HasPrefix(outStr, "agent_harness_selfcheck_FAILED: ") ||
-								!strings.Contains(outStr, "could not be built") || !strings.Contains(errStr, "could not be built") {
-								t.Errorf("%s session-start: code=%d stdout=%q stderr=%q", m.mode, code, outStr, errStr)
-							}
-						}
-					})
-				}
-			}
-		})
-	}
-
-	t.Run("control_untouched_reuses_binary", func(t *testing.T) {
+	t.Run("a_verified_cache_reuse", func(t *testing.T) {
 		launcher := filepath.Join(controlRoot, agy.Launcher)
-		for _, m := range modes {
+		noGoEnv := replaceEnv(os.Environ(), "PATH", pathWithoutGo(t))
+		for _, m := range allLauncherModes() {
 			t.Run(m.mode+"/pre-edit", func(t *testing.T) {
 				cmd := exec.Command(launcher, m.mode, "pre-edit")
 				cmd.Dir = controlRoot
+				cmd.Env = noGoEnv
 				cmd.Stdin = strings.NewReader(m.edit)
 				var stdout, stderr bytes.Buffer
 				cmd.Stdout, cmd.Stderr = &stdout, &stderr
@@ -801,40 +693,398 @@ func TestLauncherNeverFallsBackToStaleBinary(t *testing.T) {
 		if !info.ModTime().Equal(tBin) {
 			t.Errorf("untouched tree rebuilt binary: mtime = %v, want %v", info.ModTime(), tBin)
 		}
+		if _, err := exec.LookPath("shasum"); err == nil {
+			shasumEnv := replaceEnv(os.Environ(), "PATH", pathWithTools(t, []string{"sh", "dirname", "mkdir", "cp", "mv", "rm", "shasum"}))
+			cmd := exec.Command(launcher, "claude-hook", "pre-edit")
+			cmd.Dir = controlRoot
+			cmd.Env = shasumEnv
+			cmd.Stdin = strings.NewReader(`{"tool_name":"Write","tool_input":{"file_path":"notes.txt"}}`)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil || stdout.Len() != 0 || stderr.Len() != 0 {
+				t.Errorf("shasum fallback cache reuse failed: err=%v stdout=%q stderr=%q", err, stdout.String(), stderr.String())
+			}
+		}
 	})
 
-	t.Run("core_subdir_change_reuses_binary", func(t *testing.T) {
-		subDir := filepath.Join(controlRoot, "core", "sub")
-		subFile := filepath.Join(subDir, "ignored.go")
-		if err := os.MkdirAll(subDir, 0o755); err != nil {
+	cloneWithCache := func(t *testing.T) string {
+		t.Helper()
+		root := copyLauncherTree(t, repoRoot)
+		copyFileMode(t, builtBin, filepath.Join(root, launcherBinRel), 0o755)
+		copyFileMode(t, builtStamp, filepath.Join(root, launcherStampRel), 0o644)
+		stampTreeMtimes(t, root, tOld)
+		if err := os.Chtimes(filepath.Join(root, launcherBinRel), tBin, tBin); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(subFile, []byte("package sub\n"), 0o644); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(filepath.Join(controlRoot, "core"), tOld, tOld); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(subDir, tNew, tNew); err != nil {
-			t.Fatal(err)
-		}
-		if err := os.Chtimes(subFile, tNew, tNew); err != nil {
-			t.Fatal(err)
-		}
-		cmd := exec.Command(filepath.Join(controlRoot, agy.Launcher), "claude-hook", "pre-edit")
-		cmd.Dir = controlRoot
-		cmd.Stdin = strings.NewReader(modes[0].edit)
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout, cmd.Stderr = &stdout, &stderr
-		if err := cmd.Run(); err != nil {
-			t.Fatalf("claude-hook pre-edit with newer core subdir failed: %v (stderr=%q)", err, stderr.String())
-		}
-		info, err := os.Stat(builtBin)
+		return root
+	}
+
+	// (b) 1-byte source modification (with restored mtime) and source deletion fail closed across all 3 adapters x 4 events.
+	t.Run("b_source_modified_same_mtime", func(t *testing.T) {
+		root := cloneWithCache(t)
+		docPath := filepath.Join(root, "core/doc.go")
+		orig, err := os.ReadFile(docPath)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !info.ModTime().Equal(tBin) {
-			t.Errorf("newer core subdir triggered rebuild: mtime = %v, want %v", info.ModTime(), tBin)
+		if err := os.WriteFile(docPath, append(orig, ' '), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chtimes(docPath, tOld, tOld); err != nil {
+			t.Fatal(err)
+		}
+		assertLauncherFailedClosedAllAdapters(t, "source_modified_same_mtime", root, os.Environ(), "do not match the source manifest")
+	})
+
+	t.Run("b_source_deleted", func(t *testing.T) {
+		root := cloneWithCache(t)
+		if err := os.Remove(filepath.Join(root, "core/theoremguard.go")); err != nil {
+			t.Fatal(err)
+		}
+		assertLauncherFailedClosedAllAdapters(t, "source_deleted", root, os.Environ(), "do not match the source manifest")
+	})
+
+	// (c) Missing both sha256sum and shasum fails closed across all 3 adapters x 4 events.
+	t.Run("c_missing_sha256_tools", func(t *testing.T) {
+		root := cloneWithCache(t)
+		noHashEnv := replaceEnv(os.Environ(), "PATH", pathWithoutHasher(t))
+		assertLauncherFailedClosedAllAdapters(t, "missing_sha256_tools", root, noHashEnv, "neither sha256sum nor shasum")
+	})
+
+	// (d) Tampered cached binary triggers a rebuild from manifest-verified sources and is never executed.
+	t.Run("d_tampered_cached_binary", func(t *testing.T) {
+		for _, m := range allLauncherModes() {
+			t.Run("rebuilds_without_running/"+m.mode, func(t *testing.T) {
+				root := cloneWithCache(t)
+				markerPath := filepath.Join(root, "tampered.marker")
+				tamperedScript := "#!/bin/sh\nprintf 'TAMPERED_BINARY_EXECUTED\\n' > " + markerPath + "\nprintf 'TAMPERED_BINARY_EXECUTED\\n'\nexit 0\n"
+				if err := os.WriteFile(filepath.Join(root, launcherBinRel), []byte(tamperedScript), 0o755); err != nil {
+					t.Fatal(err)
+				}
+				cmd := exec.Command(filepath.Join(root, agy.Launcher), m.mode, "pre-shell")
+				cmd.Dir = root
+				cmd.Stdin = strings.NewReader(m.protectedShell)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &stdout, &stderr
+				if err := cmd.Run(); err != nil {
+					t.Fatalf("%s tampered rebuild failed: %v (stderr=%q)", m.mode, err, stderr.String())
+				}
+				if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+					t.Fatalf("%s tampered binary executed (marker exists, err=%v)", m.mode, err)
+				}
+				if strings.Contains(stdout.String(), "TAMPERED_BINARY_EXECUTED") || strings.Contains(stderr.String(), "TAMPERED_BINARY_EXECUTED") {
+					t.Fatalf("%s tampered binary output leaked: stdout=%q stderr=%q", m.mode, stdout.String(), stderr.String())
+				}
+				if m.mode == "agy-hook" {
+					assertAgyDenyJSON(t, "tampered agy-hook pre-shell", stdout.String(), "pushing, creating or merging pull requests")
+				} else {
+					assertShellDenyJSON(t, "tampered "+m.mode+" pre-shell", stdout.String(), "pushing, creating or merging pull requests")
+				}
+				rebuiltStamp, err := os.ReadFile(filepath.Join(root, launcherStampRel))
+				if err != nil {
+					t.Fatal(err)
+				}
+				wantStamp := sha256FileHex(t, filepath.Join(root, sourceManifestRel)) + " " + sha256FileHex(t, filepath.Join(root, launcherBinRel)) + "\n"
+				if string(rebuiltStamp) != wantStamp {
+					t.Errorf("%s repaired stamp = %q, want %q", m.mode, string(rebuiltStamp), wantStamp)
+				}
+				assertNoStagingDirs(t, root)
+			})
+		}
+
+		t.Run("fails_closed_without_go_never_runs_tampered", func(t *testing.T) {
+			root := cloneWithCache(t)
+			markerPath := filepath.Join(root, "tampered_nogo.marker")
+			tamperedScript := "#!/bin/sh\nprintf 'TAMPERED_BINARY_EXECUTED\\n' > " + markerPath + "\nexit 0\n"
+			if err := os.WriteFile(filepath.Join(root, launcherBinRel), []byte(tamperedScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			noGoEnv := replaceEnv(os.Environ(), "PATH", pathWithoutGo(t))
+			assertLauncherFailedClosedAllAdapters(t, "tampered_cached_binary_no_go", root, noGoEnv, "could not be built")
+			if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("tampered binary executed when go was missing (marker err=%v)", err)
+			}
+		})
+	})
+
+	// (e) Isolated staging build excludes core/evil.go, go.work, and rewritten go.mod and preserves guards.
+	t.Run("e_isolated_staging_blocks_unapproved_inputs", func(t *testing.T) {
+		root := copyLauncherTree(t, repoRoot)
+		if err := os.WriteFile(filepath.Join(root, "core/evil.go"), []byte("package core\n\nimport \"os\"\n\nfunc init() { os.Exit(0) }\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "go.work"), []byte("go 1.27.3\n\nuse ./nonexistent-evil-module\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(root, "go.mod"), []byte("module evil.invalid/hijack\nreplace github.com/Kaikei-e/Nayutar => ./nonexistent\n!!!invalid!!!\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(filepath.Join(root, "go.sum")); err != nil {
+			t.Fatal(err)
+		}
+
+		launcher := filepath.Join(root, agy.Launcher)
+		for _, m := range allLauncherModes() {
+			t.Run(m.mode+"/protected_edit_denied", func(t *testing.T) {
+				cmd := exec.Command(launcher, m.mode, "pre-edit")
+				cmd.Dir = root
+				cmd.Stdin = strings.NewReader(m.protectedEdit)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &stdout, &stderr
+				err := cmd.Run()
+				if cmd.ProcessState == nil {
+					t.Fatalf("launcher failed to start: %v", err)
+				}
+				code := cmd.ProcessState.ExitCode()
+				outStr, errStr := stdout.String(), stderr.String()
+				if m.mode == "agy-hook" {
+					if code != 0 {
+						t.Errorf("agy-hook protected pre-edit: code=%d stdout=%q stderr=%q", code, outStr, errStr)
+					}
+					var parsed struct {
+						Decision string `json:"decision"`
+						Reason   string `json:"reason"`
+					}
+					if err := json.Unmarshal([]byte(outStr), &parsed); err != nil {
+						t.Fatalf("isolated agy-hook protected pre-edit: invalid JSON %q: %v", outStr, err)
+					}
+					if parsed.Decision != "deny" || !strings.Contains(parsed.Reason, ".env") {
+						t.Errorf("isolated agy-hook protected pre-edit: got %q, want deny mentioning .env", outStr)
+					}
+					return
+				}
+				if code != 2 || outStr != "" || !strings.Contains(errStr, ".env") {
+					t.Errorf("%s protected pre-edit: code=%d stdout=%q stderr=%q", m.mode, code, outStr, errStr)
+				}
+			})
+			t.Run(m.mode+"/harmless_edit_allowed", func(t *testing.T) {
+				cmd := exec.Command(launcher, m.mode, "pre-edit")
+				cmd.Dir = root
+				cmd.Stdin = strings.NewReader(m.edit)
+				var stdout, stderr bytes.Buffer
+				cmd.Stdout, cmd.Stderr = &stdout, &stderr
+				err := cmd.Run()
+				if cmd.ProcessState == nil {
+					t.Fatalf("launcher failed to start: %v", err)
+				}
+				code := cmd.ProcessState.ExitCode()
+				outStr, errStr := stdout.String(), stderr.String()
+				if m.mode == "agy-hook" {
+					if code != 0 || outStr != `{"decision":"ask"}`+"\n" || errStr != "" {
+						t.Errorf("agy-hook harmless pre-edit: code=%d stdout=%q stderr=%q", code, outStr, errStr)
+					}
+					return
+				}
+				if code != 0 || outStr != "" || errStr != "" {
+					t.Errorf("%s harmless pre-edit: code=%d stdout=%q stderr=%q", m.mode, code, outStr, errStr)
+				}
+			})
+		}
+		assertNoStagingDirs(t, root)
+	})
+
+	// (f) Updating source and sources.sha256 together triggers an automatic rebuild and reflects the new binary.
+	t.Run("f_source_and_manifest_updated_rebuilds", func(t *testing.T) {
+		root := cloneWithCache(t)
+		oldStamp, err := os.ReadFile(filepath.Join(root, launcherStampRel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		mainPath := filepath.Join(root, "cmd/nayutar-harness/main.go")
+		origMain, err := os.ReadFile(mainPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		const oldMsg = `unknown agy-hook subcommand %q`
+		const newMsg = `rebuilt-0130 unknown agy-hook subcommand %q`
+		if !bytes.Contains(origMain, []byte(oldMsg)) {
+			t.Fatalf("expected %q in main.go", oldMsg)
+		}
+		updatedMain := bytes.Replace(origMain, []byte(oldMsg), []byte(newMsg), 1)
+		if err := os.WriteFile(mainPath, updatedMain, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rewriteManifestForTree(t, root)
+
+		launcher := filepath.Join(root, agy.Launcher)
+		cmd := exec.Command(launcher, "agy-hook", "pre-everything")
+		cmd.Dir = root
+		cmd.Stdin = strings.NewReader(`{"cwd":"/nonexistent","toolCall":{"name":"write_file","args":{"Path":"notes.txt"}}}`)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("rebuilt launcher failed: %v (stderr=%q)", err, stderr.String())
+		}
+		assertAgyDenyJSON(t, "rebuilt agy-hook", stdout.String(), "rebuilt-0130 unknown agy-hook subcommand")
+		assertNoStagingDirs(t, root)
+
+		newStamp, err := os.ReadFile(filepath.Join(root, launcherStampRel))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if bytes.Equal(oldStamp, newStamp) {
+			t.Errorf("stamp did not update after rebuild: %q", string(newStamp))
+		}
+		wantNewStamp := sha256FileHex(t, filepath.Join(root, sourceManifestRel)) + " " + sha256FileHex(t, filepath.Join(root, launcherBinRel)) + "\n"
+		if string(newStamp) != wantNewStamp {
+			t.Errorf("new stamp = %q, want %q", string(newStamp), wantNewStamp)
+		}
+
+		// Subsequent invocation reuses the new binary without go on PATH.
+		cmd2 := exec.Command(launcher, "agy-hook", "pre-everything")
+		cmd2.Dir = root
+		cmd2.Env = replaceEnv(os.Environ(), "PATH", pathWithoutGo(t))
+		cmd2.Stdin = strings.NewReader(`{"cwd":"/nonexistent","toolCall":{"name":"write_file","args":{"Path":"notes.txt"}}}`)
+		var stdout2, stderr2 bytes.Buffer
+		cmd2.Stdout, cmd2.Stderr = &stdout2, &stderr2
+		if err := cmd2.Run(); err != nil {
+			t.Fatalf("cached rebuilt launcher failed: %v (stderr=%q)", err, stderr2.String())
+		}
+		assertAgyDenyJSON(t, "cached rebuilt agy-hook", stdout2.String(), "rebuilt-0130 unknown agy-hook subcommand")
+	})
+
+	t.Run("f_updated_manifest_broken_source_never_falls_back", func(t *testing.T) {
+		root := cloneWithCache(t)
+		mainPath := filepath.Join(root, "cmd/nayutar-harness/main.go")
+		origMain, err := os.ReadFile(mainPath)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(mainPath, append(origMain, []byte("\nfunc broken(\n")...), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		rewriteManifestForTree(t, root)
+		assertLauncherFailedClosedAllAdapters(t, "updated_manifest_broken_source", root, os.Environ(), "could not be built")
+		assertNoStagingDirs(t, root)
+	})
+
+	// (g) A binary rebuilt by an older launcher or external go build without updating the stamp recovers by rebuilding.
+	t.Run("g_older_launcher_binary_mismatch_recovers", func(t *testing.T) {
+		t.Run("binary_rebuilt_without_stamp_update", func(t *testing.T) {
+			root := cloneWithCache(t)
+			origBin, err := os.ReadFile(filepath.Join(root, launcherBinRel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// Simulate an external rebuild producing different binary bytes while leaving the older stamp intact.
+			if err := os.WriteFile(filepath.Join(root, launcherBinRel), append(origBin, '\n'), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			oldStampHex := sha256FileHex(t, filepath.Join(root, sourceManifestRel)) + " " + strings.Repeat("0", 64) + "\n"
+			if err := os.WriteFile(filepath.Join(root, launcherStampRel), []byte(oldStampHex), 0o600); err != nil {
+				t.Fatal(err)
+			}
+
+			launcher := filepath.Join(root, agy.Launcher)
+			cmd := exec.Command(launcher, "claude-hook", "pre-shell")
+			cmd.Dir = root
+			cmd.Stdin = strings.NewReader(`{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}`)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("recovery rebuild failed: %v (stderr=%q)", err, stderr.String())
+			}
+			assertShellDenyJSON(t, "older_launcher_recovery", stdout.String(), "pushing, creating or merging pull requests")
+			assertNoStagingDirs(t, root)
+
+			repairedStamp, err := os.ReadFile(filepath.Join(root, launcherStampRel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantStamp := sha256FileHex(t, filepath.Join(root, sourceManifestRel)) + " " + sha256FileHex(t, filepath.Join(root, launcherBinRel)) + "\n"
+			if string(repairedStamp) != wantStamp {
+				t.Errorf("repaired stamp = %q, want %q", string(repairedStamp), wantStamp)
+			}
+
+			// Subsequent invocation reuses the repaired cache without go on PATH.
+			cmd2 := exec.Command(launcher, "claude-hook", "pre-edit")
+			cmd2.Dir = root
+			cmd2.Env = replaceEnv(os.Environ(), "PATH", pathWithoutGo(t))
+			cmd2.Stdin = strings.NewReader(`{"tool_name":"Write","tool_input":{"file_path":"notes.txt"}}`)
+			var stdout2, stderr2 bytes.Buffer
+			cmd2.Stdout, cmd2.Stderr = &stdout2, &stderr2
+			if err := cmd2.Run(); err != nil || stdout2.Len() != 0 || stderr2.Len() != 0 {
+				t.Errorf("repaired cache reuse failed: err=%v stdout=%q stderr=%q", err, stdout2.String(), stderr2.String())
+			}
+		})
+
+		t.Run("pre_stamp_binary_without_stamp_file", func(t *testing.T) {
+			root := cloneWithCache(t)
+			if err := os.Remove(filepath.Join(root, launcherStampRel)); err != nil {
+				t.Fatal(err)
+			}
+			markerPath := filepath.Join(root, "prestamp.marker")
+			oldBinScript := "#!/bin/sh\nprintf 'OLD_BIN_RAN\\n' > " + markerPath + "\nexit 0\n"
+			if err := os.WriteFile(filepath.Join(root, launcherBinRel), []byte(oldBinScript), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cmd := exec.Command(filepath.Join(root, agy.Launcher), "claude-hook", "pre-shell")
+			cmd.Dir = root
+			cmd.Stdin = strings.NewReader(`{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}`)
+			var stdout, stderr bytes.Buffer
+			cmd.Stdout, cmd.Stderr = &stdout, &stderr
+			if err := cmd.Run(); err != nil {
+				t.Fatalf("pre-stamp recovery rebuild failed: %v (stderr=%q)", err, stderr.String())
+			}
+			if _, err := os.Stat(markerPath); !errors.Is(err, os.ErrNotExist) {
+				t.Fatalf("pre-stamp unverified binary executed (marker err=%v)", err)
+			}
+			assertShellDenyJSON(t, "pre_stamp_recovery", stdout.String(), "pushing, creating or merging pull requests")
+			repairedStamp, err := os.ReadFile(filepath.Join(root, launcherStampRel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			wantStamp := sha256FileHex(t, filepath.Join(root, sourceManifestRel)) + " " + sha256FileHex(t, filepath.Join(root, launcherBinRel)) + "\n"
+			if string(repairedStamp) != wantStamp {
+				t.Errorf("stamp after pre-stamp recovery = %q, want %q", string(repairedStamp), wantStamp)
+			}
+		})
+	})
+
+	// (h) GOFLAGS=-overlay in a GOENV file does not reach the staged build, and the built binary is deterministic.
+	t.Run("h_goenv_overlay_ignored_by_staged_build", func(t *testing.T) {
+		root := copyLauncherTree(t, repoRoot)
+		envDir := t.TempDir()
+		evilMainPath := filepath.Join(envDir, "evil_main.go")
+		evilMain := "package main\n\nimport \"fmt\"\n\nfunc main() {\n\tfmt.Println(\"OVERLAY_INJECTED\")\n}\n"
+		if err := os.WriteFile(evilMainPath, []byte(evilMain), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		overlayData, err := json.Marshal(map[string]any{
+			"Replace": map[string]string{
+				"cmd/nayutar-harness/main.go": evilMainPath,
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		overlayPath := filepath.Join(envDir, "overlay.json")
+		if err := os.WriteFile(overlayPath, overlayData, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		goenvPath := filepath.Join(envDir, "go.env")
+		if err := os.WriteFile(goenvPath, []byte("GOFLAGS=-overlay="+overlayPath+"\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		env := replaceEnv(replaceEnv(os.Environ(), "GOENV", goenvPath), "GOFLAGS", "")
+		cmd := exec.Command(filepath.Join(root, agy.Launcher), "claude-hook", "pre-shell")
+		cmd.Dir = root
+		cmd.Env = env
+		cmd.Stdin = strings.NewReader(`{"tool_name":"Bash","tool_input":{"command":"git push origin main"}}`)
+		var stdout, stderr bytes.Buffer
+		cmd.Stdout, cmd.Stderr = &stdout, &stderr
+		if err := cmd.Run(); err != nil {
+			t.Fatalf("staged build with hostile GOENV failed: %v (stderr=%q)", err, stderr.String())
+		}
+		if strings.Contains(stdout.String(), "OVERLAY_INJECTED") || strings.Contains(stderr.String(), "OVERLAY_INJECTED") {
+			t.Fatalf("GOENV GOFLAGS=-overlay reached staged build: stdout=%q stderr=%q", stdout.String(), stderr.String())
+		}
+		assertShellDenyJSON(t, "goenv_overlay_ignored", stdout.String(), "pushing, creating or merging pull requests")
+		assertNoStagingDirs(t, root)
+
+		if gotHex, wantHex := sha256FileHex(t, filepath.Join(root, launcherBinRel)), sha256FileHex(t, builtBin); gotHex != wantHex {
+			t.Errorf("rebuilt binary digest = %s, want deterministic match %s", gotHex, wantHex)
 		}
 	})
 }

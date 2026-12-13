@@ -96,6 +96,13 @@ def _check_adr_immutability(repo_root: Path, rel_posix: str, raw_path: str) -> s
         )
 
     combined = _combine_output(res)
+    if res.returncode not in (0, 1):
+        if combined:
+            return (
+                f"post_edit_checks: docdag validate failed (exit {res.returncode}) while checking {raw_path}:\n"
+                f"{combined}"
+            )
+        return f"post_edit_checks: docdag validate failed (exit {res.returncode}) while checking {raw_path}"
     violations = [line for line in combined.splitlines() if "immutable_violation" in line]
     if violations:
         return "\n".join([*violations, IMMUTABLE_GUIDANCE])

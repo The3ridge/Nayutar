@@ -213,3 +213,96 @@ func TestCreateAlwaysUsesNonLeaderWorkerThread(t *testing.T) {
 		}
 	}
 }
+
+func TestCreateFailClosedOnPostMountCheck(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		return
+	}
+
+	hostPath := fmt.Sprintf("/proc/%d/ns/net", os.Getpid())
+	statErr := errors.New("injected stat failure")
+
+	cases := []struct {
+		name    string
+		stat    func(wantPath string) func(string) (os.FileInfo, error)
+		wantErr error
+	}{
+		{
+			name: "host_stat_error",
+			stat: func(_ string) func(string) (os.FileInfo, error) {
+				return func(p string) (os.FileInfo, error) {
+					if p == hostPath {
+						return nil, statErr
+					}
+					return os.Stat(p)
+				}
+			},
+			wantErr: statErr,
+		},
+		{
+			name: "target_stat_error",
+			stat: func(wantPath string) func(string) (os.FileInfo, error) {
+				return func(p string) (os.FileInfo, error) {
+					if p == wantPath {
+						return nil, statErr
+					}
+					return os.Stat(p)
+				}
+			},
+			wantErr: statErr,
+		},
+		{
+			name: "same_file_as_host",
+			stat: func(_ string) func(string) (os.FileInfo, error) {
+				return func(string) (os.FileInfo, error) {
+					return os.Stat(hostPath)
+				}
+			},
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			mgr, err := NewManager(dir)
+			if err != nil {
+				t.Fatalf("NewManager: %v", err)
+			}
+			unitName := strings.ReplaceAll(tc.name, "_", "-")
+			wantPath := filepath.Join(dir, unitName)
+			var (
+				unmountCalled bool
+				unmountTarget string
+				unmountFlags  int
+				existedBefore bool
+			)
+			mgr.unshare = func(int) error { return nil }
+			mgr.mount = func(_, _, _ string, _ uintptr, _ string) error { return nil }
+			mgr.unmount = func(target string, flags int) error {
+				unmountCalled = true
+				unmountTarget = target
+				unmountFlags = flags
+				if _, err := os.Stat(target); err == nil {
+					existedBefore = true
+				}
+				return nil
+			}
+			mgr.stat = tc.stat(wantPath)
+
+			_, err = mgr.Create(context.Background(), unitName)
+			if err == nil {
+				t.Fatal("Create succeeded, want error")
+			}
+			if tc.wantErr != nil && !errors.Is(err, tc.wantErr) {
+				t.Fatalf("Create error = %v, want wrapped %v", err, tc.wantErr)
+			}
+			if !unmountCalled || unmountTarget != wantPath || unmountFlags != unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW || !existedBefore {
+				t.Fatalf("unexpected unmount: called=%v target=%q flags=%d existedBeforeRemove=%v",
+					unmountCalled, unmountTarget, unmountFlags, existedBefore)
+			}
+			if _, statTargetErr := os.Stat(wantPath); !os.IsNotExist(statTargetErr) {
+				t.Fatalf("mount target %s still exists after failed Create: %v", wantPath, statTargetErr)
+			}
+		})
+	}
+}

@@ -38,19 +38,21 @@ func ownershipAuthAndResolver() (func(*http.Request) (identity.Principal, error)
 		}
 	}
 	resolver := func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+		actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+		if err != nil {
+			return "", ownership.Scope{}, err
+		}
 		switch p {
-		case identity.Principal{Type: "User", ID: "alice"}:
-			return "User:alice", ownership.RootScope(ownership.PermAll), nil
-		case identity.Principal{Type: "User", ID: "bob"}:
-			return "User:bob", ownership.RootScope(ownership.PermAll), nil
+		case identity.Principal{Type: "User", ID: "alice"}, identity.Principal{Type: "User", ID: "bob"}:
+			return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 		case identity.Principal{Type: "ServiceAccount", ID: "hpa"}:
 			r, err := ownership.NewExactRule(ownership.Path{"spec", "replicas"}, ownership.PermSet|ownership.PermDelete|ownership.PermOwn)
 			if err != nil {
 				return "", ownership.Scope{}, err
 			}
-			return "ServiceAccount:hpa", ownership.MustNewScope(r), nil
+			return ownership.ActorID(actor), ownership.MustNewScope(r), nil
 		case identity.Principal{Type: "User", ID: "readonly"}:
-			return "User:readonly", ownership.Scope{}, nil
+			return ownership.ActorID(actor), ownership.Scope{}, nil
 		default:
 			return "", ownership.Scope{}, errors.New("denied")
 		}
@@ -126,7 +128,7 @@ func TestWireOwnershipSubresourcesHTTP2(t *testing.T) {
 				if err != nil {
 					t.Fatalf("Explain(1): %v", err)
 				}
-				if exp1.DefaultOwner != "User:alice" || exp1.OwnerRevision != int64(res1.OwnerRevision) {
+				if exp1.DefaultOwner != "ext:4:User:alice" || exp1.OwnerRevision != int64(res1.OwnerRevision) {
 					t.Fatalf("Explain(1) = %+v", exp1)
 				}
 				findLeaf := func(exp ownership.Explanation, p string) ownership.LeafExplanation {
@@ -553,5 +555,101 @@ func TestWireOwnershipSanitizesK401K502AndRejectsCorruptOwn(t *testing.T) {
 		if !errors.As(err, &we500) || we500.Status != http.StatusInternalServerError || we500.Message != "internal server error" || we500.Path != "" || we500.Code != "" || len(we500.Diagnostics) != 0 {
 			t.Fatalf("Explain(corrupt own/) = %+v, want sanitized 500", err)
 		}
+	})
+}
+
+func TestWireRejectsForgedActorIDAcrossOwnershipSubresources(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		td, err := identity.ParseTrustDomain("cluster.local")
+		if err != nil {
+			t.Fatalf("ParseTrustDomain: %v", err)
+		}
+		alice := identity.Principal{Type: "User", ID: "alice"}
+		forger := identity.Principal{Type: "User", ID: "mallory"}
+
+		authFn := func(r *http.Request) (identity.Principal, error) {
+			switch r.Header.Get("X-Test-Actor") {
+			case "alice":
+				return alice, nil
+			case "forger":
+				return forger, nil
+			default:
+				return identity.Principal{}, errors.New("missing actor")
+			}
+		}
+		resolver := func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+			if p == alice {
+				actor, err := identity.DefaultActorID(p, td)
+				if err != nil {
+					return "", ownership.Scope{}, err
+				}
+				return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
+			}
+			// Forger's ScopeResolver attempts to impersonate a reserved controller ActorID.
+			return "controller:unit-placement", ownership.RootScope(ownership.PermAll), nil
+		}
+
+		env := startTestEnv(t, envOpts{
+			trustDomain:   td,
+			authFn:        authFn,
+			scopeResolver: resolver,
+		})
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+
+		aliceCli := clientAs(env, "alice")
+		forgerCli := clientAs(env, "forger")
+		obj := keyspace.Object{Group: keyspace.CoreGroup, Kind: "workload", Name: "svc"}
+
+		created, err := aliceCli.Apply(ctx, "acme", obj, workloadDoc("svc", 2), resource.ApplyOptions{})
+		if err != nil {
+			t.Fatalf("seed Apply: %v", err)
+		}
+		exp, err := aliceCli.Explain(ctx, "acme", obj, 0)
+		if err != nil {
+			t.Fatalf("seed Explain: %v", err)
+		}
+		rev := docRev(t, created.Object)
+
+		assertK401 := func(label string, err error) {
+			t.Helper()
+			var we *wire.Error
+			if !errors.As(err, &we) || we.Status != http.StatusForbidden || we.Code != ownership.CodePolicyDenied {
+				t.Fatalf("%s err = %v, want HTTP 403 K401", label, err)
+			}
+		}
+
+		_, err = forgerCli.Create(ctx, "acme", keyspace.CoreGroup, "workload", workloadDoc("fresh", 1))
+		assertK401("Create", err)
+
+		updDoc := rec(
+			fld("meta", rec(fld("kind", lkal.String("workload")), fld("name", lkal.String("svc")), fld("revision", lkal.Int(rev)))),
+			fld("spec", rec(fld("replicas", lkal.Int(5)))),
+		)
+		_, err = forgerCli.Update(ctx, "acme", obj, updDoc)
+		assertK401("Update", err)
+
+		_, err = forgerCli.Patch(ctx, "acme", obj, []patch.Op{{Kind: patch.OpSet, Path: "spec/replicas", Value: lkal.Int(5)}})
+		assertK401("Patch", err)
+
+		_, err = forgerCli.Apply(ctx, "acme", obj, workloadDoc("svc", 5), resource.ApplyOptions{})
+		assertK401("Apply", err)
+
+		_, err = forgerCli.ApplyExact(ctx, "acme", obj, workloadDoc("svc", 5), resource.ApplyOptions{})
+		assertK401("ApplyExact", err)
+
+		_, err = forgerCli.Prune(ctx, "acme", obj, workloadDoc("svc", 2), resource.ApplyOptions{})
+		assertK401("Prune", err)
+
+		resolveOpts := resource.ResolveOptions{
+			Path:             "spec/replicas",
+			Expect:           exp.Leaves[0].Expect,
+			ExpectedOwnerRev: store.Rev(exp.OwnerRevision),
+		}
+		_, err = forgerCli.Adopt(ctx, "acme", obj, resolveOpts)
+		assertK401("Adopt", err)
+
+		_, err = forgerCli.Release(ctx, "acme", obj, resolveOpts)
+		assertK401("Release", err)
 	})
 }

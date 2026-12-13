@@ -64,17 +64,21 @@ func newTestObjects(t *testing.T, tenantName string, resolver resource.ScopeReso
 }
 
 func twoControllerScopeResolver(p identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+	actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+	if err != nil {
+		return "", ownership.Scope{}, err
+	}
 	switch p {
 	case actorAdmin:
-		return "User:admin", ownership.RootScope(ownership.PermAll), nil
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 	case actorWorkload:
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
-			return "ServiceAccount:workload", work.WorkloadUnitScope(), nil
+			return ownership.ActorID(actor), work.WorkloadUnitScope(), nil
 		}
-		return "ServiceAccount:workload", ownership.RootScope(ownership.PermRegular), nil
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermRegular), nil
 	case actorPlacement:
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
-			return "controller:unit-placement", work.PlacementUnitScope(), nil
+			return ownership.ActorID(actor), work.PlacementUnitScope(), nil
 		}
 		return "", ownership.Scope{}, errors.New("unit-placement only writes unit objects")
 	default:
@@ -869,8 +873,8 @@ func TestUnitScopesAndDisjointness(t *testing.T) {
 	plScope := work.PlacementUnitScope()
 
 	wlRules := wlScope.Rules()
-	if len(wlRules) != 11 {
-		t.Fatalf("WorkloadUnitScope rule count = %d, want 11: %+v", len(wlRules), wlRules)
+	if len(wlRules) != 12 {
+		t.Fatalf("WorkloadUnitScope rule count = %d, want 12: %+v", len(wlRules), wlRules)
 	}
 	wantWorkloadRules := []struct {
 		path  ownership.Path
@@ -887,6 +891,7 @@ func TestUnitScopesAndDisjointness(t *testing.T) {
 		{ownership.Path{"spec", "devices"}, ownership.MatchSubtree},
 		{ownership.Path{"spec", "deviceTopology"}, ownership.MatchSubtree},
 		{ownership.Path{"spec", "refs"}, ownership.MatchSubtree},
+		{ownership.Path{"spec", "ownerUid"}, ownership.MatchExact},
 	}
 	for i, want := range wantWorkloadRules {
 		got := wlRules[i]
@@ -928,6 +933,7 @@ func TestUnitScopesAndDisjointness(t *testing.T) {
 	// Verify concrete leaf path permissions across both scopes.
 	workloadPaths := []ownership.Path{
 		{"spec", "owner"},
+		{"spec", "ownerUid"},
 		{"spec", "containers", "app", "order"},
 		{"spec", "containers", "app", "image"},
 		{"spec", "containers", "app", "mounts", "data", "destination"},
@@ -973,6 +979,7 @@ func TestUnitScopesAndDisjointness(t *testing.T) {
 		{"spec", "runtimeClass", "nested"},
 		{"spec", "restart", "nested"},
 		{"spec", "owner", "nested"},
+		{"spec", "ownerUid", "nested"},
 	}
 	for _, p := range deniedPaths {
 		if wlScope.PermissionsFor(p) != ownership.PermNone {
@@ -1015,7 +1022,8 @@ func TestUnitCooperativeOwnershipPruneAndBackRefs(t *testing.T) {
 
 	// Actor 1 (workload controller) creates unit with absent spec/placement.
 	unitSpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
-		Owner: lkal.Ref{work.QualifiedWorkload, "web"},
+		Owner:    lkal.Ref{work.QualifiedWorkload, "web"},
+		OwnerUID: testOwnerUID1,
 		Containers: map[string]work.ContainerSpec{
 			"app": {
 				Order: 10,
@@ -1114,7 +1122,8 @@ func TestUnitCooperativeOwnershipPruneAndBackRefs(t *testing.T) {
 
 	// Actor 1 updates spec/containers and spec/runtimeClass while Actor 2 owns spec/placement — no K201 conflict.
 	updatedUnitSpecRec, err := work.EncodeUnitSpec(work.UnitSpec{
-		Owner: lkal.Ref{work.QualifiedWorkload, "web"},
+		Owner:    lkal.Ref{work.QualifiedWorkload, "web"},
+		OwnerUID: testOwnerUID1,
 		Containers: map[string]work.ContainerSpec{
 			"app": {
 				Order: 10,
@@ -1298,7 +1307,8 @@ func TestUnitCooperativeOwnershipPruneAndBackRefs(t *testing.T) {
 
 func TestToNodeUnit(t *testing.T) {
 	specRec, err := work.EncodeUnitSpec(work.UnitSpec{
-		Owner: lkal.Ref{work.QualifiedWorkload, "api"},
+		Owner:    lkal.Ref{work.QualifiedWorkload, "api"},
+		OwnerUID: testOwnerUID1,
 		Containers: map[string]work.ContainerSpec{
 			"api": {
 				Order:   10,
@@ -1422,6 +1432,12 @@ cni {
   }
 }
 netpol { policyFile = "/etc/nayutar/netpol.lkal" }
+mountPolicy {
+  allowedHostPaths {
+    api-logs { pathPrefix = "/var/log/api", tenant = "tenant-a" }
+    api-data { pathPrefix = "/var/lib/api", tenant = "tenant-a" }
+  }
+}
 unit {
   id = "api-0"
   tenant = "tenant-a"
@@ -1983,7 +1999,7 @@ func TestSpecAndStatusCodecRoundTripsAndErrors(t *testing.T) {
 				Command:    []string{"/bin/sh"},
 				Args:       []string{"-c", "sleep 60"},
 				Env:        map[string]string{"FOO": "bar"},
-				Mounts:     map[string]work.Mount{"cfg": {Source: "/etc/cfg", Destination: "/cfg", Type: "bind", Options: []string{"ro"}}},
+				Mounts:     map[string]work.Mount{"cfg": {Source: "/srv/cfg", Destination: "/cfg", Type: "bind", Options: []string{"ro"}}},
 				WorkingDir: "/work",
 			},
 			"metrics": {

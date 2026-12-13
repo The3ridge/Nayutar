@@ -1,6 +1,8 @@
 package selfcheck
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io/fs"
@@ -269,7 +271,7 @@ func baseClaudeSettings(useGo bool) string {
 				map[string]any{"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hooks": []any{map[string]any{"type": "command", "command": editCmd, "timeout": preTimeout, "onFailure": "block"}}},
 			},
 			"PostToolUse": []any{
-				map[string]any{"matcher": "Edit|MultiEdit|Write", "hooks": []any{map[string]any{"type": "command", "command": postCmd, "timeout": postTimeout}}},
+				map[string]any{"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hooks": []any{map[string]any{"type": "command", "command": postCmd, "timeout": postTimeout}}},
 			},
 		},
 	}
@@ -350,6 +352,44 @@ func baseAgyHooks() string {
 	return string(b)
 }
 
+func validCodeowners() string {
+	return strings.Join([]string{
+		"/spec/ @owner",
+		"/.github/ @owner",
+		"/scripts/agent-harness/ @owner",
+		"/.claude/settings.json @owner",
+		"/.claude/settings.local.json @owner",
+		"/.codex/hooks.json @owner",
+		"/.agents/hooks.json @owner",
+		"/cmd/check-protected-theorems/ @owner",
+		"/core/theoremguard.go @owner",
+		"/core/theoremguard_test.go @owner",
+		"/core/theoremguard_fuzz_test.go @owner",
+		"/core/doc.go @owner",
+		"/core/ci_test.go @owner",
+		"/scripts/tests/ @owner",
+		"/cmd/nayutar-harness/ @owner",
+		"/internal/agentharness/ @owner",
+	}, "\n") + "\n"
+}
+
+func buildManifest(files map[string]string) string {
+	keys := make([]string, 0, len(files))
+	for k := range files {
+		keys = append(keys, k)
+	}
+	slices.Sort(keys)
+	var b strings.Builder
+	for _, k := range keys {
+		sum := sha256.Sum256([]byte(files[k]))
+		b.WriteString(hex.EncodeToString(sum[:]))
+		b.WriteString("  ")
+		b.WriteString(k)
+		b.WriteByte('\n')
+	}
+	return b.String()
+}
+
 func validRepoEnv(useGoWiring bool) (*memFS, Env) {
 	m := newMemFS()
 	root := "/repo"
@@ -357,7 +397,7 @@ func validRepoEnv(useGoWiring bool) (*memFS, Env) {
 		".claude/settings.json":                          baseClaudeSettings(useGoWiring),
 		".codex/hooks.json":                              baseCodexHooks(useGoWiring),
 		".agents/hooks.json":                             baseAgyHooks(),
-		".github/CODEOWNERS":                             "/spec/ @owner\n",
+		".github/CODEOWNERS":                             validCodeowners(),
 		".github/workflows/ci.yml":                       "name: ci\n",
 		"scripts/agent-harness/harness_selfcheck.py":     "",
 		"scripts/agent-harness/guard_push_commands.py":   "",
@@ -375,6 +415,16 @@ func validRepoEnv(useGoWiring bool) (*memFS, Env) {
 		"spec/Nayutar/Statements.lean":                   "",
 		"spec/Nayutar/Store.lean":                        "",
 	}
+	manifestSources := map[string]string{
+		"cmd/nayutar-harness/main.go":                  "package main\n",
+		"core/doc.go":                                  "package core\n",
+		"core/theoremguard.go":                         "package core\n",
+		"internal/agentharness/selfcheck/selfcheck.go": "package selfcheck\n",
+	}
+	for rel, body := range manifestSources {
+		files[rel] = body
+	}
+	files[SourceManifestRel] = buildManifest(manifestSources)
 	var tracked []string
 	for rel, body := range files {
 		if rel == "scripts/agent-harness/nayutar-harness" {
@@ -553,7 +603,7 @@ func TestExactGoHookCommandsAccepted(t *testing.T) {
 				}}},
 			},
 			"PostToolUse": []any{
-				map[string]any{"matcher": "Edit|MultiEdit|Write", "hooks": []any{map[string]any{
+				map[string]any{"matcher": "Edit|MultiEdit|Write|NotebookEdit", "hooks": []any{map[string]any{
 					"type":    "command",
 					"command": `"$CLAUDE_PROJECT_DIR/scripts/agent-harness/nayutar-harness" claude-hook post-edit || exit 2`,
 					"timeout": 60,
@@ -1006,6 +1056,29 @@ func TestRulesH1ThroughH10AndAgyWiring(t *testing.T) {
 		}
 	})
 
+	t.Run("H4_claude_post_tool_use_skips_notebook_edit", func(t *testing.T) {
+		m, env := validRepoEnv(true)
+		raw, err := m.ReadFile(env.Root + "/" + ClaudeSettingsRel)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var cfg map[string]any
+		if err := json.Unmarshal(raw, &cfg); err != nil {
+			t.Fatal(err)
+		}
+		hooks := cfg["hooks"].(map[string]any)
+		hooks["PostToolUse"].([]any)[0].(map[string]any)["matcher"] = "Edit|MultiEdit|Write"
+		updated, err := json.Marshal(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		m.writeFile(env.Root+"/"+ClaudeSettingsRel, string(updated))
+		findings, _ := Run(env)
+		if !hasFinding(findings, "H4", ClaudeSettingsRel, "no PostToolUse hook runs post_edit_checks.py for the NotebookEdit tool") {
+			t.Errorf("expected Claude PostToolUse H4 finding for NotebookEdit, got %v", findings)
+		}
+	})
+
 	t.Run("H5_stale_rule_glob", func(t *testing.T) {
 		m, env := validRepoEnv(false)
 		m.writeFile(env.Root+"/.claude/rules/stale.md", "---\npaths: [\"nowhere/**\", \"CLAUDE.{md,txt}\"]\n---\n# x\n")
@@ -1144,6 +1217,158 @@ func TestRulesH1ThroughH10AndAgyWiring(t *testing.T) {
 		}
 		if !hasFinding(findings, "H10", "c/CLAUDE.md", "has no sibling AGENTS.md") {
 			t.Errorf("expected H10 orphan c/CLAUDE.md finding, got %v", findings)
+		}
+	})
+}
+
+func TestTrustRootH9AndManifestH11(t *testing.T) {
+	t.Run("H9_missing_each_required_deny_rule", func(t *testing.T) {
+		if len(RequiredClaudeDeny) != 24 {
+			t.Fatalf("len(RequiredClaudeDeny) = %d, want 24", len(RequiredClaudeDeny))
+		}
+		for _, rule := range RequiredClaudeDeny {
+			m, env := validRepoEnv(true)
+			raw, err := m.ReadFile(env.Root + "/" + ClaudeSettingsRel)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var cfg map[string]any
+			if err := json.Unmarshal(raw, &cfg); err != nil {
+				t.Fatal(err)
+			}
+			perms := cfg["permissions"].(map[string]any)
+			var kept []any
+			for _, item := range perms["deny"].([]any) {
+				if item.(string) != rule {
+					kept = append(kept, item)
+				}
+			}
+			perms["deny"] = kept
+			out, err := json.Marshal(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			m.writeFile(env.Root+"/"+ClaudeSettingsRel, string(out))
+			findings, _ := Run(env)
+			want := "permissions.deny is missing '" + rule + "'"
+			if !hasFinding(findings, "H9", ClaudeSettingsRel, want) {
+				t.Errorf("removing %s: expected H9 %q, got %v", rule, want, findings)
+			}
+		}
+	})
+
+	t.Run("H9_codeowners_trust_root_gaps", func(t *testing.T) {
+		cases := []struct {
+			removeLine string
+			wantPath   string
+		}{
+			{"/internal/agentharness/ @owner\n", "internal/agentharness/policy/paths.go"},
+			{"/.claude/settings.local.json @owner\n", ".claude/settings.local.json"},
+			{"/.github/ @owner\n", ".github/workflows/ci.yml"},
+			{"/core/doc.go @owner\n", "core/doc.go"},
+			{"/core/theoremguard_fuzz_test.go @owner\n", "core/theoremguard_fuzz_test.go"},
+		}
+		for _, tc := range cases {
+			m, env := validRepoEnv(true)
+			updated := strings.Replace(validCodeowners(), tc.removeLine, "", 1)
+			m.writeFile(env.Root+"/"+CodeownersRel, updated)
+			findings, _ := Run(env)
+			if !hasFinding(findings, "H9", CodeownersRel, tc.wantPath) {
+				t.Errorf("removing %q: expected H9 CODEOWNERS finding for %s, got %v", tc.removeLine, tc.wantPath, findings)
+			}
+		}
+	})
+
+	t.Run("H11_missing_manifest", func(t *testing.T) {
+		m, env := validRepoEnv(true)
+		m.remove(env.Root + "/" + SourceManifestRel)
+		findings, _ := Run(env)
+		if !hasFinding(findings, "H11", SourceManifestRel, "scripts/agent-harness/sources.sha256 is missing") {
+			t.Errorf("expected H11 missing manifest finding, got %v", findings)
+		}
+	})
+
+	t.Run("H11_symlink_manifest", func(t *testing.T) {
+		m, env := validRepoEnv(true)
+		m.symlink("other.sha256", env.Root+"/"+SourceManifestRel)
+		findings, _ := Run(env)
+		if !hasFinding(findings, "H11", SourceManifestRel, "must be a regular file") {
+			t.Errorf("expected H11 symlink manifest finding, got %v", findings)
+		}
+	})
+
+	t.Run("H11_malformed_and_unsorted_manifest", func(t *testing.T) {
+		badManifests := []struct {
+			name    string
+			content string
+			want    string
+		}{
+			{"empty", "", "is empty"},
+			{"bad_hex", "zzzz  cmd/nayutar-harness/main.go\n", "invalid manifest entry on line 1"},
+			{"forbidden_go_mod", strings.Repeat("a", 64) + "  go.mod\n", "invalid manifest entry on line 1"},
+			{"unsorted", strings.Repeat("a", 64) + "  core/doc.go\n" + strings.Repeat("b", 64) + "  cmd/nayutar-harness/main.go\n", "not strictly sorted"},
+		}
+		for _, tc := range badManifests {
+			m, env := validRepoEnv(true)
+			m.writeFile(env.Root+"/"+SourceManifestRel, tc.content)
+			findings, _ := Run(env)
+			if !hasFinding(findings, "H11", SourceManifestRel, tc.want) {
+				t.Errorf("%s: expected H11 containing %q, got %v", tc.name, tc.want, findings)
+			}
+		}
+	})
+
+	t.Run("H11_tampered_digest_and_missing_file", func(t *testing.T) {
+		m, env := validRepoEnv(true)
+		m.writeFile(env.Root+"/core/doc.go", "package core // tampered\n")
+		findings, _ := Run(env)
+		if !hasFinding(findings, "H11", "core/doc.go", "SHA-256 mismatch") {
+			t.Errorf("expected H11 SHA-256 mismatch for core/doc.go, got %v", findings)
+		}
+
+		m2, env2 := validRepoEnv(true)
+		m2.remove(env2.Root + "/cmd/nayutar-harness/main.go")
+		findings2, _ := Run(env2)
+		if !hasFinding(findings2, "H11", "cmd/nayutar-harness/main.go", "listed in scripts/agent-harness/sources.sha256 but missing") {
+			t.Errorf("expected H11 missing listed file finding, got %v", findings2)
+		}
+	})
+
+	t.Run("H11_unlisted_go_file_vs_test_file", func(t *testing.T) {
+		m, env := validRepoEnv(true)
+		m.writeFile(env.Root+"/internal/agentharness/policy/extra.go", "package policy\n")
+		findings, _ := Run(env)
+		if !hasFinding(findings, "H11", "internal/agentharness/policy/extra.go", "missing from scripts/agent-harness/sources.sha256") {
+			t.Errorf("expected H11 missing unlisted go file finding, got %v", findings)
+		}
+
+		m.remove(env.Root + "/internal/agentharness/policy/extra.go")
+		m.writeFile(env.Root+"/internal/agentharness/policy/extra_test.go", "package policy\n")
+		findings2, _ := Run(env)
+		if len(findings2) != 0 {
+			t.Errorf("expected 0 findings for unlisted _test.go file, got %v", findings2)
+		}
+	})
+
+	t.Run("H11_runs_when_only_agy_uses_go_launcher", func(t *testing.T) {
+		m, env := validRepoEnv(false)
+		m.remove(env.Root + "/" + SourceManifestRel)
+		findings, _ := Run(env)
+		if !hasFinding(findings, "H11", SourceManifestRel, "scripts/agent-harness/sources.sha256 is missing") {
+			t.Errorf("expected H11 missing manifest finding when launcher exists and agy uses it, got %v", findings)
+		}
+	})
+
+	t.Run("H11_skipped_for_python_wiring_without_launcher", func(t *testing.T) {
+		m, env := validRepoEnv(false)
+		m.remove(env.Root + "/scripts/agent-harness/nayutar-harness")
+		m.remove(env.Root + "/" + SourceManifestRel)
+		m.writeFile(env.Root+"/internal/agentharness/policy/extra.go", "package policy\n")
+		findings, _ := Run(env)
+		for _, f := range findings {
+			if f.ID == "H11" {
+				t.Errorf("expected no H11 findings when launcher does not exist and Claude/Codex use Python, got %v", findings)
+			}
 		}
 	})
 }

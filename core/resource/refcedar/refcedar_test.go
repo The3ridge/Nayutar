@@ -1177,3 +1177,109 @@ func TestAuthorizeRejectsReservedNayutarPrincipals(t *testing.T) {
 		})
 	}
 }
+
+func TestNewRejectsNonUnitWithTenantAncestor(t *testing.T) {
+	td := testTrustDomain(t)
+	ps := mustPolicySet(t, `permit(principal in Nayutar::Tenant::"acme", action == Nayutar::Action::"Reference", resource);`)
+
+	acmeTenant := cedar.NewEntityUID(cedar.EntityType(identity.EntityTypeTenant), "acme")
+	unitAcme, err := identity.NewUnit(td, "acme", "web")
+	if err != nil {
+		t.Fatalf("NewUnit acme: %v", err)
+	}
+	userAlice, err := identity.NewUser(td, "alice")
+	if err != nil {
+		t.Fatalf("NewUser alice: %v", err)
+	}
+	ctrlWL, err := identity.NewController(td, "workload")
+	if err != nil {
+		t.Fatalf("NewController workload: %v", err)
+	}
+	nodeN1, err := identity.NewNode(td, "n1")
+	if err != nil {
+		t.Fatalf("NewNode n1: %v", err)
+	}
+
+	unitUID := cedar.NewEntityUID(cedar.EntityType(identity.PrincipalTypeUnit), cedar.String(unitAcme.String()))
+	group1 := cedar.NewEntityUID("Group", "g1")
+	group2 := cedar.NewEntityUID("Group", "g2")
+	cycA := cedar.NewEntityUID("Group", "cyc-a")
+	cycB := cedar.NewEntityUID("Group", "cyc-b")
+
+	nonUnitEntities := []struct {
+		name string
+		uid  cedar.EntityUID
+	}{
+		{"Nayutar::User", cedar.NewEntityUID("Nayutar::User", cedar.String(userAlice.String()))},
+		{"Nayutar::Group", cedar.NewEntityUID("Nayutar::Group", "ops")},
+		{"Nayutar::Controller", cedar.NewEntityUID("Nayutar::Controller", cedar.String(ctrlWL.String()))},
+		{"Nayutar::Node", cedar.NewEntityUID("Nayutar::Node", cedar.String(nodeN1.String()))},
+		{"User", cedar.NewEntityUID("User", "alice")},
+		{"Group", cedar.NewEntityUID("Group", "devs")},
+		{"ServiceAccount", cedar.NewEntityUID("ServiceAccount", "hpa")},
+	}
+
+	for _, ent := range nonUnitEntities {
+		t.Run("direct/"+ent.name, func(t *testing.T) {
+			entities := cedar.EntityMap{
+				ent.uid: {UID: ent.uid, Parents: cedar.NewEntityUIDSet(acmeTenant)},
+			}
+			if _, err := refcedar.New(ps, entities, td); err == nil {
+				t.Fatalf("New() accepted %s with direct Tenant parent", ent.name)
+			}
+		})
+		t.Run("transitive/"+ent.name, func(t *testing.T) {
+			entities := cedar.EntityMap{
+				ent.uid: {UID: ent.uid, Parents: cedar.NewEntityUIDSet(group1)},
+				group1:  {UID: group1, Parents: cedar.NewEntityUIDSet(group2)},
+				group2:  {UID: group2, Parents: cedar.NewEntityUIDSet(acmeTenant)},
+			}
+			if _, err := refcedar.New(ps, entities, td); err == nil {
+				t.Fatalf("New() accepted %s with transitive Tenant ancestor", ent.name)
+			}
+		})
+		t.Run("cyclic-transitive/"+ent.name, func(t *testing.T) {
+			entities := cedar.EntityMap{
+				ent.uid: {UID: ent.uid, Parents: cedar.NewEntityUIDSet(cycA)},
+				cycA:    {UID: cycA, Parents: cedar.NewEntityUIDSet(cycB)},
+				cycB:    {UID: cycB, Parents: cedar.NewEntityUIDSet(cycA, acmeTenant)},
+			}
+			if _, err := refcedar.New(ps, entities, td); err == nil {
+				t.Fatalf("New() accepted %s with cyclic transitive Tenant ancestor", ent.name)
+			}
+		})
+	}
+
+	t.Run("unit through intermediate group to same tenant rejected", func(t *testing.T) {
+		entities := cedar.EntityMap{
+			unitUID: {UID: unitUID, Parents: cedar.NewEntityUIDSet(group1)},
+			group1:  {UID: group1, Parents: cedar.NewEntityUIDSet(acmeTenant)},
+		}
+		if _, err := refcedar.New(ps, entities, td); err == nil {
+			t.Fatal("New() accepted Unit -> Group -> same Tenant")
+		}
+	})
+
+	t.Run("non-KindUnit SPIFFE URI in Nayutar::Unit entity rejected", func(t *testing.T) {
+		for _, badURI := range []string{userAlice.String(), ctrlWL.String(), nodeN1.String()} {
+			badUID := cedar.NewEntityUID(cedar.EntityType(identity.PrincipalTypeUnit), cedar.String(badURI))
+			entities := cedar.EntityMap{
+				badUID: {UID: badUID},
+			}
+			if _, err := refcedar.New(ps, entities, td); err == nil {
+				t.Fatalf("New() accepted Nayutar::Unit with non-unit SPIFFE URI %q", badURI)
+			}
+		}
+	})
+
+	t.Run("mismatched map key and entity UID rejected for non-unit non-tenant entity", func(t *testing.T) {
+		keyUID := cedar.NewEntityUID("User", "alice")
+		entUID := cedar.NewEntityUID("User", "bob")
+		entities := cedar.EntityMap{
+			keyUID: {UID: entUID},
+		}
+		if _, err := refcedar.New(ps, entities, td); err == nil {
+			t.Fatal("New() accepted mismatched map key and entity UID for User")
+		}
+	})
+}

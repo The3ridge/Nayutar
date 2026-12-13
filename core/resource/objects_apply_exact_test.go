@@ -38,15 +38,19 @@ func checkObjectsApplyExact(t *testing.T, newStore func(*testing.T) tenant.Store
 	alice := identity.Principal{Type: "User", ID: "alice"}
 
 	unitResolver := func(p identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+		actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+		if err != nil {
+			return "", ownership.Scope{}, err
+		}
 		if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
 			switch p {
 			case wlCtrl:
-				return "controller:workload", work.WorkloadUnitScope(), nil
+				return ownership.ActorID(actor), work.WorkloadUnitScope(), nil
 			case plCtrl:
-				return "controller:unit-placement", work.PlacementUnitScope(), nil
+				return ownership.ActorID(actor), work.PlacementUnitScope(), nil
 			}
 		}
-		return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
+		return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 	}
 
 	newWorkObjs := func(st tenant.Store, auth refs.Authorizer, resolver resource.ScopeResolver) *resource.Objects {
@@ -201,8 +205,8 @@ spec {
 		if err != nil {
 			t.Fatalf("Explain: %v", err)
 		}
-		if lf := findLeafEntry(t, exp, "spec/containers/a/image"); lf.State != ownership.StateOwned || lf.Owner != "controller:workload" || lf.Origin != ownership.OriginCreated {
-			t.Fatalf("spec/containers/a/image = %+v, want owned(controller:workload, created)", lf)
+		if lf := findLeafEntry(t, exp, "spec/containers/a/image"); lf.State != ownership.StateOwned || lf.Owner != "ext:10:Controller:workload" || lf.Origin != ownership.OriginCreated {
+			t.Fatalf("spec/containers/a/image = %+v, want owned(ext:10:Controller:workload, created)", lf)
 		}
 		if lf := findLeafEntry(t, exp, "spec/runtimeClass"); lf.State != ownership.StateDefaulted {
 			t.Fatalf("spec/runtimeClass = %+v, want defaulted", lf)
@@ -420,8 +424,8 @@ spec {
 				if err != nil {
 					t.Fatalf("Explain: %v", err)
 				}
-				if lf := findLeafEntry(t, exp, "spec/placement/node"); lf.Owner != "controller:unit-placement" {
-					t.Fatalf("spec/placement/node owner = %q, want controller:unit-placement", lf.Owner)
+				if lf := findLeafEntry(t, exp, "spec/placement/node"); lf.Owner != "ext:10:Controller:placement" {
+					t.Fatalf("spec/placement/node owner = %q, want ext:10:Controller:placement", lf.Owner)
 				}
 			})
 		}
@@ -1031,10 +1035,14 @@ root {
 		noDelete := identity.Principal{Type: "User", ID: "nodelete"}
 		allowDelete := false
 		resolver := func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
-			if p == noDelete && !allowDelete {
-				return "User:nodelete", ownership.RootScope(ownership.PermSet | ownership.PermOwn), nil
+			actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+			if err != nil {
+				return "", ownership.Scope{}, err
 			}
-			return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
+			if p == noDelete && !allowDelete {
+				return ownership.ActorID(actor), ownership.RootScope(ownership.PermSet | ownership.PermOwn), nil
+			}
+			return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 		}
 		objs := resource.NewObjects(newStore(t), resource.Config{
 			Now:           func() time.Time { return fixedNow },

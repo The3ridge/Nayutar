@@ -173,9 +173,17 @@ func preflightHostPorts(
 	cp *netpol.CompiledPolicy,
 	localSubnets map[string][]netip.Prefix,
 	allowedRanges hostport.AllowedRanges,
+	localAddrs []netip.Addr,
 ) error {
 	if err := allowedRanges.Validate(); err != nil {
 		return err
+	}
+	localSet := make(map[netip.Addr]struct{}, len(localAddrs))
+	for _, addr := range localAddrs {
+		if !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() {
+			return fmt.Errorf("%w: invalid local address %q", hostport.ErrInvalidInput, addr)
+		}
+		localSet[addr] = struct{}{}
 	}
 	if !hasActiveHostPorts(specs) {
 		return nil
@@ -224,6 +232,9 @@ func preflightHostPorts(
 						return fmt.Errorf("%w: hostIP %s falls inside tenant CIDR %s", hostport.ErrInvalidHostIP, hostIP, pfx)
 					}
 				}
+			}
+			if _, ok := localSet[hostIP]; !ok {
+				return fmt.Errorf("HostIPNotLocal: %w: %s", hostport.ErrHostIPNotLocal, hostIP)
 			}
 		}
 	}
@@ -322,6 +333,7 @@ func deriveHostPortBindings(tenant string, unitIPs []netip.Addr, specs []hostpor
 type hostPortCNIRunner struct {
 	inner         node.CNIRunner
 	enforcer      *netpol.Enforcer
+	net           sim.Net
 	sysctl        sim.Disk
 	cp            *netpol.CompiledPolicy
 	tenant        string
@@ -358,10 +370,18 @@ func (r *hostPortCNIRunner) Add(ctx context.Context, step int, containerID, netn
 	if len(bindings) == 0 {
 		return res, nil
 	}
+	if r.net == nil {
+		return nil, errors.New("probe local interface addresses: nil sim.Net")
+	}
+	localAddrs, err := r.net.InterfaceAddrs()
+	if err != nil {
+		return nil, fmt.Errorf("probe local interface addresses: %w", err)
+	}
 	hpCfg := netpol.HostPortConfig{
 		Bindings:      bindings,
 		LocalSubnets:  r.localSubnets,
 		AllowedRanges: r.allowedRanges,
+		LocalAddrs:    localAddrs,
 	}
 	// Install the loopback guard and NAT rules before enabling route_localnet on any tenant bridge.
 	if err := r.enforcer.ApplyCompiledWithHostPorts(ctx, r.cp, hpCfg); err != nil {

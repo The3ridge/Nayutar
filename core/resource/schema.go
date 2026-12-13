@@ -24,12 +24,13 @@ var (
 // optional creation-time meta validation schema, spec completion/validation schema,
 // status validation schema, derived reference rules, and optional semantic spec validator.
 type KindSchema struct {
-	raw           *schema.Schema
-	metaSchema    *schema.Schema
-	specSchema    *schema.Schema
-	statusSchema  *schema.Schema
-	refRules      []refs.Rule
-	specValidator SpecValidator
+	raw                     *schema.Schema
+	metaSchema              *schema.Schema
+	specSchema              *schema.Schema
+	statusSchema            *schema.Schema
+	refRules                []refs.Rule
+	specValidator           SpecValidator
+	specTransitionValidator SpecTransitionValidator
 }
 
 // Schemas maps qualified kinds ("<kind>" for core, "<kind>.<group>" otherwise) to their KindSchema.
@@ -79,7 +80,28 @@ func (k *KindSchema) WithSpecValidator(fn SpecValidator) (*KindSchema, error) {
 	return &out, nil
 }
 
-// UnsafeWithoutSpecValidatorForTest returns a copy of k with its semantic spec validator
+// WithSpecTransitionValidator returns a copy of k with fn bound as its semantic spec
+// transition validator without mutating k. It fails if k or k.specSchema is nil, fn is nil,
+// or k already has a bound transition validator.
+func (k *KindSchema) WithSpecTransitionValidator(fn SpecTransitionValidator) (*KindSchema, error) {
+	if k == nil {
+		return nil, errors.New("resource: nil KindSchema")
+	}
+	if k.specSchema == nil {
+		return nil, errors.New("resource: KindSchema has nil spec schema")
+	}
+	if fn == nil {
+		return nil, errors.New("resource: nil SpecTransitionValidator")
+	}
+	if k.specTransitionValidator != nil {
+		return nil, errors.New("resource: KindSchema already has a SpecTransitionValidator")
+	}
+	out := *k
+	out.specTransitionValidator = fn
+	return &out, nil
+}
+
+// UnsafeWithoutSpecValidatorForTest returns a copy of k with its semantic spec validators
 // cleared without mutating k. Non-test references are forbidden by boundary tests.
 func (k *KindSchema) UnsafeWithoutSpecValidatorForTest() *KindSchema {
 	if k == nil {
@@ -87,6 +109,7 @@ func (k *KindSchema) UnsafeWithoutSpecValidatorForTest() *KindSchema {
 	}
 	out := *k
 	out.specValidator = nil
+	out.specTransitionValidator = nil
 	return &out
 }
 
@@ -314,6 +337,27 @@ func (k *KindSchema) validateSpecSemantics(doc lkal.Record) error {
 		}
 	}
 	if err := k.specValidator(specRec); err != nil {
+		return mapSpecValidatorErr(err)
+	}
+	return nil
+}
+
+func (k *KindSchema) validateSpecTransition(oldDoc, nextDoc lkal.Record) error {
+	if k == nil || k.specTransitionValidator == nil {
+		return nil
+	}
+	var oldSpec, nextSpec lkal.Record
+	if specVal, ok := findValue(oldDoc, "spec"); ok {
+		if rec, ok := specVal.(lkal.Record); ok {
+			oldSpec = rec
+		}
+	}
+	if specVal, ok := findValue(nextDoc, "spec"); ok {
+		if rec, ok := specVal.(lkal.Record); ok {
+			nextSpec = rec
+		}
+	}
+	if err := k.specTransitionValidator(oldSpec, nextSpec); err != nil {
 		return mapSpecValidatorErr(err)
 	}
 	return nil

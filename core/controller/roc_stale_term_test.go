@@ -246,8 +246,12 @@ root {
 					Rand:    sim.RandReader(sim.NewDetRand(11)),
 					Tenant:  "acme",
 					Schemas: resource.Schemas{"workload": workloadSchema},
-					ScopeResolver: func(identity.Principal, keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
-						return "User:alice", ownership.RootScope(ownership.PermAll), nil
+					ScopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+						actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+						if err != nil {
+							return "", ownership.Scope{}, err
+						}
+						return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 					},
 				})
 				if _, err := objs.Create(ctx, alice, makeDoc(1)); err != nil {

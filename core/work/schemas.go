@@ -128,6 +128,10 @@ func init() {
 	if err != nil {
 		panic("work: failed to bind unit spec validator: " + err.Error())
 	}
+	compiledUnitSchema, err = compiledUnitSchema.WithSpecTransitionValidator(ValidateUnitSpecTransition)
+	if err != nil {
+		panic("work: failed to bind unit spec transition validator: " + err.Error())
+	}
 	compiledSecretSchema, err = resource.CompileKindSchema("secret.schema.lkal", secretSchemaBytes)
 	if err != nil {
 		panic("work: embedded secret.schema.lkal failed to compile: " + err.Error())
@@ -176,6 +180,7 @@ func init() {
 		mustSubtree("devices"),
 		mustSubtree("deviceTopology"),
 		mustSubtree("refs"),
+		mustExact("ownerUid"),
 	)
 	placementUnitScope = ownership.MustNewScope(mustSubtree("placement"))
 }
@@ -428,6 +433,7 @@ type WorkloadStatus struct {
 // Placement == nil represents the unplaced state (spec/placement absent, never {}).
 type UnitSpec struct {
 	Owner          lkal.Ref
+	OwnerUID       string
 	Containers     map[string]ContainerSpec
 	RuntimeClass   string // "", or valid RFC 1123 label (schema default "runc")
 	Restart        string // "", "never", "onFailure", or "always"
@@ -1336,9 +1342,12 @@ func EncodeUnitSpec(s UnitSpec) (lkal.Record, error) {
 	if err != nil {
 		return lkal.Record{}, err
 	}
-	fields := make([]lkal.Field, 0, len(tmplFields)+3)
+	fields := make([]lkal.Field, 0, len(tmplFields)+4)
 	if len(s.Owner) > 0 {
 		fields = append(fields, lkal.Field{Key: "owner", Value: slices.Clone(s.Owner)})
+	}
+	if s.OwnerUID != "" {
+		fields = append(fields, lkal.Field{Key: "ownerUid", Value: lkal.String(s.OwnerUID)})
 	}
 	fields = append(fields, tmplFields...)
 	if len(s.Refs) > 0 {
@@ -1363,6 +1372,7 @@ func EncodeUnitSpec(s UnitSpec) (lkal.Record, error) {
 func DecodeUnitSpec(rec lkal.Record) (UnitSpec, error) {
 	var (
 		owner         lkal.Ref
+		ownerUID      string
 		tmpl          UnitTemplate
 		refs          map[string]lkal.Ref
 		placement     *Placement
@@ -1376,6 +1386,12 @@ func DecodeUnitSpec(rec lkal.Record) (UnitSpec, error) {
 				return UnitSpec{}, errors.New("work: unit spec.owner must be a non-empty ref")
 			}
 			owner = slices.Clone(r)
+		case "ownerUid":
+			s, ok := fld.Value.(lkal.String)
+			if !ok || string(s) == "" {
+				return UnitSpec{}, errors.New("work: unit spec.ownerUid must be a non-empty string")
+			}
+			ownerUID = string(s)
 		case "refs":
 			rm, err := decodeRefMap("unit spec.refs", fld.Value)
 			if err != nil {
@@ -1405,7 +1421,9 @@ func DecodeUnitSpec(rec lkal.Record) (UnitSpec, error) {
 	if !hasContainers {
 		return UnitSpec{}, errors.New("work: unit spec missing required field containers")
 	}
-	return UnitSpecFromTemplate(owner, tmpl, refs, placement), nil
+	spec := UnitSpecFromTemplate(owner, tmpl, refs, placement)
+	spec.OwnerUID = ownerUID
+	return spec, nil
 }
 
 // EncodeUnitStatus encodes s as a deterministic work.nayutar/unit status record.

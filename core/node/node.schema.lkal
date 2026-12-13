@@ -32,24 +32,91 @@ def "mount" {
     type = .string
     required = true
     min-length = 1
+    max-length = 4096
   }
   field "destination" {
     type = .string
     required = true
     min-length = 1
+    max-length = 4096
   }
   field "type" {
     type = .string
     default = "bind"
     min-length = 1
+    pattern = "bind|tmpfs"
   }
   field "options" {
     type = .list
+    max-items = 16
+    unique = true
     items {
       type = .string
       min-length = 1
+      max-length = 64
     }
   }
+}
+
+def "allowed-host-path" {
+  type = .record
+  field "pathPrefix" {
+    type = .string
+    required = true
+    min-length = 2
+    max-length = 4096
+  }
+  field "tenant" {
+    type = .string
+    required = true
+    min-length = 1
+    max-length = 63
+    pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+  }
+  field "readOnly" {
+    type = .bool
+    default = true
+  }
+  field "allowExec" {
+    type = .bool
+    default = false
+  }
+}
+
+def "mount-policy" {
+  type = .record
+  field "allowedHostPaths" {
+    type = .map
+    min-entries = 1
+    max-entries = 64
+    key {
+      min-length = 1
+      max-length = 63
+      pattern = "[a-z0-9]([a-z0-9-]*[a-z0-9])?"
+    }
+    value { use = &def/allowed-host-path }
+  }
+  field "allowTmpfs" {
+    type = .bool
+    default = true
+  }
+  field "allowTmpfsExec" {
+    type = .bool
+    default = false
+  }
+  field "defaultTmpfsSizeBytes" {
+    type = .int
+    default = 67108864
+    min = 1048576
+    max = 1073741824
+  }
+  field "maxTmpfsSizeBytes" {
+    type = .int
+    default = 268435456
+    min = 1048576
+    max = 68719476736
+  }
+  non-decreasing "tmpfs-size" = ["defaultTmpfsSizeBytes", "maxTmpfsSizeBytes"]
 }
 
 def "containerd" {
@@ -365,6 +432,8 @@ def "container-spec" {
   }
   field "mounts" {
     type = .map
+    min-entries = 1
+    max-entries = 32
     unique-by = ["destination"]
     key {
       min-length = 1
@@ -509,6 +578,7 @@ root {
     }
   }
   field "cdi" { use = &def/cdi }
+  field "mountPolicy" { use = &def/mount-policy }
   field "unit" {
     required = true
     use = &def/unit

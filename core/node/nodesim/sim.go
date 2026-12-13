@@ -85,6 +85,10 @@ type simTask struct {
 type World struct {
 	// Runtimes is the allowed runtimeClass -> shim mapping enforced by CreateContainer.
 	Runtimes map[string]string
+	// MountPolicy is the node mount allowlist and tmpfs cap policy enforced by CreateContainer.
+	MountPolicy *node.MountPolicy
+	// HostPathVerifier optionally verifies host bind mount sources during CreateContainer.
+	HostPathVerifier node.HostPathVerifier
 
 	mu       sync.Mutex
 	clock    node.Clock
@@ -427,6 +431,32 @@ func (w *World) CreateContainer(ctx context.Context, spec node.ContainerSpec) er
 		w.recordLocked("create_container", spec.ID, false)
 		return err
 	}
+	evaluatedMounts, err := node.EvaluateMounts(w.MountPolicy, spec.Tenant, spec.Mounts)
+	if err != nil {
+		w.recordLocked("create_container", spec.ID, false)
+		return err
+	}
+	normalizedSpec := spec
+	if len(evaluatedMounts) > 0 {
+		normalizedMounts := make([]node.Mount, len(evaluatedMounts))
+		for i, em := range evaluatedMounts {
+			m := em.Mount
+			if m.Type == "bind" && w.HostPathVerifier != nil {
+				verified, err := w.HostPathVerifier.VerifyHostPath(em.AllowedRoot, m.Source)
+				if err != nil {
+					w.recordLocked("create_container", spec.ID, false)
+					return err
+				}
+				if verified != m.Source {
+					w.recordLocked("create_container", spec.ID, false)
+					return fmt.Errorf("%w: verified path %q does not match requested %q", node.ErrMountSourceEscape, verified, m.Source)
+				}
+				m.Source = verified
+			}
+			normalizedMounts[i] = m
+		}
+		normalizedSpec.Mounts = normalizedMounts
+	}
 	unitID := spec.UnitID
 	if unitID == "" {
 		w.violateLocked("create_container with empty unitID: " + spec.ID)
@@ -452,7 +482,7 @@ func (w *World) CreateContainer(ctx context.Context, spec node.ContainerSpec) er
 		w.recordLocked("create_container", spec.ID, false)
 		return errors.New("injected create_container failure")
 	}
-	w.containers[spec.ID] = spec
+	w.containers[spec.ID] = normalizedSpec
 	w.containerUnit[spec.ID] = unitID
 	w.containerIndex[spec.ID] = idx
 	w.recordLocked("create_container", spec.ID, true)

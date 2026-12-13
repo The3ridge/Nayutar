@@ -1048,11 +1048,15 @@ func TestObjectsReferences(t *testing.T) {
 			}
 		}
 
-		// Empty principal -> ErrDenied without calling authorizer.
+		// Empty principal -> ErrDenied without calling authorizer; half-empty principals fail earlier at checkPrincipal with K401.
 		auth.Reset()
+		_, err = objs.Create(ctx, identity.Principal{}, workloadRefCand("empty-principal", f("r", lkal.Ref{"secret", "present"})))
+		_ = assertRefsErr(t, err, refs.ErrDenied)
 		for _, p := range []identity.Principal{{Type: "", ID: "alice"}, {Type: "User", ID: ""}} {
 			_, err = objs.Create(ctx, p, workloadRefCand("empty-principal", f("r", lkal.Ref{"secret", "present"})))
-			_ = assertRefsErr(t, err, refs.ErrDenied)
+			if !errors.Is(err, ownership.ErrPolicyDenied) {
+				t.Fatalf("half-empty principal %+v = %v, want K401 (ownership.ErrPolicyDenied)", p, err)
+			}
 		}
 		if len(auth.Requests()) != 0 {
 			t.Fatalf("empty principal called authorizer %d times, want 0", len(auth.Requests()))

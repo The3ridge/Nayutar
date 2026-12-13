@@ -453,11 +453,15 @@ func TestToNodeUnitWithDevicesStoreRoundTrip(t *testing.T) {
 		Schemas:    work.Schemas(),
 		Authorizer: allowAllAuthorizer{},
 		ScopeResolver: func(p identity.Principal, _ keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+			actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+			if err != nil {
+				return "", ownership.Scope{}, err
+			}
 			switch p {
 			case pWorkload:
-				return ownership.ActorID("controller:workload"), work.WorkloadUnitScope(), nil
+				return ownership.ActorID(actor), work.WorkloadUnitScope(), nil
 			case pPlacement:
-				return ownership.ActorID("controller:unit-placement"), work.PlacementUnitScope(), nil
+				return ownership.ActorID(actor), work.PlacementUnitScope(), nil
 			default:
 				return "", ownership.Scope{}, errors.New("unknown principal")
 			}

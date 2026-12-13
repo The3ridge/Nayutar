@@ -4,12 +4,15 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	"github.com/Kaikei-e/Nayutar/core/nodehealth"
+	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/keyspace"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
@@ -989,6 +992,225 @@ func TestRegistryMemStoreEdgeCases(t *testing.T) {
 		}
 		if next.Cordon == nil || next.Cordon.Reason != maxReason {
 			t.Fatalf("committed cordon mismatch: %+v", next.Cordon)
+		}
+	})
+}
+
+type recordingClock struct {
+	*sim.FakeClock
+	mu      sync.Mutex
+	waits   []time.Duration
+	onAfter func(d time.Duration, n int)
+}
+
+func (c *recordingClock) After(d time.Duration) <-chan time.Time {
+	ch := c.FakeClock.After(d)
+	c.mu.Lock()
+	c.waits = append(c.waits, d)
+	n := len(c.waits)
+	cb := c.onAfter
+	c.mu.Unlock()
+	if cb != nil {
+		cb(d, n)
+	}
+	return ch
+}
+
+func (c *recordingClock) recordedWaits() []time.Duration {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return slices.Clone(c.waits)
+}
+
+func TestRegistryDeleteBackoffAndCancel(t *testing.T) {
+	bumpHealthModRev := func(t *testing.T, root store.Store, node string) {
+		t.Helper()
+		key, err := (keyspace.Key{Family: keyspace.FamilyNodeHealth, Node: node}).Encode()
+		if err != nil {
+			t.Fatalf("health key: %v", err)
+		}
+		kv, _, err := root.Get(context.Background(), key, 0)
+		if err != nil {
+			t.Fatalf("get %s: %v", key, err)
+		}
+		ok, _, err := root.Txn(context.Background(),
+			[]store.Cmp{{Key: key, Op: store.CmpEqual, ModRev: kv.ModRev}},
+			[]store.Op{{Type: store.OpPut, Key: key, Value: kv.Value}},
+		)
+		if err != nil || !ok {
+			t.Fatalf("bump %s = (%v, %v)", key, ok, err)
+		}
+	}
+
+	seedHealth := func(t *testing.T, root store.Store, node string) {
+		t.Helper()
+		ctx := context.Background()
+		putNodeRecord(t, ctx, root, node)
+		reg := nodehealth.NewRegistry(root)
+		if _, out, err := reg.SetCordon(ctx, nodehealth.Record{Node: node}, "maint", 1000); err != nil || out != nodehealth.Committed {
+			t.Fatalf("seed SetCordon = (%v, %v)", out, err)
+		}
+	}
+
+	t.Run("ContentionCancelAndIncreasingWaits", func(t *testing.T) {
+		root := memstore.New()
+		seedHealth(t, root, "n1")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		fakeClk := sim.NewFakeClock(time.Time{})
+		start := fakeClk.Now()
+		clk := &recordingClock{
+			FakeClock: fakeClk,
+			onAfter: func(d time.Duration, _ int) {
+				fakeClk.Advance(d)
+			},
+		}
+
+		var attempts atomic.Int32
+		hooked := &hookTxnStore{
+			Store: root,
+			onTxn: func(_ []store.Cmp, ops []store.Op) {
+				if len(ops) == 1 && ops[0].Type == store.OpDelete {
+					bumpHealthModRev(t, root, "n1")
+					if attempts.Add(1) >= 5 {
+						cancel()
+					}
+				}
+			},
+		}
+
+		reg := nodehealth.NewRegistryWithClockAndRand(hooked, clk, sim.NewDetRand(1))
+		err := reg.Delete(ctx, "n1")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Delete = %v, want context.Canceled", err)
+		}
+		if got := attempts.Load(); got != 5 {
+			t.Fatalf("attempts = %d, want 5", got)
+		}
+		waits := clk.recordedWaits()
+		if len(waits) != 4 {
+			t.Fatalf("waits = %v (len %d), want 4 waits", waits, len(waits))
+		}
+		var total time.Duration
+		for i, w := range waits {
+			if w <= 0 {
+				t.Fatalf("waits[%d] = %v, want > 0", i, w)
+			}
+			if i > 0 && w <= waits[i-1] {
+				t.Fatalf("waits not increasing: %v", waits)
+			}
+			total += w
+		}
+		if elapsed := fakeClk.Now().Sub(start); elapsed != total {
+			t.Fatalf("clock elapsed = %v, want %v", elapsed, total)
+		}
+	})
+
+	t.Run("CancelDuringBackoffWait", func(t *testing.T) {
+		root := memstore.New()
+		seedHealth(t, root, "n1")
+
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+
+		fakeClk := sim.NewFakeClock(time.Time{})
+		clk := &recordingClock{
+			FakeClock: fakeClk,
+			onAfter: func(_ time.Duration, _ int) {
+				cancel()
+			},
+		}
+
+		var attempts atomic.Int32
+		hooked := &hookTxnStore{
+			Store: root,
+			onTxn: func(_ []store.Cmp, ops []store.Op) {
+				if len(ops) == 1 && ops[0].Type == store.OpDelete {
+					bumpHealthModRev(t, root, "n1")
+					if attempts.Add(1) >= 5 {
+						cancel()
+					}
+				}
+			},
+		}
+
+		reg := nodehealth.NewRegistryWithClock(hooked, clk)
+		err := reg.Delete(ctx, "n1")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("Delete = %v, want context.Canceled", err)
+		}
+		if got := attempts.Load(); got != 1 {
+			t.Fatalf("attempts = %d, want 1", got)
+		}
+		if waits := clk.recordedWaits(); len(waits) != 1 || waits[0] <= 0 {
+			t.Fatalf("waits = %v, want 1 positive wait", waits)
+		}
+	})
+
+	t.Run("CancelledContextCheckedBeforeStore", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		reg := nodehealth.NewRegistryWithClock(&noStoreCall{t: t}, sim.NewFakeClock(time.Time{}))
+		if err := reg.Delete(ctx, "n1"); !errors.Is(err, context.Canceled) {
+			t.Fatalf("Delete(cancelled) = %v, want context.Canceled", err)
+		}
+	})
+
+	t.Run("ContentionClearsAfterNAttempts", func(t *testing.T) {
+		root := memstore.New()
+		seedHealth(t, root, "n1")
+
+		fakeClk := sim.NewFakeClock(time.Time{})
+		start := fakeClk.Now()
+		clk := &recordingClock{
+			FakeClock: fakeClk,
+			onAfter: func(d time.Duration, _ int) {
+				fakeClk.Advance(d)
+			},
+		}
+
+		const failCount = 3
+		var attempts atomic.Int32
+		hooked := &hookTxnStore{
+			Store: root,
+			onTxn: func(_ []store.Cmp, ops []store.Op) {
+				if len(ops) == 1 && ops[0].Type == store.OpDelete {
+					if attempts.Add(1) <= failCount {
+						bumpHealthModRev(t, root, "n1")
+					}
+				}
+			},
+		}
+
+		reg := nodehealth.NewRegistryWithClockAndRand(hooked, clk, sim.NewDetRand(2))
+		if err := reg.Delete(context.Background(), "n1"); err != nil {
+			t.Fatalf("Delete = %v, want nil", err)
+		}
+		if got := attempts.Load(); got != failCount+1 {
+			t.Fatalf("attempts = %d, want %d", got, failCount+1)
+		}
+		waits := clk.recordedWaits()
+		if len(waits) != failCount {
+			t.Fatalf("waits = %v (len %d), want %d", waits, len(waits), failCount)
+		}
+		var total time.Duration
+		for i, w := range waits {
+			if w <= 0 {
+				t.Fatalf("waits[%d] = %v, want > 0", i, w)
+			}
+			if i > 0 && w <= waits[i-1] {
+				t.Fatalf("waits not increasing: %v", waits)
+			}
+			total += w
+		}
+		if elapsed := fakeClk.Now().Sub(start); elapsed != total {
+			t.Fatalf("clock elapsed = %v, want %v", elapsed, total)
+		}
+		if _, ok, err := nodehealth.NewRegistry(root).Get(context.Background(), "n1"); err != nil || ok {
+			t.Fatalf("Get after Delete = (ok=%v, err=%v), want (false, nil)", ok, err)
 		}
 	})
 }

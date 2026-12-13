@@ -169,12 +169,14 @@ func createWorkloadAndUnit(t *testing.T, ctx context.Context, objs *resource.Obj
 		t.Fatalf("create workload: %v", err)
 	}
 	uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: unitName}
-	uSpecRec, err := work.EncodeUnitSpec(work.UnitSpecFromTemplate(
+	uSpec := work.UnitSpecFromTemplate(
 		lkal.Ref{work.QualifiedWorkload, "web"},
 		unitTemplate,
 		nil,
 		nil,
-	))
+	)
+	uSpec.OwnerUID = controller.EnvelopeUID(wlDoc)
+	uSpecRec, err := work.EncodeUnitSpec(uSpec)
 	if err != nil {
 		t.Fatalf("encode unit spec: %v", err)
 	}
@@ -198,16 +200,19 @@ func TestApplyAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 		v1 := singleContainerTpl("ghcr.io/example/web:v1")
 		v2 := singleContainerTpl("ghcr.io/example/web:v2")
 		v3 := singleContainerTpl("ghcr.io/example/web:v3")
-		_, initialDoc := createWorkloadAndUnit(t, ctx, objs, work.WorkloadSpec{Replicas: 2, Template: v1}, "web-1", v1)
+		wlDoc, initialDoc := createWorkloadAndUnit(t, ctx, objs, work.WorkloadSpec{Replicas: 2, Template: v1}, "web-1", v1)
+		wlUID := controller.EnvelopeUID(wlDoc)
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-1"}
 
 		// Advance web-1 so initialDoc carries a stale revision, forcing RoC to hit a real CAS conflict and re-read.
-		v2Spec, err := work.EncodeUnitSpec(work.UnitSpecFromTemplate(
+		v2Unit := work.UnitSpecFromTemplate(
 			lkal.Ref{work.QualifiedWorkload, "web"},
 			v2,
 			nil,
 			nil,
-		))
+		)
+		v2Unit.OwnerUID = wlUID
+		v2Spec, err := work.EncodeUnitSpec(v2Unit)
 		if err != nil {
 			t.Fatalf("encode v2 spec: %v", err)
 		}
@@ -217,12 +222,14 @@ func TestApplyAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 		}
 		bumpedRev := controller.EnvelopeRevision(bumped.Object)
 
-		v3Spec, err := work.EncodeUnitSpec(work.UnitSpecFromTemplate(
+		v3Unit := work.UnitSpecFromTemplate(
 			lkal.Ref{work.QualifiedWorkload, "web"},
 			v3,
 			nil,
 			nil,
-		))
+		)
+		v3Unit.OwnerUID = wlUID
+		v3Spec, err := work.EncodeUnitSpec(v3Unit)
 		if err != nil {
 			t.Fatalf("encode v3 spec: %v", err)
 		}
@@ -345,12 +352,14 @@ func TestPruneAfterDeleteRetriesAsCASConflictAndConverges(t *testing.T) {
 		u1Obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-1"}
 
 		// Create surplus web-1 to confirm CheckThenDelete still treats write-time ErrNotFound as success.
-		u1SpecRec, err := work.EncodeUnitSpec(work.UnitSpecFromTemplate(
+		u1Spec := work.UnitSpecFromTemplate(
 			lkal.Ref{work.QualifiedWorkload, "web"},
 			v1,
 			nil,
 			nil,
-		))
+		)
+		u1Spec.OwnerUID = controller.EnvelopeUID(wlDoc)
+		u1SpecRec, err := work.EncodeUnitSpec(u1Spec)
 		if err != nil {
 			t.Fatalf("encode web-1 spec: %v", err)
 		}

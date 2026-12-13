@@ -933,3 +933,484 @@ func TestEndToEndEngineLoop(t *testing.T) {
 		}
 	})
 }
+
+func TestEngineSenderValidation(t *testing.T) {
+	aggs := []string{"agg-a", "agg-b", "agg-c"}
+
+	t.Run("AggregatorHeartbeatRejectedCases", func(t *testing.T) {
+		cfg := liveness.DefaultAggregatorEngineConfig("agg-a", aggs)
+		cfg.Detector.Owners = 3
+		eng, err := liveness.NewAggregatorEngine(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Observed(0, liveness.Record{Node: "n1", State: detector.StatePending, Topology: []string{"r1"}, ModRev: 1})
+
+		badHBs := []struct {
+			name string
+			msg  liveness.Message
+		}{
+			{
+				name: "non-node-sender",
+				msg: liveness.Message{
+					Kind: liveness.MsgHeartbeat,
+					From: liveness.Addr{ID: "n1", Node: false},
+					To:   liveness.Addr{ID: "agg-a"},
+					Node: "n1",
+				},
+			},
+			{
+				name: "mismatched-node",
+				msg: liveness.Message{
+					Kind: liveness.MsgHeartbeat,
+					From: liveness.Addr{ID: "n1", Node: true},
+					To:   liveness.Addr{ID: "agg-a"},
+					Node: "n2",
+				},
+			},
+			{
+				name: "empty-node",
+				msg: liveness.Message{
+					Kind: liveness.MsgHeartbeat,
+					From: liveness.Addr{ID: "n1", Node: true},
+					To:   liveness.Addr{ID: "agg-a"},
+					Node: "",
+				},
+			},
+			{
+				name: "empty-both",
+				msg: liveness.Message{
+					Kind: liveness.MsgHeartbeat,
+					From: liveness.Addr{ID: "", Node: true},
+					To:   liveness.Addr{ID: "agg-a"},
+					Node: "",
+				},
+			},
+		}
+
+		ts := int64(0)
+		for _, tc := range badHBs {
+			for range 3 {
+				ts += 1000
+				if out := eng.Handle(ts, tc.msg); len(out) != 0 {
+					t.Fatalf("%s returned %+v, want nil", tc.name, out)
+				}
+			}
+			if _, props := eng.Tick(ts); len(props) != 0 {
+				t.Fatalf("%s produced proposals %+v, want none", tc.name, props)
+			}
+		}
+
+		// Valid heartbeats still require the full streak of 3, proving no prior state change.
+		for i := range 2 {
+			ts += 1000
+			eng.Handle(ts, liveness.Message{
+				Kind: liveness.MsgHeartbeat,
+				From: liveness.Addr{ID: "n1", Node: true},
+				To:   liveness.Addr{ID: "agg-a"},
+				Node: "n1",
+			})
+			if _, props := eng.Tick(ts); len(props) != 0 {
+				t.Fatalf("after %d valid heartbeats got proposals %+v, want none", i+1, props)
+			}
+		}
+		ts += 1000
+		eng.Handle(ts, liveness.Message{
+			Kind: liveness.MsgHeartbeat,
+			From: liveness.Addr{ID: "n1", Node: true},
+			To:   liveness.Addr{ID: "agg-a"},
+			Node: "n1",
+		})
+		_, props := eng.Tick(ts)
+		want := []liveness.Proposal{{Kind: liveness.ProposeReady, Node: "n1", ModRev: 1}}
+		if !slices.Equal(props, want) {
+			t.Fatalf("after 3rd valid heartbeat proposals = %+v, want %+v", props, want)
+		}
+	})
+
+	t.Run("AggregatorVoteRequestRejectedCases", func(t *testing.T) {
+		cfg := liveness.DefaultAggregatorEngineConfig("agg-a", aggs)
+		cfg.Detector.Owners = 3
+		eng, err := liveness.NewAggregatorEngine(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		eng.Observed(0, liveness.Record{Node: "n1", State: detector.StateReady, Topology: []string{"r1"}, ModRev: 1})
+
+		badReqs := []struct {
+			name string
+			from liveness.Addr
+		}{
+			{"node-sender-with-agg-id", liveness.Addr{ID: "agg-b", Node: true}},
+			{"unknown-aggregator", liveness.Addr{ID: "agg-z", Node: false}},
+			{"empty-id", liveness.Addr{ID: "", Node: false}},
+		}
+		for _, tc := range badReqs {
+			out := eng.Handle(100, liveness.Message{
+				Kind:  liveness.MsgVoteRequest,
+				From:  tc.from,
+				To:    liveness.Addr{ID: "agg-a"},
+				Node:  "n1",
+				Round: 1,
+			})
+			if len(out) != 0 {
+				t.Fatalf("MsgVoteRequest(%s) = %+v, want nil", tc.name, out)
+			}
+		}
+
+		// Valid aggregator request still receives a vote.
+		out := eng.Handle(100, liveness.Message{
+			Kind:  liveness.MsgVoteRequest,
+			From:  liveness.Addr{ID: "agg-b", Node: false},
+			To:    liveness.Addr{ID: "agg-a"},
+			Node:  "n1",
+			Round: 1,
+		})
+		if len(out) != 1 || out[0].Kind != liveness.MsgVote || out[0].To != (liveness.Addr{ID: "agg-b"}) {
+			t.Fatalf("valid MsgVoteRequest = %+v, want MsgVote to agg-b", out)
+		}
+	})
+
+	t.Run("AggregatorVoteRejectedCases", func(t *testing.T) {
+		openRound := func(t *testing.T) (*liveness.AggregatorEngine, uint64, []liveness.Addr) {
+			t.Helper()
+			cfg := liveness.DefaultAggregatorEngineConfig("agg-a", aggs)
+			cfg.Detector.Owners = 3
+			cfg.Detector.PeerProbers = 1
+			cfg.Detector.DomainProbers = 1
+			cfg.Detector.WitnessProbers = 1
+			cfg.Detector.RoundTimeout = 500
+			cfg.PingTimeout = 400
+			eng, err := liveness.NewAggregatorEngine(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			eng.Observed(0, liveness.Record{Node: "n1", State: detector.StateReady, Topology: []string{"r1"}, ModRev: 10})
+			eng.Observed(0, liveness.Record{Node: "n2", State: detector.StateReady, Topology: []string{"r1"}, ModRev: 11})
+			eng.Observed(0, liveness.Record{Node: "w1", State: detector.StateReady, Topology: []string{"r2"}, ModRev: 12})
+			for ts := int64(1000); ts <= 10000; ts += 1000 {
+				for _, id := range []string{"n2", "w1"} {
+					eng.Handle(ts, liveness.Message{
+						Kind: liveness.MsgHeartbeat,
+						From: liveness.Addr{ID: id, Node: true},
+						To:   liveness.Addr{ID: "agg-a"},
+						Node: id,
+					})
+				}
+			}
+			msgs, _ := eng.Tick(10000)
+			var roundID uint64
+			var probers []liveness.Addr
+			for _, m := range msgs {
+				if m.Kind == liveness.MsgVoteRequest && m.Node == "n1" && roundID == 0 {
+					roundID = m.Round
+				}
+				if m.Kind == liveness.MsgProbeRequest && m.Node == "n1" {
+					probers = append(probers, m.To)
+				}
+			}
+			if roundID == 0 || len(probers) < 2 {
+				t.Fatalf("failed to open round: round=%d probers=%+v", roundID, probers)
+			}
+			return eng, roundID, probers
+		}
+
+		// Spoofed Suspect votes from a node or unknown aggregator must not contribute to quorum.
+		eng1, round1, probers1 := openRound(t)
+		for _, from := range []liveness.Addr{
+			{ID: "agg-b", Node: true},
+			{ID: "agg-z", Node: false},
+			{ID: "", Node: false},
+		} {
+			if out := eng1.Handle(10100, liveness.Message{
+				Kind:    liveness.MsgVote,
+				From:    from,
+				To:      liveness.Addr{ID: "agg-a"},
+				Node:    "n1",
+				Round:   round1,
+				Suspect: true,
+			}); len(out) != 0 {
+				t.Fatalf("rejected MsgVote(suspect) from %+v returned %+v", from, out)
+			}
+		}
+		for _, p := range probers1 {
+			eng1.Handle(10200, liveness.Message{
+				Kind:  liveness.MsgProbeResult,
+				From:  p,
+				To:    liveness.Addr{ID: "agg-a"},
+				Node:  "n1",
+				Round: round1,
+				OK:    false,
+			})
+		}
+		if _, props := eng1.Tick(10500); len(props) != 0 {
+			t.Fatalf("spoofed suspect votes led to proposals %+v, want none", props)
+		}
+
+		// Spoofed Alive votes from a node or unknown aggregator must not cancel the active round.
+		eng2, round2, probers2 := openRound(t)
+		for _, from := range []liveness.Addr{
+			{ID: "agg-b", Node: true},
+			{ID: "agg-z", Node: false},
+			{ID: "", Node: false},
+		} {
+			if out := eng2.Handle(10100, liveness.Message{
+				Kind:  liveness.MsgVote,
+				From:  from,
+				To:    liveness.Addr{ID: "agg-a"},
+				Node:  "n1",
+				Round: round2,
+				Alive: true,
+			}); len(out) != 0 {
+				t.Fatalf("rejected MsgVote(alive) from %+v returned %+v", from, out)
+			}
+		}
+		eng2.Handle(10150, liveness.Message{
+			Kind:    liveness.MsgVote,
+			From:    liveness.Addr{ID: "agg-b", Node: false},
+			To:      liveness.Addr{ID: "agg-a"},
+			Node:    "n1",
+			Round:   round2,
+			Suspect: true,
+		})
+		for _, p := range probers2 {
+			eng2.Handle(10200, liveness.Message{
+				Kind:  liveness.MsgProbeResult,
+				From:  p,
+				To:    liveness.Addr{ID: "agg-a"},
+				Node:  "n1",
+				Round: round2,
+				OK:    false,
+			})
+		}
+		_, props2 := eng2.Tick(10500)
+		want := []liveness.Proposal{{Kind: liveness.ProposeNotReady, Node: "n1", ModRev: 10}}
+		if !slices.Equal(props2, want) {
+			t.Fatalf("after spoofed alive votes, legitimate round proposals = %+v, want %+v", props2, want)
+		}
+	})
+
+	t.Run("AggregatorProbeRequestAndAckRejectedCases", func(t *testing.T) {
+		cfg := liveness.DefaultAggregatorEngineConfig("agg-a", aggs)
+		cfg.PingTimeout = 400
+		cfg.PingInterval = 100
+		eng, err := liveness.NewAggregatorEngine(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		badProbes := []struct {
+			name string
+			msg  liveness.Message
+		}{
+			{
+				name: "node-sender",
+				msg: liveness.Message{
+					Kind:  liveness.MsgProbeRequest,
+					From:  liveness.Addr{ID: "agg-b", Node: true},
+					To:    liveness.Addr{ID: "agg-a"},
+					Node:  "n1",
+					Round: 1,
+				},
+			},
+			{
+				name: "unknown-aggregator",
+				msg: liveness.Message{
+					Kind:  liveness.MsgProbeRequest,
+					From:  liveness.Addr{ID: "agg-z", Node: false},
+					To:    liveness.Addr{ID: "agg-a"},
+					Node:  "n1",
+					Round: 2,
+				},
+			},
+			{
+				name: "empty-sender",
+				msg: liveness.Message{
+					Kind:  liveness.MsgProbeRequest,
+					From:  liveness.Addr{ID: "", Node: false},
+					To:    liveness.Addr{ID: "agg-a"},
+					Node:  "n1",
+					Round: 3,
+				},
+			},
+			{
+				name: "empty-target-node",
+				msg: liveness.Message{
+					Kind:  liveness.MsgProbeRequest,
+					From:  liveness.Addr{ID: "agg-b", Node: false},
+					To:    liveness.Addr{ID: "agg-a"},
+					Node:  "",
+					Round: 4,
+				},
+			},
+		}
+		for _, tc := range badProbes {
+			if out := eng.Handle(100, tc.msg); len(out) != 0 {
+				t.Fatalf("MsgProbeRequest(%s) = %+v, want nil", tc.name, out)
+			}
+		}
+
+		// Advancing past PingInterval and PingTimeout must emit nothing (no pending relay probes).
+		if msgs, props := eng.Tick(200); len(msgs) != 0 || len(props) != 0 {
+			t.Fatalf("Tick(200) after rejected probes = (%+v, %+v), want empty", msgs, props)
+		}
+		if msgs, props := eng.Tick(600); len(msgs) != 0 || len(props) != 0 {
+			t.Fatalf("Tick(600) after rejected probes = (%+v, %+v), want empty", msgs, props)
+		}
+
+		// A valid MsgProbeRequest still gets token 1, confirming relay state was untouched.
+		ping := eng.Handle(700, liveness.Message{
+			Kind:  liveness.MsgProbeRequest,
+			From:  liveness.Addr{ID: "agg-b", Node: false},
+			To:    liveness.Addr{ID: "agg-a"},
+			Node:  "n1",
+			Round: 5,
+		})
+		if len(ping) != 1 || ping[0].Kind != liveness.MsgPing || ping[0].Token != 1 {
+			t.Fatalf("valid MsgProbeRequest = %+v, want MsgPing token 1", ping)
+		}
+
+		// Non-node MsgAck with matching ID and token must be dropped without consuming the pending probe.
+		if out := eng.Handle(750, liveness.Message{
+			Kind:  liveness.MsgAck,
+			From:  liveness.Addr{ID: "n1", Node: false},
+			To:    liveness.Addr{ID: "agg-a"},
+			Token: 1,
+		}); len(out) != 0 {
+			t.Fatalf("non-node MsgAck = %+v, want nil", out)
+		}
+
+		// Valid node MsgAck still succeeds for token 1.
+		ackOut := eng.Handle(800, liveness.Message{
+			Kind:  liveness.MsgAck,
+			From:  liveness.Addr{ID: "n1", Node: true},
+			To:    liveness.Addr{ID: "agg-a"},
+			Token: 1,
+		})
+		wantRes := []liveness.Message{{
+			Kind:  liveness.MsgProbeResult,
+			From:  liveness.Addr{ID: "agg-a"},
+			To:    liveness.Addr{ID: "agg-b"},
+			Node:  "n1",
+			Round: 5,
+			OK:    true,
+		}}
+		if !slices.Equal(ackOut, wantRes) {
+			t.Fatalf("valid MsgAck after rejected MsgAck = %+v, want %+v", ackOut, wantRes)
+		}
+	})
+
+	t.Run("NodeProbeRequestAndAckRejectedCases", func(t *testing.T) {
+		cfg := agent.DefaultConfig("n1", func(node string) []string {
+			return hrw.Ranked(node, aggs)
+		})
+		cfg.PingTimeout = 400
+		cfg.PingInterval = 100
+		eng, err := liveness.NewNodeEngine(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		// Prime initial heartbeat tick at t=0 so ticks before t=1000 emit no heartbeats.
+		_ = eng.Tick(0)
+
+		badProbes := []struct {
+			name string
+			msg  liveness.Message
+		}{
+			{
+				name: "node-sender",
+				msg: liveness.Message{
+					Kind:  liveness.MsgProbeRequest,
+					From:  liveness.Addr{ID: "agg-b", Node: true},
+					To:    liveness.Addr{ID: "n1", Node: true},
+					Node:  "n2",
+					Round: 1,
+				},
+			},
+			{
+				name: "unknown-aggregator",
+				msg: liveness.Message{
+					Kind:  liveness.MsgProbeRequest,
+					From:  liveness.Addr{ID: "agg-z", Node: false},
+					To:    liveness.Addr{ID: "n1", Node: true},
+					Node:  "n2",
+					Round: 2,
+				},
+			},
+			{
+				name: "empty-sender",
+				msg: liveness.Message{
+					Kind:  liveness.MsgProbeRequest,
+					From:  liveness.Addr{ID: "", Node: false},
+					To:    liveness.Addr{ID: "n1", Node: true},
+					Node:  "n2",
+					Round: 3,
+				},
+			},
+			{
+				name: "empty-target-node",
+				msg: liveness.Message{
+					Kind:  liveness.MsgProbeRequest,
+					From:  liveness.Addr{ID: "agg-b", Node: false},
+					To:    liveness.Addr{ID: "n1", Node: true},
+					Node:  "",
+					Round: 4,
+				},
+			},
+		}
+		for _, tc := range badProbes {
+			if out := eng.Handle(100, tc.msg); len(out) != 0 {
+				t.Fatalf("NodeEngine MsgProbeRequest(%s) = %+v, want nil", tc.name, out)
+			}
+		}
+
+		// Advancing past PingInterval and PingTimeout (still < 1000ms heartbeat interval) emits nothing.
+		if msgs := eng.Tick(200); len(msgs) != 0 {
+			t.Fatalf("NodeEngine.Tick(200) after rejected probes = %+v, want nil", msgs)
+		}
+		if msgs := eng.Tick(600); len(msgs) != 0 {
+			t.Fatalf("NodeEngine.Tick(600) after rejected probes = %+v, want nil", msgs)
+		}
+
+		// A valid MsgProbeRequest still gets token 1, confirming relay state was untouched.
+		ping := eng.Handle(650, liveness.Message{
+			Kind:  liveness.MsgProbeRequest,
+			From:  liveness.Addr{ID: "agg-b", Node: false},
+			To:    liveness.Addr{ID: "n1", Node: true},
+			Node:  "n2",
+			Round: 5,
+		})
+		if len(ping) != 1 || ping[0].Kind != liveness.MsgPing || ping[0].Token != 1 {
+			t.Fatalf("valid NodeEngine MsgProbeRequest = %+v, want MsgPing token 1", ping)
+		}
+
+		// Non-node MsgAck with matching ID and token must be dropped without consuming the pending probe.
+		if out := eng.Handle(700, liveness.Message{
+			Kind:  liveness.MsgAck,
+			From:  liveness.Addr{ID: "n2", Node: false},
+			To:    liveness.Addr{ID: "n1", Node: true},
+			Token: 1,
+		}); len(out) != 0 {
+			t.Fatalf("NodeEngine non-node MsgAck = %+v, want nil", out)
+		}
+
+		// Valid node MsgAck still succeeds for token 1.
+		ackOut := eng.Handle(750, liveness.Message{
+			Kind:  liveness.MsgAck,
+			From:  liveness.Addr{ID: "n2", Node: true},
+			To:    liveness.Addr{ID: "n1", Node: true},
+			Token: 1,
+		})
+		wantRes := []liveness.Message{{
+			Kind:  liveness.MsgProbeResult,
+			From:  liveness.Addr{ID: "n1", Node: true},
+			To:    liveness.Addr{ID: "agg-b", Node: false},
+			Node:  "n2",
+			Round: 5,
+			OK:    true,
+		}}
+		if !slices.Equal(ackOut, wantRes) {
+			t.Fatalf("NodeEngine valid MsgAck after rejected MsgAck = %+v, want %+v", ackOut, wantRes)
+		}
+	})
+}

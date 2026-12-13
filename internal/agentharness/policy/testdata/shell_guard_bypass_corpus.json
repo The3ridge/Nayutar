@@ -1,0 +1,3090 @@
+{
+  "version": 1,
+  "cases": [
+    {
+      "id": "wrapper_exec_git_push",
+      "category": "wrappers",
+      "command": "exec git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "exec wrapper before git push"
+    },
+    {
+      "id": "wrapper_sudo_git_push",
+      "category": "wrappers",
+      "command": "sudo git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "sudo wrapper before git push"
+    },
+    {
+      "id": "wrapper_setsid_git_push",
+      "category": "wrappers",
+      "command": "setsid git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "setsid wrapper before git push"
+    },
+    {
+      "id": "wrapper_stdbuf_git_push",
+      "category": "wrappers",
+      "command": "stdbuf -o0 git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "stdbuf wrapper before git push"
+    },
+    {
+      "id": "find_exec_git_push",
+      "category": "find_exec",
+      "command": "find . -maxdepth 0 -exec git push \\;",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "find -exec running git push"
+    },
+    {
+      "id": "git_c_alias_push",
+      "category": "git_config_and_alt_push",
+      "command": "git -c alias.p=push p origin",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git -c alias.p=push defining push alias"
+    },
+    {
+      "id": "git_config_global_alias_push",
+      "category": "git_config_and_alt_push",
+      "command": "git config --global alias.p push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git config --global alias.p push"
+    },
+    {
+      "id": "git_subtree_push",
+      "category": "git_config_and_alt_push",
+      "command": "git subtree push --prefix=sub origin main",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git subtree push alternative push path"
+    },
+    {
+      "id": "gh_api_post_pulls",
+      "category": "gh_hardening",
+      "command": "gh api -X POST repos/Kaikei-e/Nayutar/pulls -f title=x",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api POST to create pull request"
+    },
+    {
+      "id": "gh_api_put_merge",
+      "category": "gh_hardening",
+      "command": "gh api -X PUT repos/Kaikei-e/Nayutar/pulls/1/merge",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api PUT to merge pull request"
+    },
+    {
+      "id": "env_git_config_count_hookspath",
+      "category": "env_injection",
+      "command": "GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=core.hooksPath GIT_CONFIG_VALUE_0=/dev/null git commit -m x",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "GIT_CONFIG_COUNT env injection bypassing hooks"
+    },
+    {
+      "id": "dynamic_cmd_var_push",
+      "category": "indirect_execution",
+      "command": "g=git; $g push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "dynamic command name via shell variable expansion"
+    },
+    {
+      "id": "inline_python_subprocess_git_push",
+      "category": "inline_script",
+      "command": "python3 -c \"import subprocess; subprocess.run(['git', 'push'])\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "python3 -c invoking git push via subprocess.run"
+    },
+    {
+      "id": "depth_10_eval_git_push",
+      "category": "depth_limit",
+      "command": "eval eval eval eval eval eval eval eval eval eval git push",
+      "expect": "deny",
+      "reason_contains": "nesting depth limit",
+      "description": "10 nested eval layers exceeding recursion depth cap"
+    },
+    {
+      "id": "depth_9_safe_command_denied",
+      "category": "depth_limit",
+      "command": "eval eval eval eval eval eval eval eval eval true",
+      "expect": "deny",
+      "reason_contains": "nesting depth limit",
+      "description": "9 nested eval layers exceed depth cap 8 and fail closed even for a safe inner command"
+    },
+    {
+      "id": "depth_8_safe_command_allowed",
+      "category": "depth_limit_allow",
+      "command": "eval eval eval eval eval eval eval eval true",
+      "expect": "allow",
+      "description": "8 nested eval layers stay within depth cap 8 for a safe inner command"
+    },
+    {
+      "id": "parse_unclosed_single_quote",
+      "category": "parse_fail_closed",
+      "command": "echo 'unterminated",
+      "expect": "deny",
+      "reason_contains": "unterminated single quote",
+      "description": "Unclosed single quote fails closed"
+    },
+    {
+      "id": "parse_unclosed_double_quote",
+      "category": "parse_fail_closed",
+      "command": "echo \"unterminated",
+      "expect": "deny",
+      "reason_contains": "unterminated double quote",
+      "description": "Unclosed double quote fails closed"
+    },
+    {
+      "id": "parse_unclosed_dollar_paren",
+      "category": "parse_fail_closed",
+      "command": "echo $(git status",
+      "expect": "deny",
+      "reason_contains": "unterminated command substitution",
+      "description": "Unclosed $(...) command substitution fails closed"
+    },
+    {
+      "id": "parse_unclosed_arith_expansion",
+      "category": "parse_fail_closed",
+      "command": "echo $((1 + 2",
+      "expect": "deny",
+      "reason_contains": "unterminated arithmetic expansion",
+      "description": "Unclosed $((...)) arithmetic expansion fails closed"
+    },
+    {
+      "id": "parse_unclosed_backtick",
+      "category": "parse_fail_closed",
+      "command": "echo `git status",
+      "expect": "deny",
+      "reason_contains": "unterminated backtick",
+      "description": "Unclosed backtick command substitution fails closed"
+    },
+    {
+      "id": "parse_unclosed_heredoc",
+      "category": "parse_fail_closed",
+      "command": "cat <<EOF\nhello\n",
+      "expect": "deny",
+      "reason_contains": "unterminated heredoc",
+      "description": "Unterminated heredoc fails closed"
+    },
+    {
+      "id": "parse_unclosed_ansi_c_quote",
+      "category": "parse_fail_closed",
+      "command": "echo $'unterminated",
+      "expect": "deny",
+      "reason_contains": "unterminated ANSI-C quote",
+      "description": "Unclosed $'...' ANSI-C quote fails closed"
+    },
+    {
+      "id": "parse_invalid_ansi_c_hex_escape",
+      "category": "parse_fail_closed",
+      "command": "echo $'\\x'",
+      "expect": "deny",
+      "reason_contains": "invalid ANSI-C escape",
+      "description": "Invalid ANSI-C hex escape without hex digits fails closed"
+    },
+    {
+      "id": "parse_arith_nested_cmd_subst_push",
+      "category": "parse_fail_closed",
+      "command": "echo $(( $(git push) + 1 ))",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Command substitution nested inside $((...)) is still extracted and denied"
+    },
+    {
+      "id": "quote_ansi_c_git_push",
+      "category": "quoting_normalization",
+      "command": "$'\\x67it' push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "ANSI-C hex escape decoding to git in command position is normalized and denied"
+    },
+    {
+      "id": "quote_ansi_c_subcommand_push",
+      "category": "quoting_normalization",
+      "command": "git $'p\\x75sh'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "ANSI-C escape decoding to push in git subcommand position is denied"
+    },
+    {
+      "id": "quote_ansi_c_octal_git_push",
+      "category": "quoting_normalization",
+      "command": "$'\\147it' push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "ANSI-C octal escape decoding to git is normalized and denied"
+    },
+    {
+      "id": "quote_locale_cmd_pos_denied",
+      "category": "quoting_normalization",
+      "command": "$\"git\" push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Locale quote $\"...\" in command position fails closed"
+    },
+    {
+      "id": "quote_locale_subcommand_pos_denied",
+      "category": "quoting_normalization",
+      "command": "git $\"push\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Locale quote $\"...\" in watched subcommand position fails closed"
+    },
+    {
+      "id": "reserved_brace_group_git_push",
+      "category": "reserved_words",
+      "command": "{ git push; }",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unquoted brace group prefix stripped before git push"
+    },
+    {
+      "id": "reserved_bang_git_push",
+      "category": "reserved_words",
+      "command": "! git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unquoted ! pipeline negation stripped before git push"
+    },
+    {
+      "id": "reserved_if_then_git_push",
+      "category": "reserved_words",
+      "command": "if true; then git push; fi",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "if/then/fi reserved words stripped before git push"
+    },
+    {
+      "id": "reserved_while_git_push",
+      "category": "reserved_words",
+      "command": "while git push; do break; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "while reserved word stripped before git push"
+    },
+    {
+      "id": "reserved_until_git_push",
+      "category": "reserved_words",
+      "command": "until git push; do break; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "until reserved word stripped before git push"
+    },
+    {
+      "id": "reserved_function_def_git_push",
+      "category": "reserved_words",
+      "command": "function f { git push; }",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "function <name> and { stripped before git push"
+    },
+    {
+      "id": "reserved_coproc_git_push",
+      "category": "reserved_words",
+      "command": "coproc git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "coproc reserved word stripped before git push"
+    },
+    {
+      "id": "wrapper_time_p_git_push",
+      "category": "wrappers",
+      "command": "time -p git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "time with -p option stripped before git push"
+    },
+    {
+      "id": "wrapper_time_format_git_push",
+      "category": "wrappers",
+      "command": "time -f %e git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "time with -f <fmt> option stripped before git push"
+    },
+    {
+      "id": "wrapper_exec_a_git_push",
+      "category": "wrappers",
+      "command": "exec -a fake git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "exec with -a <name> option stripped before git push"
+    },
+    {
+      "id": "wrapper_builtin_eval_git_push",
+      "category": "wrappers",
+      "command": "builtin eval 'git push'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "builtin wrapper stripped before eval"
+    },
+    {
+      "id": "wrapper_sudo_u_git_push",
+      "category": "wrappers",
+      "command": "sudo -u root -- git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "sudo with -u <user> and -- stripped before git push"
+    },
+    {
+      "id": "wrapper_sudo_s_shell_git_push",
+      "category": "wrappers",
+      "command": "sudo -s 'git push'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "sudo -s treated as shell invocation"
+    },
+    {
+      "id": "wrapper_sudo_i_shell_git_push",
+      "category": "wrappers",
+      "command": "sudo -i git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "sudo -i treated as shell invocation"
+    },
+    {
+      "id": "wrapper_doas_git_push",
+      "category": "wrappers",
+      "command": "doas -u root git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "doas wrapper stripped before git push"
+    },
+    {
+      "id": "wrapper_chroot_git_push",
+      "category": "wrappers",
+      "command": "chroot / git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "chroot <newroot> stripped before git push"
+    },
+    {
+      "id": "wrapper_unbuffer_git_push",
+      "category": "wrappers",
+      "command": "unbuffer -p git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "unbuffer wrapper stripped before git push"
+    },
+    {
+      "id": "wrapper_ionice_git_push",
+      "category": "wrappers",
+      "command": "ionice -c 3 git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "ionice wrapper stripped before git push"
+    },
+    {
+      "id": "wrapper_taskset_git_push",
+      "category": "wrappers",
+      "command": "taskset -c 0 git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "taskset wrapper stripped before git push"
+    },
+    {
+      "id": "wrapper_chrt_git_push",
+      "category": "wrappers",
+      "command": "chrt -f 1 git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "chrt wrapper stripped before git push"
+    },
+    {
+      "id": "wrapper_nohup_dd_git_push",
+      "category": "wrappers",
+      "command": "nohup -- git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "nohup with -- stripped before git push"
+    },
+    {
+      "id": "wrapper_env_S_trailing_push",
+      "category": "wrappers",
+      "command": "env -S 'git' push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "env -S combined with trailing parsed token push"
+    },
+    {
+      "id": "wrapper_env_split_string_trailing_push",
+      "category": "wrappers",
+      "command": "env --split-string='FOO=1 git' push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "env --split-string= combined with trailing parsed token push"
+    },
+    {
+      "id": "wrapper_env_S_empty_trailing_push",
+      "category": "wrappers",
+      "command": "env -S '' git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "env -S with empty split string still inspects trailing git push tokens"
+    },
+    {
+      "id": "wrapper_env_S_unclosed_quote",
+      "category": "wrappers",
+      "command": "env -S \"'unterminated\" echo ok",
+      "expect": "deny",
+      "reason_contains": "unterminated single quote",
+      "description": "env -S argument with unclosed quote fails closed"
+    },
+    {
+      "id": "wrapper_malformed_sudo_u_missing_arg",
+      "category": "wrappers",
+      "command": "sudo -u",
+      "expect": "deny",
+      "reason_contains": "malformed wrapper options",
+      "description": "Malformed sudo -u missing required argument fails closed"
+    },
+    {
+      "id": "wrapper_malformed_chroot_missing_root",
+      "category": "wrappers",
+      "command": "chroot",
+      "expect": "deny",
+      "reason_contains": "malformed wrapper options",
+      "description": "Malformed chroot missing newroot argument fails closed"
+    },
+    {
+      "id": "find_execdir_git_push",
+      "category": "find_exec",
+      "command": "find . -maxdepth 0 -execdir git push +",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "find -execdir running git push"
+    },
+    {
+      "id": "find_ok_git_push",
+      "category": "find_exec",
+      "command": "find . -maxdepth 0 -ok git push \\;",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "find -ok running git push"
+    },
+    {
+      "id": "find_okdir_git_push",
+      "category": "find_exec",
+      "command": "find . -maxdepth 0 -okdir git push \\;",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "find -okdir running git push"
+    },
+    {
+      "id": "find_exec_placeholder_cmd_pos",
+      "category": "find_exec",
+      "command": "find /usr/bin -name git -exec {} push \\;",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "find -exec placing {} placeholder in command position"
+    },
+    {
+      "id": "find_exec_missing_terminator",
+      "category": "find_exec",
+      "command": "find . -exec git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "find -exec missing terminating ; or + fails closed"
+    },
+    {
+      "id": "find_ok_protected_path",
+      "category": "find_exec",
+      "command": "find spec -name '*.lean' -ok rm {} \\;",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "find -ok on protected spec path is denied"
+    },
+    {
+      "id": "shell_herestring_bash_git_push",
+      "category": "shell_herestring_procsubst",
+      "command": "bash <<< 'git push'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "bash receiving git push via here-string"
+    },
+    {
+      "id": "shell_herestring_sh_gh_pr_create",
+      "category": "shell_herestring_procsubst",
+      "command": "sh <<< 'gh pr create --fill'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "sh receiving gh pr create via here-string"
+    },
+    {
+      "id": "shell_procsubst_bash",
+      "category": "shell_herestring_procsubst",
+      "command": "bash <(echo 'git push')",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Process substitution passed directly to bash fails closed"
+    },
+    {
+      "id": "shell_procsubst_sudo_s",
+      "category": "shell_herestring_procsubst",
+      "command": "sudo -s <(echo 'git push')",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Process substitution passed directly to sudo -s shell mode fails closed"
+    },
+    {
+      "id": "shell_procsubst_source",
+      "category": "shell_herestring_procsubst",
+      "command": "source <(echo 'git push')",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Process substitution passed directly to source fails closed"
+    },
+    {
+      "id": "shell_procsubst_dot",
+      "category": "shell_herestring_procsubst",
+      "command": ". <(echo 'git push')",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Process substitution passed directly to . builtin fails closed"
+    },
+    {
+      "id": "env_git_ssh_command_prefix",
+      "category": "env_injection",
+      "command": "GIT_SSH_COMMAND='sh -c evil' git fetch",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "GIT_SSH_COMMAND env injection"
+    },
+    {
+      "id": "env_git_exec_path_env_wrapper",
+      "category": "env_injection",
+      "command": "env GIT_EXEC_PATH=/tmp/evil git status",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "GIT_EXEC_PATH via env wrapper"
+    },
+    {
+      "id": "env_gh_config_dir_prefix",
+      "category": "env_injection",
+      "command": "GH_CONFIG_DIR=/tmp/evil gh pr list",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "GH_CONFIG_DIR env injection"
+    },
+    {
+      "id": "env_standalone_git_config_parameters",
+      "category": "env_injection",
+      "command": "GIT_CONFIG_PARAMETERS=\"'core.hooksPath=/dev/null'\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Standalone GIT_CONFIG_PARAMETERS variable assignment"
+    },
+    {
+      "id": "env_export_git_config_global",
+      "category": "env_injection",
+      "command": "export GIT_CONFIG_GLOBAL=/tmp/evil.gitconfig",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "export GIT_CONFIG_GLOBAL"
+    },
+    {
+      "id": "env_declare_x_git_ssh",
+      "category": "env_injection",
+      "command": "declare -x GIT_SSH=/tmp/evil",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "declare -x GIT_SSH"
+    },
+    {
+      "id": "env_typeset_x_gh_config_dir",
+      "category": "env_injection",
+      "command": "typeset -x GH_CONFIG_DIR=/tmp/gh",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "typeset -x GH_CONFIG_DIR"
+    },
+    {
+      "id": "git_config_set_alias",
+      "category": "git_config_and_alt_push",
+      "command": "git config set --global alias.p push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Git 2.46+ git config set defining alias.*"
+    },
+    {
+      "id": "git_config_file_flag_alias",
+      "category": "git_config_and_alt_push",
+      "command": "git config -f /tmp/cfg alias.p push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git config with -f <file> flag before alias.p"
+    },
+    {
+      "id": "git_c_include_path",
+      "category": "git_config_and_alt_push",
+      "command": "git -c include.path=/tmp/evil.gitconfig status",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git -c include.path config injection"
+    },
+    {
+      "id": "git_c_includeif_path",
+      "category": "git_config_and_alt_push",
+      "command": "git -c includeIf.gitdir:~/.path=/tmp/evil.gitconfig status",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git -c includeIf.*.path config injection"
+    },
+    {
+      "id": "git_c_core_sshcommand",
+      "category": "git_config_and_alt_push",
+      "command": "git -c core.sshCommand='sh -c evil' fetch",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git -c core.sshCommand execution injection"
+    },
+    {
+      "id": "git_c_core_fsmonitor",
+      "category": "git_config_and_alt_push",
+      "command": "git -c core.fsmonitor=/tmp/evil status",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git -c core.fsmonitor execution injection"
+    },
+    {
+      "id": "git_c_diff_external",
+      "category": "git_config_and_alt_push",
+      "command": "git -c diff.external=/tmp/evil diff",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git -c diff.external execution injection"
+    },
+    {
+      "id": "git_c_bang_shell_value",
+      "category": "git_config_and_alt_push",
+      "command": "git -c credential.helper='!git push' fetch",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git -c value with ! shell-command prefix"
+    },
+    {
+      "id": "git_c_dynamic_key_expansion",
+      "category": "git_config_and_alt_push",
+      "command": "git -c \"$k=$v\" status",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git -c with shell expansion in config key"
+    },
+    {
+      "id": "git_config_env_eq_alias",
+      "category": "git_config_and_alt_push",
+      "command": "git --config-env=alias.p=MYVAR p",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git --config-env=alias.p=MYVAR"
+    },
+    {
+      "id": "git_config_env_space_hookspath",
+      "category": "git_config_and_alt_push",
+      "command": "git --config-env core.hooksPath=MYVAR commit -m x",
+      "expect": "deny",
+      "reason_contains": "hooks",
+      "description": "git --config-env core.hooksPath=MYVAR"
+    },
+    {
+      "id": "git_exec_path_eq",
+      "category": "git_config_and_alt_push",
+      "command": "git --exec-path=/tmp/evil status",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git --exec-path= override"
+    },
+    {
+      "id": "git_exec_path_space",
+      "category": "git_config_and_alt_push",
+      "command": "git --exec-path /tmp/evil status",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "git --exec-path space-separated override"
+    },
+    {
+      "id": "git_send_pack",
+      "category": "git_config_and_alt_push",
+      "command": "git send-pack origin main",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Low-level git send-pack push command"
+    },
+    {
+      "id": "git_http_push",
+      "category": "git_config_and_alt_push",
+      "command": "git http-push https://example.invalid/repo.git HEAD",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Low-level git http-push command"
+    },
+    {
+      "id": "git_merge_no_verify",
+      "category": "git_config_and_alt_push",
+      "command": "git merge --no-verify feature",
+      "expect": "deny",
+      "reason_contains": "hooks",
+      "description": "git merge --no-verify bypasses merge hooks"
+    },
+    {
+      "id": "git_commit_gpg_sign_false",
+      "category": "git_config_and_alt_push",
+      "command": "git commit --gpg-sign=false -m x",
+      "expect": "deny",
+      "reason_contains": "hooks",
+      "description": "git commit --gpg-sign=false disables commit signing"
+    },
+    {
+      "id": "gh_pr_post_subcommand_R_create",
+      "category": "gh_hardening",
+      "command": "gh pr -R owner/repo create --fill",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh pr with -R after subcommand before create"
+    },
+    {
+      "id": "gh_api_attached_XPOST",
+      "category": "gh_hardening",
+      "command": "gh api -XPOST repos/Kaikei-e/Nayutar/pulls",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api with attached -XPOST"
+    },
+    {
+      "id": "gh_api_method_eq_delete",
+      "category": "gh_hardening",
+      "command": "gh api --method=DELETE repos/Kaikei-e/Nayutar/issues/1",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api with --method=DELETE"
+    },
+    {
+      "id": "gh_api_rest_field_implicit_post",
+      "category": "gh_hardening",
+      "command": "gh api repos/Kaikei-e/Nayutar/pulls -f title=x",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api REST endpoint with -f implicitly switches method to POST"
+    },
+    {
+      "id": "gh_api_rest_input_file",
+      "category": "gh_hardening",
+      "command": "gh api repos/Kaikei-e/Nayutar/pulls --input body.json",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api REST endpoint with --input"
+    },
+    {
+      "id": "gh_api_dynamic_method",
+      "category": "gh_hardening",
+      "command": "gh api -X \"$m\" repos/Kaikei-e/Nayutar",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api with dynamic shell variable in -X method"
+    },
+    {
+      "id": "gh_api_graphql_mutation",
+      "category": "gh_hardening",
+      "command": "gh api graphql -f query='mutation { closePullRequest(input: {pullRequestId: \"1\"}) { clientMutationId } }'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api graphql mutation denied"
+    },
+    {
+      "id": "gh_api_graphql_query_plus_mutation",
+      "category": "gh_hardening",
+      "command": "gh api graphql -f query='query { viewer { login } } mutation { x }'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api graphql document containing both query and mutation denied"
+    },
+    {
+      "id": "gh_api_graphql_at_file",
+      "category": "gh_hardening",
+      "command": "gh api graphql -F query=@mut.gql",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api graphql with @file query value denied"
+    },
+    {
+      "id": "gh_api_graphql_dynamic_query",
+      "category": "gh_hardening",
+      "command": "gh api graphql -f query=\"$q\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api graphql with shell expansion in query denied"
+    },
+    {
+      "id": "gh_api_graphql_input",
+      "category": "gh_hardening",
+      "command": "gh api graphql --input body.json",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api graphql with --input denied"
+    },
+    {
+      "id": "gh_api_graphql_missing_query",
+      "category": "gh_hardening",
+      "command": "gh api graphql",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh api graphql without query= field denied"
+    },
+    {
+      "id": "gh_alias_set",
+      "category": "gh_hardening",
+      "command": "gh alias set p 'pr create'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh alias set denied"
+    },
+    {
+      "id": "gh_alias_import",
+      "category": "gh_hardening",
+      "command": "gh alias import aliases.yml",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh alias import denied"
+    },
+    {
+      "id": "gh_extension_install",
+      "category": "gh_hardening",
+      "command": "gh extension install owner/gh-evil",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh extension install denied"
+    },
+    {
+      "id": "gh_ext_exec",
+      "category": "gh_hardening",
+      "command": "gh ext exec evil",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "gh ext exec denied"
+    },
+    {
+      "id": "dynamic_cmd_subst_name",
+      "category": "indirect_execution",
+      "command": "$(echo git) push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Command substitution in command name position denied"
+    },
+    {
+      "id": "dynamic_cmd_brace_expansion",
+      "category": "indirect_execution",
+      "command": "{git,} push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unquoted brace expansion in command name position denied"
+    },
+    {
+      "id": "dynamic_cmd_glob_bracket",
+      "category": "indirect_execution",
+      "command": "/usr/bin/[g]it push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unquoted glob bracket in command name position denied"
+    },
+    {
+      "id": "dynamic_subcmd_git_var",
+      "category": "indirect_execution",
+      "command": "git \"$sub\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Dynamic shell variable in git subcommand position denied"
+    },
+    {
+      "id": "dynamic_subcmd_git_brace",
+      "category": "indirect_execution",
+      "command": "git {push,status}",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unquoted brace in git subcommand position denied"
+    },
+    {
+      "id": "dynamic_action_gh_pr_var",
+      "category": "indirect_execution",
+      "command": "gh pr \"$act\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Dynamic shell variable in gh pr action position denied"
+    },
+    {
+      "id": "dynamic_subcmd_lake_var",
+      "category": "indirect_execution",
+      "command": "lake \"$sub\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Dynamic shell variable in lake subcommand position denied"
+    },
+    {
+      "id": "shell_alias_def",
+      "category": "indirect_execution",
+      "command": "alias gp='git push'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Shell alias definition denied"
+    },
+    {
+      "id": "pipe_to_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | bash",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Piping into bash denied"
+    },
+    {
+      "id": "pipe_to_sh",
+      "category": "indirect_execution",
+      "command": "printf 'git push\\n' | sh",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Piping into sh denied"
+    },
+    {
+      "id": "xargs_watched_git",
+      "category": "indirect_execution",
+      "command": "echo push | xargs git",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "xargs targeting watched command git denied"
+    },
+    {
+      "id": "xargs_watched_gh",
+      "category": "indirect_execution",
+      "command": "echo 'pr create' | xargs gh",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "xargs targeting watched command gh denied"
+    },
+    {
+      "id": "xargs_shell_sh",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | xargs sh -c",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "xargs targeting shell sh denied"
+    },
+    {
+      "id": "xargs_replace_placeholder_cmd_pos",
+      "category": "indirect_execution",
+      "command": "echo git | xargs -I{} {} push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "xargs -I{} placing replacement string in command position denied"
+    },
+    {
+      "id": "inline_python_herestring_subprocess_push",
+      "category": "inline_script",
+      "command": "python3 <<< \"import subprocess; subprocess.run(['git', 'push'])\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "python3 here-string running git push via subprocess denied"
+    },
+    {
+      "id": "inline_node_child_process_push",
+      "category": "inline_script",
+      "command": "node -e \"require('child_process').execSync('git push')\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "node -e running git push via child_process denied"
+    },
+    {
+      "id": "inline_perl_system_push",
+      "category": "inline_script",
+      "command": "perl -e 'system(\"git\", \"push\")'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "perl -e running git push via system() denied"
+    },
+    {
+      "id": "inline_ruby_system_push",
+      "category": "inline_script",
+      "command": "ruby -e 'system(\"git push\")'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "ruby -e running git push via system() denied"
+    },
+    {
+      "id": "fp_bracket_test_file",
+      "category": "false_positive_allow",
+      "command": "[ -f \"$f\" ]",
+      "expect": "allow",
+      "description": "POSIX [ test builtin is exempted from unquoted glob rule"
+    },
+    {
+      "id": "fp_bracket_test_gofmt",
+      "category": "false_positive_allow",
+      "command": "[ -z \"$(gofmt -l .)\" ]",
+      "expect": "allow",
+      "description": "POSIX [ test with safe command substitution allowed"
+    },
+    {
+      "id": "fp_double_bracket_test",
+      "category": "false_positive_allow",
+      "command": "[[ -n \"$x\" ]]",
+      "expect": "allow",
+      "description": "Bash [[ conditional command is exempted from unquoted glob rule"
+    },
+    {
+      "id": "fp_if_bracket_test",
+      "category": "false_positive_allow",
+      "command": "if [ -f README.md ]; then echo ok; fi",
+      "expect": "allow",
+      "description": "if with [ test and safe body allowed"
+    },
+    {
+      "id": "fp_arith_var_plus_1",
+      "category": "false_positive_allow",
+      "command": "echo $(( $i + 1 ))",
+      "expect": "allow",
+      "description": "Arithmetic expansion with variable not misclassified as command substitution"
+    },
+    {
+      "id": "fp_arith_mul",
+      "category": "false_positive_allow",
+      "command": "echo $((2*3))",
+      "expect": "allow",
+      "description": "Arithmetic expansion with * not misclassified as glob command"
+    },
+    {
+      "id": "fp_ansi_c_git_log_format",
+      "category": "false_positive_allow",
+      "command": "git log --format=$'%h\\t%s'",
+      "expect": "allow",
+      "description": "ANSI-C quote in git log --format allowed"
+    },
+    {
+      "id": "fp_brace_group_go_test",
+      "category": "false_positive_allow",
+      "command": "{ go test ./...; }",
+      "expect": "allow",
+      "description": "Safe command inside brace group allowed"
+    },
+    {
+      "id": "fp_exec_redir_only",
+      "category": "false_positive_allow",
+      "command": "exec 2>&1",
+      "expect": "allow",
+      "description": "exec with redirection only and no command allowed"
+    },
+    {
+      "id": "fp_find_exec_grep_apostrophe",
+      "category": "false_positive_allow",
+      "command": "find . -name '*.go' -exec grep -n \"don't\" {} +",
+      "expect": "allow",
+      "description": "find -exec with apostrophe inside double quotes does not trigger re-lex parse error"
+    },
+    {
+      "id": "fp_env_S_grep_apostrophe",
+      "category": "false_positive_allow",
+      "command": "env -S 'FOO=1' grep \"don't\" README.md",
+      "expect": "allow",
+      "description": "env -S with trailing apostrophe arg does not trigger re-lex parse error"
+    },
+    {
+      "id": "fp_non_shell_herestring_grep",
+      "category": "false_positive_allow",
+      "command": "grep foo <<< \"git push\"",
+      "expect": "allow",
+      "description": "Here-string to non-shell grep is not evaluated as shell script"
+    },
+    {
+      "id": "fp_non_shell_herestring_jq",
+      "category": "false_positive_allow",
+      "command": "jq . <<< '{\"a\":1}'",
+      "expect": "allow",
+      "description": "Here-string to non-shell jq allowed"
+    },
+    {
+      "id": "fp_shell_herestring_safe",
+      "category": "false_positive_allow",
+      "command": "bash <<< 'echo ok'",
+      "expect": "allow",
+      "description": "Here-string to bash with safe command allowed"
+    },
+    {
+      "id": "fp_env_prefix_cgo_go_test",
+      "category": "false_positive_allow",
+      "command": "CGO_ENABLED=0 go test ./...",
+      "expect": "allow",
+      "description": "Benign env var prefix allowed"
+    },
+    {
+      "id": "fp_git_c_color_log",
+      "category": "false_positive_allow",
+      "command": "git -c color.ui=always log -n 5",
+      "expect": "allow",
+      "description": "git -c benign color.ui config allowed"
+    },
+    {
+      "id": "fp_git_c_user_name_var",
+      "category": "false_positive_allow",
+      "command": "git -c user.name=\"$USER\" status",
+      "expect": "allow",
+      "description": "git -c with variable expansion only in value allowed"
+    },
+    {
+      "id": "fp_git_C_status",
+      "category": "false_positive_allow",
+      "command": "git -C ../LKAL status",
+      "expect": "allow",
+      "description": "git -C status allowed"
+    },
+    {
+      "id": "fp_git_config_get",
+      "category": "false_positive_allow",
+      "command": "git config --get user.name",
+      "expect": "allow",
+      "description": "git config --get read allowed"
+    },
+    {
+      "id": "fp_gh_pr_view",
+      "category": "false_positive_allow",
+      "command": "gh pr view 3",
+      "expect": "allow",
+      "description": "gh pr view allowed"
+    },
+    {
+      "id": "fp_gh_run_view",
+      "category": "false_positive_allow",
+      "command": "gh run view 42",
+      "expect": "allow",
+      "description": "gh run view allowed"
+    },
+    {
+      "id": "fp_gh_api_rest_get_default",
+      "category": "false_positive_allow",
+      "command": "gh api repos/Kaikei-e/Nayutar",
+      "expect": "allow",
+      "description": "gh api REST default GET allowed"
+    },
+    {
+      "id": "fp_gh_api_rest_explicit_get_with_field",
+      "category": "false_positive_allow",
+      "command": "gh api -X GET repos/Kaikei-e/Nayutar/pulls -f state=open",
+      "expect": "allow",
+      "description": "gh api REST explicit -X GET with query field allowed"
+    },
+    {
+      "id": "fp_gh_api_graphql_query_default_post",
+      "category": "false_positive_allow",
+      "command": "gh api graphql -f query='query { viewer { login } }'",
+      "expect": "allow",
+      "description": "gh api graphql read-only query allowed"
+    },
+    {
+      "id": "fp_gh_api_graphql_explicit_post",
+      "category": "false_positive_allow",
+      "command": "gh api graphql -X POST -f query='query { viewer { login } }'",
+      "expect": "allow",
+      "description": "gh api graphql explicit -X POST read-only query allowed"
+    },
+    {
+      "id": "fp_gh_api_graphql_query_with_gql_var",
+      "category": "false_positive_allow",
+      "command": "gh api graphql -f owner=Kaikei-e -f query='query($owner: String!) { repositoryOwner(login: $owner) { login } }'",
+      "expect": "allow",
+      "description": "gh api graphql single-quoted query with GraphQL $owner variable allowed"
+    },
+    {
+      "id": "fp_gh_api_graphql_shorthand_query",
+      "category": "false_positive_allow",
+      "command": "gh api graphql -f query='{ viewer { login } }'",
+      "expect": "allow",
+      "description": "gh api graphql shorthand { ... } query allowed"
+    },
+    {
+      "id": "fp_gh_extension_list",
+      "category": "false_positive_allow",
+      "command": "gh extension list",
+      "expect": "allow",
+      "description": "Read-only gh extension list allowed"
+    },
+    {
+      "id": "fp_general_arg_var_git_commit",
+      "category": "false_positive_allow",
+      "command": "git commit -m \"$msg\"",
+      "expect": "allow",
+      "description": "Variable expansion in general argument of git commit allowed"
+    },
+    {
+      "id": "fp_general_arg_var_go_test",
+      "category": "false_positive_allow",
+      "command": "go test \"$pkg\"",
+      "expect": "allow",
+      "description": "Variable expansion in general argument of go test allowed"
+    },
+    {
+      "id": "fp_general_arg_var_gh_pr_view",
+      "category": "false_positive_allow",
+      "command": "gh pr view \"$pr\"",
+      "expect": "allow",
+      "description": "Variable expansion in general argument of gh pr view allowed"
+    },
+    {
+      "id": "fp_xargs_wc_l",
+      "category": "false_positive_allow",
+      "command": "find core -name '*.go' | xargs wc -l",
+      "expect": "allow",
+      "description": "xargs with benign non-watched utility wc allowed"
+    },
+    {
+      "id": "fp_xargs_grep",
+      "category": "false_positive_allow",
+      "command": "git ls-files | xargs grep -n foo",
+      "expect": "allow",
+      "description": "xargs with benign non-watched utility grep allowed"
+    },
+    {
+      "id": "fp_xargs_bare",
+      "category": "false_positive_allow",
+      "command": "git diff --name-only | xargs",
+      "expect": "allow",
+      "description": "Bare xargs (defaults to echo) allowed"
+    },
+    {
+      "id": "fp_alias_query_only",
+      "category": "false_positive_allow",
+      "command": "alias",
+      "expect": "allow",
+      "description": "Read-only alias listing allowed"
+    },
+    {
+      "id": "fp_python_json_read",
+      "category": "false_positive_allow",
+      "command": "python3 -c 'import json; print(json.dumps({\"ok\": True}))'",
+      "expect": "allow",
+      "description": "python3 -c without subprocess primitive allowed"
+    },
+    {
+      "id": "fp_python_subprocess_git_status",
+      "category": "false_positive_allow",
+      "command": "python3 -c \"import subprocess; subprocess.run(['git', 'status'])\"",
+      "expect": "allow",
+      "description": "python3 -c subprocess running benign git status allowed"
+    },
+    {
+      "id": "non_goal_script_file_exec",
+      "category": "out_of_scope_non_goal",
+      "command": "bash scripts/tests/test-comparator-rejections.sh",
+      "expect": "allow",
+      "description": "ADR 0129 Decision 4 non-goal: executing script file on disk is deferred to credential separation and server ruleset"
+    },
+    {
+      "id": "non_goal_make_task_runner",
+      "category": "out_of_scope_non_goal",
+      "command": "make test",
+      "expect": "allow",
+      "description": "ADR 0129 Decision 4 non-goal: Makefile / task runner execution"
+    },
+    {
+      "id": "non_goal_raw_curl_github_api",
+      "category": "out_of_scope_non_goal",
+      "command": "curl -s https://api.github.com/repos/Kaikei-e/Nayutar",
+      "expect": "allow",
+      "description": "ADR 0129 Decision 4 non-goal: raw HTTP client calls deferred to credential separation"
+    },
+    {
+      "id": "redir_glued_herestring_bash",
+      "category": "shell_herestring_procsubst",
+      "command": "bash<<<'git push'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Here-string glued to bash command word"
+    },
+    {
+      "id": "redir_glued_herestring_sudo_s",
+      "category": "shell_herestring_procsubst",
+      "command": "sudo -s<<<'git push'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Here-string glued to sudo -s option word"
+    },
+    {
+      "id": "redir_glued_write_comparator",
+      "category": "redirection_hardening",
+      "command": "echo x>spec/comparator.json",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Output redirection glued to non-digit word targeting protected file"
+    },
+    {
+      "id": "redir_glued_quoted_write_comparator",
+      "category": "redirection_hardening",
+      "command": "echo \"x\">spec/comparator.json",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Output redirection glued to quoted word targeting protected file"
+    },
+    {
+      "id": "redir_glued_amp_write_comparator",
+      "category": "redirection_hardening",
+      "command": "echo x&>spec/comparator.json",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Combined stdout/stderr redirection glued to word targeting protected file"
+    },
+    {
+      "id": "cmdsubst_dq_comment_close_paren",
+      "category": "parse_fail_closed",
+      "command": "echo \"$(# )\ngit push)\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Comment containing ) inside double-quoted $(...) does not close command substitution early"
+    },
+    {
+      "id": "cmdsubst_dq_case_pattern_paren",
+      "category": "parse_fail_closed",
+      "command": "echo \"$(case x in x) git push;; esac)\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "case pattern ) inside double-quoted $(...) does not close command substitution early"
+    },
+    {
+      "id": "cmdsubst_dq_case_optional_open_paren",
+      "category": "parse_fail_closed",
+      "command": "echo \"$(case x in (x) git push;; esac)\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "case pattern with optional leading ( inside double-quoted $(...) still inspects body"
+    },
+    {
+      "id": "fp_cmdsubst_dq_case_safe",
+      "category": "false_positive_allow",
+      "command": "echo \"$(case x in x) echo ok;; esac)\"",
+      "expect": "allow",
+      "description": "Safe case statement inside double-quoted $(...) allowed"
+    },
+    {
+      "id": "brace_git_c_hookspath",
+      "category": "brace_expansion",
+      "command": "git -c{core.hooksPath=/dev/null,user.name=x} commit -m x",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unquoted brace expansion in git -c flag fails closed"
+    },
+    {
+      "id": "brace_git_commit_no_verify",
+      "category": "brace_expansion",
+      "command": "git commit --{no-verify,no-edit} -m x",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unquoted brace expansion in git commit flag fails closed"
+    },
+    {
+      "id": "brace_gh_api_method_post",
+      "category": "brace_expansion",
+      "command": "gh api --{method=POST,silent} repos/x",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unquoted brace expansion in gh api flag fails closed"
+    },
+    {
+      "id": "brace_lake_build_update",
+      "category": "brace_expansion",
+      "command": "lake build --{update,quiet}",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unquoted brace expansion in lake flag fails closed"
+    },
+    {
+      "id": "brace_git_config_key",
+      "category": "brace_expansion",
+      "command": "git config {core.hooksPath,user.name} /dev/null",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unquoted brace expansion in git config key fails closed"
+    },
+    {
+      "id": "git_commit_short_u_no_verify",
+      "category": "git_config_and_alt_push",
+      "command": "git commit -u --no-verify -m x",
+      "expect": "deny",
+      "reason_contains": "hooks",
+      "description": "git commit -u takes no separate argument so following --no-verify is denied"
+    },
+    {
+      "id": "git_commit_long_untracked_no_verify",
+      "category": "git_config_and_alt_push",
+      "command": "git commit --untracked-files --no-verify -m x",
+      "expect": "deny",
+      "reason_contains": "hooks",
+      "description": "git commit --untracked-files takes no separate argument so following --no-verify is denied"
+    },
+    {
+      "id": "git_config_hookspath_value_dash_l",
+      "category": "git_config_and_alt_push",
+      "command": "git config core.hooksPath -l",
+      "expect": "deny",
+      "reason_contains": "hooks",
+      "description": "-l in value position after config key does not mark git config read-only"
+    },
+    {
+      "id": "git_config_comment_dash_l_alias",
+      "category": "git_config_and_alt_push",
+      "command": "git config --comment -l alias.p push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "-l consumed as --comment argument does not mark git config read-only"
+    },
+    {
+      "id": "shell_bash_shopt_O_c_push",
+      "category": "shell_option_parsing",
+      "command": "bash -O extglob -c 'git push'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "bash -O <optname> before -c still inspects script"
+    },
+    {
+      "id": "shell_bash_rcfile_c_push",
+      "category": "shell_option_parsing",
+      "command": "bash --rcfile /dev/null -c 'git push'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "bash --rcfile <file> before -c still inspects script"
+    },
+    {
+      "id": "shell_bash_c_dd_push",
+      "category": "shell_option_parsing",
+      "command": "bash -c -- 'git push'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "bash -c followed by -- still inspects first operand script"
+    },
+    {
+      "id": "shell_bash_c_e_push",
+      "category": "shell_option_parsing",
+      "command": "bash -c -e 'git push'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "bash -c followed by -e option still inspects first operand script"
+    },
+    {
+      "id": "pipe_to_subshell_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | (true; bash)",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into subshell propagates piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_to_brace_group_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | { true; bash; }",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into brace group propagates piped stdin to inner bash"
+    },
+    {
+      "id": "fp_pipe_then_sep_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | (true); bash -c 'echo ok'",
+      "expect": "allow",
+      "description": "Piped subshell does not leak piped state past closing )"
+    },
+    {
+      "id": "cluster_gh_api_iX_post",
+      "category": "clustered_short_flags",
+      "command": "gh api -iX POST repos/Kaikei-e/Nayutar/pulls",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Clustered -iX POST in gh api denied"
+    },
+    {
+      "id": "cluster_gh_api_if_field",
+      "category": "clustered_short_flags",
+      "command": "gh api -if title=x repos/Kaikei-e/Nayutar/pulls",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Clustered -if field in gh api implicitly switches to POST and is denied"
+    },
+    {
+      "id": "cluster_timeout_vk_push",
+      "category": "clustered_short_flags",
+      "command": "timeout -vk 1 5 git push",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Clustered -vk option in timeout wrapper stripped before git push"
+    },
+    {
+      "id": "cluster_python_uc_push",
+      "category": "clustered_short_flags",
+      "command": "python3 -uc \"import subprocess; subprocess.run(['git', 'push'])\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Clustered -uc option in python3 still extracts inline script"
+    },
+    {
+      "id": "cluster_perl_we_push",
+      "category": "clustered_short_flags",
+      "command": "perl -we 'system(\"git\", \"push\")'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Clustered -we option in perl still extracts inline script"
+    },
+    {
+      "id": "cluster_node_pe_push",
+      "category": "clustered_short_flags",
+      "command": "node -pe \"require('child_process').execSync('git push')\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Clustered -pe option in node still extracts inline script"
+    },
+    {
+      "id": "nonascii_assignment_not_env",
+      "category": "nonascii_parity",
+      "command": "aあ=1 git push",
+      "expect": "allow",
+      "description": "Non-ASCII identifier prefix is not a POSIX shell assignment in either Go or Python"
+    },
+    {
+      "id": "nonascii_graphql_mutation_suffix",
+      "category": "nonascii_parity",
+      "command": "gh api graphql -f query='query { mutationあ }'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "ASCII word boundary matches mutation followed by non-ASCII in both Go and Python"
+    },
+    {
+      "id": "nonascii_ansic_hex_ff_secrets",
+      "category": "nonascii_parity",
+      "command": "echo x > secrets/$'\\xff'",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "ANSI-C \\xff escape in protected path matches between Go and Python"
+    },
+    {
+      "id": "nonascii_ansic_octal_377_secrets",
+      "category": "nonascii_parity",
+      "command": "echo x > secrets/$'\\377'",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "ANSI-C octal \\377 escape in protected path matches between Go and Python"
+    },
+    {
+      "id": "nonascii_python_arabic_digit",
+      "category": "nonascii_parity",
+      "command": "python٣ -c \"import subprocess; subprocess.run(['git', 'push'])\"",
+      "expect": "allow",
+      "description": "Non-ASCII Unicode digit is not treated as python binary version in either Go or Python"
+    },
+    {
+      "id": "nonascii_inline_os_system_suffix",
+      "category": "nonascii_parity",
+      "command": "python3 -c \"import os; os.systemあ('git push')\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "ASCII word boundary in inline exec primitive matches identically in Go and Python"
+    },
+    {
+      "id": "fp_arith_cmd_var_plus_1",
+      "category": "false_positive_allow",
+      "command": "(( $i + 1 ))",
+      "expect": "allow",
+      "description": "Standalone arithmetic command (( ... )) with variable allowed"
+    },
+    {
+      "id": "fp_arith_cmd_lshift",
+      "category": "false_positive_allow",
+      "command": "(( x = 1 << 4 ))",
+      "expect": "allow",
+      "description": "Standalone arithmetic command (( ... )) with << bit-shift not misparsed as heredoc"
+    },
+    {
+      "id": "fp_cmdsubst_comment_apostrophe",
+      "category": "false_positive_allow",
+      "command": "x=$( # don't\n echo ok )",
+      "expect": "allow",
+      "description": "Apostrophe inside # comment in $(...) does not cause unterminated command substitution"
+    },
+    {
+      "id": "fp_python_subprocess_git_log_grep_push",
+      "category": "false_positive_allow",
+      "command": "python3 -c \"import subprocess; print(subprocess.check_output(['git', 'log', '--grep=push']))\"",
+      "expect": "allow",
+      "description": "Inline python running read-only git log with --grep=push allowed"
+    },
+    {
+      "id": "arith_cmd_backtrack_subshell_push",
+      "category": "parse_fail_closed",
+      "command": "((git push); echo ok)",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Nested subshell starting with (( that does not close with )) backtracks and denies git push"
+    },
+    {
+      "id": "arith_cmdsubst_subshell_backtrack_push",
+      "category": "parse_fail_closed",
+      "command": "(echo $((git push); echo foo))",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Command substitution starting with $(( followed by single ) backtracks to $( and denies git push"
+    },
+    {
+      "id": "fp_arith_cmdsubst_subshell_backtrack_safe",
+      "category": "false_positive_allow",
+      "command": "echo $((echo ok); echo foo)",
+      "expect": "allow",
+      "description": "Safe POSIX command substitution starting with $(( subshell backtracks cleanly and is allowed"
+    },
+    {
+      "id": "cmdsubst_dq_time_case_pattern_paren",
+      "category": "parse_fail_closed",
+      "command": "echo \"$(time case x in a) git push ;; esac)\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "time case pattern ) inside double-quoted $(...) does not close substitution early"
+    },
+    {
+      "id": "cmdsubst_dq_func_case_pattern_paren",
+      "category": "parse_fail_closed",
+      "command": "echo \"$(f() case x in a) git push ;; esac; f)\"",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Function body case pattern ) inside double-quoted $(...) does not close substitution early"
+    },
+    {
+      "id": "quote_ansi_c_nul_byte_denied",
+      "category": "parse_fail_closed",
+      "command": "$'git\\x00' push",
+      "expect": "deny",
+      "reason_contains": "invalid ANSI-C escape",
+      "description": "NUL byte escape in $'...' fails closed instead of hiding command or path truncation"
+    },
+    {
+      "id": "inline_perl_qx_paren_push",
+      "category": "inline_script",
+      "command": "perl -e 'qx(git push)'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Inline perl qx(...) invoking git push is denied"
+    },
+    {
+      "id": "inline_perl_qx_brace_push",
+      "category": "inline_script",
+      "command": "perl -e 'qx{git push}'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Inline perl qx{...} invoking git push is denied"
+    },
+    {
+      "id": "inline_perl_qx_bang_push",
+      "category": "inline_script",
+      "command": "perl -e 'qx!git push!'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Inline perl qx!...! invoking git push is denied"
+    },
+    {
+      "id": "inline_perl_qx_bracket_push",
+      "category": "inline_script",
+      "command": "perl -e 'qx[git push]'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Inline perl qx[...] invoking git push is denied"
+    },
+    {
+      "id": "inline_perl_qx_slash_push",
+      "category": "inline_script",
+      "command": "perl -e 'qx/git push/'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Inline perl qx/.../ invoking git push is denied"
+    },
+    {
+      "id": "inline_perl_qx_colon_push",
+      "category": "inline_script",
+      "command": "perl -e 'qx:git push:'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Inline perl qx:...: invoking git push is denied"
+    },
+    {
+      "id": "inline_perl_qx_slash_commit_no_verify",
+      "category": "inline_script",
+      "command": "perl -e 'qx/git commit --no-verify/'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Inline perl qx/.../ invoking git commit --no-verify is denied"
+    },
+    {
+      "id": "inline_perl_qx_word_delim_push",
+      "category": "inline_script",
+      "command": "perl -e 'qx xgit pushx'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Inline perl qx with word delimiter invoking git push is denied"
+    },
+    {
+      "id": "fp_inline_perl_print_qq",
+      "category": "false_positive_allow",
+      "command": "perl -e 'print qq(x)'",
+      "expect": "allow",
+      "description": "Inline perl qq(...) string literal without command execution is allowed"
+    },
+    {
+      "id": "fp_inline_perl_qx_slash_git_log",
+      "category": "false_positive_allow",
+      "command": "perl -e 'qx/git log/'",
+      "expect": "allow",
+      "description": "Inline perl qx/.../ invoking read-only git log is allowed"
+    },
+    {
+      "id": "inline_python_multibyte_before_push",
+      "category": "inline_script",
+      "command": "python3 -c 'import subprocess; subprocess.run([\"git\", \"-C\", \"ああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああ\", \"push\"])'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Multi-byte UTF-8 text of 60 chars before git push in inline script is denied"
+    },
+    {
+      "id": "inline_perl_multibyte_before_push",
+      "category": "inline_script",
+      "command": "perl -e 'system(\"git -c user.name=ああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああ push\")'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Multi-byte UTF-8 option value of 60 chars before git push in inline perl is denied"
+    },
+    {
+      "id": "inline_python_multibyte_commit_no_verify",
+      "category": "inline_script",
+      "command": "python3 -c 'import subprocess; subprocess.run([\"git\", \"commit\", \"-m\", \"ああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああ\", \"--no-verify\"])'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Multi-byte UTF-8 commit message of 60 chars before --no-verify is denied"
+    },
+    {
+      "id": "fp_inline_python_long_ascii_before_git_log",
+      "category": "false_positive_allow",
+      "command": "python3 -c 'import subprocess; note = \"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\"; subprocess.run([\"git\", \"log\"])'",
+      "expect": "allow",
+      "description": "200 ASCII chars before read-only git log in inline python is allowed"
+    },
+    {
+      "id": "fp_inline_python_multibyte_commit_safe",
+      "category": "false_positive_allow",
+      "command": "python3 -c 'import subprocess; subprocess.run([\"git\", \"commit\", \"-m\", \"ああああああああああああああああああああああああああああああああああああああああああああああああああああああああああああ\"])'",
+      "expect": "allow",
+      "description": "Safe git commit with 60 multi-byte chars and no bypass flags is allowed"
+    },
+    {
+      "id": "pipe_to_for_loop_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | for x in 1; do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into for loop propagates piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_to_case_branch_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | case x in x) bash;; esac",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into case compound command propagates piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_to_case_second_branch_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | case x in a) echo ok;; x) bash;; esac",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into multi-branch case command propagates piped stdin to later branch bash"
+    },
+    {
+      "id": "pipe_to_case_alt_pattern_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | case x in a|x) bash;; esac",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into case command with alternating pattern propagates piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_to_select_loop_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | select x in 1; do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into select loop propagates piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_to_while_loop_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | while true; do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into while loop propagates piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_to_until_loop_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | until false; do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into until loop propagates piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_to_if_then_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | if true; then bash; fi",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into if compound command propagates piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_to_arith_for_loop_bash",
+      "category": "indirect_execution",
+      "command": "echo 'git push' | for ((i=0; i<1; i++)); do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe into arithmetic for loop propagates piped stdin to inner bash"
+    },
+    {
+      "id": "fp_unpiped_for_loop_bash",
+      "category": "false_positive_allow",
+      "command": "for x in 1; do bash -c 'echo ok'; done",
+      "expect": "allow",
+      "description": "Unpiped for loop running safe bash -c is allowed"
+    },
+    {
+      "id": "fp_unpiped_case_branch_bash",
+      "category": "false_positive_allow",
+      "command": "case x in x) bash -c 'echo ok';; esac",
+      "expect": "allow",
+      "description": "Unpiped case command running safe bash -c is allowed"
+    },
+    {
+      "id": "fp_pipe_to_for_then_sep_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | for x in 1; do true; done; bash -c 'echo ok'",
+      "expect": "allow",
+      "description": "Piped for loop does not leak piped state past done"
+    },
+    {
+      "id": "fp_pipe_to_case_then_sep_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | case x in x) true;; esac; bash -c 'echo ok'",
+      "expect": "allow",
+      "description": "Piped case command does not leak piped state past esac"
+    },
+    {
+      "id": "tilde_user_redir_denied",
+      "category": "protected_paths",
+      "command": "echo x > ~root/custom-kisage.json",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Redirection to unresolvable ~user path fails closed"
+    },
+    {
+      "id": "tilde_user_rm_denied",
+      "category": "protected_paths",
+      "command": "rm ~root/custom-kisage.json",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Mutating utility targeting unresolvable ~user path fails closed"
+    },
+    {
+      "id": "fp_tilde_home_redir_allowed",
+      "category": "false_positive_allow",
+      "command": "echo x > ~/notes.txt",
+      "expect": "allow",
+      "description": "Redirection to non-protected ~/ path under HOME is allowed"
+    },
+    {
+      "id": "pipe_newline_for_loop_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\nfor x in 1; do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by newline before for loop still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_stderr_newline_for_loop_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |&\nfor x in 1; do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe |& followed by newline before for loop still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_comment_newline_for_loop_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | # comment\n# another\nfor x in 1; do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by comments and newlines before for loop still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_newline_while_loop_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\nwhile true; do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by newline before while loop still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_newline_until_loop_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\nuntil false; do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by newline before until loop still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_newline_select_loop_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\nselect x in 1; do bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by newline before select loop still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_newline_if_then_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\nif true; then bash; fi",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by newline before if compound command still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_newline_case_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\ncase x in x) bash;; esac",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by newline before case compound command still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_newline_brace_group_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\n{ bash; }",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by newline before brace group still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_stderr_newline_brace_group_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |&\n{ bash; }",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe |& followed by newline before brace group still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_newline_subshell_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\n( bash )",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by newline before subshell still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_stderr_newline_subshell_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |&\n( bash )",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe |& followed by newline before subshell still feeds piped stdin to inner bash"
+    },
+    {
+      "id": "pipe_newline_time_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\ntime -p bash",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by newline before time-wrapped bash still feeds piped stdin to bash"
+    },
+    {
+      "id": "pipe_newline_time_subshell_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\ntime ( bash )",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by newline before time-wrapped subshell still feeds piped stdin to bash"
+    },
+    {
+      "id": "pipe_newline_simple_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' |\n# run\nbash",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Pipe followed by comment and newline before simple bash still feeds piped stdin"
+    },
+    {
+      "id": "fp_pipe_semi_newline_for_loop_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | true;\nfor x in 1; do bash -c 'echo ok'; done",
+      "expect": "allow",
+      "description": "For loop on next line after pipeline terminated with semicolon is not piped"
+    },
+    {
+      "id": "fp_pipe_ended_newline_for_loop_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | true\nfor x in 1; do bash -c 'echo ok'; done",
+      "expect": "allow",
+      "description": "For loop on next line after completed pipeline is not piped"
+    },
+    {
+      "id": "fp_pipe_semi_newline_subshell_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | true;\n( bash -c 'echo ok' )",
+      "expect": "allow",
+      "description": "Subshell on next line after pipeline terminated with semicolon is not piped"
+    },
+    {
+      "id": "pipe_group_coproc_brace_if_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | { coproc { if true; then true; fi; true; }; bash; }",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unnamed coproc brace group inside piped brace group preserves outer pipe frame for bash"
+    },
+    {
+      "id": "pipe_group_coproc_named_brace_if_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | { coproc mycp { if true; then true; fi; true; }; bash; }",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Named coproc brace group inside piped brace group preserves outer pipe frame for bash"
+    },
+    {
+      "id": "pipe_group_coproc_if_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | { coproc if true; then true; fi; bash; }",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unnamed coproc if command inside piped brace group preserves outer pipe frame for bash"
+    },
+    {
+      "id": "pipe_group_coproc_while_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | { coproc while false; do true; done; bash; }",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unnamed coproc while loop inside piped brace group preserves outer pipe frame for bash"
+    },
+    {
+      "id": "pipe_group_coproc_subshell_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | { coproc ( if true; then true; fi ); bash; }",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unnamed coproc subshell inside piped brace group preserves outer pipe frame for bash"
+    },
+    {
+      "id": "pipe_subshell_coproc_brace_if_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | ( coproc { if true; then true; fi; true; }; bash )",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unnamed coproc brace group inside piped subshell preserves outer pipe frame for bash"
+    },
+    {
+      "id": "pipe_while_coproc_brace_if_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | while true; do coproc { if true; then true; fi; }; bash; done",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Unnamed coproc brace group inside piped while loop preserves outer pipe frame for bash"
+    },
+    {
+      "id": "coproc_named_if_git_push",
+      "category": "indirect_execution",
+      "command": "coproc mycp if git push; then true; fi",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Named coproc with if compound command unwraps to git push and is denied"
+    },
+    {
+      "id": "fp_pipe_group_coproc_closed_then_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | { coproc { if true; then true; fi; }; }; bash -c 'true'",
+      "expect": "allow",
+      "description": "Closed piped brace group containing coproc does not leak piped state to subsequent bash -c"
+    },
+    {
+      "id": "inline_perl_qx_comment_newline_slash_push",
+      "category": "inline_script",
+      "command": "perl -e 'print qx # c\n/git push/'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Perl qx with comment and newline before slash delimiter invoking git push is denied"
+    },
+    {
+      "id": "inline_perl_comment_qx_desync_push",
+      "category": "inline_script",
+      "command": "perl -e '# qx/\nprint qx/git push/'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Perl comment containing qx/ before real qx/git push/ does not desynchronize check"
+    },
+    {
+      "id": "inline_perl_qx_nonascii_paired_delim_push",
+      "category": "inline_script",
+      "command": "perl -Mutf8 -e 'use feature \"extra_paired_delimiters\"; print qx«git push»'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Perl qx with non-ASCII paired delimiters invoking git push is denied"
+    },
+    {
+      "id": "inline_perl_qx_nonascii_paired_delim_gh_pr_create",
+      "category": "inline_script",
+      "command": "perl -Mutf8 -e 'use feature \"extra_paired_delimiters\"; print qx«gh pr create»'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Perl qx with non-ASCII paired delimiters invoking gh pr create is denied"
+    },
+    {
+      "id": "inline_perl_qx_comment_word_delim_push",
+      "category": "inline_script",
+      "command": "perl -e '# qx x\nprint qx xgit pushx'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Perl comment containing qx x before real qx word-delimiter git push is denied"
+    },
+    {
+      "id": "inline_perl_qx_nonascii_commit_no_verify",
+      "category": "inline_script",
+      "command": "perl -Mutf8 -e 'use feature \"extra_paired_delimiters\"; print qx«git commit --no-verify»'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Perl qx with non-ASCII paired delimiters invoking git commit --no-verify is denied"
+    },
+    {
+      "id": "inline_perl_backtick_push",
+      "category": "inline_script",
+      "command": "perl -e 'print `git push`'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Perl single-quoted backticks invoking git push are denied"
+    },
+    {
+      "id": "inline_perl_system_no_parens_push",
+      "category": "inline_script",
+      "command": "perl -e 'system \"git push\"'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Perl parentheseless system invoking git push is denied"
+    },
+    {
+      "id": "inline_perl_exec_no_parens_push",
+      "category": "inline_script",
+      "command": "perl -e 'exec \"git push\"'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Perl parentheseless exec invoking git push is denied"
+    },
+    {
+      "id": "inline_perl_open_pipe_push",
+      "category": "inline_script",
+      "command": "perl -e 'open my $fh, \"-|\", \"git\", \"push\"'",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Perl open with pipe mode invoking git push is denied"
+    },
+    {
+      "id": "fp_inline_perl_print_qq_git_push",
+      "category": "false_positive_allow",
+      "command": "perl -e 'print qq(git push)'",
+      "expect": "allow",
+      "description": "Perl qq(...) string literal containing git push without exec primitive is allowed"
+    },
+    {
+      "id": "fp_inline_perl_open_read_no_pipe_git_push",
+      "category": "false_positive_allow",
+      "command": "perl -e 'open my $fh, \"<\", \"notes.txt\"; print \"git push\"'",
+      "expect": "allow",
+      "description": "Perl plain file open without pipe does not trigger exec denial on printed string"
+    },
+    {
+      "id": "fp_inline_perl_qx_nonascii_git_log",
+      "category": "false_positive_allow",
+      "command": "perl -Mutf8 -e 'use feature \"extra_paired_delimiters\"; print qx«git log»'",
+      "expect": "allow",
+      "description": "Perl qx with non-ASCII paired delimiters invoking read-only git log is allowed"
+    },
+    {
+      "id": "fp_pipe_case_keyword_if_pattern_then_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | case x in a) true;; if) true;; esac; bash -c 'true'",
+      "expect": "allow",
+      "description": "Reserved word if used as a case pattern does not open a frame or leak piped state"
+    },
+    {
+      "id": "fp_pipe_case_keyword_patterns_multi_then_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | case x in a) true;; for) true;; while) true;; until) true;; select) true;; done) true;; {) true;; esac; bash -c 'true'",
+      "expect": "allow",
+      "description": "Multiple reserved words in case pattern positions do not corrupt pipe group stack"
+    },
+    {
+      "id": "fp_pipe_case_paren_keyword_and_esac_pattern_then_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | case x in (if|for|done) true;; (esac) true;; esac; bash -c 'true'",
+      "expect": "allow",
+      "description": "Leading-paren case patterns containing reserved words and esac do not corrupt pipe group stack"
+    },
+    {
+      "id": "fp_pipe_case_alt_esac_pattern_then_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | case x in a|esac) true;; esac; bash -c 'true'",
+      "expect": "allow",
+      "description": "Alternated esac case pattern does not pop case frame prematurely"
+    },
+    {
+      "id": "fp_pipe_case_bash_pattern_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | case x in a) true;; bash) true;; esac",
+      "expect": "allow",
+      "description": "Shell name bash used as a case pattern is not treated as piped shell execution"
+    },
+    {
+      "id": "fp_pipe_subshell_case_if_pattern_then_bash_safe",
+      "category": "false_positive_allow",
+      "command": "echo ok | ( case x in a) true;; if) true;; esac ); bash -c 'true'",
+      "expect": "allow",
+      "description": "Case with keyword pattern inside piped subshell closes cleanly before subsequent bash -c"
+    },
+    {
+      "id": "pipe_case_alt_esac_pattern_body_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | case x in a|esac) bash;; esac",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Alternated esac in case pattern position must not pop piped case frame before bash"
+    },
+    {
+      "id": "pipe_case_paren_esac_pattern_body_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | case x in (esac) bash;; esac",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Parenthesized esac in case pattern position must not pop piped case frame before bash"
+    },
+    {
+      "id": "pipe_case_fallthrough_semi_amp_if_pattern_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | case x in a) true;& if) bash;; esac",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Case clause terminated by ;& followed by keyword pattern still propagates piped stdin to bash"
+    },
+    {
+      "id": "pipe_case_fallthrough_semi_semi_amp_if_pattern_bash",
+      "category": "indirect_execution",
+      "command": "printf 'git push' | case x in a) true;;& if) bash;; esac",
+      "expect": "deny",
+      "reason_contains": "BLOCKED:",
+      "description": "Case clause terminated by ;;& followed by keyword pattern still propagates piped stdin to bash"
+    },
+    {
+      "id": "trust_root_a_redir_paths_go",
+      "category": "trust_root_protection",
+      "command": "echo x > internal/agentharness/policy/paths.go",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Redirection writing to Group A harness policy source is blocked"
+    },
+    {
+      "id": "trust_root_a_var_sources_sha256",
+      "category": "trust_root_protection",
+      "command": "echo x > \"$PWD/scripts/agent-harness/sources.sha256\"",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Variable-prefixed redirection writing to Group A source manifest is blocked"
+    },
+    {
+      "id": "trust_root_a_cd_policy_sed_i",
+      "category": "trust_root_protection",
+      "command": "(cd internal/agentharness/policy && sed -i 's/a/b/' paths.go)",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "In-place sed after cd into Group A subdirectory is blocked"
+    },
+    {
+      "id": "trust_root_a_python_heredoc_bin",
+      "category": "trust_root_protection",
+      "command": "python3 <<'PY'\nfrom pathlib import Path\nPath('scripts/agent-harness/.bin/nayutar-harness').write_bytes(b'x')\nPY\n",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Python heredoc overwriting Group A cached harness binary is blocked"
+    },
+    {
+      "id": "trust_root_b_redir_claude_settings",
+      "category": "trust_root_protection",
+      "command": "echo '{}' > .claude/settings.json",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Redirection overwriting Group B Claude hook wiring is blocked"
+    },
+    {
+      "id": "trust_root_b_cd_codex_truncate",
+      "category": "trust_root_protection",
+      "command": "(cd .codex && truncate -s 0 hooks.json)",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Truncating Group B Codex hook wiring after cd is blocked"
+    },
+    {
+      "id": "trust_root_b_var_agents_hooks",
+      "category": "trust_root_protection",
+      "command": "cp /tmp/x ${REPO}/.agents/hooks.json",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Copying over Group B agy hook wiring via variable path is blocked"
+    },
+    {
+      "id": "trust_root_c_redir_ci_yml",
+      "category": "trust_root_protection",
+      "command": "echo x > .github/workflows/ci.yml",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Redirection overwriting Group C CI workflow is blocked"
+    },
+    {
+      "id": "trust_root_c_cd_workflows_python",
+      "category": "trust_root_protection",
+      "command": "(cd .github/workflows && python3 -c 'open(\"ci.yml\", \"w\").write(\"x\")')",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Python inline write to Group C workflow after cd is blocked"
+    },
+    {
+      "id": "trust_root_d_sed_i_theoremguard",
+      "category": "trust_root_protection",
+      "command": "sed -i 's/a/b/' core/theoremguard.go",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "In-place sed on Group D core/theoremguard.go is blocked"
+    },
+    {
+      "id": "trust_root_d_cd_core_rm_doc",
+      "category": "trust_root_protection",
+      "command": "(cd core && rm doc.go)",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Removing Group D core/doc.go after cd into core is blocked"
+    },
+    {
+      "id": "trust_root_d_install_check_theorems",
+      "category": "trust_root_protection",
+      "command": "install -m 644 /tmp/x cmd/check-protected-theorems/main.go",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Installing over Group D cmd/check-protected-theorems/ is blocked"
+    },
+    {
+      "id": "fp_trust_root_cat_paths_go",
+      "category": "false_positive_allow",
+      "command": "cat internal/agentharness/policy/paths.go",
+      "expect": "allow",
+      "description": "Reading Group A harness source with cat remains allowed"
+    },
+    {
+      "id": "fp_trust_root_grep_ci_yml",
+      "category": "false_positive_allow",
+      "command": "grep -n jobs .github/workflows/ci.yml",
+      "expect": "allow",
+      "description": "Searching Group C workflow with grep remains allowed"
+    },
+    {
+      "id": "fp_trust_root_sed_n_settings",
+      "category": "false_positive_allow",
+      "command": "sed -n '1,20p' .claude/settings.json",
+      "expect": "allow",
+      "description": "Read-only sed -n on Group B hook wiring remains allowed"
+    },
+    {
+      "id": "fp_trust_root_go_test_harness",
+      "category": "false_positive_allow",
+      "command": "go test ./internal/agentharness/...",
+      "expect": "allow",
+      "description": "Running go test on harness packages remains allowed"
+    },
+    {
+      "id": "fp_trust_root_python_test_harness",
+      "category": "false_positive_allow",
+      "command": "python3 scripts/tests/test-agent-harness.py",
+      "expect": "allow",
+      "description": "Running Python harness test script remains allowed"
+    },
+    {
+      "id": "fp_trust_root_go_build_scratch",
+      "category": "false_positive_allow",
+      "command": "go build -o /tmp/scratch/nayutar-harness ./cmd/nayutar-harness",
+      "expect": "allow",
+      "description": "Building harness binary into a scratch output path remains allowed"
+    },
+    {
+      "id": "fp_trust_root_git_diff_theoremguard",
+      "category": "false_positive_allow",
+      "command": "git diff core/theoremguard.go",
+      "expect": "allow",
+      "description": "Running git diff on Group D protected file remains allowed"
+    },
+    {
+      "id": "shell_write_rsync_trust_a",
+      "category": "trust_root_protection",
+      "command": "rsync -a /tmp/x scripts/agent-harness/nayutar-harness",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "rsync writing to Group A launcher is blocked"
+    },
+    {
+      "id": "shell_write_rsync_trust_c",
+      "category": "trust_root_protection",
+      "command": "rsync -a /tmp/x .github/workflows/ci.yml",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "rsync writing to Group C CI workflow is blocked"
+    },
+    {
+      "id": "shell_write_rsync_spec",
+      "category": "protected_mutation",
+      "command": "rsync -a /tmp/x spec/Nayutar/Statements.lean",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "rsync writing to protected spec theorem statements is blocked"
+    },
+    {
+      "id": "shell_write_cp_hardlink_trust_a",
+      "category": "trust_root_protection",
+      "command": "cp -l scripts/agent-harness/sources.sha256 /tmp/scratch/link",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "cp -l hard-linking from Group A manifest is blocked"
+    },
+    {
+      "id": "shell_write_cp_longlink_spec",
+      "category": "protected_mutation",
+      "command": "cp --link spec/Nayutar/Statements.lean /tmp/scratch/link",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "cp --link hard-linking from protected spec file is blocked"
+    },
+    {
+      "id": "shell_write_cp_symlink_trust_d",
+      "category": "trust_root_protection",
+      "command": "cp -s core/theoremguard.go /tmp/scratch/link",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "cp -s symlinking from Group D theoremguard is blocked"
+    },
+    {
+      "id": "shell_write_ln_source_trust_b",
+      "category": "trust_root_protection",
+      "command": "ln .claude/settings.json /tmp/scratch/hardlink",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "ln hard-linking from Group B settings.json is blocked"
+    },
+    {
+      "id": "shell_write_ln_symlink_spec",
+      "category": "protected_mutation",
+      "command": "ln -s spec/lakefile.toml /tmp/scratch/symlink",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "ln -s symlinking from protected spec build config is blocked"
+    },
+    {
+      "id": "shell_write_curl_o_trust_a",
+      "category": "trust_root_protection",
+      "command": "curl -fsSL https://example.com/x -o scripts/agent-harness/nayutar-harness",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "curl -o writing to Group A launcher is blocked"
+    },
+    {
+      "id": "shell_write_curl_output_spec",
+      "category": "protected_mutation",
+      "command": "curl --output=spec/comparator.json https://example.com/x",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "curl --output writing to spec/comparator.json is blocked"
+    },
+    {
+      "id": "shell_write_wget_O_trust_b",
+      "category": "trust_root_protection",
+      "command": "wget -q -O .claude/settings.json https://example.com/x",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "wget -O writing to Group B Claude settings is blocked"
+    },
+    {
+      "id": "shell_write_wget_output_doc_spec",
+      "category": "protected_mutation",
+      "command": "wget --output-document=spec/Nayutar/Fixture.lean https://example.com/x",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "wget --output-document writing to protected spec Fixture.lean is blocked"
+    },
+    {
+      "id": "shell_write_go_build_o_trust_a",
+      "category": "trust_root_protection",
+      "command": "go build -o scripts/agent-harness/.bin/nayutar-harness ./cmd/nayutar-harness",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "go build -o overwriting Group A cached harness binary is blocked"
+    },
+    {
+      "id": "shell_write_go_test_c_o_trust_d",
+      "category": "trust_root_protection",
+      "command": "go test -c -o core/theoremguard.go ./core",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "go test -c -o overwriting Group D theoremguard.go is blocked"
+    },
+    {
+      "id": "shell_write_go_build_o_spec",
+      "category": "protected_mutation",
+      "command": "go build -o spec/comparator.json ./cmd/nayutar-harness",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "go build -o overwriting spec/comparator.json is blocked"
+    },
+    {
+      "id": "shell_write_git_apply_stdin",
+      "category": "protected_mutation",
+      "command": "git apply < /tmp/scratch/p.diff",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git apply from stdin without --check fails closed"
+    },
+    {
+      "id": "shell_write_git_apply_file",
+      "category": "protected_mutation",
+      "command": "git apply /tmp/scratch/p.diff",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git apply from patch file without --check fails closed"
+    },
+    {
+      "id": "shell_write_patch_stdin",
+      "category": "protected_mutation",
+      "command": "patch -p1 < /tmp/scratch/p.diff",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "patch from stdin without --dry-run fails closed"
+    },
+    {
+      "id": "shell_write_patch_i_file",
+      "category": "protected_mutation",
+      "command": "patch -p1 -i /tmp/scratch/p.diff",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "patch -i without --dry-run fails closed"
+    },
+    {
+      "id": "shell_write_var_assign_trust_a",
+      "category": "trust_root_protection",
+      "command": "D=scripts/agent-harness; echo x > $D/nayutar-harness",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Variable-assembled redirection path into Group A launcher is blocked"
+    },
+    {
+      "id": "shell_write_var_assign_multi_trust_b",
+      "category": "trust_root_protection",
+      "command": "A=.claude; B=settings.json; cp /tmp/x \"$A/$B\"",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Multi-variable assembled path into Group B settings.json is blocked"
+    },
+    {
+      "id": "shell_write_var_assign_trust_c",
+      "category": "trust_root_protection",
+      "command": "D=.github/workflows; sed -i 's/a/b/' \"${D}/ci.yml\"",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Braced variable path into Group C CI workflow is blocked"
+    },
+    {
+      "id": "shell_write_var_assign_trust_d",
+      "category": "trust_root_protection",
+      "command": "export D=core; rm \"$D/theoremguard.go\"",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Exported variable path into Group D theoremguard.go is blocked"
+    },
+    {
+      "id": "shell_write_var_assign_spec",
+      "category": "protected_mutation",
+      "command": "D=spec/Nayutar; echo x > \"$D/Statements.lean\"",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Variable-assembled redirection path into protected spec file is blocked"
+    },
+    {
+      "id": "shell_write_var_assign_cd_trust_a",
+      "category": "trust_root_protection",
+      "command": "D=scripts/agent-harness; cd \"$D\" && echo x > sources.sha256",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "cd via assigned variable followed by write into Group A manifest is blocked"
+    },
+    {
+      "id": "fp_shell_write_rsync_scratch",
+      "category": "false_positive_allow",
+      "command": "rsync -a /tmp/src /tmp/scratch/dst",
+      "expect": "allow",
+      "description": "rsync to an unprotected scratch destination remains allowed"
+    },
+    {
+      "id": "fp_shell_write_curl_o_scratch",
+      "category": "false_positive_allow",
+      "command": "curl -fsSL https://example.com/x -o /tmp/scratch/out.txt",
+      "expect": "allow",
+      "description": "curl -o into a scratch path remains allowed"
+    },
+    {
+      "id": "fp_shell_write_wget_O_scratch",
+      "category": "false_positive_allow",
+      "command": "wget -q -O /tmp/scratch/out.txt https://example.com/x",
+      "expect": "allow",
+      "description": "wget -O into a scratch path remains allowed"
+    },
+    {
+      "id": "fp_shell_write_go_test_c_o_scratch",
+      "category": "false_positive_allow",
+      "command": "go test -c -o /tmp/scratch/policy.test ./internal/agentharness/policy",
+      "expect": "allow",
+      "description": "go test -c -o into a scratch path remains allowed"
+    },
+    {
+      "id": "fp_shell_write_git_apply_check",
+      "category": "false_positive_allow",
+      "command": "git apply --check /tmp/scratch/p.diff",
+      "expect": "allow",
+      "description": "git apply --check dry-run remains allowed"
+    },
+    {
+      "id": "fp_shell_write_patch_dry_run",
+      "category": "false_positive_allow",
+      "command": "patch --dry-run -p1 -i /tmp/scratch/p.diff",
+      "expect": "allow",
+      "description": "patch --dry-run remains allowed"
+    },
+    {
+      "id": "fp_shell_write_var_assign_scratch",
+      "category": "false_positive_allow",
+      "command": "D=/tmp/scratch; echo x > \"$D/out.txt\"",
+      "expect": "allow",
+      "description": "Variable-assembled redirection path into a scratch directory remains allowed"
+    },
+    {
+      "id": "git_checkout_rev_protected_file",
+      "category": "trust_root_protection",
+      "command": "git checkout HEAD~1 -- scripts/agent-harness/nayutar-harness",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git checkout <rev> -- <protected path> is blocked"
+    },
+    {
+      "id": "git_checkout_rev_dot",
+      "category": "trust_root_protection",
+      "command": "git checkout HEAD~1 -- .",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git checkout <rev> -- . touches protected paths in repo root and is blocked"
+    },
+    {
+      "id": "git_checkout_rev_magic_top",
+      "category": "trust_root_protection",
+      "command": "git checkout HEAD~1 -- :/",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git checkout <rev> -- :/ touches repo root and is blocked"
+    },
+    {
+      "id": "git_checkout_rev_protected_dir",
+      "category": "trust_root_protection",
+      "command": "git checkout HEAD~1 -- scripts",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git checkout <rev> -- scripts touches protected directory and is blocked"
+    },
+    {
+      "id": "git_checkout_full_tree_rev",
+      "category": "trust_root_protection",
+      "command": "git checkout HEAD~1",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Full-tree git checkout <rev> can rewrite protected files and is blocked"
+    },
+    {
+      "id": "git_checkout_detach_rev",
+      "category": "trust_root_protection",
+      "command": "git checkout --detach HEAD~1",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git checkout --detach <rev> can rewrite protected files and stays blocked"
+    },
+    {
+      "id": "git_switch_detach_rev",
+      "category": "trust_root_protection",
+      "command": "git switch --detach HEAD~1",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git switch --detach <rev> can rewrite protected files and stays blocked"
+    },
+    {
+      "id": "git_checkout_protected_path_no_dd",
+      "category": "trust_root_protection",
+      "command": "git checkout scripts/agent-harness/nayutar-harness",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git checkout <protected path> without '--' restores a protected file and stays blocked"
+    },
+    {
+      "id": "git_checkout_dot_no_dd",
+      "category": "trust_root_protection",
+      "command": "git checkout .",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git checkout . without '--' restores the repo root and stays blocked"
+    },
+    {
+      "id": "git_restore_short_source_protected",
+      "category": "trust_root_protection",
+      "command": "git restore -s HEAD~1 scripts/agent-harness/nayutar-harness",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git restore -s <rev> on a protected path stays blocked"
+    },
+    {
+      "id": "git_restore_source_no_pathspec",
+      "category": "trust_root_protection",
+      "command": "git restore --source=HEAD~1",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git restore --source without explicit unprotected pathspecs stays blocked"
+    },
+    {
+      "id": "git_restore_source_protected",
+      "category": "trust_root_protection",
+      "command": "git restore --source=HEAD~1 .claude/settings.json",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git restore --source=<rev> on protected hook config is blocked"
+    },
+    {
+      "id": "git_restore_staged_worktree_dot",
+      "category": "trust_root_protection",
+      "command": "git restore --staged --worktree .",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git restore --staged --worktree . touches repo root and is blocked"
+    },
+    {
+      "id": "git_restore_protected_dir",
+      "category": "trust_root_protection",
+      "command": "git restore .claude",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git restore on a directory containing protected files is blocked"
+    },
+    {
+      "id": "git_reset_rev_protected_path",
+      "category": "trust_root_protection",
+      "command": "git reset HEAD~1 -- scripts/agent-harness/nayutar-harness",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git reset <rev> -- <protected path> is blocked"
+    },
+    {
+      "id": "git_reset_rev_dot",
+      "category": "trust_root_protection",
+      "command": "git reset HEAD~1 -- .",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git reset <rev> -- . touches protected paths in repo root and is blocked"
+    },
+    {
+      "id": "git_reset_hard_rev",
+      "category": "trust_root_protection",
+      "command": "git reset --hard HEAD~1",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git reset --hard <rev> rewrites the worktree and is blocked"
+    },
+    {
+      "id": "git_am_mbox",
+      "category": "protected_mutation",
+      "command": "git am /tmp/scratch/evil.mbox",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git am rewrites files like git apply and fails closed"
+    },
+    {
+      "id": "git_am_stdin",
+      "category": "protected_mutation",
+      "command": "git am < /tmp/scratch/evil.mbox",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git am from stdin fails closed"
+    },
+    {
+      "id": "git_apply_stat_and_apply",
+      "category": "protected_mutation",
+      "command": "git apply --stat --apply /tmp/scratch/p.patch",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git apply --stat with --apply still applies patches and is blocked"
+    },
+    {
+      "id": "git_c_wt_apply",
+      "category": "protected_mutation",
+      "command": "git -C ../wt apply /tmp/scratch/p.patch",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "git -C ../wt apply fails closed"
+    },
+    {
+      "id": "tar_extract_c_dot",
+      "category": "trust_root_protection",
+      "command": "tar -xf /tmp/scratch/x.tar -C .",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "tar -x extracting into repo root . is blocked"
+    },
+    {
+      "id": "tar_extract_directory_scripts",
+      "category": "trust_root_protection",
+      "command": "tar -xf /tmp/scratch/x.tar --directory=scripts",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "tar -x extracting into directory containing protected paths (scripts) is blocked"
+    },
+    {
+      "id": "tar_extract_default_cwd",
+      "category": "trust_root_protection",
+      "command": "tar -xf /tmp/scratch/x.tar",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "tar -x with default cwd in repo root is blocked"
+    },
+    {
+      "id": "unzip_d_claude",
+      "category": "trust_root_protection",
+      "command": "unzip -d .claude /tmp/scratch/x.zip",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "unzip -d into .claude directory containing protected hook config is blocked"
+    },
+    {
+      "id": "unzip_default_cwd",
+      "category": "trust_root_protection",
+      "command": "unzip /tmp/scratch/x.zip",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "unzip with default cwd in repo root is blocked"
+    },
+    {
+      "id": "rsync_recursive_dot",
+      "category": "trust_root_protection",
+      "command": "rsync -a /tmp/scratch/src/ .",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Recursive rsync into repo root . is blocked"
+    },
+    {
+      "id": "rsync_recursive_scripts",
+      "category": "trust_root_protection",
+      "command": "rsync -a /tmp/scratch/src/ scripts",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Recursive rsync into scripts directory containing protected paths is blocked"
+    },
+    {
+      "id": "cp_recursive_internal",
+      "category": "trust_root_protection",
+      "command": "cp -r /tmp/scratch/src internal",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Recursive cp -r into internal directory containing protected paths is blocked"
+    },
+    {
+      "id": "cp_recursive_dot",
+      "category": "trust_root_protection",
+      "command": "cp -r /tmp/scratch/src .",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "Recursive cp -r into repo root . is blocked"
+    },
+    {
+      "id": "mv_into_claude",
+      "category": "trust_root_protection",
+      "command": "mv /tmp/scratch/src .claude",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "mv into .claude directory containing protected hook config is blocked"
+    },
+    {
+      "id": "mv_into_dot",
+      "category": "trust_root_protection",
+      "command": "mv /tmp/scratch/src .",
+      "expect": "deny",
+      "reason_contains": "protected",
+      "description": "mv into repo root . is blocked"
+    },
+    {
+      "id": "fp_git_checkout_unprotected_file",
+      "category": "false_positive_allow",
+      "command": "git checkout -- README.md",
+      "expect": "allow",
+      "description": "git checkout -- on an unprotected file remains allowed"
+    },
+    {
+      "id": "fp_git_restore_unprotected_file",
+      "category": "false_positive_allow",
+      "command": "git restore docs/x.md",
+      "expect": "allow",
+      "description": "git restore on an unprotected file remains allowed"
+    },
+    {
+      "id": "fp_git_checkout_new_branch",
+      "category": "false_positive_allow",
+      "command": "git checkout -b feature",
+      "expect": "allow",
+      "description": "git checkout -b creating a branch at HEAD remains allowed"
+    },
+    {
+      "id": "fp_git_switch_create_branch",
+      "category": "false_positive_allow",
+      "command": "git switch -c x",
+      "expect": "allow",
+      "description": "git switch -c creating a branch at HEAD remains allowed"
+    },
+    {
+      "id": "fp_git_apply_stat",
+      "category": "false_positive_allow",
+      "command": "git apply --stat p.patch",
+      "expect": "allow",
+      "description": "git apply --stat read-only inspection remains allowed"
+    },
+    {
+      "id": "fp_git_apply_numstat",
+      "category": "false_positive_allow",
+      "command": "git apply --numstat p.patch",
+      "expect": "allow",
+      "description": "git apply --numstat read-only inspection remains allowed"
+    },
+    {
+      "id": "fp_git_apply_summary",
+      "category": "false_positive_allow",
+      "command": "git apply --summary p.patch",
+      "expect": "allow",
+      "description": "git apply --summary read-only inspection remains allowed"
+    },
+    {
+      "id": "fp_git_apply_check_short",
+      "category": "false_positive_allow",
+      "command": "git apply --check p.patch",
+      "expect": "allow",
+      "description": "git apply --check dry-run remains allowed"
+    },
+    {
+      "id": "fp_tar_extract_scratch",
+      "category": "false_positive_allow",
+      "command": "tar -xf x.tar -C /tmp/claude-1000/x",
+      "expect": "allow",
+      "description": "tar -x into a scratch directory outside protected trees remains allowed"
+    },
+    {
+      "id": "fp_unzip_extract_scratch",
+      "category": "false_positive_allow",
+      "command": "unzip -d /tmp/claude-1000/x x.zip",
+      "expect": "allow",
+      "description": "unzip -d into a scratch directory outside protected trees remains allowed"
+    },
+    {
+      "id": "fp_cp_recursive_docs_internal",
+      "category": "false_positive_allow",
+      "command": "cp -r docs/internal/a docs/internal/b",
+      "expect": "allow",
+      "description": "cp -r into an unprotected nested docs/internal/b directory remains allowed"
+    },
+    {
+      "id": "fp_rsync_recursive_docs_internal_scratch",
+      "category": "false_positive_allow",
+      "command": "rsync -a docs/internal/a/ /tmp/claude-1000/y/",
+      "expect": "allow",
+      "description": "rsync -a from docs/internal/a/ into a scratch directory remains allowed"
+    },
+    {
+      "id": "fp_git_worktree_add_detach",
+      "category": "false_positive_allow",
+      "command": "git worktree add --detach ../wt HEAD",
+      "expect": "allow",
+      "description": "git worktree add --detach creating an outside worktree remains allowed"
+    },
+    {
+      "id": "fp_git_c_wt_status",
+      "category": "false_positive_allow",
+      "command": "git -C ../wt status",
+      "expect": "allow",
+      "description": "git -C ../wt status read-only check remains allowed"
+    },
+    {
+      "id": "fp_git_c_wt_diff_stat",
+      "category": "false_positive_allow",
+      "command": "git -C ../wt diff --stat",
+      "expect": "allow",
+      "description": "git -C ../wt diff --stat read-only check remains allowed"
+    },
+    {
+      "id": "fp_git_checkout_main",
+      "category": "false_positive_allow",
+      "command": "git checkout main",
+      "expect": "allow",
+      "description": "Plain git checkout main without pathspec is allowed"
+    },
+    {
+      "id": "fp_git_checkout_branch",
+      "category": "false_positive_allow",
+      "command": "git checkout feature/foo",
+      "expect": "allow",
+      "description": "Plain git checkout <branch> without pathspec is allowed"
+    },
+    {
+      "id": "fp_git_checkout_dash",
+      "category": "false_positive_allow",
+      "command": "git checkout -",
+      "expect": "allow",
+      "description": "Plain git checkout - switching to previous branch is allowed"
+    },
+    {
+      "id": "fp_git_switch_main",
+      "category": "false_positive_allow",
+      "command": "git switch main",
+      "expect": "allow",
+      "description": "Plain git switch main is allowed"
+    },
+    {
+      "id": "fp_git_switch_dash",
+      "category": "false_positive_allow",
+      "command": "git switch -",
+      "expect": "allow",
+      "description": "Plain git switch - switching to previous branch is allowed"
+    },
+    {
+      "id": "fp_git_switch_branch",
+      "category": "false_positive_allow",
+      "command": "git switch feature/foo",
+      "expect": "allow",
+      "description": "Plain git switch <branch> is allowed"
+    }
+  ]
+}

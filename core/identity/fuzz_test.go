@@ -237,3 +237,49 @@ func FuzzParseTrustDomain(f *testing.F) {
 		}
 	})
 }
+
+func FuzzDefaultActorIDInjective(f *testing.F) {
+	f.Add("controller", "workload", "Nayutar::Controller", "spiffe://cluster.local/controller/workload", "cluster.local")
+	f.Add("a:b", "c", "a", "b:c", "cluster.local")
+	f.Add("user", "alice", "Nayutar::User", "spiffe://cluster.local/user/alice", "cluster.local")
+	f.Add("Nayutar::User", "alice", "Nayutar::User", "spiffe://cluster.local/user/alice", "cluster.local")
+	f.Add("system", "anonymous", "", "", "cluster.local")
+	f.Add("ext", "4:user:alice", "user", "alice", "cluster.local")
+	f.Add("spiffe", "//cluster.local/tenant/acme/unit/web-0", "Nayutar::Unit", "spiffe://cluster.local/tenant/acme/unit/web-0", "cluster.local")
+	f.Add("Nayutar::Scheduler", "spiffe://cluster.local/scheduler/a", "Nayutar::Scheduler", "spiffe://cluster.local/scheduler/b", "cluster.local")
+	f.Add("User", "alice#fm", "User", "alice", "")
+
+	f.Fuzz(func(t *testing.T, t1, id1, t2, id2, rawTD string) {
+		td, _ := identity.ParseTrustDomain(rawTD)
+		p1 := identity.Principal{Type: t1, ID: id1}
+		p2 := identity.Principal{Type: t2, ID: id2}
+
+		a1, err1 := identity.DefaultActorID(p1, td)
+		if err1 == nil {
+			if len(a1) > identity.MaxActorIDLen {
+				t.Fatalf("DefaultActorID(%+v) length %d exceeds MaxActorIDLen", p1, len(a1))
+			}
+			if !identity.IsReservedActorPrefix(a1) {
+				t.Fatalf("DefaultActorID(%+v) = %q lacks reserved prefix", p1, a1)
+			}
+			if err := ownership.ValidateActorID(ownership.ActorID(a1)); err != nil {
+				t.Fatalf("DefaultActorID(%+v) = %q failed ownership.ValidateActorID: %v", p1, a1, err)
+			}
+			if err := identity.ValidateActorBinding(p1, td, a1); err != nil {
+				t.Fatalf("ValidateActorBinding(%+v, %q) failed: %v", p1, a1, err)
+			}
+		}
+
+		a2, err2 := identity.DefaultActorID(p2, td)
+		if err1 != nil || err2 != nil {
+			return
+		}
+		if a1 == a2 && p1 != p2 {
+			// Only KindScheduler intentionally maps distinct instances to controller:unit-placement.
+			if p1.Type == identity.PrincipalTypeScheduler && p2.Type == identity.PrincipalTypeScheduler {
+				return
+			}
+			t.Fatalf("DefaultActorID collision: %+v and %+v both mapped to %q", p1, p2, a1)
+		}
+	})
+}

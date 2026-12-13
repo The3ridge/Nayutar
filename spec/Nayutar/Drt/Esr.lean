@@ -35,6 +35,8 @@ inductive DrtOp where
       (desired : DesiredWorkload) (workload : WorkloadItem) (units : List UnitItem)
   | projectedPlacementMatchedOp (workloadName : String) (desiredNodes storeNodes : List NodeCandidate)
       (units : List UnitItem)
+  | absentWorkloadRankOp (workloadName : String) (units : List UnitItem)
+  | projectedAbsentWorkloadMatchedOp (workloadName : String) (units : List UnitItem)
 
 /-- Parsed test case for the `esr` DRT suite. -/
 structure Case where
@@ -66,6 +68,12 @@ private def optList {α : Type} (j : Json) (field : String) (parse : Json → Ex
   | .ok v => do
     let arr ← v.getArr?
     arr.toList.mapM parse
+
+private def optStr (j : Json) (field : String) : Except String String :=
+  match j.getObjVal? field with
+  | .error _ => pure ""
+  | .ok Json.null => pure ""
+  | .ok v => v.getStr?
 
 private def optField {α : Type} (j : Json) (field : String) (parse : Json → Except String α) :
     Except String (Option α) := do
@@ -303,6 +311,7 @@ private def parseWorkloadStatus (j : Json) : Except String WorkloadStatus := do
 private def parseWorkloadItem (j : Json) : Except String WorkloadItem := do
   return {
     name := ← str j "name"
+    uid := ← optStr j "uid"
     generation := ← nat j "generation"
     revision := ← nat j "revision"
     spec := ← parseWorkloadSpec (← j.getObjVal? "spec")
@@ -312,10 +321,11 @@ private def parseWorkloadItem (j : Json) : Except String WorkloadItem := do
 
 private def parseUnitSpec (j : Json) : Except String UnitSpec := do
   let owner ← list j "owner" parseStrElem
+  let ownerUid ← optStr j "owner_uid"
   let tmpl ← parseTemplate (← j.getObjVal? "template")
   let refs ← list j "refs" parseRefEntry
   let placement ← optField j "placement" parsePlacement
-  return unitSpecFromTemplate owner tmpl refs placement
+  return { unitSpecFromTemplate owner tmpl refs placement with ownerUid := ownerUid }
 
 private def parseUnitStatus (j : Json) : Except String UnitStatus := do
   return {
@@ -326,6 +336,7 @@ private def parseUnitStatus (j : Json) : Except String UnitStatus := do
 private def parseUnitItem (j : Json) : Except String UnitItem := do
   return {
     name := ← str j "name"
+    uid := ← optStr j "uid"
     generation := ← nat j "generation"
     revision := ← nat j "revision"
     spec := ← parseUnitSpec (← j.getObjVal? "spec")
@@ -342,9 +353,18 @@ private def parseNodeCandidate (j : Json) : Except String NodeCandidate := do
   }
 
 private def parseWorkloadSnapshot (j : Json) : Except String WorkloadSnapshot := do
+  let tenant ← str j "tenant"
+  let wlOpt ← optField j "workload" parseWorkloadItem
+  let wlName ← match j.getObjVal? "workload_name" with
+    | .ok v => v.getStr?
+    | .error _ =>
+      match wlOpt with
+      | some wl => pure wl.name
+      | none => throw "missing workload_name"
   return {
-    tenant := ← str j "tenant"
-    workload := ← parseWorkloadItem (← j.getObjVal? "workload")
+    tenant := tenant
+    workloadName := wlName
+    workload := wlOpt
     units := ← list j "units" parseUnitItem
   }
 
@@ -358,6 +378,7 @@ private def parsePlacementSnapshot (j : Json) : Except String PlacementSnapshot 
 private def parseDesiredWorkload (j : Json) : Except String DesiredWorkload := do
   return {
     name := ← str j "name"
+    uid := ← optStr j "uid"
     generation := ← nat j "generation"
     spec := ← parseWorkloadSpec (← j.getObjVal? "spec")
   }
@@ -398,6 +419,14 @@ private def parseOp (j : Json) : Except String DrtOp := do
     let storeNodes ← list j "store_nodes" parseNodeCandidate
     let units ← list j "units" parseUnitItem
     return .projectedPlacementMatchedOp workloadName desiredNodes storeNodes units
+  | "absent_workload_rank" =>
+    let workloadName ← str j "workload_name"
+    let units ← list j "units" parseUnitItem
+    return .absentWorkloadRankOp workloadName units
+  | "projected_absent_workload_matched" =>
+    let workloadName ← str j "workload_name"
+    let units ← list j "units" parseUnitItem
+    return .projectedAbsentWorkloadMatchedOp workloadName units
   | other => throw s!"unknown esr op: {other}"
 
 /-- Parse one JSON line into an `esr` DRT `Case`. -/
@@ -414,6 +443,7 @@ private def actionKindName : ActionKind → String
   | .updateStatus => "updateStatus"
   | .patchStatus => "patchStatus"
   | .applyExact => "applyExact"
+  | .deleteOrphan => "deleteOrphan"
 
 private def dispositionName : RetryDisposition → String
   | .failClosed => "fail_closed"
@@ -468,10 +498,11 @@ private def canonTemplate (t : UnitTemplate) : UnitTemplate :=
 private def canonWorkloadSpec (sp : WorkloadSpec) : WorkloadSpec :=
   { sp with template := canonTemplate sp.template, refs := canonPairs sp.refs }
 
-private def mkEvalState (tenant : String) (storeRev : Nat) (wl : WorkloadItem)
+private def mkEvalState (tenant : String) (storeRev : Nat) (wlName : String) (wl : Option WorkloadItem)
     (units : List UnitItem) (nodes : List NodeCandidate) : ClusterState :=
   {
     tenant := tenant
+    workloadName := wlName
     rev := storeRev
     workload := wl
     units := units
@@ -523,10 +554,12 @@ private def projectedStoreWellFormedBool (expectedTenant expectedWorkloadName : 
   validClusterConfigBool expectedTenant expectedWorkloadName &&
   tenant == expectedTenant &&
   wl.name == expectedWorkloadName &&
+  wl.uid != "" &&
   decide (1 ≤ wl.revision ∧ wl.revision ≤ storeRev) &&
   validWorkloadSpecBool wl.spec &&
   unitsNoDupBool rawOwned &&
   rawOwned.all (fun u =>
+    u.uid != "" &&
     decide (1 ≤ u.revision ∧ u.revision ≤ storeRev) &&
     u.spec.owner == [qualifiedWorkload, expectedWorkloadName] &&
     validUnitOwnedSpecBool u.spec &&
@@ -538,9 +571,10 @@ private def projectedWorkloadMatchedBool (expectedTenant : String) (storeRev : N
     (units : List UnitItem) : Bool :=
   projectedStoreWellFormedBool expectedTenant desired.name storeRev tenant wl units &&
   wl.name == desired.name &&
+  wl.uid == desired.uid &&
   wl.generation == desired.generation &&
   canonWorkloadSpec wl.spec == canonWorkloadSpec desired.spec &&
-  workloadRank desired (mkEvalState tenant storeRev wl (collectOwnedUnits desired.name units) []) == 0
+  workloadRank desired (mkEvalState tenant storeRev wl.name (some wl) (collectOwnedUnits desired.name units) []) == 0
 
 /-- Computable `Bool` mirror of `placementMatched` projected onto owned units. -/
 private def projectedPlacementMatchedBool (workloadName : String)
@@ -688,6 +722,9 @@ private def actionToJson (scope : ControllerScope) (act : Action) : Json :=
   let unitOwner : List String := match act.unitSpec with
     | some us => us.owner
     | none => []
+  let unitOwnerUid : String := match act.unitSpec with
+    | some us => us.ownerUid
+    | none => ""
   let unitTemplate : Option UnitTemplate := match act.unitSpec with
     | some us => some us.unitTemplate
     | none => none
@@ -701,8 +738,10 @@ private def actionToJson (scope : ControllerScope) (act : Action) : Json :=
     ("kind_name", toJson act.object.kind),
     ("name", toJson act.object.name),
     ("expected_rev", toJson act.expectedRev),
+    ("expected_uid", toJson act.expectedUid),
     ("has_spec", toJson hasSpec),
     ("unit_owner", Json.arr (unitOwner.map toJson).toArray),
+    ("unit_owner_uid", toJson unitOwnerUid),
     ("unit_template", optTemplateToJson unitTemplate),
     ("unit_refs", Json.arr (unitRefs.map refEntryToJson).toArray),
     ("leaf_paths", pathsToJson leafPaths),
@@ -778,12 +817,11 @@ private def evalOp : DrtOp → Json
       ("actions", Json.arr #[])
     ]
   | .workloadRankOp tenant desired wl units =>
-    let owned := collectOwnedUnits desired.name units
-    let specRank := workloadSpecRank desired owned
-    let statusBad := wlStatusBad (mkEvalState tenant 0 wl units [])
+    let specRank := workloadSpecRank desired units
+    let statusBad := wlStatusBad (mkEvalState tenant 0 wl.name (some wl) units [])
     let totalRank :=
       if wl.name == desired.name then
-        workloadRank desired (mkEvalState tenant 0 wl owned [])
+        workloadRank desired (mkEvalState tenant 0 wl.name (some wl) units [])
       else
         specRank + statusBad
     Json.mkObj [
@@ -814,6 +852,17 @@ private def evalOp : DrtOp → Json
     Json.mkObj [
       ("op", toJson "projected_placement_matched"),
       ("ok", toJson (projectedPlacementMatchedBool workloadName desiredNodes storeNodes units))
+    ]
+  | .absentWorkloadRankOp workloadName units =>
+    Json.mkObj [
+      ("op", toJson "absent_workload_rank"),
+      ("ok", toJson true),
+      ("absent_workload_spec_rank", toJson (absentWorkloadSpecRank workloadName units))
+    ]
+  | .projectedAbsentWorkloadMatchedOp workloadName units =>
+    Json.mkObj [
+      ("op", toJson "projected_absent_workload_matched"),
+      ("ok", toJson (projectedAbsentWorkloadMatched workloadName units))
     ]
 
 /-- Evaluate `c` and render the DRT output JSON object. -/

@@ -18,6 +18,7 @@ type Manager struct {
 	unshare func(int) error
 	mount   func(source, target, fstype string, flags uintptr, data string) error
 	unmount func(target string, flags int) error
+	stat    func(string) (os.FileInfo, error)
 }
 
 // NewManager validates baseDir (defaulting to DefaultDir when empty) and returns a Manager.
@@ -34,6 +35,7 @@ func NewManager(baseDir string) (*Manager, error) {
 		unshare: unix.Unshare,
 		mount:   unix.Mount,
 		unmount: unix.Unmount,
+		stat:    os.Stat,
 	}, nil
 }
 
@@ -79,14 +81,32 @@ func (m *Manager) Create(ctx context.Context, name string) (string, error) {
 		return "", err
 	}
 
-	hostFI, herr := os.Stat(fmt.Sprintf("/proc/%d/ns/net", os.Getpid()))
-	targetFI, terr := os.Stat(path)
-	if herr == nil && terr == nil && os.SameFile(hostFI, targetFI) {
+	hostPath := fmt.Sprintf("/proc/%d/ns/net", os.Getpid())
+	if err := m.verifyIsolatedNetns(hostPath, path); err != nil {
 		_ = m.unmount(path, unix.MNT_DETACH|unix.UMOUNT_NOFOLLOW)
 		_ = os.Remove(path)
-		return "", fmt.Errorf("netns: mounted namespace %s matches process host netns", path)
+		return "", err
 	}
 	return path, nil
+}
+
+func (m *Manager) verifyIsolatedNetns(hostPath, targetPath string) error {
+	statFn := m.stat
+	if statFn == nil {
+		statFn = os.Stat
+	}
+	hostFI, err := statFn(hostPath)
+	if err != nil {
+		return fmt.Errorf("netns: stat host netns %s: %w", hostPath, err)
+	}
+	targetFI, err := statFn(targetPath)
+	if err != nil {
+		return fmt.Errorf("netns: stat mounted netns %s: %w", targetPath, err)
+	}
+	if os.SameFile(hostFI, targetFI) {
+		return fmt.Errorf("netns: mounted namespace %s matches process host netns", targetPath)
+	}
+	return nil
 }
 
 // runOnDisposableWorkerThread executes fn on a locked non-leader OS thread (tid != pid)

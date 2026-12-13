@@ -1724,3 +1724,32 @@ netpol { policyFile = "/sim/netpol.lkal" }
 		})
 	})
 }
+
+func TestContainerdConfigFromNodeConfigWiresMountPolicy(t *testing.T) {
+	mp := &node.MountPolicy{
+		AllowedHostPaths: map[string]node.AllowedHostPath{
+			"alpha-data": {
+				PathPrefix: "/srv/tenants/alpha",
+				Tenant:     "alpha",
+				ReadOnly:   true,
+			},
+		},
+		AllowTmpfs:            false,
+		DefaultTmpfsSizeBytes: 16 << 20,
+		MaxTmpfsSizeBytes:     32 << 20,
+	}
+	cfg := node.Config{
+		Containerd: node.ContainerdConfig{
+			Socket:      "/run/containerd/containerd.sock",
+			Namespace:   "nayutar",
+			Snapshotter: "overlayfs",
+		},
+		Runtimes:    map[string]string{node.DefaultRuntimeClass: node.DefaultRuntimeShim},
+		CDISpecDirs: []string{"/etc/cdi"},
+		MountPolicy: mp,
+	}
+	got := containerdConfigFromNodeConfig(cfg)
+	if !reflect.DeepEqual(got.MountPolicy, mp) {
+		t.Fatalf("ctrd.Config.MountPolicy = %+v, want %+v", got.MountPolicy, mp)
+	}
+}

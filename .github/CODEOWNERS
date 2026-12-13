@@ -5,10 +5,13 @@
 /.github/ @Kaikei-e
 /scripts/agent-harness/ @Kaikei-e
 /.claude/settings.json @Kaikei-e
+/.claude/settings.local.json @Kaikei-e
 /.codex/hooks.json @Kaikei-e
 /cmd/check-protected-theorems/ @Kaikei-e
 /core/theoremguard.go @Kaikei-e
 /core/theoremguard_test.go @Kaikei-e
+/core/theoremguard_fuzz_test.go @Kaikei-e
+/core/doc.go @Kaikei-e
 /core/ci_test.go @Kaikei-e
 /scripts/tests/ @Kaikei-e
 /cmd/nayutar-harness/ @Kaikei-e

@@ -6,7 +6,9 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"net/netip"
 	"os"
+	"slices"
 	"strconv"
 	"sync"
 	"syscall"
@@ -28,19 +30,22 @@ type linkPair struct {
 // MemNet is an in-memory Net implementation built on net.Pipe so connections
 // remain durably blocked inside testing/synctest bubbles with zero OS sockets.
 type MemNet struct {
-	mu           sync.Mutex
-	closed       bool
-	nextPort     int
-	listeners    map[string]*memListener
-	conns        map[*memConn]struct{}
-	refused      map[string]bool
-	partitioned  map[string]bool
-	cuts         map[linkPair]bool
-	oneWayDrops  map[linkPair]bool
-	delay        time.Duration
-	linkDelays   map[linkPair]time.Duration
-	clock        Clock
-	faultChanged chan struct{}
+	mu                sync.Mutex
+	closed            bool
+	nextPort          int
+	listeners         map[string]*memListener
+	conns             map[*memConn]struct{}
+	refused           map[string]bool
+	partitioned       map[string]bool
+	cuts              map[linkPair]bool
+	oneWayDrops       map[linkPair]bool
+	delay             time.Duration
+	linkDelays        map[linkPair]time.Duration
+	clock             Clock
+	faultChanged      chan struct{}
+	localAddrs        []netip.Addr
+	endpointAddrs     map[string][]netip.Addr
+	interfaceAddrsErr error
 }
 
 // NewMemNet constructs an empty in-memory virtual network whose injected delays run on the real clock.
@@ -49,17 +54,58 @@ func NewMemNet() *MemNet { return NewMemNetWithClock(RealClock()) }
 // NewMemNetWithClock constructs an empty in-memory virtual network whose injected delays run on clock.
 func NewMemNetWithClock(clock Clock) *MemNet {
 	return &MemNet{
-		clock:        clock,
-		linkDelays:   make(map[linkPair]time.Duration),
-		nextPort:     10000,
-		listeners:    make(map[string]*memListener),
-		conns:        make(map[*memConn]struct{}),
-		refused:      make(map[string]bool),
-		partitioned:  make(map[string]bool),
-		cuts:         make(map[linkPair]bool),
-		oneWayDrops:  make(map[linkPair]bool),
-		faultChanged: make(chan struct{}),
+		clock:         clock,
+		linkDelays:    make(map[linkPair]time.Duration),
+		nextPort:      10000,
+		listeners:     make(map[string]*memListener),
+		conns:         make(map[*memConn]struct{}),
+		refused:       make(map[string]bool),
+		partitioned:   make(map[string]bool),
+		cuts:          make(map[linkPair]bool),
+		oneWayDrops:   make(map[linkPair]bool),
+		faultChanged:  make(chan struct{}),
+		localAddrs:    []netip.Addr{netip.AddrFrom4([4]byte{127, 0, 0, 1})},
+		endpointAddrs: make(map[string][]netip.Addr),
 	}
+}
+
+func normalizeLocalAddrs(addrs []netip.Addr) []netip.Addr {
+	var out []netip.Addr
+	for _, a := range addrs {
+		if !a.IsValid() {
+			continue
+		}
+		out = append(out, a.WithZone("").Unmap())
+	}
+	slices.SortFunc(out, netip.Addr.Compare)
+	return slices.Compact(out)
+}
+
+func (m *MemNet) InterfaceAddrs() ([]netip.Addr, error) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if m.interfaceAddrsErr != nil {
+		return nil, m.interfaceAddrsErr
+	}
+	return slices.Clone(m.localAddrs), nil
+}
+
+func (m *MemNet) SetLocalAddrs(addrs ...netip.Addr) {
+	m.mu.Lock()
+	m.localAddrs = normalizeLocalAddrs(addrs)
+	m.mu.Unlock()
+}
+
+func (m *MemNet) SetEndpointLocalAddrs(localAddr string, addrs ...netip.Addr) {
+	m.mu.Lock()
+	m.endpointAddrs[localAddr] = normalizeLocalAddrs(addrs)
+	m.mu.Unlock()
+}
+
+func (m *MemNet) SetInterfaceAddrsErr(err error) {
+	m.mu.Lock()
+	m.interfaceAddrsErr = err
+	m.mu.Unlock()
 }
 
 // Endpoint returns a Net view that tags outbound dials with localAddr for directed fault rules.
@@ -78,6 +124,18 @@ func (e *memNetEndpoint) DialContext(ctx context.Context, network, address strin
 
 func (e *memNetEndpoint) Listen(network, address string) (net.Listener, error) {
 	return e.net.Listen(network, address)
+}
+
+func (e *memNetEndpoint) InterfaceAddrs() ([]netip.Addr, error) {
+	e.net.mu.Lock()
+	defer e.net.mu.Unlock()
+	if e.net.interfaceAddrsErr != nil {
+		return nil, e.net.interfaceAddrsErr
+	}
+	if addrs, ok := e.net.endpointAddrs[e.localAddr]; ok {
+		return slices.Clone(addrs), nil
+	}
+	return slices.Clone(e.net.localAddrs), nil
 }
 
 func (m *MemNet) notifyFaultChangeLocked() {

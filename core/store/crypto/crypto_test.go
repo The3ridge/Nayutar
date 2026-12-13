@@ -18,6 +18,7 @@ import (
 	"github.com/Kaikei-e/Nayutar/core/sim"
 	"github.com/Kaikei-e/Nayutar/core/store"
 	"github.com/Kaikei-e/Nayutar/core/store/crypto"
+	"github.com/Kaikei-e/Nayutar/core/store/crypto/cryptotest"
 	"github.com/Kaikei-e/Nayutar/core/store/memstore"
 	"github.com/Kaikei-e/Nayutar/core/store/storetest"
 )
@@ -32,7 +33,7 @@ func testKey(seed byte) []byte {
 
 func mustRing(t *testing.T, primary string, keys map[string][]byte, seed uint64) *crypto.LocalKeyRing {
 	t.Helper()
-	ring, err := crypto.NewLocalKeyRing(primary, keys, sim.NewDetRand(seed))
+	ring, err := cryptotest.NewLocalKeyRing(primary, keys, sim.NewDetRand(seed))
 	if err != nil {
 		t.Fatalf("NewLocalKeyRing(%q): %v", primary, err)
 	}
@@ -40,12 +41,12 @@ func mustRing(t *testing.T, primary string, keys map[string][]byte, seed uint64)
 	return ring
 }
 
-func mustStore(t *testing.T, raw store.Store, opts crypto.Options) *crypto.EncryptedStore {
+func mustStore(t *testing.T, raw store.Store, opts crypto.Options, rng sim.Rand) *crypto.EncryptedStore {
 	t.Helper()
-	if opts.Rand == nil {
-		opts.Rand = sim.NewDetRand(100)
+	if rng == nil {
+		rng = sim.NewDetRand(100)
 	}
-	enc, err := crypto.New(raw, opts)
+	enc, err := cryptotest.New(raw, opts, rng)
 	if err != nil {
 		t.Fatalf("crypto.New: %v", err)
 	}
@@ -82,7 +83,7 @@ func TestRoundTripAndExactOverhead(t *testing.T) {
 	for idx, kekID := range kekIDs {
 		raw := memstore.New()
 		ring := mustRing(t, kekID, map[string][]byte{kekID: testKey(byte(idx + 1))}, uint64(idx+1))
-		enc := mustStore(t, raw, crypto.Options{Wrapper: ring, Rand: sim.NewDetRand(uint64(idx + 10))})
+		enc := mustStore(t, raw, crypto.Options{Wrapper: ring}, sim.NewDetRand(uint64(idx+10)))
 
 		cases := []struct {
 			name    string
@@ -139,7 +140,7 @@ func TestDistinctCiphertextsAndCallerIsolation(t *testing.T) {
 	ctx := t.Context()
 	raw := memstore.New()
 	ring := mustRing(t, "kek-1", map[string][]byte{"kek-1": testKey(1)}, 1)
-	enc := mustStore(t, raw, crypto.Options{Wrapper: ring, Rand: sim.NewDetRand(2)})
+	enc := mustStore(t, raw, crypto.Options{Wrapper: ring}, sim.NewDetRand(2))
 
 	const key = "/t/alpha/o/core/secret/token"
 	plain := []byte("identical-secret-value")
@@ -188,7 +189,7 @@ func TestWrongKEKAndCrossKeyAADSubstitution(t *testing.T) {
 	ctx := t.Context()
 	raw := memstore.New()
 	ring1 := mustRing(t, "kek-1", map[string][]byte{"kek-1": testKey(1)}, 1)
-	enc1 := mustStore(t, raw, crypto.Options{Wrapper: ring1, Rand: sim.NewDetRand(2)})
+	enc1 := mustStore(t, raw, crypto.Options{Wrapper: ring1}, sim.NewDetRand(2))
 
 	secretA := "/t/alpha/o/core/secret/db"
 	secretB := "/t/beta/o/core/secret/db"
@@ -210,14 +211,14 @@ func TestWrongKEKAndCrossKeyAADSubstitution(t *testing.T) {
 
 	// Unknown KEK ID fails with ErrUnknownKEK.
 	ringMissing := mustRing(t, "kek-other", map[string][]byte{"kek-other": testKey(2)}, 3)
-	encMissing := mustStore(t, raw, crypto.Options{Wrapper: ringMissing, Rand: sim.NewDetRand(4)})
+	encMissing := mustStore(t, raw, crypto.Options{Wrapper: ringMissing}, sim.NewDetRand(4))
 	if _, _, err := encMissing.Get(ctx, secretA, 0); !errors.Is(err, crypto.ErrUnknownKEK) {
 		t.Fatalf("Get with missing KEK err = %v, want ErrUnknownKEK", err)
 	}
 
 	// Same KEK ID with wrong key bytes fails with ErrDecryptFailed.
 	ringWrongBytes := mustRing(t, "kek-1", map[string][]byte{"kek-1": testKey(99)}, 5)
-	encWrongBytes := mustStore(t, raw, crypto.Options{Wrapper: ringWrongBytes, Rand: sim.NewDetRand(6)})
+	encWrongBytes := mustStore(t, raw, crypto.Options{Wrapper: ringWrongBytes}, sim.NewDetRand(6))
 	if _, _, err := encWrongBytes.Get(ctx, secretA, 0); !errors.Is(err, crypto.ErrDecryptFailed) {
 		t.Fatalf("Get with wrong KEK material err = %v, want ErrDecryptFailed", err)
 	}
@@ -230,7 +231,7 @@ func TestWrongKEKAndCrossKeyAADSubstitution(t *testing.T) {
 		t.Fatalf("raw.Get(%q): %v", aliasKey, err)
 	}
 	ringAlias := mustRing(t, "kek-2", map[string][]byte{"kek-2": testKey(1)}, 7)
-	encAlias := mustStore(t, raw, crypto.Options{Wrapper: ringAlias, Rand: sim.NewDetRand(8)})
+	encAlias := mustStore(t, raw, crypto.Options{Wrapper: ringAlias}, sim.NewDetRand(8))
 	renamed := bytes.Clone(rawAlias.Value)
 	copy(renamed[11:16], "kek-2")
 	mustPut(t, raw, aliasKey, renamed)
@@ -268,7 +269,7 @@ func TestTamperAndTruncatedEnvelopes(t *testing.T) {
 	raw := memstore.New()
 	const kekID = "kek-1"
 	ring := mustRing(t, kekID, map[string][]byte{kekID: testKey(1)}, 1)
-	enc := mustStore(t, raw, crypto.Options{Wrapper: ring, Rand: sim.NewDetRand(2)})
+	enc := mustStore(t, raw, crypto.Options{Wrapper: ring}, sim.NewDetRand(2))
 
 	const key = "/t/alpha/o/core/secret/tamper"
 	mustPut(t, enc, key, []byte("payload-bytes-for-tamper-test"))
@@ -386,8 +387,8 @@ func TestPlaintextDowngradeAndWatchFailClosed(t *testing.T) {
 		ctx := t.Context()
 		raw := memstore.New()
 		ring := mustRing(t, "kek-1", map[string][]byte{"kek-1": testKey(1)}, 1)
-		strict := mustStore(t, raw, crypto.Options{Wrapper: ring, Rand: sim.NewDetRand(2)})
-		legacy := mustStore(t, raw, crypto.Options{Wrapper: ring, Rand: sim.NewDetRand(3), AllowLegacyPlaintextRead: true})
+		strict := mustStore(t, raw, crypto.Options{Wrapper: ring}, sim.NewDetRand(2))
+		legacy := mustStore(t, raw, crypto.Options{Wrapper: ring, AllowLegacyPlaintextRead: true}, sim.NewDetRand(3))
 
 		const key = "/t/alpha/o/core/secret/legacy"
 		plain := []byte("legacy-unencrypted-secret")
@@ -494,7 +495,7 @@ func TestLoadKeyRingPermissionsAndValidation(t *testing.T) {
 		if err := disk.WriteFile(path, validDoc, perm); err != nil {
 			t.Fatalf("WriteFile(%s): %v", path, err)
 		}
-		if _, err := crypto.LoadKeyRing(disk, path, "kek-1", sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInsecurePermissions) {
+		if _, err := cryptotest.LoadKeyRing(disk, path, "kek-1", sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInsecurePermissions) {
 			t.Fatalf("LoadKeyRing(mode=%04o) err = %v, want ErrInsecurePermissions", perm, err)
 		}
 	}
@@ -504,7 +505,7 @@ func TestLoadKeyRingPermissionsAndValidation(t *testing.T) {
 		if err := disk.WriteFile(path, validDoc, perm); err != nil {
 			t.Fatalf("WriteFile(%s): %v", path, err)
 		}
-		ring, err := crypto.LoadKeyRing(disk, path, "kek-1", sim.NewDetRand(1))
+		ring, err := cryptotest.LoadKeyRing(disk, path, "kek-1", sim.NewDetRand(1))
 		if err != nil {
 			t.Fatalf("LoadKeyRing(mode=%04o): %v", perm, err)
 		}
@@ -514,16 +515,16 @@ func TestLoadKeyRingPermissionsAndValidation(t *testing.T) {
 		ring.Close()
 	}
 
-	if _, err := crypto.LoadKeyRing(nil, "/etc/nayutar/ok-600.lkal", "kek-1", sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInvalidOption) {
+	if _, err := cryptotest.LoadKeyRing(nil, "/etc/nayutar/ok-600.lkal", "kek-1", sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInvalidOption) {
 		t.Fatalf("LoadKeyRing(nil disk) err = %v, want ErrInvalidOption", err)
 	}
-	if _, err := crypto.LoadKeyRing(disk, "", "kek-1", sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInvalidOption) {
+	if _, err := cryptotest.LoadKeyRing(disk, "", "kek-1", sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInvalidOption) {
 		t.Fatalf("LoadKeyRing(empty path) err = %v, want ErrInvalidOption", err)
 	}
-	if _, err := crypto.LoadKeyRing(disk, "/etc/nayutar/missing.lkal", "kek-1", sim.NewDetRand(1)); !errors.Is(err, fs.ErrNotExist) {
+	if _, err := cryptotest.LoadKeyRing(disk, "/etc/nayutar/missing.lkal", "kek-1", sim.NewDetRand(1)); !errors.Is(err, fs.ErrNotExist) {
 		t.Fatalf("LoadKeyRing(missing) err = %v, want fs.ErrNotExist", err)
 	}
-	if _, err := crypto.LoadKeyRing(disk, "/etc/nayutar", "kek-1", sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInvalidKeyRing) {
+	if _, err := cryptotest.LoadKeyRing(disk, "/etc/nayutar", "kek-1", sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInvalidKeyRing) {
 		t.Fatalf("LoadKeyRing(dir) err = %v, want ErrInvalidKeyRing", err)
 	}
 
@@ -540,7 +541,7 @@ func TestLoadKeyRingPermissionsAndValidation(t *testing.T) {
 	} {
 		t.Run("stub-mode/"+tc.name, func(t *testing.T) {
 			sd := stubModeDisk{mode: tc.mode, data: validDoc}
-			if _, err := crypto.LoadKeyRing(sd, "/etc/nayutar/ring.lkal", "kek-1", sim.NewDetRand(1)); !errors.Is(err, tc.want) {
+			if _, err := cryptotest.LoadKeyRing(sd, "/etc/nayutar/ring.lkal", "kek-1", sim.NewDetRand(1)); !errors.Is(err, tc.want) {
 				t.Fatalf("LoadKeyRing(%s mode=%v) err = %v, want %v", tc.name, tc.mode, err, tc.want)
 			}
 		})
@@ -577,7 +578,7 @@ func TestLoadKeyRingPermissionsAndValidation(t *testing.T) {
 			if err := disk.WriteFile(p, []byte(tc.content), 0o600); err != nil {
 				t.Fatalf("WriteFile: %v", err)
 			}
-			if _, err := crypto.LoadKeyRing(disk, p, tc.primaryID, sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInvalidKeyRing) {
+			if _, err := cryptotest.LoadKeyRing(disk, p, tc.primaryID, sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInvalidKeyRing) {
 				t.Fatalf("LoadKeyRing(%s) err = %v, want ErrInvalidKeyRing", tc.name, err)
 			}
 		})
@@ -587,7 +588,7 @@ func TestLoadKeyRingPermissionsAndValidation(t *testing.T) {
 func TestLocalKeyRingDefensiveCopyCloseAndOptions(t *testing.T) {
 	ctx := t.Context()
 	rawKey := testKey(5)
-	ring, err := crypto.NewLocalKeyRing("kek-1", map[string][]byte{"kek-1": rawKey}, sim.NewDetRand(1))
+	ring, err := cryptotest.NewLocalKeyRing("kek-1", map[string][]byte{"kek-1": rawKey}, sim.NewDetRand(1))
 	if err != nil {
 		t.Fatalf("NewLocalKeyRing: %v", err)
 	}
@@ -624,19 +625,19 @@ func TestLocalKeyRingDefensiveCopyCloseAndOptions(t *testing.T) {
 	// Constructor validation.
 	raw := memstore.New()
 	r2 := mustRing(t, "kek-1", map[string][]byte{"kek-1": testKey(1)}, 2)
-	if _, err := crypto.New(nil, crypto.Options{Wrapper: r2, Rand: sim.NewDetRand(1)}); !errors.Is(err, crypto.ErrInvalidOption) {
+	if _, err := crypto.New(nil, crypto.Options{Wrapper: r2}); !errors.Is(err, crypto.ErrInvalidOption) {
 		t.Fatalf("New(nil store) err = %v, want ErrInvalidOption", err)
 	}
-	if _, err := crypto.New(raw, crypto.Options{Rand: sim.NewDetRand(1)}); !errors.Is(err, crypto.ErrInvalidOption) {
+	if _, err := crypto.New(raw, crypto.Options{}); !errors.Is(err, crypto.ErrInvalidOption) {
 		t.Fatalf("New(nil wrapper) err = %v, want ErrInvalidOption", err)
 	}
-	if _, err := crypto.New(raw, crypto.Options{Wrapper: r2, Rand: sim.NewDetRand(1), ExtraPrefixes: []string{""}}); !errors.Is(err, crypto.ErrInvalidOption) {
+	if _, err := crypto.New(raw, crypto.Options{Wrapper: r2, ExtraPrefixes: []string{""}}); !errors.Is(err, crypto.ErrInvalidOption) {
 		t.Fatalf("New(empty extra prefix) err = %v, want ErrInvalidOption", err)
 	}
-	if _, err := crypto.NewLocalKeyRing("kek-1", nil, sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInvalidKeyRing) {
+	if _, err := crypto.NewLocalKeyRing("kek-1", nil); !errors.Is(err, crypto.ErrInvalidKeyRing) {
 		t.Fatalf("NewLocalKeyRing(empty) err = %v, want ErrInvalidKeyRing", err)
 	}
-	if _, err := crypto.NewLocalKeyRing("kek-2", map[string][]byte{"kek-1": testKey(1)}, sim.NewDetRand(1)); !errors.Is(err, crypto.ErrInvalidKeyRing) {
+	if _, err := crypto.NewLocalKeyRing("kek-2", map[string][]byte{"kek-1": testKey(1)}); !errors.Is(err, crypto.ErrInvalidKeyRing) {
 		t.Fatalf("NewLocalKeyRing(missing primary) err = %v, want ErrInvalidKeyRing", err)
 	}
 }
@@ -706,7 +707,7 @@ func TestTwoPhaseKEKRotationAndReEncrypt(t *testing.T) {
 
 	// Phase 0: encrypt with kek-1.
 	ring0 := mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)
-	enc0 := mustStore(t, raw, crypto.Options{Wrapper: ring0, Rand: sim.NewDetRand(2)})
+	enc0 := mustStore(t, raw, crypto.Options{Wrapper: ring0}, sim.NewDetRand(2))
 
 	const (
 		sec1  = "/t/alpha/o/core/secret/db"
@@ -742,7 +743,7 @@ func TestTwoPhaseKEKRotationAndReEncrypt(t *testing.T) {
 	if err := disk.WriteFile("/ring.lkal", phase1Doc, 0o600); err != nil {
 		t.Fatalf("WriteFile phase1: %v", err)
 	}
-	ring1, err := crypto.LoadKeyRing(disk, "/ring.lkal", "kek-1", sim.NewDetRand(3))
+	ring1, err := cryptotest.LoadKeyRing(disk, "/ring.lkal", "kek-1", sim.NewDetRand(3))
 	if err != nil {
 		t.Fatalf("LoadKeyRing phase1: %v", err)
 	}
@@ -759,16 +760,16 @@ func TestTwoPhaseKEKRotationAndReEncrypt(t *testing.T) {
 	if err := disk.WriteFile("/ring.lkal", phase2Doc, 0o600); err != nil {
 		t.Fatalf("WriteFile phase2: %v", err)
 	}
-	ring2, err := crypto.LoadKeyRing(disk, "/ring.lkal", "kek-2", sim.NewDetRand(4))
+	ring2, err := cryptotest.LoadKeyRing(disk, "/ring.lkal", "kek-2", sim.NewDetRand(4))
 	if err != nil {
 		t.Fatalf("LoadKeyRing phase2: %v", err)
 	}
 	defer ring2.Close()
-	enc2 := mustStore(t, raw, crypto.Options{Wrapper: ring2, Rand: sim.NewDetRand(5)})
+	enc2 := mustStore(t, raw, crypto.Options{Wrapper: ring2}, sim.NewDetRand(5))
 
 	// New write uses kek-2; phase-1 replica can already decrypt it.
 	mustPut(t, enc2, sec3, []byte("new-secret-3"))
-	enc1 := mustStore(t, raw, crypto.Options{Wrapper: ring1, Rand: sim.NewDetRand(6)})
+	enc1 := mustStore(t, raw, crypto.Options{Wrapper: ring1}, sim.NewDetRand(6))
 	if kv, _, err := enc1.Get(ctx, sec3, 0); err != nil || string(kv.Value) != "new-secret-3" {
 		t.Fatalf("phase1 read of phase2 write = (%q, %v)", kv.Value, err)
 	}
@@ -793,7 +794,7 @@ func TestTwoPhaseKEKRotationAndReEncrypt(t *testing.T) {
 
 	// Drop kek-1 completely; every secret and signer remains readable under kek-2 only.
 	ring3 := mustRing(t, "kek-2", map[string][]byte{"kek-2": k2}, 7)
-	enc3 := mustStore(t, raw, crypto.Options{Wrapper: ring3, Rand: sim.NewDetRand(8)})
+	enc3 := mustStore(t, raw, crypto.Options{Wrapper: ring3}, sim.NewDetRand(8))
 	want := map[string]string{
 		sec1:  "db-pass-1",
 		sec2:  "api-key-2",
@@ -838,7 +839,8 @@ func (d stubModeDisk) Stat(name string) (fs.FileInfo, error) {
 
 type hookStore struct {
 	store.Store
-	beforeTxn func(ctx context.Context, cmps []store.Cmp, ops []store.Op)
+	beforeTxn   func(ctx context.Context, cmps []store.Cmp, ops []store.Op)
+	beforeRange func(ctx context.Context, prefix string, atRev store.Rev, limit int, cont string)
 }
 
 func (h *hookStore) Txn(ctx context.Context, cmps []store.Cmp, ops []store.Op) (bool, store.Rev, error) {
@@ -846,6 +848,13 @@ func (h *hookStore) Txn(ctx context.Context, cmps []store.Cmp, ops []store.Op) (
 		h.beforeTxn(ctx, cmps, ops)
 	}
 	return h.Store.Txn(ctx, cmps, ops)
+}
+
+func (h *hookStore) Range(ctx context.Context, prefix string, atRev store.Rev, limit int, cont string) ([]store.KV, store.Rev, string, error) {
+	if h.beforeRange != nil {
+		h.beforeRange(ctx, prefix, atRev, limit, cont)
+	}
+	return h.Store.Range(ctx, prefix, atRev, limit, cont)
 }
 
 func TestReEncryptConflictsAndPagination(t *testing.T) {
@@ -856,8 +865,8 @@ func TestReEncryptConflictsAndPagination(t *testing.T) {
 
 	t.Run("retry-on-old-kek-update", func(t *testing.T) {
 		raw := memstore.New()
-		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1), Rand: sim.NewDetRand(2)})
-		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3), Rand: sim.NewDetRand(4)})
+		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
+		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3)}, sim.NewDetRand(4))
 		mustPut(t, enc1, key, []byte("v1"))
 
 		var fired atomic.Bool
@@ -884,8 +893,8 @@ func TestReEncryptConflictsAndPagination(t *testing.T) {
 
 	t.Run("skip-when-concurrently-migrated", func(t *testing.T) {
 		raw := memstore.New()
-		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1), Rand: sim.NewDetRand(2)})
-		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3), Rand: sim.NewDetRand(4)})
+		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
+		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3)}, sim.NewDetRand(4))
 		mustPut(t, enc1, key, []byte("v1"))
 
 		var fired atomic.Bool
@@ -908,8 +917,8 @@ func TestReEncryptConflictsAndPagination(t *testing.T) {
 
 	t.Run("skip-when-concurrently-deleted", func(t *testing.T) {
 		raw := memstore.New()
-		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1), Rand: sim.NewDetRand(2)})
-		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3), Rand: sim.NewDetRand(4)})
+		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
+		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3)}, sim.NewDetRand(4))
 		mustPut(t, enc1, key, []byte("v1"))
 
 		var fired atomic.Bool
@@ -932,8 +941,8 @@ func TestReEncryptConflictsAndPagination(t *testing.T) {
 
 	t.Run("bounded-conflict-failure", func(t *testing.T) {
 		raw := memstore.New()
-		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1), Rand: sim.NewDetRand(2)})
-		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3), Rand: sim.NewDetRand(4)})
+		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
+		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3)}, sim.NewDetRand(4))
 		mustPut(t, enc1, key, []byte("v0"))
 
 		var n atomic.Int32
@@ -955,8 +964,8 @@ func TestReEncryptConflictsAndPagination(t *testing.T) {
 
 	t.Run("pagination-over-150-keys", func(t *testing.T) {
 		raw := memstore.New()
-		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1), Rand: sim.NewDetRand(2)})
-		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3), Rand: sim.NewDetRand(4)})
+		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
+		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3)}, sim.NewDetRand(4))
 		const total = 150
 		for i := range total {
 			mustPut(t, enc1, fmt.Sprintf("/t/alpha/o/core/secret/s-%03d", i), fmt.Appendf(nil, "val-%d", i))
@@ -970,10 +979,10 @@ func TestReEncryptConflictsAndPagination(t *testing.T) {
 		}
 	})
 
-	t.Run("pagination-linear-page2-avoids-stale-conflict", func(t *testing.T) {
+	t.Run("pagination-pinned-page2-retries-stale-conflict", func(t *testing.T) {
 		raw := memstore.New()
-		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1), Rand: sim.NewDetRand(2)})
-		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3), Rand: sim.NewDetRand(4)})
+		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
+		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3)}, sim.NewDetRand(4))
 		const total = 150
 		for i := range total {
 			mustPut(t, enc1, fmt.Sprintf("/t/alpha/o/core/secret/s-%03d", i), fmt.Appendf(nil, "val-%d", i))
@@ -988,12 +997,12 @@ func TestReEncryptConflictsAndPagination(t *testing.T) {
 				}
 			},
 		}
-		stats, err := crypto.ReEncrypt(ctx, hs, enc2, []string{"/t/"}, 0)
+		stats, err := crypto.ReEncrypt(ctx, hs, enc2, []string{"/t/"}, 1)
 		if err != nil {
-			t.Fatalf("ReEncrypt with maxRetries=0: %v", err)
+			t.Fatalf("ReEncrypt with maxRetries=1: %v", err)
 		}
-		if stats.Scanned != total || stats.ReEncrypted != total-1 || stats.Skipped != 1 || stats.Conflicts != 0 {
-			t.Fatalf("stats = %+v, want scanned=%d reencrypted=%d skipped=1 conflicts=0", stats, total, total-1)
+		if stats.Scanned != total || stats.ReEncrypted != total-1 || stats.Skipped != 1 || stats.Conflicts != 1 {
+			t.Fatalf("stats = %+v, want scanned=%d reencrypted=%d skipped=1 conflicts=1", stats, total, total-1)
 		}
 		kv, _, err := enc2.Get(ctx, page2Key, 0)
 		if err != nil || string(kv.Value) != "live-update-kek2" {
@@ -1001,9 +1010,71 @@ func TestReEncryptConflictsAndPagination(t *testing.T) {
 		}
 	})
 
+	t.Run("pinned-snapshot-pagination-and-compaction", func(t *testing.T) {
+		t.Run("pins-first-page-rev", func(t *testing.T) {
+			raw := memstore.New()
+			enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
+			enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3)}, sim.NewDetRand(4))
+			const total = 150
+			for i := range total {
+				mustPut(t, enc1, fmt.Sprintf("/t/alpha/o/core/secret/s-%03d", i), fmt.Appendf(nil, "val-%d", i))
+			}
+			seededRev, err := raw.CurrentRev(ctx)
+			if err != nil {
+				t.Fatalf("CurrentRev: %v", err)
+			}
+
+			var rangeRevs []store.Rev
+			hs := &hookStore{
+				Store: raw,
+				beforeRange: func(_ context.Context, _ string, atRev store.Rev, _ int, _ string) {
+					rangeRevs = append(rangeRevs, atRev)
+				},
+			}
+			stats, err := crypto.ReEncrypt(ctx, hs, enc2, []string{"/t/"}, 1)
+			if err != nil {
+				t.Fatalf("ReEncrypt: %v", err)
+			}
+			if stats.Scanned != total || stats.ReEncrypted != total {
+				t.Fatalf("stats = %+v, want scanned=%d reencrypted=%d", stats, total, total)
+			}
+			if len(rangeRevs) != 2 || rangeRevs[0] != 0 || rangeRevs[1] != seededRev {
+				t.Fatalf("range atRevs = %v, want [0 %d]", rangeRevs, seededRev)
+			}
+		})
+
+		t.Run("compaction-returns-err-compacted", func(t *testing.T) {
+			raw := memstore.New()
+			enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
+			enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3)}, sim.NewDetRand(4))
+			const total = 150
+			for i := range total {
+				mustPut(t, enc1, fmt.Sprintf("/t/alpha/o/core/secret/s-%03d", i), fmt.Appendf(nil, "val-%d", i))
+			}
+			seededRev, err := raw.CurrentRev(ctx)
+			if err != nil {
+				t.Fatalf("CurrentRev: %v", err)
+			}
+			var compacted atomic.Bool
+			hs := &hookStore{
+				Store: raw,
+				beforeRange: func(rctx context.Context, _ string, _ store.Rev, _ int, cont string) {
+					if cont != "" && compacted.CompareAndSwap(false, true) {
+						if cerr := raw.Compact(rctx, seededRev+1); cerr != nil {
+							t.Fatalf("Compact: %v", cerr)
+						}
+					}
+				},
+			}
+			if _, err := crypto.ReEncrypt(ctx, hs, enc2, []string{"/t/"}, 1); !errors.Is(err, store.ErrCompacted) {
+				t.Fatalf("ReEncrypt after compaction err = %v, want ErrCompacted", err)
+			}
+		})
+	})
+
 	t.Run("invalid-args", func(t *testing.T) {
 		raw := memstore.New()
-		enc := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1), Rand: sim.NewDetRand(2)})
+		enc := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
 		if _, err := crypto.ReEncrypt(ctx, nil, enc, nil, 0); !errors.Is(err, crypto.ErrInvalidOption) {
 			t.Fatalf("nil raw err = %v", err)
 		}
@@ -1012,6 +1083,212 @@ func TestReEncryptConflictsAndPagination(t *testing.T) {
 		}
 		if _, err := crypto.ReEncrypt(ctx, raw, enc, nil, -1); !errors.Is(err, crypto.ErrInvalidOption) {
 			t.Fatalf("negative retries err = %v", err)
+		}
+	})
+}
+
+func TestVerifyReEncrypted(t *testing.T) {
+	ctx := t.Context()
+	k1 := testKey(51)
+	k2 := testKey(52)
+
+	t.Run("mixed-old-primary-plaintext-then-reencrypt", func(t *testing.T) {
+		raw := memstore.New()
+		enc1 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
+		enc2 := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 3)}, sim.NewDetRand(4))
+		enc2Legacy := mustStore(t, raw, crypto.Options{
+			Wrapper:                  mustRing(t, "kek-2", map[string][]byte{"kek-1": k1, "kek-2": k2}, 5),
+			AllowLegacyPlaintextRead: true,
+		}, sim.NewDetRand(6))
+
+		mustPut(t, enc1, "/t/alpha/o/core/secret/old-1", []byte("old-secret-1"))
+		mustPut(t, enc1, "/sys/ca/signers/old-ca", []byte("old-signer"))
+		mustPut(t, enc2, "/t/alpha/o/core/secret/cur-1", []byte("primary-secret-1"))
+		mustPut(t, raw, "/t/beta/o/core/secret/plain-1", []byte("legacy-plaintext-secret"))
+		mustPut(t, enc2, "/t/alpha/o/core/configmap/cfg-1", []byte("unmatched-config"))
+		mustPut(t, enc2, "/t/alpha/own/core/secret/old-1", []byte("unmatched-own"))
+
+		revBefore, err := raw.CurrentRev(ctx)
+		if err != nil {
+			t.Fatalf("CurrentRev before: %v", err)
+		}
+
+		var txnCalls atomic.Int32
+		hs := &hookStore{
+			Store: raw,
+			beforeTxn: func(context.Context, []store.Cmp, []store.Op) {
+				txnCalls.Add(1)
+			},
+		}
+
+		prefixes := []string{"/t/", "/sys/ca/signers/"}
+		report, err := crypto.VerifyReEncrypted(ctx, hs, enc2, prefixes)
+		if !errors.Is(err, crypto.ErrReEncryptIncomplete) {
+			t.Fatalf("VerifyReEncrypted before migration err = %v, want ErrReEncryptIncomplete", err)
+		}
+		if !errors.Is(err, crypto.ErrNotEncrypted) {
+			t.Fatalf("VerifyReEncrypted before migration err = %v, want wrapped ErrNotEncrypted", err)
+		}
+		if txnCalls.Load() != 0 {
+			t.Fatalf("VerifyReEncrypted executed %d Txn calls, want 0", txnCalls.Load())
+		}
+		revAfterVerify1, err := raw.CurrentRev(ctx)
+		if err != nil {
+			t.Fatalf("CurrentRev after verify1: %v", err)
+		}
+		if revAfterVerify1 != revBefore {
+			t.Fatalf("store revision changed during VerifyReEncrypted: got %d, want %d", revAfterVerify1, revBefore)
+		}
+		if report.Revision != revBefore || report.Scanned != 6 || report.Matched != 4 || report.Skipped != 2 {
+			t.Fatalf("report summary = %+v, want Revision=%d Scanned=6 Matched=4 Skipped=2", report, revBefore)
+		}
+		if report.Plaintext != 1 || report.Corrupt != 0 || report.KEKCounts["kek-1"] != 2 || report.KEKCounts["kek-2"] != 1 || len(report.KEKCounts) != 2 {
+			t.Fatalf("report counts = %+v, want kek-1=2 kek-2=1 Plaintext=1 Corrupt=0", report)
+		}
+
+		if _, err := crypto.ReEncrypt(ctx, raw, enc2Legacy, prefixes, 3); err != nil {
+			t.Fatalf("ReEncrypt: %v", err)
+		}
+
+		revAfterReEncrypt, err := raw.CurrentRev(ctx)
+		if err != nil {
+			t.Fatalf("CurrentRev after ReEncrypt: %v", err)
+		}
+		reportAfter, err := crypto.VerifyReEncrypted(ctx, hs, enc2, prefixes)
+		if err != nil {
+			t.Fatalf("VerifyReEncrypted after migration err = %v, want nil", err)
+		}
+		if txnCalls.Load() != 0 {
+			t.Fatalf("VerifyReEncrypted after executed %d Txn calls, want 0", txnCalls.Load())
+		}
+		revAfterVerify2, err := raw.CurrentRev(ctx)
+		if err != nil {
+			t.Fatalf("CurrentRev after verify2: %v", err)
+		}
+		if revAfterVerify2 != revAfterReEncrypt {
+			t.Fatalf("store revision changed during post-ReEncrypt VerifyReEncrypted: got %d, want %d", revAfterVerify2, revAfterReEncrypt)
+		}
+		if reportAfter.Revision != revAfterReEncrypt || reportAfter.Scanned != 6 || reportAfter.Matched != 4 || reportAfter.Skipped != 2 {
+			t.Fatalf("reportAfter summary = %+v, want Revision=%d Scanned=6 Matched=4 Skipped=2", reportAfter, revAfterReEncrypt)
+		}
+		if reportAfter.Plaintext != 0 || reportAfter.Corrupt != 0 || reportAfter.KEKCounts["kek-2"] != 4 || len(reportAfter.KEKCounts) != 1 {
+			t.Fatalf("reportAfter counts = %+v, want kek-2=4 Plaintext=0 Corrupt=0", reportAfter)
+		}
+	})
+
+	t.Run("corrupt-envelope-counted-and-fails", func(t *testing.T) {
+		raw := memstore.New()
+		enc := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-2": k2}, 1)}, sim.NewDetRand(2))
+		mustPut(t, enc, "/t/alpha/o/core/secret/good", []byte("good"))
+		mustPut(t, raw, "/t/alpha/o/core/secret/bad", append([]byte(crypto.Magic), 0x99))
+
+		revBefore, err := raw.CurrentRev(ctx)
+		if err != nil {
+			t.Fatalf("CurrentRev: %v", err)
+		}
+		report, err := crypto.VerifyReEncrypted(ctx, raw, enc, []string{"/t/"})
+		if !errors.Is(err, crypto.ErrReEncryptIncomplete) || !errors.Is(err, crypto.ErrCorruptEnvelope) {
+			t.Fatalf("VerifyReEncrypted corrupt err = %v, want ErrReEncryptIncomplete and ErrCorruptEnvelope", err)
+		}
+		if report.Corrupt != 1 || report.Plaintext != 0 || report.KEKCounts["kek-2"] != 1 || report.Matched != 2 {
+			t.Fatalf("report = %+v, want kek-2=1 Corrupt=1 Plaintext=0 Matched=2", report)
+		}
+		revAfter, err := raw.CurrentRev(ctx)
+		if err != nil {
+			t.Fatalf("CurrentRev after: %v", err)
+		}
+		if revAfter != revBefore {
+			t.Fatalf("store revision changed: got %d, want %d", revAfter, revBefore)
+		}
+	})
+
+	t.Run("pinned-snapshot-across-pages-and-prefixes", func(t *testing.T) {
+		raw := memstore.New()
+		enc := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-2": k2}, 1)}, sim.NewDetRand(2))
+		const total = 150
+		for i := range total {
+			mustPut(t, enc, fmt.Sprintf("/t/alpha/o/core/secret/s-%03d", i), fmt.Appendf(nil, "val-%d", i))
+		}
+		mustPut(t, enc, "/sys/ca/signers/s-1", []byte("signer"))
+		snapRev, err := raw.CurrentRev(ctx)
+		if err != nil {
+			t.Fatalf("CurrentRev: %v", err)
+		}
+
+		var rangeRevs []store.Rev
+		var mutated atomic.Bool
+		hs := &hookStore{
+			Store: raw,
+			beforeRange: func(rctx context.Context, _ string, atRev store.Rev, _ int, cont string) {
+				rangeRevs = append(rangeRevs, atRev)
+				if cont != "" && mutated.CompareAndSwap(false, true) {
+					mustPut(t, raw, "/t/alpha/o/core/secret/s-145", []byte("late-plaintext"))
+					mustPut(t, raw, "/sys/ca/signers/s-2", []byte("late-signer-plaintext"))
+				}
+			},
+		}
+		report, err := crypto.VerifyReEncrypted(ctx, hs, enc, []string{"/t/", "/sys/ca/signers/"})
+		if err != nil {
+			t.Fatalf("VerifyReEncrypted pinned snapshot err = %v, want nil", err)
+		}
+		if len(rangeRevs) != 3 || rangeRevs[0] != 0 || rangeRevs[1] != snapRev || rangeRevs[2] != snapRev {
+			t.Fatalf("range atRevs = %v, want [0 %d %d]", rangeRevs, snapRev, snapRev)
+		}
+		if report.Revision != snapRev || report.KEKCounts["kek-2"] != total+1 {
+			t.Fatalf("report = %+v, want Revision=%d kek-2=%d", report, snapRev, total+1)
+		}
+
+		// Subsequent call sees the post-mutation state and fails.
+		reportNext, err := crypto.VerifyReEncrypted(ctx, raw, enc, []string{"/t/", "/sys/ca/signers/"})
+		if !errors.Is(err, crypto.ErrReEncryptIncomplete) || !errors.Is(err, crypto.ErrNotEncrypted) {
+			t.Fatalf("VerifyReEncrypted after mutation err = %v, want ErrReEncryptIncomplete + ErrNotEncrypted", err)
+		}
+		if reportNext.Plaintext != 2 || reportNext.KEKCounts["kek-2"] != total {
+			t.Fatalf("reportNext = %+v, want Plaintext=2 kek-2=%d", reportNext, total)
+		}
+	})
+
+	t.Run("compaction-during-scan-returns-err-compacted", func(t *testing.T) {
+		raw := memstore.New()
+		enc := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-2": k2}, 1)}, sim.NewDetRand(2))
+		const total = 150
+		for i := range total {
+			mustPut(t, enc, fmt.Sprintf("/t/alpha/o/core/secret/s-%03d", i), fmt.Appendf(nil, "val-%d", i))
+		}
+		snapRev, err := raw.CurrentRev(ctx)
+		if err != nil {
+			t.Fatalf("CurrentRev: %v", err)
+		}
+		var compacted atomic.Bool
+		hs := &hookStore{
+			Store: raw,
+			beforeRange: func(rctx context.Context, _ string, _ store.Rev, _ int, cont string) {
+				if cont != "" && compacted.CompareAndSwap(false, true) {
+					mustPut(t, enc, "/t/alpha/o/core/secret/extra", []byte("bump"))
+					if cerr := raw.Compact(rctx, snapRev+1); cerr != nil {
+						t.Fatalf("Compact: %v", cerr)
+					}
+				}
+			},
+		}
+		if _, err := crypto.VerifyReEncrypted(ctx, hs, enc, []string{"/t/"}); !errors.Is(err, store.ErrCompacted) {
+			t.Fatalf("VerifyReEncrypted after compaction err = %v, want ErrCompacted", err)
+		}
+	})
+
+	t.Run("invalid-args", func(t *testing.T) {
+		raw := memstore.New()
+		enc := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": k1}, 1)}, sim.NewDetRand(2))
+		if _, err := crypto.VerifyReEncrypted(ctx, nil, enc, nil); !errors.Is(err, crypto.ErrInvalidOption) {
+			t.Fatalf("nil raw err = %v", err)
+		}
+		if _, err := crypto.VerifyReEncrypted(ctx, raw, nil, nil); !errors.Is(err, crypto.ErrInvalidOption) {
+			t.Fatalf("nil enc err = %v", err)
+		}
+		cctx, cancel := context.WithCancel(ctx)
+		cancel()
+		if _, err := crypto.VerifyReEncrypted(cctx, raw, enc, []string{"/t/"}); !errors.Is(err, context.Canceled) {
+			t.Fatalf("canceled ctx err = %v", err)
 		}
 	})
 }
@@ -1039,7 +1316,7 @@ func TestNoSecretOrKEKLeakageInErrors(t *testing.T) {
 
 	raw := memstore.New()
 	ring1 := mustRing(t, "kek-1", map[string][]byte{"kek-1": kekBytes}, 1)
-	enc1 := mustStore(t, raw, crypto.Options{Wrapper: ring1, Rand: sim.NewDetRand(2)})
+	enc1 := mustStore(t, raw, crypto.Options{Wrapper: ring1}, sim.NewDetRand(2))
 	const key = "/t/alpha/o/core/secret/canary"
 
 	// Plaintext downgrade error must not contain plaintext bytes.
@@ -1054,11 +1331,11 @@ func TestNoSecretOrKEKLeakageInErrors(t *testing.T) {
 
 	// Wrong KEK / unknown KEK errors must not leak KEK bytes.
 	mustPut(t, enc1, key, []byte(secretPlain))
-	encWrong := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": testKey(77)}, 3), Rand: sim.NewDetRand(4)})
+	encWrong := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-1", map[string][]byte{"kek-1": testKey(77)}, 3)}, sim.NewDetRand(4))
 	_, _, err = encWrong.Get(ctx, key, 0)
 	checkClean("wrong-kek", err)
 
-	encMissing := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-2": kekBytes}, 5), Rand: sim.NewDetRand(6)})
+	encMissing := mustStore(t, raw, crypto.Options{Wrapper: mustRing(t, "kek-2", map[string][]byte{"kek-2": kekBytes}, 5)}, sim.NewDetRand(6))
 	_, _, err = encMissing.Get(ctx, key, 0)
 	checkClean("unknown-kek", err)
 
@@ -1080,7 +1357,7 @@ func TestNoSecretOrKEKLeakageInErrors(t *testing.T) {
 		if err := disk.WriteFile(p, []byte(tc.body), tc.perm); err != nil {
 			t.Fatalf("WriteFile(%s): %v", tc.name, err)
 		}
-		_, err := crypto.LoadKeyRing(disk, p, "kek-1", sim.NewDetRand(7))
+		_, err := cryptotest.LoadKeyRing(disk, p, "kek-1", sim.NewDetRand(7))
 		checkClean("load-"+tc.name, err)
 	}
 }
@@ -1090,9 +1367,87 @@ func newMatchAllEncryptedStore(t *testing.T) store.Store {
 	ring := mustRing(t, "kek-contract", map[string][]byte{"kek-contract": testKey(42)}, 42)
 	return mustStore(t, memstore.New(), crypto.Options{
 		Wrapper:       ring,
-		Rand:          sim.NewDetRand(43),
 		ShouldEncrypt: crypto.MatchAll(),
+	}, sim.NewDetRand(43))
+}
+
+func TestNewDefaultCryptoRandProducesDistinctNonces(t *testing.T) {
+	ctx := t.Context()
+	raw := memstore.New()
+	const kekID = "kek-default"
+
+	ring, err := crypto.NewLocalKeyRing(kekID, map[string][]byte{kekID: testKey(7)})
+	if err != nil {
+		t.Fatalf("NewLocalKeyRing: %v", err)
+	}
+	t.Cleanup(ring.Close)
+
+	enc, err := crypto.New(raw, crypto.Options{Wrapper: ring})
+	if err != nil {
+		t.Fatalf("crypto.New: %v", err)
+	}
+
+	const key = "/t/alpha/o/core/secret/default-rand"
+	plain := []byte("same-secret-sealed-twice")
+	r1 := mustPut(t, enc, key, plain)
+	r2 := mustPut(t, enc, key, plain)
+
+	blob1, _, err := raw.Get(ctx, key, r1)
+	if err != nil {
+		t.Fatalf("raw.Get(r1): %v", err)
+	}
+	blob2, _, err := raw.Get(ctx, key, r2)
+	if err != nil {
+		t.Fatalf("raw.Get(r2): %v", err)
+	}
+
+	wrappedStart := 11 + len(kekID) + 2
+	dataNonceStart := wrappedStart + crypto.WrappedDEKSize
+	wrapNonce1 := blob1.Value[wrappedStart : wrappedStart+crypto.NonceSize]
+	wrapNonce2 := blob2.Value[wrappedStart : wrappedStart+crypto.NonceSize]
+	dataNonce1 := blob1.Value[dataNonceStart : dataNonceStart+crypto.NonceSize]
+	dataNonce2 := blob2.Value[dataNonceStart : dataNonceStart+crypto.NonceSize]
+
+	if bytes.Equal(wrapNonce1, wrapNonce2) {
+		t.Fatalf("two seals reused wrap nonce: %x", wrapNonce1)
+	}
+	if bytes.Equal(dataNonce1, dataNonce2) {
+		t.Fatalf("two seals reused data nonce: %x", dataNonce1)
+	}
+
+	for _, rev := range []store.Rev{r1, r2} {
+		got, _, err := enc.Get(ctx, key, rev)
+		if err != nil || !bytes.Equal(got.Value, plain) {
+			t.Fatalf("enc.Get(rev=%d) = (%q, %v), want (%q, nil)", rev, got.Value, err, plain)
+		}
+	}
+
+	disk := sim.NewMemDisk()
+	doc := formatKeyRingLKAL(map[string]struct {
+		keyB64 string
+		state  string
+	}{
+		kekID: {base64.StdEncoding.EncodeToString(testKey(8)), "primary"},
 	})
+	if err := disk.WriteFile("/ring.lkal", doc, 0o600); err != nil {
+		t.Fatalf("WriteFile: %v", err)
+	}
+	loaded, err := crypto.LoadKeyRing(disk, "/ring.lkal", kekID)
+	if err != nil {
+		t.Fatalf("LoadKeyRing: %v", err)
+	}
+	t.Cleanup(loaded.Close)
+	w1, err := loaded.Wrap(ctx, kekID, testKey(9), []byte("aad"))
+	if err != nil {
+		t.Fatalf("Wrap 1: %v", err)
+	}
+	w2, err := loaded.Wrap(ctx, kekID, testKey(9), []byte("aad"))
+	if err != nil {
+		t.Fatalf("Wrap 2: %v", err)
+	}
+	if bytes.Equal(w1[:crypto.NonceSize], w2[:crypto.NonceSize]) {
+		t.Fatalf("LoadKeyRing reused wrap nonce: %x", w1[:crypto.NonceSize])
+	}
 }
 
 func TestEncryptedStoreContract(t *testing.T) {

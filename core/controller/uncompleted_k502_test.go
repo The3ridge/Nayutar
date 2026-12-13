@@ -282,11 +282,13 @@ func TestADR0102K502RetryUncompletedDocumentNotRequeued(t *testing.T) {
 
 	t.Run("UpdateStatusK502ThenUncompletedUnit", func(t *testing.T) {
 		tc := newTestCluster(t, "acme", 4043)
-		if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v1", nil)); err != nil {
+		wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v1", nil))
+		if err != nil {
 			t.Fatalf("create wl: %v", err)
 		}
 		uncompletedUnitSpec, err := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:          lkal.Ref{work.QualifiedWorkload, "web"},
+			OwnerUID:       controller.EnvelopeUID(wlDoc),
 			Containers:     singleContainer("app:v1"),
 			RuntimeClass:   "runc",
 			Restart:        "onFailure",
@@ -335,11 +337,14 @@ func TestADR0102K502RetryUncompletedDocumentNotRequeued(t *testing.T) {
 
 	t.Run("AllRoCEntrancesDoNotWrapFailClosedAfterK502", func(t *testing.T) {
 		tc := newTestCluster(t, "acme", 4044)
-		if _, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v1", nil)); err != nil {
+		wlDoc, err := tc.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v1", nil))
+		if err != nil {
 			t.Fatalf("create wl: %v", err)
 		}
+		wlUID := controller.EnvelopeUID(wlDoc)
 		uSpecV1, err := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "web"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("app:v1"),
 		})
 		if err != nil {
@@ -350,6 +355,7 @@ func TestADR0102K502RetryUncompletedDocumentNotRequeued(t *testing.T) {
 		}
 		uSpecV2, err := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "web"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("app:v2"),
 		})
 		if err != nil {

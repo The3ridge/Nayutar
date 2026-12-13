@@ -56,17 +56,21 @@ func TestWireApplyExactHTTP2RoundTrip(t *testing.T) {
 					}
 				}
 				resolver := func(p identity.Principal, obj keyspace.Object) (ownership.ActorID, ownership.Scope, error) {
+					actor, err := identity.DefaultActorID(p, identity.TrustDomain{})
+					if err != nil {
+						return "", ownership.Scope{}, err
+					}
 					if obj.Group == work.GroupWork && obj.Kind == work.KindUnit {
 						switch p {
 						case wlPrincipal:
-							return "controller:workload", work.WorkloadUnitScope(), nil
+							return ownership.ActorID(actor), work.WorkloadUnitScope(), nil
 						case plPrincipal:
-							return "controller:unit-placement", work.PlacementUnitScope(), nil
+							return ownership.ActorID(actor), work.PlacementUnitScope(), nil
 						case noDelPrincipal:
-							return "User:nodelete", ownership.RootScope(ownership.PermSet | ownership.PermOwn), nil
+							return ownership.ActorID(actor), ownership.RootScope(ownership.PermSet | ownership.PermOwn), nil
 						}
 					}
-					return ownership.ActorID(p.Type + ":" + p.ID), ownership.RootScope(ownership.PermAll), nil
+					return ownership.ActorID(actor), ownership.RootScope(ownership.PermAll), nil
 				}
 
 				env := startTestEnv(t, envOpts{

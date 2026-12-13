@@ -1075,6 +1075,63 @@ func TestControllerClusterSimInvariantsCatchSabotage(t *testing.T) {
 			t.Fatalf("expected scope violation failure, got count=%d err=%v", ev.ScopeViolations, ev.Err)
 		}
 	})
+
+	t.Run("ADR0132_SkipAbsentWorkloadGCCaughtAndStandaloneSpared", func(t *testing.T) {
+		baseCfg := clustersim.ControllerSimConfig{
+			Seed:           13201,
+			Tenant:         "alpha",
+			Nodes:          []string{"node-0", "node-1"},
+			JitterFree:     true,
+			NodeTickMs:     clustersim.DefaultNodeTickMs,
+			ResyncInterval: -1,
+			QuiescenceMs:   220,
+			AdminWrites: []clustersim.AdminWrite{
+				{
+					AtMs: 10, Kind: clustersim.AdminCreateWorkload, Name: "web",
+					Workload: work.WorkloadSpec{Replicas: 2, Template: singleContainerTpl("img:v1")},
+				},
+				{
+					AtMs: 40, Kind: clustersim.AdminApplyUnit, Name: "solo-0",
+					Principal: clustersim.PrincipalRogue,
+					Unit: work.UnitSpec{
+						Containers: map[string]work.ContainerSpec{
+							"main": {Order: 10, Image: "solo:v1"},
+						},
+					},
+				},
+				{
+					AtMs: 200, Kind: clustersim.AdminDeleteWorkload, Name: "web",
+				},
+			},
+		}
+
+		// Control: without sabotage, orphans are collected and standalone solo-0 is spared -> CONVERGED.
+		ctrlEv, err := clustersim.RunEvaluatedControllerSim(baseCfg, clustersim.EvalOptions{
+			Scenario: "adr0132-control-standalone",
+		})
+		if err != nil {
+			t.Fatalf("control harness error: %v", err)
+		}
+		if ctrlEv.Outcome != clustersim.OutcomeConverged || ctrlEv.Err != nil {
+			t.Fatalf("control failed: outcome=%s err=%v", ctrlEv.Outcome, ctrlEv.Err)
+		}
+		if len(ctrlEv.Sim.FinalStore.Units) != 1 {
+			t.Fatalf("control final units = %d, want 1 (solo-0 only)", len(ctrlEv.Sim.FinalStore.Units))
+		}
+
+		// Sabotage: SkipAbsentWorkloadGC leaves orphans behind -> EvaluateConvergencePredicate must return STALL.
+		sabCfg := baseCfg
+		sabCfg.Mutations.SkipAbsentWorkloadGC = true
+		sabEv, err := clustersim.RunEvaluatedControllerSim(sabCfg, clustersim.EvalOptions{
+			Scenario: "sabotage-0132-skip-absent-gc",
+		})
+		if err != nil {
+			t.Fatalf("sabotage harness error: %v", err)
+		}
+		if sabEv.Outcome != clustersim.OutcomeStall || sabEv.Err == nil {
+			t.Fatalf("expected STALL with SkipAbsentWorkloadGC=true, got outcome=%s err=%v", sabEv.Outcome, sabEv.Err)
+		}
+	})
 }
 
 func TestControllerClusterSimDelaySweepTieBreakAndDisjointSeeds(t *testing.T) {

@@ -195,7 +195,8 @@ func TestEtcdControllerRoC(t *testing.T) {
 			t.Fatalf("bump web-0 status: %v", err)
 		}
 		v2UnitSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
-			Owner: lkal.Ref{work.QualifiedWorkload, "web"},
+			Owner:    lkal.Ref{work.QualifiedWorkload, "web"},
+			OwnerUID: controller.EnvelopeUID(wlDoc),
 			Containers: map[string]work.ContainerSpec{
 				"main": {Order: 10, Image: "app:v2", Env: map[string]string{"KEEP": "1"}},
 			},
@@ -232,16 +233,20 @@ func TestEtcdControllerRoC(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		env := newEtcdCtrlEnv(t, 911)
-		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+		wlDoc, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+		if err != nil {
 			t.Fatalf("create w: %v", err)
 		}
+		wlUID := controller.EnvelopeUID(wlDoc)
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		peerSpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("peer:v1"),
 		})
 		mySpec, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("mine:v2"),
 		})
 
@@ -297,16 +302,20 @@ func TestEtcdControllerRoC(t *testing.T) {
 		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 		defer cancel()
 		env := newEtcdCtrlEnv(t, 921)
-		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 2, "v2", nil)); err != nil {
+		wlDoc, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 2, "v2", nil))
+		if err != nil {
 			t.Fatalf("create w: %v", err)
 		}
+		wlUID := controller.EnvelopeUID(wlDoc)
 		u0 := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		v1Spec, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("v1"),
 		})
 		v2Spec, _ := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   wlUID,
 			Containers: singleContainer("v2"),
 		})
 		if _, err := env.objects.Apply(ctx, pWorkload, controller.BuildSpecEnvelope(u0, 0, v1Spec), resource.ApplyOptions{}); err != nil {
@@ -444,12 +453,14 @@ func TestEtcdControllerNodeHealthAndCordon(t *testing.T) {
 		if out, err := env.nodes.SetReady(ctx, rec, 200); err != nil || out != liveness.Committed {
 			t.Fatalf("SetReady(node-a) = (%v, %v)", out, err)
 		}
-		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+		wlDoc, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+		if err != nil {
 			t.Fatalf("create w: %v", err)
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpec, err := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   controller.EnvelopeUID(wlDoc),
 			Containers: singleContainer("v1"),
 		})
 		if err != nil {
@@ -570,11 +581,13 @@ func TestEtcdControllerNodeHealthAndCordon(t *testing.T) {
 		}, env.nodes, env.health)
 		spy := &nodeHealthSpyBackend{Backend: inspectBackend}
 
-		if _, err := inspectObjs.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+		wlDoc, err := inspectObjs.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+		if err != nil {
 			t.Fatalf("create w: %v", err)
 		}
 		uSpec, err := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   controller.EnvelopeUID(wlDoc),
 			Containers: singleContainer("v1"),
 		})
 		if err != nil {
@@ -746,12 +759,14 @@ func TestEtcdControllerNodeHealthAndCordon(t *testing.T) {
 		if out, err := env.nodes.SetReady(ctx, rec, 200); err != nil || out != liveness.Committed {
 			t.Fatalf("SetReady(node-a) = (%v, %v)", out, err)
 		}
-		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+		wlDoc, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+		if err != nil {
 			t.Fatalf("create w: %v", err)
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpec, err := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   controller.EnvelopeUID(wlDoc),
 			Containers: singleContainer("v1"),
 		})
 		if err != nil {
@@ -981,12 +996,14 @@ func TestEtcdControllerNodeHealthAndCordon(t *testing.T) {
 			t.Fatalf("nodes.List(with legacy rack) = %v, want liveness.ErrCorruptRecord", err)
 		}
 
-		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil)); err != nil {
+		wlDoc, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("w", 1, "v1", nil))
+		if err != nil {
 			t.Fatalf("create w: %v", err)
 		}
 		uObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "w-0"}
 		uSpec, err := work.EncodeUnitSpec(work.UnitSpec{
 			Owner:      lkal.Ref{work.QualifiedWorkload, "w"},
+			OwnerUID:   controller.EnvelopeUID(wlDoc),
 			Containers: singleContainer("v1"),
 		})
 		if err != nil {
@@ -1023,6 +1040,257 @@ func TestEtcdControllerNodeHealthAndCordon(t *testing.T) {
 		}
 		if uItem.Spec.Placement != nil {
 			t.Fatalf("legacy rack record allowed placement %+v, want nil", uItem.Spec.Placement)
+		}
+	})
+}
+
+func TestEtcdControllerOrphanGC(t *testing.T) {
+	t.Run("ParentDeletionCollectsOrphansSparesForeignAndSameNameRecreation", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		env := newEtcdCtrlEnv(t, 971)
+
+		for i, name := range []string{"node-a", "node-b"} {
+			rec, err := env.nodes.Register(ctx, name, []string{"rack-1"}, int64(100+i))
+			if err != nil {
+				t.Fatalf("register %s: %v", name, err)
+			}
+			if out, err := env.nodes.SetReady(ctx, rec, int64(200+i)); err != nil || out != liveness.Committed {
+				t.Fatalf("SetReady(%s): (%v, %v)", name, out, err)
+			}
+		}
+
+		wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "web"}
+		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 2, "app:v1", nil)); err != nil {
+			t.Fatalf("create web: %v", err)
+		}
+		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("other", 1, "other:v1", nil)); err != nil {
+			t.Fatalf("create other: %v", err)
+		}
+		soloSpec, err := work.EncodeUnitSpec(work.UnitSpec{
+			Containers: singleContainer("solo:v1"),
+		})
+		if err != nil {
+			t.Fatalf("EncodeUnitSpec(solo): %v", err)
+		}
+		soloObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "solo-0"}
+		if _, err := env.objects.Create(ctx, pAdmin, controller.BuildSpecEnvelope(soloObj, 0, soloSpec)); err != nil {
+			t.Fatalf("create solo-0: %v", err)
+		}
+
+		instantClk := &instantSimClock{now: env.clock.Now()}
+		wlClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope: controller.WorkloadControllerScope("acme"), Principal: pWorkload, Backend: env.backend,
+			Clock: instantClk, Rand: sim.NewDetRand(972),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(wl): %v", err)
+		}
+		plClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope: controller.UnitPlacementControllerScope("acme"), Principal: pPlacement, Backend: env.backend,
+			Clock: instantClk, Rand: sim.NewDetRand(973),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(pl): %v", err)
+		}
+
+		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "web"); err != nil {
+			t.Fatalf("reconcile web: %v", err)
+		}
+		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "other"); err != nil {
+			t.Fatalf("reconcile other: %v", err)
+		}
+		for _, uName := range []string{"web-0", "web-1", "other-0"} {
+			if err := controller.ExecutePlacementReconcile(ctx, plClient, "acme", uName); err != nil {
+				t.Fatalf("place %s: %v", uName, err)
+			}
+		}
+
+		// Delete parent workload "web" on real etcd and reconcile to collect orphans.
+		if err := env.objects.Delete(ctx, wlObj, 0); err != nil {
+			t.Fatalf("delete web: %v", err)
+		}
+		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "web"); err != nil {
+			t.Fatalf("ExecuteWorkloadReconcile(deleted web): %v", err)
+		}
+		for _, gone := range []string{"web-0", "web-1"} {
+			if _, gerr := env.objects.Get(ctx, keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: gone}); !errors.Is(gerr, resource.ErrNotFound) {
+				t.Fatalf("orphan unit %s still exists on etcd (err=%v)", gone, gerr)
+			}
+		}
+		for _, kept := range []string{"other-0", "solo-0"} {
+			if _, gerr := env.objects.Get(ctx, keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: kept}); gerr != nil {
+				t.Fatalf("non-orphan unit %s missing on etcd: %v", kept, gerr)
+			}
+		}
+
+		// Same-name recreation before orphan GC: stale-UID unit is collected without adoption, then new unit is created.
+		wl2, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v2", nil))
+		if err != nil {
+			t.Fatalf("create web U2: %v", err)
+		}
+		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "web"); err != nil {
+			t.Fatalf("reconcile web U2: %v", err)
+		}
+		u0Obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "web-0"}
+		u0V2, err := env.objects.Get(ctx, u0Obj)
+		if err != nil {
+			t.Fatalf("get web-0(U2): %v", err)
+		}
+		u0V2UID := controller.EnvelopeUID(u0V2)
+
+		if err := env.objects.Delete(ctx, wlObj, 0); err != nil {
+			t.Fatalf("delete web U2: %v", err)
+		}
+		wl3, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("web", 1, "app:v3", nil))
+		if err != nil {
+			t.Fatalf("recreate web U3: %v", err)
+		}
+		wl3UID := controller.EnvelopeUID(wl3)
+		if wl3UID == controller.EnvelopeUID(wl2) {
+			t.Fatalf("recreated workload reused UID %s", wl3UID)
+		}
+
+		// Pass 1 collects stale web-0(U2) via ActionDeleteOrphan and suppresses CreateOnly.
+		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "web"); err != nil {
+			t.Fatalf("reconcile web U3 pass 1: %v", err)
+		}
+		if _, gerr := env.objects.Get(ctx, u0Obj); !errors.Is(gerr, resource.ErrNotFound) {
+			t.Fatalf("stale web-0(U2) still exists after pass 1 (err=%v)", gerr)
+		}
+		// Pass 2 creates fresh web-0(U3) pinned to wl3UID.
+		if err := controller.ExecuteWorkloadReconcile(ctx, wlClient, "acme", "web"); err != nil {
+			t.Fatalf("reconcile web U3 pass 2: %v", err)
+		}
+		u0V3, err := env.objects.Get(ctx, u0Obj)
+		if err != nil {
+			t.Fatalf("get web-0(U3): %v", err)
+		}
+		u0V3Item, err := controller.DecodeUnitItem(u0V3)
+		if err != nil {
+			t.Fatalf("DecodeUnitItem(web-0 U3): %v", err)
+		}
+		if controller.EnvelopeUID(u0V3) == u0V2UID || u0V3Item.Spec.OwnerUID != wl3UID || u0V3Item.Spec.Containers["main"].Image != "app:v3" {
+			t.Fatalf("web-0(U3) = (uid=%s ownerUid=%s image=%s), want new uid != %s ownerUid=%s image=app:v3",
+				controller.EnvelopeUID(u0V3), u0V3Item.Spec.OwnerUID, u0V3Item.Spec.Containers["main"].Image, u0V2UID, wl3UID)
+		}
+	})
+
+	t.Run("ConcurrentUnitPlacementCASConflictDuringOrphanDelete", func(t *testing.T) {
+		ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+		defer cancel()
+		env := newEtcdCtrlEnv(t, 974)
+
+		rec, err := env.nodes.Register(ctx, "node-a", []string{"rack-1"}, 100)
+		if err != nil {
+			t.Fatalf("register node-a: %v", err)
+		}
+		if out, err := env.nodes.SetReady(ctx, rec, 200); err != nil || out != liveness.Committed {
+			t.Fatalf("SetReady(node-a): (%v, %v)", out, err)
+		}
+
+		instantClk := &instantSimClock{now: env.clock.Now()}
+		baseWlClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope: controller.WorkloadControllerScope("acme"), Principal: pWorkload, Backend: env.backend,
+			Clock: instantClk, Rand: sim.NewDetRand(975),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(baseWl): %v", err)
+		}
+		basePlClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope: controller.UnitPlacementControllerScope("acme"), Principal: pPlacement, Backend: env.backend,
+			Clock: instantClk, Rand: sim.NewDetRand(976),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(basePl): %v", err)
+		}
+
+		// Direction A: unit-placement writes spec/placement concurrently on etcd while workload orphan Delete is in flight.
+		wlObj := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "race-a"}
+		u0Obj := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "race-a-0"}
+		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("race-a", 1, "app:v1", nil)); err != nil {
+			t.Fatalf("create race-a: %v", err)
+		}
+		if err := controller.ExecuteWorkloadReconcile(ctx, baseWlClient, "acme", "race-a"); err != nil {
+			t.Fatalf("reconcile race-a: %v", err)
+		}
+		if err := env.objects.Delete(ctx, wlObj, 0); err != nil {
+			t.Fatalf("delete race-a: %v", err)
+		}
+
+		var sawDeleteCAS bool
+		fbDel := &faultBackend{Backend: env.backend}
+		fbDel.onDelete = func(call int, callCtx context.Context, tn string, obj keyspace.Object, rev int64) error {
+			if call == 1 && obj == u0Obj {
+				if perr := controller.ExecutePlacementReconcile(callCtx, basePlClient, "acme", u0Obj.Name); perr != nil {
+					return perr
+				}
+			}
+			err := env.backend.Delete(callCtx, tn, obj, rev)
+			if call == 1 && resource.IsTransientCASConflict(err) {
+				sawDeleteCAS = true
+			}
+			return err
+		}
+		raceWlClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope: controller.WorkloadControllerScope("acme"), Principal: pWorkload, Backend: fbDel,
+			Clock: instantClk, Rand: sim.NewDetRand(977),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(raceWl): %v", err)
+		}
+		if err := controller.ExecuteWorkloadReconcile(ctx, raceWlClient, "acme", "race-a"); err != nil {
+			t.Fatalf("ExecuteWorkloadReconcile(race-a): %v", err)
+		}
+		if !sawDeleteCAS || fbDel.deleteCalls != 2 {
+			t.Fatalf("Direction A = (sawDeleteCAS=%v deleteCalls=%d), want (true, 2)", sawDeleteCAS, fbDel.deleteCalls)
+		}
+		if _, gerr := env.objects.Get(ctx, u0Obj); !errors.Is(gerr, resource.ErrNotFound) {
+			t.Fatalf("race-a-0 still exists on etcd after CAS retry delete: %v", gerr)
+		}
+
+		// Direction B: workload orphan Delete commits first on etcd while unit-placement Apply is in flight.
+		wlObjB := keyspace.Object{Group: work.GroupWork, Kind: work.KindWorkload, Name: "race-b"}
+		u0ObjB := keyspace.Object{Group: work.GroupWork, Kind: work.KindUnit, Name: "race-b-0"}
+		if _, err := env.objects.Create(ctx, pAdmin, makeWorkloadEnv("race-b", 1, "app:v1", nil)); err != nil {
+			t.Fatalf("create race-b: %v", err)
+		}
+		if err := controller.ExecuteWorkloadReconcile(ctx, baseWlClient, "acme", "race-b"); err != nil {
+			t.Fatalf("reconcile race-b: %v", err)
+		}
+
+		var sawApplyCAS bool
+		fbPl := &faultBackend{Backend: env.backend}
+		fbPl.onApply = func(call int, callCtx context.Context, tn string, p identity.Principal, decl lkal.Record, opts resource.ApplyOptions) (resource.ApplyResult, error) {
+			if call == 1 {
+				if derr := env.objects.Delete(callCtx, wlObjB, 0); derr != nil {
+					return resource.ApplyResult{}, derr
+				}
+				if rerr := controller.ExecuteWorkloadReconcile(callCtx, baseWlClient, "acme", "race-b"); rerr != nil {
+					return resource.ApplyResult{}, rerr
+				}
+			}
+			res, err := env.backend.Apply(callCtx, tn, p, decl, opts)
+			if call == 1 && resource.IsTransientCASConflict(err) {
+				sawApplyCAS = true
+			}
+			return res, err
+		}
+		racePlClient, err := controller.NewScopedClient(controller.ClientConfig{
+			Scope: controller.UnitPlacementControllerScope("acme"), Principal: pPlacement, Backend: fbPl,
+			Clock: instantClk, Rand: sim.NewDetRand(978),
+		})
+		if err != nil {
+			t.Fatalf("NewScopedClient(racePl): %v", err)
+		}
+		if err := controller.ExecutePlacementReconcile(ctx, racePlClient, "acme", u0ObjB.Name); err != nil {
+			t.Fatalf("ExecutePlacementReconcile(race-b-0 after orphan delete): %v", err)
+		}
+		if !sawApplyCAS || fbPl.applyCalls != 1 {
+			t.Fatalf("Direction B = (sawApplyCAS=%v applyCalls=%d), want (true, 1)", sawApplyCAS, fbPl.applyCalls)
+		}
+		if _, gerr := env.objects.Get(ctx, u0ObjB); !errors.Is(gerr, resource.ErrNotFound) {
+			t.Fatalf("race-b-0 was recreated after orphan delete on etcd: %v", gerr)
 		}
 	})
 }

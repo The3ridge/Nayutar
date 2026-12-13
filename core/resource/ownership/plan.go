@@ -784,24 +784,27 @@ func runPlan(in PlanInput, mode Mode) (PlanResult, error) {
 	slices.SortFunc(evalPaths, func(a, b Path) int { return a.Compare(b) })
 
 	declPaths := sortedLeafPaths(declLeaves)
+	docIdx := newDocIndex(in.CurrentDoc)
+	foreignIdx := newPathIndex(foreignPaths)
+	sigmaAIdx := newPathIndex(sigmaAPaths)
+	declIdx := newPathIndex(declPaths)
 	planned := make([]PathPlan, 0, len(evalPaths))
 	for _, p := range evalPaths {
 		key := p.String()
 		leaf, isDecl := declLeaves[key]
-		obs, ancs := InspectDocPath(in.CurrentDoc, p)
+		obs, ancs := docIdx.inspectPath(p)
 		curEntry, hasEntry := in.CurrentState.Get(p)
 
 		var fOverlaps []Path
 		var selfRetCreated, selfRetModified []Path
 		var declOverlap Path
 		if isDecl {
-			for _, fp := range foreignPaths {
-				if fp.Overlaps(p) {
-					fOverlaps = append(fOverlaps, fp)
-				}
-			}
-			for _, sp := range sigmaAPaths {
-				if !sp.Equal(p) && sp.Overlaps(p) {
+			foreignIdx.forEachOverlap(p, func(fp Path) bool {
+				fOverlaps = append(fOverlaps, fp)
+				return true
+			})
+			sigmaAIdx.forEachOverlap(p, func(sp Path) bool {
+				if !sp.Equal(p) {
 					se, _ := in.CurrentState.Get(sp)
 					if se.Origin == OriginCreated {
 						selfRetCreated = append(selfRetCreated, sp)
@@ -809,14 +812,16 @@ func runPlan(in PlanInput, mode Mode) (PlanResult, error) {
 						selfRetModified = append(selfRetModified, sp)
 					}
 				}
-			}
+				return true
+			})
 		} else {
-			for _, dp := range declPaths {
-				if !dp.Equal(p) && dp.Overlaps(p) {
+			declIdx.forEachOverlap(p, func(dp Path) bool {
+				if !dp.Equal(p) {
 					declOverlap = dp
-					break
+					return false
 				}
-			}
+				return true
+			})
 		}
 
 		cp := ClassifyPath(PathInput{
@@ -851,7 +856,7 @@ func runPlan(in PlanInput, mode Mode) (PlanResult, error) {
 		return res, nil
 	}
 
-	nextDoc := cloneRecord(in.CurrentDoc)
+	docEd := newRecEditor(cloneRecord(in.CurrentDoc))
 	nextState := in.CurrentState.Clone()
 	// Apply sets and adoptions before deletions so shared parent records remain populated.
 	for _, pp := range gate.Paths {
@@ -860,16 +865,15 @@ func runPlan(in PlanInput, mode Mode) (PlanResult, error) {
 		}
 		switch pp.Action {
 		case ActionSet:
-			updated, err := setLeafInDoc(nextDoc, pp.Path, pp.Desired)
-			if err != nil {
+			if err := docEd.setLeaf(pp.Path, pp.Desired); err != nil {
 				return PlanResult{}, err
 			}
-			nextDoc = updated
 			nextState.Set(pp.Path, *pp.After)
 		case ActionAdoptModified:
 			nextState.Set(pp.Path, *pp.After)
 		}
 	}
+	nextDoc := docEd.build()
 	for _, pp := range gate.Paths {
 		if pp.Decision != DecisionAuthorized {
 			continue
@@ -1148,6 +1152,7 @@ func checkImperative(actor ActorID, sc Scope, oldDoc lkal.Record, oldState State
 	}
 
 	nextState := oldState.Clone()
+	oldIdx := newPathIndex(oldState.SortedPaths())
 	var diags []Diagnostic
 
 	// 1. Check leaves present in nextRawDoc (unchanged, modified, or added).
@@ -1195,10 +1200,7 @@ func checkImperative(actor ActorID, sc Scope, oldDoc lkal.Record, oldState State
 		// Added leaf: check overlapping old entries.
 		blocked := false
 		addedOrigin := OriginCreated
-		for _, op := range oldState.SortedPaths() {
-			if !op.Overlaps(p) {
-				continue
-			}
+		oldIdx.forEachOverlap(p, func(op Path) bool {
 			oe, _ := oldState.Get(op)
 			switch oe.State {
 			case StateOwned:
@@ -1239,7 +1241,8 @@ func checkImperative(actor ActorID, sc Scope, oldDoc lkal.Record, oldState State
 				})
 				blocked = true
 			}
-		}
+			return true
+		})
 		if !blocked {
 			if d := sc.authorizePerm(p, ActionSet, RequiredPerms(ActionSet)); d != nil {
 				diags = append(diags, *d)
@@ -1424,4 +1427,76 @@ func sortedLeafPaths(m map[string]Leaf) []Path {
 	}
 	slices.SortFunc(out, func(a, b Path) int { return a.Compare(b) })
 	return out
+}
+
+type pathIndex struct {
+	paths  []Path
+	minLen int
+}
+
+func newPathIndex(sorted []Path) pathIndex {
+	if len(sorted) == 0 {
+		return pathIndex{}
+	}
+	minLen := len(sorted[0])
+	for _, p := range sorted[1:] {
+		if len(p) < minLen {
+			minLen = len(p)
+		}
+	}
+	return pathIndex{paths: sorted, minLen: minLen}
+}
+
+func (x pathIndex) forEachOverlap(p Path, fn func(Path) bool) {
+	if len(x.paths) == 0 {
+		return
+	}
+	idx, found := slices.BinarySearchFunc(x.paths, p, Path.Compare)
+
+	// Every proper ancestor q of p in sorted x.paths satisfies q <= x.paths[idx-1] < p,
+	// so q must also be a prefix of x.paths[idx-1].
+	start := max(x.minLen, 1)
+	if idx > 0 && start < len(p) {
+		maxAnc := min(commonPrefixLen(x.paths[idx-1], p), len(p)-1)
+		lo := 0
+		for k := start; k <= maxAnc && lo < idx; k++ {
+			i, ok := slices.BinarySearchFunc(x.paths[lo:idx], p[:k], Path.Compare)
+			lo += i
+			if ok {
+				for lo < idx && x.paths[lo].Equal(p[:k]) {
+					if !fn(x.paths[lo]) {
+						return
+					}
+					lo++
+				}
+			}
+		}
+	}
+
+	j := idx
+	if found {
+		for j < len(x.paths) && x.paths[j].Equal(p) {
+			if !fn(x.paths[j]) {
+				return
+			}
+			j++
+		}
+	}
+	for ; j < len(x.paths); j++ {
+		if !p.IsProperAncestorOf(x.paths[j]) {
+			break
+		}
+		if !fn(x.paths[j]) {
+			return
+		}
+	}
+}
+
+func commonPrefixLen(a, b Path) int {
+	n := min(len(a), len(b))
+	i := 0
+	for i < n && a[i] == b[i] {
+		i++
+	}
+	return i
 }

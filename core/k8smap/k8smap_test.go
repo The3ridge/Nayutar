@@ -103,17 +103,6 @@ func sampleWorkloadDoc() lkal.Record {
 				fld("LOG_LEVEL", lkal.String("info")),
 				fld("MODE", lkal.String("prod")),
 			)),
-			fld("mounts", rec(
-				fld("cfg", rec(
-					fld("source", lkal.String("/var/lib/cfg")),
-					fld("destination", lkal.String("/etc/app")),
-					fld("options", lkal.List{lkal.String("ro")}),
-				)),
-				fld("data", rec(
-					fld("source", lkal.String("/var/lib/data")),
-					fld("destination", lkal.String("/data")),
-				)),
-			)),
 			fld("workingDir", lkal.String("/app")),
 		),
 	}, "name")
@@ -1908,7 +1897,7 @@ func TestFailClosedRejections(t *testing.T) {
 				want: ErrSentinelUnsupportedFeature,
 			},
 			{
-				name: "duplicate volumeMount destination",
+				name: "hostPath volume rejected in strict mode",
 				mode: ModeStrict,
 				krm: basePod(
 					kfld("volumes", KrmArray{
@@ -1921,6 +1910,20 @@ func TestFailClosedRejections(t *testing.T) {
 						kfld("volumeMounts", KrmArray{
 							kobj(kfld("name", KrmString("v1")), kfld("mountPath", KrmString("/same"))),
 							kobj(kfld("name", KrmString("v2")), kfld("mountPath", KrmString("/same"))),
+						}),
+					)}),
+				),
+				want: ErrSentinelUnsupportedFeature,
+			},
+			{
+				name: "volumeMount referencing undefined volume",
+				mode: ModeStrict,
+				krm: basePod(
+					kfld("containers", KrmArray{kobj(
+						kfld("name", KrmString("main")),
+						kfld("image", KrmString("img:1")),
+						kfld("volumeMounts", KrmArray{
+							kobj(kfld("name", KrmString("v1")), kfld("mountPath", KrmString("/same"))),
 						}),
 					)}),
 				),

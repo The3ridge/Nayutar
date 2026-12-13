@@ -23,6 +23,7 @@ const (
 	DefaultJoinTokenTTL = 15 * time.Minute
 	MinJoinTokenTTL     = 60 * time.Second
 	MaxJoinTokenTTL     = 24 * time.Hour
+	JoinTokenGCGrace    = time.Hour
 
 	joinTokenFixedLen   = len(JoinTokenPrefix) + 1 + JoinTokenIDLen + 1 + 1 + JoinTokenSecretLen
 	MinJoinTokenLen     = joinTokenFixedLen + MinJoinTokenSPKIs*JoinTokenSPKILen + (MinJoinTokenSPKIs - 1)

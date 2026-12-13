@@ -8,6 +8,7 @@ import (
 	"io"
 	"io/fs"
 	"net"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -1251,4 +1252,97 @@ func TestMemNetDeadlineMovedIntoPastUnblocksPendingOps(t *testing.T) {
 			t.Fatal(err)
 		}
 	})
+}
+
+func TestMemNetAndRealNetInterfaceAddrs(t *testing.T) {
+	must := netip.MustParseAddr
+	v4Loop := must("127.0.0.1")
+
+	mn := sim.NewMemNet()
+	defer func() { _ = mn.Close() }()
+
+	got, err := mn.InterfaceAddrs()
+	if err != nil {
+		t.Fatalf("default InterfaceAddrs error: %v", err)
+	}
+	if !slices.Equal(got, []netip.Addr{v4Loop}) {
+		t.Fatalf("default InterfaceAddrs = %v, want [%s]", got, v4Loop)
+	}
+	got[0] = must("192.0.2.99")
+	again, err := mn.InterfaceAddrs()
+	if err != nil || !slices.Equal(again, []netip.Addr{v4Loop}) {
+		t.Fatalf("caller mutation leaked into MemNet: (%v, %v)", again, err)
+	}
+
+	mnClk := sim.NewMemNetWithClock(sim.NewFakeClock(time.Time{}))
+	defer func() { _ = mnClk.Close() }()
+	gotClk, err := mnClk.InterfaceAddrs()
+	if err != nil || !slices.Equal(gotClk, []netip.Addr{v4Loop}) {
+		t.Fatalf("NewMemNetWithClock default InterfaceAddrs = (%v, %v), want [%s]", gotClk, err, v4Loop)
+	}
+
+	mn.SetLocalAddrs(
+		must("fd00::1%eth0"),
+		netip.Addr{},
+		must("::ffff:192.0.2.10"),
+		must("192.0.2.10"),
+		must("fe80::1%eth0"),
+		must("fd00::1"),
+	)
+	wantNorm := []netip.Addr{must("192.0.2.10"), must("fd00::1"), must("fe80::1")}
+	got, err = mn.InterfaceAddrs()
+	if err != nil || !slices.Equal(got, wantNorm) {
+		t.Fatalf("normalized SetLocalAddrs = (%v, %v), want %v", got, err, wantNorm)
+	}
+
+	epA := mn.Endpoint("node-a")
+	epB := mn.Endpoint("node-b")
+	if gotA, err := epA.InterfaceAddrs(); err != nil || !slices.Equal(gotA, wantNorm) {
+		t.Fatalf("endpoint fallback = (%v, %v), want %v", gotA, err, wantNorm)
+	}
+
+	mn.SetEndpointLocalAddrs("node-a", must("::ffff:198.51.100.2"), must("fd00:2::1%lo"), netip.Addr{})
+	wantEpA := []netip.Addr{must("198.51.100.2"), must("fd00:2::1")}
+	if gotA, err := epA.InterfaceAddrs(); err != nil || !slices.Equal(gotA, wantEpA) {
+		t.Fatalf("endpoint override = (%v, %v), want %v", gotA, err, wantEpA)
+	}
+	if gotB, err := epB.InterfaceAddrs(); err != nil || !slices.Equal(gotB, wantNorm) {
+		t.Fatalf("unrelated endpoint changed = (%v, %v), want %v", gotB, err, wantNorm)
+	}
+
+	mn.SetEndpointLocalAddrs("node-a")
+	if gotA, err := epA.InterfaceAddrs(); err != nil || len(gotA) != 0 {
+		t.Fatalf("explicit empty endpoint override = (%v, %v), want empty", gotA, err)
+	}
+
+	mn.SetLocalAddrs()
+	if gotEmpty, err := mn.InterfaceAddrs(); err != nil || len(gotEmpty) != 0 {
+		t.Fatalf("empty SetLocalAddrs = (%v, %v), want empty", gotEmpty, err)
+	}
+
+	injected := errors.New("probe failed")
+	mn.SetInterfaceAddrsErr(injected)
+	if _, err := mn.InterfaceAddrs(); !errors.Is(err, injected) {
+		t.Fatalf("MemNet injected err = %v, want %v", err, injected)
+	}
+	if _, err := epA.InterfaceAddrs(); !errors.Is(err, injected) {
+		t.Fatalf("endpoint injected err = %v, want %v", err, injected)
+	}
+	mn.SetInterfaceAddrsErr(nil)
+	if gotEmpty, err := mn.InterfaceAddrs(); err != nil || len(gotEmpty) != 0 {
+		t.Fatalf("after clearing err = (%v, %v), want empty nil", gotEmpty, err)
+	}
+
+	realAddrs, err := sim.RealNet().InterfaceAddrs()
+	if err != nil {
+		t.Fatalf("RealNet().InterfaceAddrs() error: %v", err)
+	}
+	for i, addr := range realAddrs {
+		if !addr.IsValid() || addr.Zone() != "" || addr.Is4In6() {
+			t.Fatalf("RealNet().InterfaceAddrs()[%d] = %q not normalized", i, addr)
+		}
+		if i > 0 && realAddrs[i-1].Compare(addr) >= 0 {
+			t.Fatalf("RealNet().InterfaceAddrs() not strictly sorted/deduplicated at %d: %v", i, realAddrs)
+		}
+	}
 }

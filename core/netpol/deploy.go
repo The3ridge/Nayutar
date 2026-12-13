@@ -41,11 +41,12 @@ func (e *DeployError) Unwrap() error {
 	return e.Err
 }
 
-// HostPortConfig supplies active host-port bindings together with node-local subnet and range bounds.
+// HostPortConfig supplies active host-port bindings together with node-local subnet, range, and address bounds.
 type HostPortConfig struct {
 	Bindings      []hostport.HostPortBinding
 	LocalSubnets  map[string][]netip.Prefix
 	AllowedRanges hostport.AllowedRanges
+	LocalAddrs    []netip.Addr
 }
 
 var (
@@ -155,7 +156,7 @@ func CheckDeployableWithHostPorts(tenants []TenantPolicy, hp HostPortConfig) err
 			}
 		}
 	}
-	if err := hostport.ValidateDeployable(hp.Bindings, allCIDRs, hp.LocalSubnets, hp.AllowedRanges); err != nil {
+	if err := hostport.ValidateDeployable(hp.Bindings, allCIDRs, hp.LocalSubnets, hp.AllowedRanges, hp.LocalAddrs); err != nil {
 		return &DeployError{
 			Code:    ErrInvalidHostPort,
 			Message: err.Error(),
